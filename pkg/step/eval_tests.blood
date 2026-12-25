@@ -76,7 +76,7 @@ test "what the env doesn't hold is an error that names it" {
     assert leaf(.NewField("n"), env) == failing(.MissingNewRow)
     assert leaf(.NewStatus, env) == failing(.MissingNewRow)
     let from_ctx: Vec<temper_ir.ExprNode> = [
-        .CtxActingFor, .CtxNow, .CtxOwnId, .CtxCauseIs(.ByTimer), .CtxIsPerson, .CtxIsAgent, .CtxAgentKindIs("judge")
+        .CtxActingFor, .CtxUser, .CtxNow, .CtxOwnId, .CtxCauseIs(.ByTimer), .CtxIsPerson, .CtxIsAgent, .CtxAgentKindIs("judge")
     ]
     for n in from_ctx { assert leaf(n.clone(), env) == failing(.MissingCtx) }
 }
@@ -118,6 +118,20 @@ test "the caller, the time, the record's id and the cause come from the ctx" {
     assert leaf(.CtxActingFor, EvalEnv { inputs: [], ctx: .Some(platform) }) == Result.Ok(temper_ir.Value.VNone)
 }
 
+priv fn user_behind(move principal: temper_ir.Principal) -> Result<temper_ir.Value, EvalError> {
+    let ctx = temper_ir.Ctx { principal, ..by_request() }
+    leaf(.CtxUser, EvalEnv { inputs: [], ctx: .Some(ctx) })
+}
+
+test "the caller's user is the person behind the call, and no value for anyone without one" {
+    assert user_behind(.Person("rita")) == Result.Ok(temper_ir.Value.VUser("rita"))
+    assert user_behind(.Agent { actor: "a1", acting_for: "sesh", kind: "judge" }) == Result.Ok(temper_ir.Value.VUser("sesh"))
+    for who in [temper_ir.Principal.Anonymous, .Platform, .App("shows"), .Hook("shows")] {
+        assert user_behind(who.clone()) == failing(.NoCallerUser)
+    }
+    assert user_behind(.Agent { actor: "a1", acting_for: "", kind: "judge" }) == failing(.NoCallerUser)
+}
+
 test "each unary operator, on what it takes and on what it doesn't" {
     assert on_one(.Not, .VBool(true)) == truth(false)
     assert on_one(.Not, .VInt(1)) == wrong("bool", "int")
@@ -150,6 +164,146 @@ test "arithmetic, and every way it can go out of range" {
     assert on_ints(.Mod, std.i64.MIN, -1) == failing(.IntOverflow)
     assert on_two(.Add, .VInt(1), .VStr("1")) == wrong("int", "str")
     assert on_two(.Mul, .VTime(1), .VInt(1)) == wrong("int", "time")
+}
+
+test "a time and a length of time add up, and every way they can go out of range" {
+    assert on_two(.Add, .VTime(1000), .VInt(30000)) == Result.Ok(temper_ir.Value.VTime(31000))
+    assert on_two(.Sub, .VTime(1000), .VInt(30000)) == Result.Ok(temper_ir.Value.VTime(-29000))
+    assert on_two(.Sub, .VTime(31000), .VTime(1000)) == int(30000)
+    assert on_two(.Add, .VTime(std.i64.MAX), .VInt(1)) == failing(.IntOverflow)
+    assert on_two(.Add, .VTime(std.i64.MIN), .VInt(-1)) == failing(.IntOverflow)
+    assert on_two(.Sub, .VTime(std.i64.MIN), .VInt(1)) == failing(.IntOverflow)
+    assert on_two(.Sub, .VTime(std.i64.MIN), .VTime(1)) == failing(.IntOverflow)
+    assert on_two(.Add, .VTime(1), .VTime(1)) == wrong("int", "time")
+    assert on_two(.Add, .VInt(1), .VTime(1)) == wrong("int", "time")
+    assert on_two(.Sub, .VInt(1), .VTime(1)) == wrong("int", "time")
+    assert on_two(.Add, .VTime(1), .VStr("1")) == wrong("int", "str")
+}
+
+/// The value of the node `make` builds on literals.
+priv fn on_values(
+    move vals: Vec<temper_ir.Value>,
+    make: (Vec<temper_ir.ExprId>) -> temper_ir.ExprNode,
+) -> Result<temper_ir.Value, EvalError> {
+    let p = temper_ir.ExprPool.new()
+    let ids: Vec<temper_ir.ExprId> = []
+    for v in vals { ids.push(p.push(.Lit(v.clone()))) }
+    let e = p.push(make(ids))
+    eval_expr(p, e, EvalEnv { inputs: [] })
+}
+
+priv fn ints(ns: Vec<i64>) -> temper_ir.Value { .VList([temper_ir.Value.VInt(n) for n in ns]) }
+
+priv fn int_set(ns: Vec<i64>) -> temper_ir.Value { temper_ir.Value.set([temper_ir.Value.VInt(n) for n in ns]) }
+
+priv fn loads(entries: Vec<(str, i64)>) -> temper_ir.Value {
+    temper_ir.Value.map([(temper_ir.Value.VStr(e.0.clone()), temper_ir.Value.VInt(e.1)) for e in entries])
+}
+
+test "a list keeps its order, and grows and shrinks at its two ends" {
+    assert on_values([.VInt(2), .VInt(1), .VInt(2)], { ids => .MakeList(ids.clone()) }) == Result.Ok(ints([2, 1, 2]))
+    assert on_values([], { ids => .MakeList(ids.clone()) }) == Result.Ok(ints([]))
+    assert on_values([ints([2]), .VInt(1)], { ids => .ListAppend { list: ids[0], item: ids[1] } }) == Result.Ok(ints([2, 1]))
+    assert on_values([ints([2, 1])], { ids => .ListHead(ids[0]) }) == Result.Ok(temper_ir.Value.VSome(.VInt(2)))
+    assert on_values([ints([])], { ids => .ListHead(ids[0]) }) == Result.Ok(temper_ir.Value.VNone)
+    assert on_values([ints([2, 1])], { ids => .ListTail(ids[0]) }) == Result.Ok(ints([1]))
+    assert on_values([ints([])], { ids => .ListTail(ids[0]) }) == Result.Ok(ints([]))
+    assert on_values([int_set([1]), .VInt(1)], { ids => .ListAppend { list: ids[0], item: ids[1] } }) == wrong("list", "set")
+    assert on_values([.VStr("a")], { ids => .ListHead(ids[0]) }) == wrong("list", "str")
+    assert on_values([.VNone], { ids => .ListTail(ids[0]) }) == wrong("list", "option")
+}
+
+priv fn union(a: temper_ir.Value, b: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    on_values([a.clone(), b.clone()], { ids => .SetUnion { left: ids[0], right: ids[1] } })
+}
+
+priv fn exclude(a: temper_ir.Value, b: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    on_values([a.clone(), b.clone()], { ids => .SetDiff { left: ids[0], right: ids[1] } })
+}
+
+priv fn set_add(s: temper_ir.Value, x: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    on_values([s.clone(), x.clone()], { ids => .SetAdd { set: ids[0], item: ids[1] } })
+}
+
+test "sets join, part and grow, whatever order their items came in" {
+    assert on_values([.VInt(2), .VInt(1), .VInt(2)], { ids => .MakeSet(ids.clone()) }) == Result.Ok(int_set([1, 2]))
+    assert on_values([], { ids => .MakeSet(ids.clone()) }) == Result.Ok(int_set([]))
+    assert union(int_set([3, 1]), int_set([2, 3])) == Result.Ok(int_set([1, 2, 3]))
+    assert exclude(int_set([3, 1, 2]), int_set([2, 4])) == Result.Ok(int_set([1, 3]))
+    assert set_add(int_set([3]), .VInt(1)) == Result.Ok(int_set([1, 3]))
+    assert set_add(int_set([3]), .VInt(3)) == Result.Ok(int_set([3]))
+    assert union(ints([1]), int_set([1])) == wrong("set", "list")
+    assert exclude(int_set([1]), ints([1])) == wrong("set", "list")
+    assert set_add(loads([]), .VInt(3)) == wrong("set", "map")
+}
+
+priv fn put(m: temper_ir.Value, key: str, n: i64) -> Result<temper_ir.Value, EvalError> {
+    on_values([m.clone(), .VStr(key.clone()), .VInt(n)], { ids => .MapPut { map: ids[0], key: ids[1], val: ids[2] } })
+}
+
+priv fn get(m: temper_ir.Value, key: str) -> Result<temper_ir.Value, EvalError> {
+    on_values([m.clone(), .VStr(key.clone())], { ids => .MapGet { map: ids[0], key: ids[1] } })
+}
+
+priv fn remove(m: temper_ir.Value, key: str) -> Result<temper_ir.Value, EvalError> {
+    on_values([m.clone(), .VStr(key.clone())], { ids => .MapRemove { map: ids[0], key: ids[1] } })
+}
+
+test "a map keeps one value for each key" {
+    let made = on_values(
+        [.VStr("b"), .VInt(1), .VStr("a"), .VInt(2), .VStr("b"), .VInt(3)],
+        { ids => .MakeMap([(ids[0], ids[1]), (ids[2], ids[3]), (ids[4], ids[5])]) },
+    )
+    assert made == Result.Ok(loads([("a", 2), ("b", 3)]))
+    assert on_values([], { _ => .MakeMap([]) }) == Result.Ok(loads([]))
+    assert put(loads([("b", 1)]), "a", 2) == Result.Ok(loads([("a", 2), ("b", 1)]))
+    assert put(loads([("b", 1)]), "b", 2) == Result.Ok(loads([("b", 2)]))
+    assert get(loads([("b", 1)]), "b") == Result.Ok(temper_ir.Value.VSome(.VInt(1)))
+    assert get(loads([("b", 1)]), "a") == Result.Ok(temper_ir.Value.VNone)
+    assert remove(loads([("a", 2), ("b", 1)]), "a") == Result.Ok(loads([("b", 1)]))
+    assert remove(loads([("b", 1)]), "a") == Result.Ok(loads([("b", 1)]))
+    assert on_values([loads([("b", 1), ("a", 2)])], { ids => .MapKeys(ids[0]) })
+        == Result.Ok(temper_ir.Value.set([.VStr("a"), .VStr("b")]))
+    assert put(ints([]), "a", 1) == wrong("map", "list")
+    assert get(ints([]), "a") == wrong("map", "list")
+    assert remove(int_set([]), "a") == wrong("map", "set")
+    assert on_values([ints([])], { ids => .MapKeys(ids[0]) }) == wrong("map", "list")
+}
+
+priv fn size_of(move v: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    on_values([v], { ids => .CollLen(ids[0]) })
+}
+
+priv fn holds_it(coll: temper_ir.Value, item: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    on_values([coll.clone(), item.clone()], { ids => .CollContains { coll: ids[0], item: ids[1] } })
+}
+
+test "everything that holds things says how many and whether it holds one" {
+    assert size_of(ints([1, 1])) == int(2)
+    assert size_of(int_set([1, 1])) == int(1)
+    assert size_of(loads([("a", 1), ("b", 1)])) == int(2)
+    assert size_of(.VStr("héé")) == int(3)
+    assert size_of(.VInt(3)) == wrong("list, set, map or str", "int")
+    assert holds_it(ints([1, 2]), .VInt(2)) == truth(true)
+    assert holds_it(ints([1, 2]), .VInt(3)) == truth(false)
+    assert holds_it(int_set([1, 2, 5]), .VInt(5)) == truth(true)
+    assert holds_it(int_set([1, 2, 5]), .VInt(3)) == truth(false)
+    assert holds_it(loads([("a", 1)]), .VStr("a")) == truth(true)
+    assert holds_it(loads([("a", 1)]), .VStr("b")) == truth(false)
+    assert holds_it(.VStr("abc"), .VStr("a")) == wrong("list, set or map", "str")
+}
+
+test "a collection's items are read in order, and the first with no value stops it" {
+    let p = temper_ir.ExprPool.new()
+    let one = lit_int(mut p, 1)
+    let bad = p.push(.RowField("n"))
+    let worse = p.push(.InputField("m"))
+    let e = p.push(.MakeList([one, bad, worse]))
+    assert eval_expr(p, e, EvalEnv { inputs: [] }) == failing(.MissingRow)
+    let nested = p.push(.MakeList([one]))
+    for _ in 0..1000 { nested = p.push(.ListAppend { list: nested, item: one }) }
+    let count = p.push(.CollLen(nested))
+    assert eval_expr(p, count, EvalEnv { inputs: [] }) == int(1001)
 }
 
 test "numbers, times and texts are ordered, and only with their own kind" {

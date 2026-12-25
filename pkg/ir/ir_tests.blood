@@ -297,6 +297,43 @@ test "a value fits its own type and no other" {
     assert !Value.VSome(.VInt(5)).fits(.TInt)
 }
 
+test "a set and a map are the same however they were made" {
+    let one = Value.set([.VInt(3), .VInt(1), .VInt(3), .VInt(2)])
+    assert one == Value.VSet([.VInt(1), .VInt(2), .VInt(3)])
+    assert one == Value.set([.VInt(2), .VInt(3), .VInt(1)])
+    assert Value.VList([.VInt(1), .VInt(2)]) != Value.VList([.VInt(2), .VInt(1)])
+    let load = Value.map([(.VStr("b"), .VInt(1)), (.VStr("a"), .VInt(2)), (.VStr("b"), .VInt(3))])
+    assert load == Value.VMap([(.VStr("a"), .VInt(2)), (.VStr("b"), .VInt(3))])
+    assert load == Value.map([(.VStr("b"), .VInt(3)), (.VStr("a"), .VInt(2))])
+    let row = Row.new("Open")
+    row.set("workers", one.clone())
+    let other = Row.new("Open")
+    other.set("workers", Value.set([.VInt(1), .VInt(2), .VInt(3), .VInt(1)]))
+    assert row == other
+    let seen: Set<Row> = Set.new()
+    seen.insert(row)
+    assert seen.contains(other)
+    // One inside another is ordered too.
+    assert Value.set([.VSet([.VInt(2)]), .VSet([.VInt(1)])]) == Value.set([.VSet([.VInt(1)]), .VSet([.VInt(2)])])
+}
+
+test "a list, a set and a map fit by what they hold" {
+    let ints: FieldType = .TList(.TInt)
+    assert Value.VList([]).fits(ints) && Value.VList([.VInt(2), .VInt(1), .VInt(1)]).fits(ints)
+    assert !Value.VList([.VInt(1), .VStr("2")]).fits(ints)
+    assert !Value.set([.VInt(1)]).fits(ints)
+    let names: FieldType = .TSet(.TStr)
+    assert Value.set([.VStr("b"), .VStr("a")]).fits(names)
+    assert !Value.VList([.VStr("a")]).fits(names) && !Value.set([.VInt(1)]).fits(names)
+    let load: FieldType = .TMap(.TStr, .TInt)
+    assert Value.map([(.VStr("a"), .VInt(1))]).fits(load) && Value.map([]).fits(load)
+    assert !Value.map([(.VInt(1), .VInt(1))]).fits(load) && !Value.map([(.VStr("a"), .VStr("1"))]).fits(load)
+    // Nothing but `Value.set` and `Value.map` gives these an order, and one without it isn't one.
+    assert !Value.VSet([.VStr("b"), .VStr("a")]).fits(names) && !Value.VSet([.VStr("a"), .VStr("a")]).fits(names)
+    assert !Value.VMap([(.VStr("b"), .VInt(1)), (.VStr("a"), .VInt(1))]).fits(load)
+    assert Value.VSome(.VList([.VInt(1)])).fits(.TOpt(ints))
+}
+
 test "an agent acts for its person, and an app or a hook for nobody" {
     let agent = Principal.Agent { actor: "a1", acting_for: "rita", kind: "judge" }
     assert agent.acting_for() == Option.Some("rita")
@@ -320,6 +357,36 @@ test "a pool gives back each node, operands first" {
     assert p.node(reference) == ExprNode.RowField("repo_ref")
     assert p.node(rule) == ExprNode.Binary { op: .Implies, left: is_shipped, right: has_ref }
     assert rule.index() == 6
+}
+
+test "a collection's operands come in the order they are written" {
+    let p = ExprPool.new()
+    let map = row_field(mut p, "load")
+    let key = input_field(mut p, "worker")
+    let val = lit_int(mut p, 1)
+    let put = p.push(.MapPut { map, key, val })
+    assert p.node(put).operands() == [map, key, val]
+    assert ExprNode.MakeMap([(key, val), (val, key)]).operands() == [key, val, val, key]
+    assert ExprNode.MakeSet([key, key]).operands() == [key, key]
+    assert ExprNode.CtxUser.operands().is_empty()
+}
+
+test "an operand is found in each place a node can hold one" {
+    let here = ExprId { raw: 0 }
+    let gone = ExprId { raw: 1 }
+    let nodes: Vec<ExprNode> = [
+        .MakeList([here, gone]), .MakeSet([gone]), .MakeMap([(gone, here)]), .MakeMap([(here, gone)]), .CollLen(gone)
+        .CollContains { coll: gone, item: here }, .CollContains { coll: here, item: gone }
+        .ListAppend { list: gone, item: here }, .ListAppend { list: here, item: gone }, .ListHead(gone), .ListTail(gone)
+        .SetUnion { left: gone, right: here }, .SetUnion { left: here, right: gone }
+        .SetDiff { left: gone, right: here }, .SetDiff { left: here, right: gone }
+        .SetAdd { set: gone, item: here }, .SetAdd { set: here, item: gone }
+        .MapPut { map: gone, key: here, val: here }, .MapPut { map: here, key: gone, val: here }
+        .MapPut { map: here, key: here, val: gone }
+        .MapGet { map: gone, key: here }, .MapGet { map: here, key: gone }
+        .MapRemove { map: gone, key: here }, .MapRemove { map: here, key: gone }, .MapKeys(gone)
+    ]
+    for n in nodes { assert n.operands().contains(gone) }
 }
 
 /// `check_failed` of `fixtures/watchloop.qnt`: out of retries it halts and stops its timer, and
@@ -570,6 +637,23 @@ test "every expression, and each part of it, has a digest of its own" {
         .If { cond: one, then_e: two, else_e: one }, .If { cond: one, then_e: one, else_e: two }
         .OrElse { opt: one, fallback: one }, .OrElse { opt: two, fallback: one }, .OrElse { opt: one, fallback: two }
         .Unary { op: .Not, arg: two }
+        .CtxUser
+        .Lit(.VList([])), .Lit(.VSet([])), .Lit(.VMap([])), .Lit(.VList([.VInt(1)])), .Lit(.VSet([.VInt(1)]))
+        .Lit(.VList([.VInt(1), .VInt(2)])), .Lit(.VList([.VInt(2), .VInt(1)]))
+        .Lit(.VList([.VList([.VInt(1)]), .VInt(2)])), .Lit(.VList([.VList([.VInt(1), .VInt(2)])]))
+        .Lit(.VMap([(.VInt(1), .VInt(2))])), .Lit(.VMap([(.VInt(2), .VInt(1))])), .Lit(.VMap([(.VInt(1), .VInt(1))]))
+        .MakeList([]), .MakeSet([]), .MakeMap([]), .MakeList([one]), .MakeSet([one]), .MakeList([one, two])
+        .MakeList([two, one]), .MakeSet([one, two]), .MakeMap([(one, two)]), .MakeMap([(two, one)])
+        .CollLen(one), .CollLen(two), .ListHead(one), .ListHead(two), .ListTail(one), .ListTail(two), .MapKeys(one)
+        .CollContains { coll: one, item: two }, .CollContains { coll: two, item: one }
+        .ListAppend { list: one, item: two }, .ListAppend { list: two, item: one }
+        .SetUnion { left: one, right: two }, .SetUnion { left: two, right: one }
+        .SetDiff { left: one, right: two }, .SetDiff { left: two, right: one }
+        .SetAdd { set: one, item: two }, .SetAdd { set: two, item: one }
+        .MapPut { map: two, key: one, val: one }, .MapPut { map: one, key: two, val: one }
+        .MapPut { map: one, key: one, val: two }
+        .MapGet { map: one, key: two }, .MapGet { map: two, key: one }
+        .MapRemove { map: one, key: two }, .MapRemove { map: two, key: one }
     ]
     let unary: Vec<UnaryOp> = [.Not, .Neg, .IsSome, .MakeSome]
     for op in unary { nodes.push(.Unary { op, arg: one }) }
@@ -593,7 +677,8 @@ test "every type, stored value, mark and rule has a digest of its own" {
     let edits: Vec<Edit> = []
     let types: Vec<FieldType> = [
         .TBool, .TStr, .TStatus, .TId("x"), .TId("y"), .TUser, .TTime, .TMillis, .TOpt(.TInt), .TOpt(.TStr)
-        .TOpt(.TOpt(.TInt))
+        .TOpt(.TOpt(.TInt)), .TList(.TInt), .TList(.TStr), .TSet(.TInt), .TSet(.TStr), .TMap(.TInt, .TStr)
+        .TMap(.TStr, .TInt), .TList(.TList(.TInt))
     ]
     for ty in types { edit(mut edits, "$ty", base) { mut a => a.records[0].fields[0].ty = ty.clone() } }
     let rows: Vec<(str, str, i64)> = [("Selling", "x", 1), ("SoldOut", "x", 1), ("Selling", "y", 1), ("Selling", "x", 2)]

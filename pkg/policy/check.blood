@@ -1,7 +1,7 @@
 namespace temper_policy
 
-/// Something wrong with an app's policy or wiring. `code` is one word for a program to match on,
-/// and `message` tells the app's writer what to fix.
+/// Something wrong with an automaton's policy or wiring. `code` is one word for a program to match on,
+/// and `message` tells its writer what to fix.
 @derive(Eq, Hash, Show)
 pub struct PolicyIssue { pub code: str, pub message: str }
 
@@ -10,7 +10,7 @@ priv fn report(mut out: Vec<PolicyIssue>, code: str, message: str) {
 }
 
 /// Everything wrong with `app`'s statements, doors, modules, imports and timers. Empty means every
-/// name used is declared, no sealed key can be read, and somebody can still change the app.
+/// name used is declared, no sealed key can be read, and somebody can still change the automaton.
 ///
 /// Codes: `UnknownRecord`, `UnknownMove`, `UnknownField`, `UnknownPredicate`, `UnknownStatus`,
 /// `ConditionalAppChange`, `UndeclaredRole`, `UndeclaredGroup`, `UndeclaredAgentKind`,
@@ -35,7 +35,7 @@ priv fn check_statement(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, s: temp
     let record = match s.what {
         .ChangesOfApp(_) => {
             if s.when is .WhenHolds(name) {
-                report(mut out, "ConditionalAppChange", "A statement about changing the app waits on `$name`, but there is no record to check it on. Use Always.")
+                report(mut out, "ConditionalAppChange", "A statement about changing the automaton waits on `$name`, but there is no record to check it on. Use Always.")
             }
             return
         },
@@ -43,7 +43,7 @@ priv fn check_statement(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, s: temp
         .ReadsOf { record, .. } => record,
     }
     let .Some(r) = app.find_record(record) else {
-        report(mut out, "UnknownRecord", "A statement is about `$record`, which is not a record of this app.")
+        report(mut out, "UnknownRecord", "A statement is about `$record`, which is not a record of this automaton.")
         return
     }
     if s.when is .WhenHolds(name) {
@@ -71,13 +71,13 @@ priv fn check_statement(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, s: temp
 priv fn check_who(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, who: temper_ir.Who) {
     match who {
         .HasRole(role) => if !app.roles.contains(role) {
-            report(mut out, "UndeclaredRole", "A statement names the role `$role`, which this app does not declare.")
+            report(mut out, "UndeclaredRole", "A statement names the role `$role`, which this automaton does not declare.")
         },
         .InGroup(group) => if !app.groups.contains(group) {
-            report(mut out, "UndeclaredGroup", "A statement names the group `$group`, which this app does not declare.")
+            report(mut out, "UndeclaredGroup", "A statement names the group `$group`, which this automaton does not declare.")
         },
         .CallerAgentOfKind(kind) => if !app.agent_kinds.contains(kind) {
-            report(mut out, "UndeclaredAgentKind", "A statement names agents of kind `$kind`, which this app does not declare.")
+            report(mut out, "UndeclaredAgentKind", "A statement names agents of kind `$kind`, which this automaton does not declare.")
         },
         .CallerPerson | .CallerAgent | .CallerApp | .CallerPlatform | .CallerHook | .CallerAnonymous => {},
     }
@@ -149,7 +149,7 @@ priv fn check_doors(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr) {
 /// route nothing checks would let anybody in.
 priv fn check_middleware(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, door: str, name: str) {
     if !is_module(app, name) {
-        report(mut out, "UndeclaredMiddleware", "Door `$door` is checked by `$name`, which is not a module of this app.")
+        report(mut out, "UndeclaredMiddleware", "Door `$door` is checked by `$name`, which is not a module of this automaton.")
     }
 }
 
@@ -167,10 +167,10 @@ priv fn check_destination(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, name:
     }
 }
 
-/// `record` and `move_name` are of this app.
+/// `record` and `move_name` are of this automaton.
 priv fn check_target(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, record: str, move_name: str, user: str) {
     let .Some(r) = app.find_record(record) else {
-        report(mut out, "UnknownRecord", "$user sends to `$record`, which is not a record of this app.")
+        report(mut out, "UnknownRecord", "$user sends to `$record`, which is not a record of this automaton.")
         return
     }
     check_move(mut out, r, move_name, user)
@@ -225,7 +225,7 @@ priv fn check_follow(
             },
             .RunModule { mod_name, paths, .. } => {
                 if !is_module(app, mod_name) {
-                    report(mut out, "UndeclaredModule", "$user runs `$mod_name`, which is not a module of this app.")
+                    report(mut out, "UndeclaredModule", "$user runs `$mod_name`, which is not a module of this automaton.")
                 }
                 check_paths(mut out, r, paths, user)
             },
@@ -265,20 +265,20 @@ priv fn check_import(
         }
         return
     }
-    report(mut out, "UndeclaredImport", "$user sends to `$alias`, which is not an import of this app.")
+    report(mut out, "UndeclaredImport", "$user sends to `$alias`, which is not an import of this automaton.")
 }
 
 // ---- The owner is never locked out
 
-/// An app that says who may do what has to leave somebody able to propose and deploy its next
+/// An automaton that says who may do what has to leave somebody able to propose and deploy its next
 /// version, or no one could ever mend it.
 priv fn check_owner_can_change(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr) {
     if app.statements.is_empty() { return }
     if !someone_may_change(app, .AppPropose) {
-        report(mut out, "OwnerLockout", "Nobody may propose a change to this app. Permit AppPropose, and do not forbid it to the same callers.")
+        report(mut out, "OwnerLockout", "Nobody may propose a change to this automaton. Permit AppPropose, and do not forbid it to the same callers.")
     }
     if !someone_may_change(app, .AppDeploy) {
-        report(mut out, "OwnerLockout", "Nobody may deploy this app. Permit AppDeploy, and do not forbid it to the same callers.")
+        report(mut out, "OwnerLockout", "Nobody may deploy this automaton. Permit AppDeploy, and do not forbid it to the same callers.")
     }
 }
 

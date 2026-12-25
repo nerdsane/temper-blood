@@ -1,0 +1,246 @@
+/// `dispatch_queue.qnt` from end to end: its types, its policy, its moves, the walk and the solver.
+namespace temper_admit
+
+priv fn person_at(now_ms: i64) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: .Person("rita"), roles: ["owner"], groups: [], now_ms, cause: .ByRequest, own_id: "q1" }
+}
+
+priv fn worker_at(now_ms: i64) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: .Agent { actor: "w", acting_for: "rita", kind: "worker" }, roles: [], ..person_at(now_ms) }
+}
+
+priv fn text_input(name: str, value: str) -> Vec<temper_ir.FieldVal> { [temper_ir.FieldVal { name: name.clone(), value: .VStr(value.clone()) }] }
+
+priv fn opening() -> Vec<temper_ir.FieldVal> {
+    [temper_ir.FieldVal { name: "title", value: .VStr("builds") }, temper_ir.FieldVal { name: "capacity", value: .VInt(2) }]
+}
+
+/// Makes a move of the queue `row`, which must go through, and keeps what it leaves in `row`.
+priv fn go(
+    app: temper_ir.AppIr, mut row: Option<temper_ir.Row>, name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx,
+) -> Vec<temper_step.EmittedFollowOn> needs { std.test.Asserts } {
+    match move temper_step.step_move(app, "Queue", row, name, inputs, ctx) {
+        .Ok(done) => {
+            row = .Some(done.next_row.clone())
+            let .Ok(broken) = temper_step.check_invariants(app, "Queue", done.next_row) else { std.test.fail_msg("no verdict after $name"); return [] }
+            if !broken.is_empty() { std.test.fail_msg("$name breaks ${broken[0].rule_name}") }
+            done.follow.clone()
+        },
+        .Err(e) => { std.test.fail_msg("$name: ${std.text.show(e)}"); [] },
+    }
+}
+
+/// What a guard says as it refuses a move of the queue `row`.
+priv fn refusal(app: temper_ir.AppIr, row: Option<temper_ir.Row>, name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx) -> str {
+    match move temper_step.step_move(app, "Queue", row, name, inputs, ctx) {
+        .Ok(_) => "made",
+        .Err(.GuardFailed { message, .. }) => message.clone(),
+        .Err(e) => std.text.show(e),
+    }
+}
+
+priv fn field(row: Option<temper_ir.Row>, name: str) -> Option<temper_ir.Value> {
+    let v = row?.get(name)?
+    .Some(v.to_owned())
+}
+
+// ---- Its moves
+
+test "a queue hands its jobs out in order and counts them" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("dispatch_queue")?) else { return }
+        let q: Option<temper_ir.Row> = .None
+        assert go(app, mut q, "open", opening(), person_at(1_000)).is_empty()
+        assert field(q, "owner") == .Some(.VUser("rita"))
+        assert field(q, "opened_by") == .Some(.VSome(.VUser("rita")))
+        assert field(q, "expires_at") == .Some(.VTime(31_000))
+        let _ = go(app, mut q, "join", text_input("worker", "w1"), worker_at(1_000))
+        let _ = go(app, mut q, "enqueue", text_input("job", "second-by-name"), person_at(1_000))
+        let _ = go(app, mut q, "enqueue", text_input("job", "a"), person_at(1_000))
+        assert refusal(app, q, "enqueue", text_input("job", "b"), person_at(1_000)) == "The queue is full."
+        assert refusal(app, q, "dispatch", text_input("worker", "w2"), worker_at(1_000)) == "Only a worker that joined gets a job."
+        assert refusal(app, q, "join", text_input("worker", "w1"), worker_at(1_000)) == "This worker joined already."
+
+        let armed = go(app, mut q, "dispatch", text_input("worker", "w1"), worker_at(5_000))
+        assert armed == [temper_step.EmittedFollowOn.ArmTimer { timer_name: "lease", fires: "expire", delay_ms: 30_000, inputs: [] }]
+        assert field(q, "last_job") == .Some(.VSome(.VStr("second-by-name")))
+        assert field(q, "pending") == .Some(.VList([.VStr("a")]))
+        assert field(q, "load") == .Some(.VMap([(.VStr("w1"), .VInt(1))]))
+        assert field(q, "expires_at") == .Some(.VTime(35_000))
+        assert refusal(app, q, "dispatch", text_input("worker", "w1"), worker_at(5_000)) == "This worker has a job already."
+        assert refusal(app, q, "leave", text_input("worker", "w1"), worker_at(5_000)) == "Only a worker with no job left can leave."
+
+        assert go(app, mut q, "finish", text_input("worker", "w1"), worker_at(6_000)) == [temper_step.EmittedFollowOn.CancelTimer { timer_name: "lease" }]
+        let _ = go(app, mut q, "leave", text_input("worker", "w1"), worker_at(6_000))
+        assert field(q, "workers") == .Some(.VSet([]))
+        assert field(q, "load") == .Some(.VMap([]))
+    }
+}
+
+test "a lease runs out at thirty seconds and not a millisecond before" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("dispatch_queue")?) else { return }
+        let q: Option<temper_ir.Row> = .None
+        let _ = go(app, mut q, "open", opening(), person_at(0))
+        let _ = go(app, mut q, "join", text_input("worker", "w1"), worker_at(0))
+        let _ = go(app, mut q, "enqueue", text_input("job", "a"), person_at(0))
+        let _ = go(app, mut q, "dispatch", text_input("worker", "w1"), worker_at(5_000))
+        let early = temper_ir.Ctx { cause: .ByTimer, ..person_at(34_999) }
+        assert refusal(app, q, "expire", [], early) == "The lease has not run out."
+        assert refusal(app, q, "expire", [], person_at(35_000)) == "Only the lease running out stalls a queue."
+        let _ = go(app, mut q, "expire", [], temper_ir.Ctx { cause: .ByTimer, ..person_at(35_000) })
+        assert q is .Some(row) && row.status == "Stalled"
+        assert field(q, "running") == .Some(.VInt(0))
+        let _ = go(app, mut q, "recover", [], person_at(36_000))
+        let _ = go(app, mut q, "close", [], person_at(36_000))
+        assert q is .Some(row) && row.status == "Closed"
+    }
+}
+
+test "a queue is opened by a person and by an agent for one, and by nobody else" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("dispatch_queue")?) else { return }
+        let by_agent: Option<temper_ir.Row> = .None
+        let _ = go(app, mut by_agent, "open", opening(), worker_at(0))
+        assert field(by_agent, "owner") == .Some(.VUser("rita"))
+        for principal in [temper_ir.Principal.Anonymous, .App("other"), .Platform] {
+            let ctx = temper_ir.Ctx { principal: principal.clone(), ..person_at(0) }
+            assert temper_step.step_move(app, "Queue", .None, "open", opening(), ctx) is .Err(.Eval(.NoCallerUser))
+        }
+    }
+}
+
+// ---- Its policy
+
+test "a queue's policy lets each caller do its own part and no more" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("dispatch_queue")?) else { return }
+        let owner = person_at(0)
+        let worker = worker_at(0)
+        let stranger = temper_ir.Ctx { principal: .Person("sam"), roles: [], ..person_at(0) }
+        assert temper_policy.decide_move(app, "Queue", "enqueue", owner, []).is_allowed()
+        assert !temper_policy.decide_move(app, "Queue", "dispatch", owner, []).is_allowed()
+        assert temper_policy.decide_move(app, "Queue", "dispatch", worker, []).is_allowed()
+        assert !temper_policy.decide_move(app, "Queue", "enqueue", worker, []).is_allowed()
+        assert !temper_policy.decide_move(app, "Queue", "close", stranger, []).is_allowed()
+        assert !temper_policy.decide_move(app, "Queue", "open", stranger, []).is_allowed()
+        assert temper_policy.allowed_read_fields(app, "Queue", worker, []) == ["phase", "pending", "workers", "load", "expires_at"]
+
+        let q: Option<temper_ir.Row> = .None
+        let _ = go(app, mut q, "open", opening(), owner)
+        let .Some(row) = q else { return }
+        assert temper_step.eval_predicate(app, "Queue", "is_owner", row, owner) == .Ok(true)
+        assert temper_step.eval_predicate(app, "Queue", "is_owner", row, stranger) == .Ok(false)
+        assert temper_policy.decide_move(app, "Queue", "close", owner, ["is_owner"]).is_allowed()
+
+        let sheet = temper_policy.format_policy_sheet(app)
+        assert has_line(sheet, "  Any agent of kind worker")
+        assert has_line(sheet, "    can make moves of Queue: recover, close (only while is_owner holds)")
+        assert has_line(sheet, "    can propose a change to the automaton")
+    }
+}
+
+// ---- The walk
+
+test "dispatch_queue.qnt is admitted with every status and move reached" {
+    provide { std.sys.Host } {
+        let .Some(a) = admitted(fixture("dispatch_queue")?) else { return }
+        let p = a.proofs[0]
+        assert p.exhaustive
+        assert p.reachable_statuses == ["Open", "Stalled", "Closed"]
+        assert p.unreachable_moves == []
+        assert a.advisories == []
+        assert p.rules.len() == 6
+        for r in p.rules { assert r.checked_states + r.checked_transitions > 100 }
+    }
+}
+
+test "each rule of the queue breaks once what keeps it is gone" {
+    provide { std.sys.Host } {
+        let source = fixture("dispatch_queue")?
+        let full = "    require(t.queued + t.running < t.capacity, \"The queue is full.\"),\n"
+        assert_breaks(changed(source, full, ""), "within_capacity", ["open", "enqueue", "enqueue"])
+        assert_breaks(changed(source, "pending: tail(t.pending)", "pending: t.pending"), "queued_counts_pending", ["open", "join", "enqueue", "dispatch"])
+        assert_breaks(changed(source, ", load: t.load.put(i.worker, 0) }", " }"), "every_worker_has_a_load", ["open", "join"])
+        assert_breaks(changed(source, "      leased_at: now(c),\n      expires_at: now(c) + seconds(30),\n    },\n    follow: [],",
+            "      leased_at: now(c),\n      expires_at: now(c) + seconds(31),\n    },\n    follow: [],"), "lease_is_thirty_seconds", ["open"])
+        // Only a queue whose clock has moved on is recovered, and that move reads no clock itself.
+        let refused = admit_quint(changed(source, "{ ...t, phase: Open }", "{ ...t, phase: Open, running: -1 }"), 1, AdmitConfig.default())
+        let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("not found broken"); return }
+        assert found.rule_name == "counts_never_negative"
+        assert [s.move_name.clone() for s in found.trace] == ["open", "join", "enqueue", "dispatch", "expire", "recover"]
+    }
+}
+
+// ---- The solver
+
+test "the queue's rules on numbers and times are proved for all values, and those on collections are left to the walk" {
+    provide { std.sys.Host } {
+        assert_verdicts(fixture("dispatch_queue")?,
+            "within_capacity:9 counts_never_negative:9 lease_is_thirty_seconds:9 queued_counts_pending? every_worker_has_a_load? closed_stays_closed:8")
+        for solver in solvers() {
+            for r in rule_proofs(fixture("dispatch_queue")?, solver) {
+                if r.name == "queued_counts_pending" { assert r.verdict is .Unknown { reason } && reason == "the solver isn't told of a list" }
+                if r.name == "every_worker_has_a_load" { assert r.verdict is .Unknown { reason } && reason == "the solver isn't told of a set" }
+            }
+        }
+    }
+}
+
+test "a rule that rests on a collection is never proved, and never given a made-up counterexample" {
+    provide { std.sys.Host } {
+        // The guard that keeps `queued` down is now on the list, which the solver isn't told of.
+        let source = changed(fixture("dispatch_queue")?, "require(t.queued + t.running < t.capacity,", "require(length(t.pending) + t.running < t.capacity,")
+        assert admitted(source).is_some()
+        for solver in solvers() {
+            let proofs = rule_proofs(source, solver)
+            std.test.assert_eq(solver, verdicts(proofs),
+                "within_capacity? counts_never_negative:9 lease_is_thirty_seconds:9 queued_counts_pending? every_worker_has_a_load? closed_stays_closed:8")
+            assert proofs[0].verdict is .Unknown { reason }
+                && reason == "enqueue could break it for all the solver knows, which isn't told of a list"
+        }
+    }
+}
+
+test "a broken rule on times has a counterexample where the solver is told of the whole move" {
+    provide { std.sys.Host } {
+        let line = "require(now(c) >= t.edited_at, \"Time runs on.\")"
+        let timed = changed(NOTES, "require(t.kind == \"list\", \"Only a list is locked.\")", line)
+        let good = changed(timed, "{ ...t, phase: Locked }", "{ ...t, phase: Locked, edited_at: now(c) + seconds(1) }")
+        let bad = changed(timed, "{ ...t, phase: Locked }", "{ ...t, phase: Locked, edited_at: now(c) - seconds(1) }")
+        let edits = "    require(i.parts > 0,"
+        let kept = "    require(c.now >= t.edited_at, \"Time runs on.\"),\n    require(i.parts > 0,"
+        assert_verdicts(changed(good, edits, kept), "owner_edits:4 time_runs_on:3 locked_stays:3")
+        assert_verdicts(changed(bad, edits, kept), "owner_edits:4 time_runs_on!lock locked_stays:3")
+    }
+}
+
+// ---- The type check, at admission
+
+/// Why `source` is refused for its types, one line for each issue.
+priv fn type_errors(source: str) -> str {
+    match admit_quint(source, 1, AdmitConfig.default()) {
+        .Err(.TypeErrors(issues)) => std.text.join(["${i.record_name}, ${i.place}: ${i.message}" for i in issues], "\n"),
+        .Err(e) => std.text.show(e),
+        .Ok(_) => "admitted",
+    }
+}
+
+test "an ill-typed automaton is refused before a move of it is made" {
+    provide { std.sys.Host } {
+        let source = fixture("dispatch_queue")?
+        std.test.assert_eq("text plus number", type_errors(changed(source, "queued: t.queued + 1", "queued: t.title + 1")),
+            "Queue, `enqueue`: `+` takes two ints, or a Time and then an int, and gets the field `title` (str) and `1` (int)")
+        std.test.assert_eq("int in a str", type_errors(changed(source, "      title: i.title,\n", "      title: i.capacity,\n")),
+            "Queue, `open`: the field `title` should be str, and is the input `capacity` (int)")
+        std.test.assert_eq("wrong item", type_errors(changed(source, "t.pending.append(i.job)", "t.pending.append(1)")),
+            "Queue, `enqueue`: `append` takes str here, and gets `1` (int)")
+        std.test.assert_eq("guard", type_errors(changed(source, "require(i.job != \"\",", "require(i.job,")),
+            "Queue, guard 1 of `enqueue`: a guard should be bool, and is the input `job` (str)")
+        std.test.assert_eq("rule", type_errors(changed(source, "q.queued == length(q.pending)", "length(q.pending)")),
+            "Queue, rule `queued_counts_pending`: a rule should be bool, and is a value (int)")
+        std.test.assert_eq("compared", type_errors(changed(source, "now(c) >= t.expires_at", "now(c) >= t.capacity")),
+            "Queue, guard 3 of `expire`: `>=` takes two ints, two Times or two strs, and gets `now(c)` (Time) and the field `capacity` (int)")
+        assert type_errors(changed(source, "owner: caller_user(c)", "owner: acting_for(c)")).contains("a move can use `caller_user(c)`")
+    }
+}

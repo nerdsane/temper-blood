@@ -45,7 +45,7 @@ priv fn assert_refused(source: str, from: str, to: str, at: str, message: str) n
 
 test "every fixture reads in full" {
     provide { std.sys.Host } {
-        for name in ["shows", "bloody_temper", "watchloop"] { assert_described(read_fixture(name)?, name)? }
+        for name in ["shows", "bloody_temper", "watchloop", "dispatch_queue"] { assert_described(read_fixture(name)?, name)? }
     }
 }
 
@@ -321,7 +321,7 @@ priv fn assert_error(source: str, line: u64, col: u64, message: str) needs { std
 }
 
 test "a file that stops short is refused where it stops, counting characters and not bytes" {
-    assert_error("", 1, 1, "the file has no module for the app")
+    assert_error("", 1, 1, "the file has no module for the automaton")
     assert_error("module a {\n  // é", 2, 7, "expected `import`, `type`, `val`, `def` or `}`, found the end of the file")
     assert_error("module a {\n  val é", 2, 7, "unexpected character `é`")
     assert_error("/* é */ \"é", 1, 9, "this text has no closing quote")
@@ -332,7 +332,7 @@ test "names nothing declares are refused" {
     assert_refused(LAMP, "l.level + 0", "x.level", "x.level", "nothing here has a field `level`")
     assert_refused(LAMP, "l.level + 0", "Dim", "Dim >=", "unknown name `Dim`")
     assert_refused(LAMP, "l.level + 0", "other::Lit", "other::Lit", "unknown name `other::Lit`")
-    assert_refused(LAMP, "l.level + 0", "size(l.level)", "size(", "unknown function `size`")
+    assert_refused(LAMP, "l.level + 0", "weigh(l.level)", "weigh(", "unknown function `weigh`")
     assert_refused(LAMP, "require(i.level >=", "require(i.size >=", "i.size", "this move's input has no field `size`")
     assert_refused(LAMP, "Statuses([Off, Lit])", "Statuses([Off, Dim])", "Dim]", "`Lamp` has no status `Dim`")
     assert_refused(LAMP, "phase: Phase, level: int }", "phase: Phase, level: number }", "number", "unknown type `number`")
@@ -350,7 +350,7 @@ test "names nothing declares are refused" {
     assert_refused(LAMP, "paths: tell_paths", "paths: say_paths", "say_paths", "no `Paths` value is named `say_paths`")
     assert_refused(LAMP, "lamp_record_rows, l", "lamp_rows, l", "lamp_rows", "no record's rows are named `lamp_rows`")
     assert_refused(LAMP, "HasRole(\"owner\")", "HasRole(\"admin\")", "\"admin\"", "`roles` doesn't list `admin`")
-    assert_refused(LAMP, "record: \"Lamp\", moves", "record: \"Light\", moves", "\"Light\"", "the app has no record `Light`")
+    assert_refused(LAMP, "record: \"Lamp\", moves", "record: \"Light\", moves", "\"Light\"", "the automaton has no record `Light`")
     assert_refused(LAMP, "moves: [\"make\"]", "moves: [\"made\"]", "\"made\"", "`Lamp` has no move `made`")
     assert_refused(LAMP, "when: Always", "when: WhenHolds(\"mine\")", "\"mine\"", "`Lamp` has no predicate `mine`")
     assert_refused(LAMP, "keys: [\"hub_key\"]", "keys: [\"key\"]", "[\"key\"]", "no `KeyDoor` is named `key`")
@@ -383,7 +383,7 @@ test "what a module can't declare is refused, never dropped" {
     assert_refused(LAMP, val, "  pure val most: int = 5\n$val", "most: int", "`most` isn't something a record's module can declare")
     assert_refused(LAMP, val, "  pure def twice(n: int): int = n * 2\n$val", "twice(", "`twice` isn't something")
     assert_refused(LAMP, val, "  pure def gone_guard(t: Row, i: NoInput, c: Ctx): bool = true\n$val", "gone_guard", "`gone_guard` isn't something")
-    assert_refused(LAMP, "  pure val roles", "  pure val limits: List[LimitDecl] = []\n  pure val roles", "limits:", "`limits` isn't something the app's module can declare")
+    assert_refused(LAMP, "  pure val roles", "  pure val limits: List[LimitDecl] = []\n  pure val roles", "limits:", "`limits` isn't something the automaton's module can declare")
     assert_refused(LAMP, "Indexed(\"level\")", "ServerDerived(\"level\")", "ServerDerived", "the mark `ServerDerived` isn't supported")
     assert_refused(LAMP, "every(lamp_record_rows, l =>", "leads_to(lamp_record_rows, l =>", "leads_to", "a rule here claims")
     assert_refused(LAMP, "every(lamp_record_rows, l =>", "every_step(lamp_record_rows, l =>", "l => l.level", "holds 2 of the record's rows, not 1")

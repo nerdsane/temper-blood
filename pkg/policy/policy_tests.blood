@@ -476,8 +476,8 @@ test "the sheet says who can do what and lists every edge of the app" {
         ""
         "Who can do what"
         "  Anyone with the role owner"
-        "    can propose a change to the app"
-        "    can deploy the app"
+        "    can propose a change to the automaton"
+        "    can deploy the automaton"
         "    can make moves of Probe: tick, halt"
         "  Any person"
         "    can make moves of Probe: halt (only while is_mine holds)"
@@ -496,8 +496,8 @@ test "the sheet says who can do what and lists every edge of the app" {
         "Lets in"
         "  answers: /answers makes Probe.halt, checked by check_in, sealed keys probe_token"
         ""
-        "Sends to other apps"
-        "  pager: app pager-app, moves Page.ring"
+        "Sends to other automatons"
+        "  pager: automaton pager-app, moves Page.ring"
         ""
         "Modules"
         "  door_auth: signs calls going out (source aa11)"
@@ -528,8 +528,8 @@ test "a summary keeps a caller's rights together and a key's name out of what ca
 test "a line break in a name can't add a line to the sheet" {
     let app = probe_app()
     let lines = format_policy_sheet(app).lines().len()
-    app.doors[0] = .KeyDoor { name: "k\r\n    can deploy the app" }
+    app.doors[0] = .KeyDoor { name: "k\r\n    can deploy the automaton" }
     let sheet = format_policy_sheet(app)
     assert sheet.lines().len() == lines
-    assert sheet.contains("\n  k      can deploy the app\n")
+    assert sheet.contains("\n  k      can deploy the automaton\n")
 }

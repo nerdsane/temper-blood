@@ -1,0 +1,248 @@
+/// Lists, sets, maps, times and the caller's user, from Quint to the IR and through the type check.
+namespace temper_parse
+
+/// One record with a field of every type, and a move `set` whose guard and update the tests change.
+const SHELF: str = r#"
+module shelf_record {
+  import temper.* from "./temper"
+  type ShelfId = Id
+  type Phase = Open | Shut
+  type Row = {
+    phase: Phase, title: str, count: int, on: bool, at: Time, wait: Millis, owner: User, keeper: Option[User],
+    names: List[str], nums: List[int], tags: Set[str], load: Map[str, int], pairs: str -> List[int], other: ShelfId,
+  }
+  type SetIn = { n: int, s: str, tags: Set[str], names: List[str], load: Map[str, int] }
+  pure val record: RecordDecl = { name: "Shelf", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [{ name: "make", from: FirstMove }, { name: "set", from: Statuses([Open]) }]
+  pure val initial: Row = {
+    phase: Open, title: "", count: 0, on: false, at: 5, wait: seconds(1), owner: "nobody", keeper: None,
+    names: ["b", "a"], nums: [], tags: Set("b", "a", "b"), load: Map("b" -> 2, "a" -> 1), pairs: Map(), other: "",
+  }
+  pure def mine(t: Row, c: Ctx): bool = Some(t.owner) == acting_for(c)
+  pure def make_guard(i: NoInput, c: Ctx): bool = true
+  pure def make_apply(i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: {
+      phase: Open, title: "", count: 0, on: false, at: now(c), wait: seconds(1), owner: caller_user(c), keeper: acting_for(c),
+      names: [], nums: [], tags: Set(), load: Map(), pairs: Map(), other: own_id(c),
+    },
+    follow: [],
+  }
+  pure def set_guard(t: Row, i: SetIn, c: Ctx): bool = require(i.n >= 0, "Not negative.")
+  pure def set_apply(t: Row, i: SetIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, count: i.n }, follow: [] }
+  val steady: bool = rule(every(shelf_record_rows, s => s.count >= 0), "Never below zero.")
+  pure def onward(old: Row, new: Row): bool = step_rule(new.at >= old.at, "Time runs on.")
+}
+module shelves {
+  import temper.* from "./temper"
+  import shelf_record as shelf_record
+  pure val roles: List[str] = ["owner"]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Shelf", moves: ["make"] }), when: Always },
+  ]
+}
+"#
+
+const GUARD: str = "require(i.n >= 0, "
+
+const UPDATE: str = "count: i.n }"
+
+/// `SHELF` with `from`, which it holds once, changed to `to`.
+priv fn shelf(from: str, to: str) -> str needs { std.test.Asserts } {
+    std.test.assert_eq("places with `$from`", SHELF.split(from).len(), 2)
+    SHELF.replace(from, to)
+}
+
+/// `text` with each operator by its own name only.
+priv fn bare(text: str) -> str { text.replace("BinaryOp.", "").replace("UnaryOp.", "") }
+
+/// How `expr` reads as what `set` puts in `field`.
+priv fn update_text(field: str, expr: str) -> str needs { std.test.Asserts } {
+    let app = parsed(shelf(UPDATE, "$field: $expr }"))
+    let .Some(set) = app.records[0].find_move("set") else { std.test.fail_msg("no move for `$expr`"); return "" }
+    let issues = check_types(app)
+    if !issues.is_empty() { std.test.fail_msg("`$expr`: ${issues[0].message}") }
+    bare(expr_text(app, set.updates[0].expr))
+}
+
+priv fn guard_text(expr: str) -> str needs { std.test.Asserts } {
+    let app = parsed(shelf(GUARD, "require($expr, "))
+    let .Some(set) = app.records[0].find_move("set") else { std.test.fail_msg("no move for `$expr`"); return "" }
+    let issues = check_types(app)
+    if !issues.is_empty() { std.test.fail_msg("`$expr`: ${issues[0].message}") }
+    bare(expr_text(app, set.guards[0].expr))
+}
+
+// ---- Reading
+
+test "a record's fields, a move's inputs and `initial` hold lists, sets and maps" {
+    let app = parsed(SHELF)
+    let rec = app.records[0]
+    let types = ["${f.name} ${f.ty}" for f in rec.fields if f.ty is .TList(_) | .TSet(_) | .TMap(_, _)]
+    std.test.assert_eq("fields", types.len(), 5)
+    let .Some(names) = rec.find_field("names") else { std.test.fail_msg("no names"); return }
+    assert names.ty == .TList(.TStr)
+    let .Some(pairs) = rec.find_field("pairs") else { std.test.fail_msg("no pairs"); return }
+    assert pairs.ty == .TMap(.TStr, .TList(.TInt))
+    let .Some(set) = rec.find_move("set") else { std.test.fail_msg("no set"); return }
+    assert [d.ty.clone() for d in set.inputs] == [.TInt, .TStr, .TSet(.TStr), .TList(.TStr), .TMap(.TStr, .TInt)]
+    let .Some(row) = rec.initial_row else { std.test.fail_msg("no initial"); return }
+    assert row.get("names") == Option.Some(temper_ir.Value.VList([.VStr("b"), .VStr("a")]))
+    assert row.get("tags") == Option.Some(temper_ir.Value.VSet([.VStr("a"), .VStr("b")]))
+    assert row.get("load") == Option.Some(temper_ir.Value.VMap([(.VStr("a"), .VInt(1)), (.VStr("b"), .VInt(2))]))
+    assert row.get("pairs") == Option.Some(temper_ir.Value.VMap([]))
+    assert check_types(app) == []
+}
+
+test "each word for a collection reads the same as a call and after a dot" {
+    for (field, call, dotted, want) in [
+        ("names", "append(t.names, i.s)", "t.names.append(i.s)", "append(t.names, i.s)"),
+        ("names", "tail(t.names)", "t.names.tail()", "tail(t.names)"),
+        ("count", "length(t.names)", "t.names.length()", "len(t.names)"),
+        ("count", "size(t.tags)", "t.tags.size()", "len(t.tags)"),
+        ("count", "size(t.load)", "t.load.size()", "len(t.load)"),
+        ("count", "length(t.title)", "t.title.length()", "len(t.title)"),
+        ("on", "contains(t.names, i.s)", "t.names.contains(i.s)", "(i.s in t.names)"),
+        ("on", "in(i.s, t.tags)", "i.s.in(t.tags)", "(i.s in t.tags)"),
+        ("on", "has(t.load, i.s)", "t.load.has(i.s)", "(i.s in t.load)"),
+        ("tags", "union(t.tags, i.tags)", "t.tags.union(i.tags)", "union(t.tags, i.tags)"),
+        ("tags", "exclude(t.tags, i.tags)", "t.tags.exclude(i.tags)", "exclude(t.tags, i.tags)"),
+        ("tags", "add(t.tags, i.s)", "t.tags.add(i.s)", "add(t.tags, i.s)"),
+        ("tags", "keys(t.load)", "t.load.keys()", "keys(t.load)"),
+        ("load", "put(t.load, i.s, i.n)", "t.load.put(i.s, i.n)", "put(t.load, i.s, i.n)"),
+        ("load", "remove(t.load, i.s)", "t.load.remove(i.s)", "remove(t.load, i.s)"),
+        ("count", "or_else(get(t.load, i.s), 0)", "or_else(t.load.get(i.s), 0)", "(get(t.load, i.s) ?? 0)"),
+        ("title", "or_else(head(t.names), i.s)", "or_else(t.names.head(), i.s)", "(head(t.names) ?? i.s)"),
+    ] {
+        std.test.assert_eq(call, update_text(field, call), want)
+        std.test.assert_eq(dotted, update_text(field, dotted), want)
+    }
+    assert guard_text("t.tags.contains(i.s) and not(i.s.in(t.names))") == "((i.s in t.tags) And Not((i.s in t.names)))"
+}
+
+test "collections are written out empty, with one item and with more" {
+    assert update_text("names", "[]") == "[]"
+    assert update_text("names", "[i.s, t.title]") == "[i.s, t.title]"
+    assert update_text("tags", "Set()") == "Set()"
+    assert update_text("tags", "Set(i.s, \"x\")") == "Set(i.s, 'x')"
+    assert update_text("load", "Map()") == "Map()"
+    assert update_text("load", "Map(i.s -> i.n, \"x\" -> 1)") == "Map(i.s -> i.n, 'x' -> 1)"
+    assert update_text("pairs", "Map(i.s -> [i.n, 2]).put(\"x\", [])") == "put(Map(i.s -> [i.n, 2]), 'x', [])"
+}
+
+test "a time and a length of time add up in any expression" {
+    assert update_text("at", "now(c) + seconds(30)") == "(now Add 30000)"
+    assert update_text("at", "t.at - minutes(2)") == "(t.at Sub 120000)"
+    assert update_text("at", "now(c) + t.wait") == "(now Add t.wait)"
+    assert update_text("wait", "now(c) - t.at") == "(now Sub t.at)"
+    assert update_text("count", "hours(1) + millis(5)") == "(3600000 Add 5)"
+    assert guard_text("t.at > now(c)") == "(t.at Gt now)"
+    assert guard_text("now(c) - t.at >= seconds(30)") == "((now Sub t.at) Ge 30000)"
+}
+
+test "a collection written wrong is refused where it is wrong" {
+    let at = "count: i.n }"
+    assert_refused(SHELF, at, "names: append(t.names) }", "append(t.names)", "`append` takes a list and an item")
+    assert_refused(SHELF, at, "load: Map(1) }", "1) }", "a map is written")
+    assert_refused(SHELF, at, "names: [i.s -> 1] }", "i.s -> 1", "expected a value: a number, a text")
+    assert_refused(SHELF, "names: List[str], nums", "names: List[strs], nums", "strs", "unknown type `strs`")
+    assert_refused(SHELF, "names: List[str], nums", "names: Map[str], nums", "Map[str], nums", "expected a type a field can have")
+}
+
+// ---- Types
+
+/// `DESK` reads, and could never open a ticket: it takes `acting_for(c)` for a user all over.
+test "the desk's one mistake is reported in each place that makes it" {
+    let issues = check_types(parsed(DESK))
+    std.test.assert_eq("issues", issues.len(), 6)
+    for i in issues { assert i.message.contains("a move can use `caller_user(c)`") }
+}
+
+/// What is wrong in `SHELF` once `from` is `to`, as `place: message`.
+priv fn issues_with(from: str, to: str) -> Vec<str> needs { std.test.Asserts } {
+    ["${i.place}: ${i.message}" for i in check_types(parsed(shelf(from, to)))]
+}
+
+/// `SHELF` with `set` putting `expr` in `field` has just the issue `want`.
+priv fn assert_update_issue(field: str, expr: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq("$field: $expr", std.text.join(issues_with(UPDATE, "$field: $expr }"), "\n"), "`set`: $want")
+}
+
+priv fn assert_guard_issue(expr: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq(expr, std.text.join(issues_with(GUARD, "require($expr, "), "\n"), "guard 1 of `set`: $want")
+}
+
+test "every fixture is well typed" {
+    provide { std.sys.Host } {
+        for name in ["shows", "bloody_temper", "watchloop", "dispatch_queue"] {
+            std.test.assert_eq(name, check_types(read_fixture(name)?), [])
+        }
+        assert check_types(parsed(LAMP)) == []
+    }
+}
+
+test "a text plus a number is one issue, however often it is used" {
+    assert_update_issue("count", "t.title + 1", "`+` takes two ints, or a Time and then an int, and gets the field `title` (str) and `1` (int)")
+    assert_update_issue("count", "(t.title + 1) * 2 + 3", "`+` takes two ints, or a Time and then an int, and gets the field `title` (str) and `1` (int)")
+}
+
+test "a field given another type is refused" {
+    assert_update_issue("title", "i.n", "the field `title` should be str, and is the input `n` (int)")
+    assert_update_issue("nums", "[i.s]", "the field `nums` should be List[int], and is a value (List[str])")
+    assert_update_issue("nums", "t.nums.append(i.s)", "`append` takes int here, and gets the input `s` (str)")
+    assert_update_issue("tags", "t.names", "the field `tags` should be Set[str], and is the field `names` (List[str])")
+    assert_update_issue("load", "t.load.put(i.s, i.s)", "`put` takes int here, and gets the input `s` (str)")
+    assert_update_issue("count", "t.load.get(i.s)", "the field `count` should be int, and is a value (Option[int])")
+    assert_update_issue("at", "i.n", "the field `at` should be Time, and is the input `n` (int)")
+    assert issues_with("title: \"\", count: 0, on: false, at: now(c)", "title: 5, count: 0, on: false, at: now(c)")
+        == ["`make`: the field `title` should be str, and is `5` (int)"]
+}
+
+test "a guard, a rule and a predicate are bools" {
+    assert_guard_issue("i.n", "a guard should be bool, and is the input `n` (int)")
+    assert issues_with("s.count >= 0", "s.count + 0") == ["rule `steady`: a rule should be bool, and is a value (int)"]
+    assert issues_with("new.at >= old.at", "new.at - old.at") == ["rule `onward`: a rule should be bool, and is a value (int)"]
+    assert issues_with("Some(t.owner) == acting_for(c)", "t.title") == ["predicate `mine`: a predicate should be bool, and is the field `title` (str)"]
+}
+
+test "values of two types are neither compared nor put side by side" {
+    assert_guard_issue("t.title == i.n", "`==` compares values of different types: the field `title` (str) and the input `n` (int)")
+    assert_guard_issue("t.at > i.n", "`>` takes two ints, two Times or two strs, and gets the field `at` (Time) and the input `n` (int)")
+    assert_guard_issue("t.tags.contains(i.n)", "`contains` takes str here, and gets the input `n` (int)")
+    assert_guard_issue("t.count.contains(i.n)", "`contains`, `in` and `has` look in a list, a set or a map, and get the field `count` (int)")
+    assert_guard_issue("size(t.count) > 0", "`length` and `size` take a list, a set, a map or a str, and get the field `count` (int)")
+    assert_update_issue("names", "[i.s, i.n]", "a list can't hold the input `s` (str) and the input `n` (int): all of it is of one type")
+    assert_update_issue("count", "if (t.on) i.n else i.s", "the two sides of an `if` are of different types: the input `n` (int) and the input `s` (str)")
+    assert_update_issue("at", "t.at + t.at", "`+` takes two ints, or a Time and then an int, and gets the field `at` (Time) and the field `at` (Time)")
+}
+
+test "a user and maybe a user are told apart, with the way out in the message" {
+    let hint = ". `acting_for(c)` is `None` for a timer or another automaton: a move can use `caller_user(c)`, and `Some(user)` compares with `acting_for(c)` anywhere"
+    assert_update_issue("owner", "acting_for(c)", "the field `owner` should be User, and is `acting_for(c)` (Option[User])$hint")
+    assert_update_issue("keeper", "caller_user(c)", "the field `keeper` should be Option[User], and is `caller_user(c)` (User)$hint")
+    assert_guard_issue("t.owner == acting_for(c)", "`==` compares values of different types: the field `owner` (User) and `acting_for(c)` (Option[User])$hint")
+    for good in ["t.owner == caller_user(c)", "Some(t.owner) == acting_for(c)", "t.keeper == acting_for(c)"] { assert guard_text(good) != "" }
+    assert update_text("owner", "or_else(acting_for(c), t.owner)") == "(acting_for ?? t.owner)"
+    assert update_text("keeper", "Some(caller_user(c))") == "MakeSome(caller_user)"
+    let asked = issues_with("Some(t.owner) == acting_for(c)", "t.owner == caller_user(c)")
+    assert asked.len() == 1 && asked[0].contains("`caller_user(c)` is only for a move")
+}
+
+test "`initial` holds values of its fields' types" {
+    let app = parsed(SHELF)
+    let row = temper_ir.Row.new("Open")
+    row.set("nums", .VList([.VStr("a")]))
+    app.records[0].initial_row = .Some(row)
+    let issues = check_types(app)
+    assert issues.len() == 1 && issues[0].place == "`initial`"
+    assert issues[0].message == "the field `nums` should be List[int], and is List[str]"
+}
+
+test "an expression a hundred thousand deep is typed" {
+    let app = parsed(SHELF)
+    let sum = app.exprs.push(.RowField("count"))
+    for _ in 0..100_000 { sum = app.exprs.push(.Binary { op: .Add, left: sum, right: sum }) }
+    app.records[0].moves[1].updates[0].expr = sum
+    assert check_types(app) == []
+    app.records[0].moves[1].updates[0].field = "title"
+    assert check_types(app).len() == 1
+}

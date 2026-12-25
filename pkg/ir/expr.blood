@@ -11,7 +11,8 @@ pub enum UnaryOp { Not, Neg, IsSome, MakeSome }
 pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Implies }
 
 /// One step of an expression. `RowField` and `RowStatus` read the record before the move;
-/// `Old*` and `New*` are a step rule's record before and after it.
+/// `Old*` and `New*` are a step rule's record before and after it. `CtxActingFor` is the person
+/// behind the caller if there is one, and `CtxUser` is that person or no value at all.
 @derive(Eq, Hash, Show)
 pub enum ExprNode {
     Lit(Value),
@@ -23,6 +24,7 @@ pub enum ExprNode {
     NewField(str),
     NewStatus,
     CtxActingFor,
+    CtxUser,
     CtxNow,
     CtxOwnId,
     CtxCauseIs(Cause),
@@ -33,6 +35,27 @@ pub enum ExprNode {
     Binary { op: BinaryOp, left: ExprId, right: ExprId },
     If { cond: ExprId, then_e: ExprId, else_e: ExprId },
     OrElse { opt: ExprId, fallback: ExprId },
+    MakeList(Vec<ExprId>),
+    MakeSet(Vec<ExprId>),
+    MakeMap(Vec<(ExprId, ExprId)>),
+    /// How many a list, a set or a map holds, or how many characters a text has.
+    CollLen(ExprId),
+    /// Whether a list or a set holds the item, or a map has it as a key.
+    CollContains { coll: ExprId, item: ExprId },
+    ListAppend { list: ExprId, item: ExprId },
+    /// The first item, if there is one.
+    ListHead(ExprId),
+    /// All but the first item. Of an empty list, an empty list.
+    ListTail(ExprId),
+    SetUnion { left: ExprId, right: ExprId },
+    SetDiff { left: ExprId, right: ExprId },
+    SetAdd { set: ExprId, item: ExprId },
+    MapPut { map: ExprId, key: ExprId, val: ExprId },
+    /// The value at a key, if the map has the key.
+    MapGet { map: ExprId, key: ExprId },
+    MapRemove { map: ExprId, key: ExprId },
+    /// The set of a map's keys.
+    MapKeys(ExprId),
 }
 
 /// Every expression of an app, flat. A node's operands are always pushed before it, so an
@@ -54,20 +77,36 @@ pub fn ExprId.index(id: ExprId) -> u64 { id.raw.to_u64() }
 pub fn ExprPool.node(p: ExprPool, id: ExprId) -> view ExprNode { p.nodes[id.index()] }
 
 /// Adds `node` and gives its id. Traps if an operand isn't in this pool yet.
-pub fn ExprPool.push(mut p: ExprPool, move node: ExprNode) -> ExprId
-requires node.operands_below(p.nodes.len())
-{
+pub fn ExprPool.push(mut p: ExprPool, move node: ExprNode) -> ExprId {
+    // Not a `requires`, which can't loop, and a collection has any number of operands.
+    assert node.operands().all({ id => id.index() < p.nodes.len() })
     let id = ExprId { raw: p.nodes.len().to_u32() }
     p.nodes.push(node)
     id
 }
 
-priv fn ExprNode.operands_below(n: ExprNode, len: u64) -> bool {
+/// The nodes `n` is made of, in the order they are written.
+pub fn ExprNode.operands(n: ExprNode) -> Vec<ExprId> {
     match n {
-        .Unary { arg, .. } => arg.index() < len,
-        .Binary { left, right, .. } => left.index() < len && right.index() < len,
-        .If { cond, then_e, else_e } => cond.index() < len && then_e.index() < len && else_e.index() < len,
-        .OrElse { opt, fallback } => opt.index() < len && fallback.index() < len,
-        _ => true,
+        .Lit(_) | .RowField(_) | .RowStatus | .InputField(_) | .OldField(_) | .OldStatus | .NewField(_) | .NewStatus => [],
+        .CtxActingFor | .CtxUser | .CtxNow | .CtxOwnId | .CtxCauseIs(_) | .CtxIsPerson | .CtxIsAgent | .CtxAgentKindIs(_) => [],
+        .Unary { arg, .. } => [arg],
+        .Binary { left, right, .. } | .SetUnion { left, right } | .SetDiff { left, right } => [left, right],
+        .If { cond, then_e, else_e } => [cond, then_e, else_e],
+        .OrElse { opt, fallback } => [opt, fallback],
+        .MakeList(items) | .MakeSet(items) => items.clone(),
+        .MakeMap(entries) => {
+            let ids: Vec<ExprId> = Vec.with_capacity(2 * entries.len())
+            for e in entries { ids.push(e.0); ids.push(e.1) }
+            ids
+        },
+        .CollLen(coll) => [coll],
+        .CollContains { coll, item } => [coll, item],
+        .ListAppend { list, item } => [list, item],
+        .ListHead(list) | .ListTail(list) => [list],
+        .SetAdd { set, item } => [set, item],
+        .MapPut { map, key, val } => [map, key, val],
+        .MapGet { map, key } | .MapRemove { map, key } => [map, key],
+        .MapKeys(map) => [map],
     }
 }

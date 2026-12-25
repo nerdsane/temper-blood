@@ -171,7 +171,7 @@ priv fn keys_at(file: File, id: NodeId, key_doors: Vec<str>) -> Vec<str> fails {
 /// The record named by the text at `id`.
 priv fn record_at(file: File, app: temper_ir.AppIr, id: NodeId) -> view temper_ir.RecordIr from { app } fails { ParseError } {
     let name = text_at(file, id)?
-    app.find_record(name) ?? fail wrong(pos_of(file, id), "the app has no record `$name`")
+    app.find_record(name) ?? fail wrong(pos_of(file, id), "the automaton has no record `$name`")
 }
 
 // ---- Policy
@@ -241,7 +241,7 @@ priv fn lower_what(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.Wh
 }
 
 priv fn app_change(file: File, id: NodeId) -> temper_ir.AppChangeKind fails { ParseError } {
-    match name_at(file, id, "a change of the app")? {
+    match name_at(file, id, "a change of the automaton")? {
         "AppPropose" => .AppPropose,
         "AppDeploy" => .AppDeploy,
         "AppGiveGrant" => .AppGiveGrant,
@@ -269,7 +269,7 @@ priv fn lower_when(
     let name = text_at(file, named)?
     let about = match what {
         .MovesOf { record, .. } | .ReadsOf { record, .. } => record.clone(),
-        .ChangesOfApp(_) => fail wrong(pos_of(file, id), "a change of the app has no record for a condition to read"),
+        .ChangesOfApp(_) => fail wrong(pos_of(file, id), "a change of the automaton has no record for a condition to read"),
     }
     if app.find_record(about) is .Some(r) && r.find_predicate(name).is_some() { return .WhenHolds(name) }
     fail wrong(pos_of(file, named), "`$about` has no predicate `$name`")

@@ -44,6 +44,11 @@ priv fn expr_digests(pool: ExprPool) -> Vec<str> {
 
 priv fn put_expr(mut c: Canon, id: ExprId, exprs: Vec<str>) { put_str(mut c, exprs[id.index()]) }
 
+/// How many operands `n` has, and each.
+priv fn put_operands(mut c: Canon, n: ExprNode, exprs: Vec<str>) {
+    put_list(mut c, [exprs[id.index()].clone() for id in n.operands()])
+}
+
 priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
     let c = canon("expr")
     match n {
@@ -56,6 +61,7 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
         .NewField(name) => { put_str(mut c, "new_field"); put_str(mut c, name) },
         .NewStatus => put_str(mut c, "new_status"),
         .CtxActingFor => put_str(mut c, "acting_for"),
+        .CtxUser => put_str(mut c, "caller_user"),
         .CtxNow => put_str(mut c, "now"),
         .CtxOwnId => put_str(mut c, "own_id"),
         .CtxCauseIs(cause) => { put_str(mut c, "cause_is"); put_str(mut c, cause_word(cause)) },
@@ -79,6 +85,21 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
             put_expr(mut c, opt, exprs)
             put_expr(mut c, fallback, exprs)
         },
+        .MakeList(_) => { put_str(mut c, "make_list"); put_operands(mut c, n, exprs) },
+        .MakeSet(_) => { put_str(mut c, "make_set"); put_operands(mut c, n, exprs) },
+        .MakeMap(_) => { put_str(mut c, "make_map"); put_operands(mut c, n, exprs) },
+        .CollLen(_) => { put_str(mut c, "len"); put_operands(mut c, n, exprs) },
+        .CollContains { .. } => { put_str(mut c, "contains"); put_operands(mut c, n, exprs) },
+        .ListAppend { .. } => { put_str(mut c, "append"); put_operands(mut c, n, exprs) },
+        .ListHead(_) => { put_str(mut c, "head"); put_operands(mut c, n, exprs) },
+        .ListTail(_) => { put_str(mut c, "tail"); put_operands(mut c, n, exprs) },
+        .SetUnion { .. } => { put_str(mut c, "union"); put_operands(mut c, n, exprs) },
+        .SetDiff { .. } => { put_str(mut c, "exclude"); put_operands(mut c, n, exprs) },
+        .SetAdd { .. } => { put_str(mut c, "set_add"); put_operands(mut c, n, exprs) },
+        .MapPut { .. } => { put_str(mut c, "put"); put_operands(mut c, n, exprs) },
+        .MapGet { .. } => { put_str(mut c, "get"); put_operands(mut c, n, exprs) },
+        .MapRemove { .. } => { put_str(mut c, "map_remove"); put_operands(mut c, n, exprs) },
+        .MapKeys(_) => { put_str(mut c, "keys"); put_operands(mut c, n, exprs) },
     }
     finish(c)
 }
@@ -117,7 +138,19 @@ priv fn put_value(mut c: Canon, v: Value) {
         .VTime(n) => { put_str(mut c, "time"); put_i64(mut c, n) },
         .VNone => put_str(mut c, "none"),
         .VSome(held) => { put_str(mut c, "some"); put_value(mut c, held) },
+        .VList(items) => { put_str(mut c, "list"); put_values(mut c, items) },
+        .VSet(items) => { put_str(mut c, "set"); put_values(mut c, items) },
+        .VMap(entries) => {
+            put_str(mut c, "map")
+            put_u64(mut c, entries.len())
+            for e in entries { put_value(mut c, e.0); put_value(mut c, e.1) }
+        },
     }
+}
+
+priv fn put_values(mut c: Canon, items: Vec<Value>) {
+    put_u64(mut c, items.len())
+    for v in items { put_value(mut c, v) }
 }
 
 priv fn put_type(mut c: Canon, ty: FieldType) {
@@ -131,6 +164,9 @@ priv fn put_type(mut c: Canon, ty: FieldType) {
         .TTime => put_str(mut c, "time"),
         .TMillis => put_str(mut c, "millis"),
         .TOpt(inner) => { put_str(mut c, "opt"); put_type(mut c, inner) },
+        .TList(item) => { put_str(mut c, "list"); put_type(mut c, item) },
+        .TSet(item) => { put_str(mut c, "set"); put_type(mut c, item) },
+        .TMap(key, val) => { put_str(mut c, "map"); put_type(mut c, key); put_type(mut c, val) },
     }
 }
 

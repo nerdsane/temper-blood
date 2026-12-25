@@ -1,0 +1,129 @@
+/// Collections in JSON, and `dispatch_queue.qnt` served by whole nodes that share a store.
+namespace temper_serve
+
+priv fn dispatch_queue() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("fixtures/dispatch_queue.qnt")? }
+
+priv fn queue(id: str) -> Place { Place { app: "dispatch_queue", record: "Queue", id: id.clone() } }
+
+/// A worker acting for Rita.
+priv fn worker() -> Caller { Caller { person: .Some("rita"), agent: .Some("w1"), agent_kind: .Some("worker") } }
+
+priv fn work(mut e: Engine, id: str, name: str, inputs: str) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    ask(mut e, queue(id), .Move { caller: worker(), move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
+}
+
+/// `text` read as a value of type `ty`.
+priv fn read_as(text: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    let read = try std.json.Doc.parse(text)
+    let .Ok(doc) = read else { return .None }
+    value_from(doc.root(), ty)
+}
+
+/// `v` is written as `text`, and `text` is read back as `v`.
+priv fn assert_round_trip(v: temper_ir.Value, ty: temper_ir.FieldType, text: str) needs { std.test.Asserts } {
+    std.test.assert_eq("json", value_json(v), text)
+    std.test.assert_eq("read back from $text", read_as(text, ty) == .Some(v.clone()), true)
+}
+
+// ---- JSON
+
+test "a list, a set and a map are written as JSON and read back the same" {
+    assert_round_trip(.VList([]), .TList(.TStr), "[]")
+    assert_round_trip(.VList([.VStr("b"), .VStr("a\"]"), .VStr("b")]), .TList(.TStr), "[\"b\",\"a\\\"]\",\"b\"]")
+    assert_round_trip(temper_ir.Value.set([.VInt(3), .VInt(-1), .VInt(3)]), .TSet(.TInt), "[-1,3]")
+    assert_round_trip(.VMap([]), .TMap(.TStr, .TInt), "{}")
+    assert_round_trip(.VMap([]), .TMap(.TInt, .TInt), "{}")
+    assert_round_trip(temper_ir.Value.map([(.VStr("w2"), .VInt(0)), (.VStr("w1"), .VInt(1))]), .TMap(.TStr, .TInt), "{\"w1\":1,\"w2\":0}")
+    assert_round_trip(temper_ir.Value.map([(.VUser("rita"), .VTime(5))]), .TMap(.TUser, .TTime), "{\"rita\":5}")
+    // A key that is no text has no place in an object.
+    assert_round_trip(temper_ir.Value.map([(.VInt(2), .VStr("b")), (.VInt(1), .VStr("a"))]), .TMap(.TInt, .TStr), "[[1,\"a\"],[2,\"b\"]]")
+    assert_round_trip(temper_ir.Value.map([(.VBool(true), .VList([.VSome(.VInt(1)), .VNone]))]), .TMap(.TBool, .TList(.TOpt(.TInt))), "[[true,[1,null]]]")
+}
+
+test "a set and a map come in in any order, and nothing else passes for one" {
+    assert read_as("[3,1,3]", .TSet(.TInt)) == .Some(temper_ir.Value.VSet([.VInt(1), .VInt(3)]))
+    assert read_as("[[\"b\",2],[\"a\",1]]", .TMap(.TStr, .TInt)) == .Some(temper_ir.Value.VMap([(.VStr("a"), .VInt(1)), (.VStr("b"), .VInt(2))]))
+    for text in ["{}", "\"a\"", "[1]", "[\"a\",null]", "null"] { assert read_as(text, .TList(.TStr)) is .None }
+    // A key given twice, a value of another type, a pair of three, and a number as a member's name.
+    for text in ["{\"a\":1,\"a\":2}", "{\"a\":\"1\"}", "[[\"a\",1,2]]", "[\"a\"]", "3"] { assert read_as(text, .TMap(.TStr, .TInt)) is .None }
+    assert read_as("{\"1\":2}", .TMap(.TInt, .TInt)) is .None
+}
+
+// ---- Whole nodes
+
+test "a queue keeps its list, set and map on disk, and another node goes on with them" {
+    let source = provide { std.sys.Host } { dispatch_queue()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        let admitted = a.admit(source)
+        assert admitted.status == 200 && has(admitted.body, ["\"app\":\"dispatch_queue\"", "\"advisories\":[]"])
+        let opened = make(mut a, queue("q"), "open", "", "{\"title\":\"builds\",\"capacity\":3}")
+        assert has(opened.body, ["\"status\":\"Open\"", "\"owner\":\"rita\"", "\"opened_by\":\"rita\"", "\"pending\":[]", "\"workers\":[]", "\"load\":{}"])
+        for job in ["z", "a"] { assert make(mut a, queue("q"), "enqueue", "", "{\"job\":\"$job\"}").status == 200 }
+        assert has(make(mut a, queue("q"), "enqueue", "", "{\"job\":\"a\"}").body, ["This job is waiting already."])
+        for name in ["w2", "w1"] { assert work(mut a, "q", "join", "{\"worker\":\"$name\"}").status == 200 }
+        assert work(mut a, "q", "dispatch", "{\"worker\":\"w1\"}").status == 200
+        let kept: Vec<str> = ["\"pending\":[\"a\"]", "\"workers\":[\"w1\",\"w2\"]", "\"load\":{\"w1\":1,\"w2\":0}", "\"last_job\":\"z\"", "\"queued\":1", "\"running\":1"]
+        assert has(look(mut a, queue("q")), kept)
+
+        // From here nothing runs on `a`. `b` reads the row from the store, and the lease from its timer.
+        for _ in 0..20 { if ask(mut b, queue("q"), .Read { caller: owner() }).status != 200 { pass(mut b, 500) } }
+        assert has(look(mut b, queue("q")), ["\"node\":\"b\"", "\"status\":\"Open\"", "\"pending_timers\":1"])
+        assert has(look(mut b, queue("q")), kept)
+        pass(mut b, 31_000)
+        assert has(look(mut b, queue("q")), ["\"status\":\"Stalled\"", "\"running\":0", "\"workers\":[]", "\"load\":{}", "\"pending\":[\"a\"]"])
+        let log = ask(mut b, queue("q"), .Events { caller: owner() }).body
+        assert has(log, ["\"chain_valid\":true", "\"move\":\"expire\"", "\"cause\":\"timer\""])
+        assert make(mut b, queue("q"), "recover", "", "{}").status == 200
+        assert b.take_troubles().is_empty()
+    }
+}
+
+test "a queue shows a worker its own fields, and is closed by its owner alone" {
+    let source = provide { std.sys.Host } { dispatch_queue()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        assert make(mut a, queue("q"), "open", "", "{\"title\":\"builds\",\"capacity\":3}").status == 200
+        let seen = ask(mut a, queue("q"), .Read { caller: worker() })
+        assert seen.status == 200 && has(seen.body, ["\"pending\":[]", "\"load\":{}"]) && !seen.body.contains("builds")
+        let sam = Caller { person: .Some("sam") }
+        assert ask(mut a, queue("q"), .Move { caller: sam, move_name: "close", req_id: .None, inputs: "{}" }).status == 403
+        assert make(mut a, queue("q"), "close", "", "{}").status == 200
+    }
+}
+
+test "a move that needs a person says so to an agent that acts for none" {
+    let source = provide { std.sys.Host } { dispatch_queue()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        let stray = Caller { agent: .Some("a1"), roles: ["owner"] }
+        let answer = ask(mut a, queue("q"), .Move { caller: stray, move_name: "open", req_id: .None, inputs: "{\"title\":\"t\",\"capacity\":1}" })
+        assert answer.status == 400 && has(answer.body, ["`open` needs a person behind the call"])
+        assert ask(mut a, queue("q"), .Read { caller: owner() }).status == 404
+    }
+}
+
+test "an automaton whose types are wrong is answered with every one of them" {
+    let source = provide { std.sys.Host } { dispatch_queue()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let once = edited(source, "queued: t.queued + 1", "queued: t.title + 1")
+        let answer = a.admit(edited(once, "t.pending.append(i.job)", "t.pending.append(1)"))
+        assert answer.status == 422 && has(answer.body, [
+            "\"code\":\"TypeErrors\"", "\"code\":\"TypeError\"", "Queue, `enqueue`: `append` takes str here, and gets `1` (int)",
+            "Queue, `enqueue`: `+` takes two ints",
+        ])
+        assert a.health().apps.is_empty()
+    }
+}

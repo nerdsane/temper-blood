@@ -74,6 +74,19 @@ priv fn field_type(file: File, module: Module, status_name: str, id: NodeId) -> 
     if shape(file, id) is .Applied { name, args } && (name == "Option" || name == "Opt") && args.len() == 1 {
         return .TOpt(field_type(file, module, status_name, args[0])?)
     }
+    if shape(file, id) is .Applied { name, args } {
+        if name == "List" && args.len() == 1 { return .TList(field_type(file, module, status_name, args[0])?) }
+        if name == "Set" && args.len() == 1 { return .TSet(field_type(file, module, status_name, args[0])?) }
+        if name == "Map" && args.len() == 2 {
+            let key = field_type(file, module, status_name, args[0])?
+            return .TMap(key, field_type(file, module, status_name, args[1])?)
+        }
+    }
+    // Quint's own way to write `Map[key, value]`.
+    if shape(file, id) is .Mapping { key, value } {
+        let key_ty = field_type(file, module, status_name, key)?
+        return .TMap(key_ty, field_type(file, module, status_name, value)?)
+    }
     let pos = pos_of(file, id)
     let name = name_at(file, id, "a type a field can have")?
     match name {
@@ -323,7 +336,26 @@ priv fn constant(
         .TTime => .VTime(whole_number(file, id) ?? fail wrong(pos, "expected a time in milliseconds")),
         .TInt => .VInt(whole_number(file, id) ?? fail wrong(pos, "expected a whole number")),
         .TMillis => .VInt(whole_number(file, id) ?? duration_at(file, id)?),
+        .TList(item) => .VList(constants(file, record, item, list_at(file, id)?)?),
+        .TSet(item) => temper_ir.Value.set(constants(file, record, item, args_of(file, id, "Set")?)?),
+        .TMap(key, val) => {
+            let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
+            for e in args_of(file, id, "Map")? {
+                let (key_node, value_node) = map_entry(file, e)?
+                let key_v = constant(file, record, key, key_node)?
+                entries.push((key_v, constant(file, record, val, value_node)?))
+            }
+            temper_ir.Value.map(entries)
+        },
     }
+}
+
+priv fn constants(
+    file: File, record: temper_ir.RecordIr, ty: temper_ir.FieldType, ids: [NodeId],
+) -> Vec<temper_ir.Value> fails { ParseError } {
+    let values: Vec<temper_ir.Value> = []
+    for id in ids { values.push(constant(file, record, ty, id)?) }
+    values
 }
 
 priv fn whole_number(file: File, id: NodeId) -> Option<i64> {

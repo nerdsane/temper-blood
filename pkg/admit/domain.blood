@@ -16,7 +16,9 @@ priv struct Reads {
     priv seen: Set<temper_ir.ExprId>,
     priv fields: Set<str>,
     priv inputs: Set<str>,
-    priv literals: Vec<temper_ir.Value>,
+    /// The inputs that go into a list, a set or a map, or are looked for in one.
+    priv items: Set<str>,
+    priv literals: Vec<temper_ir.ExprId>,
     priv causes: Vec<temper_ir.Cause>,
     priv agent_kinds: Vec<str>,
     priv caller_type: bool,
@@ -29,6 +31,7 @@ priv fn no_reads() -> Reads {
         seen: Set.new<temper_ir.ExprId>(),
         fields: Set.new<str>(),
         inputs: Set.new<str>(),
+        items: Set.new<str>(),
         literals: [],
         causes: [],
         agent_kinds: [],
@@ -44,20 +47,46 @@ priv fn add_reads(pool: temper_ir.ExprPool, id: temper_ir.ExprId, mut reads: Rea
         let at = todo[todo.len() - 1]
         todo.truncate(todo.len() - 1)
         if !reads.seen.insert(at) { continue }
-        match pool.node(at) {
-            .Lit(v) => reads.literals.push(v.clone()),
+        let node = pool.node(at)
+        let operands = node.operands()
+        match node {
+            .Lit(_) => reads.literals.push(at),
             .RowField(name) | .OldField(name) | .NewField(name) => { reads.fields.insert(name.clone()) },
             .InputField(name) => { reads.inputs.insert(name.clone()) },
             .RowStatus | .OldStatus | .NewStatus | .CtxOwnId => {},
-            .CtxActingFor => { reads.caller_person = true },
+            .CtxActingFor | .CtxUser => { reads.caller_person = true },
             .CtxNow => { reads.clock = true },
             .CtxCauseIs(cause) => reads.causes.push(cause),
             .CtxIsPerson | .CtxIsAgent => { reads.caller_type = true },
             .CtxAgentKindIs(kind) => reads.agent_kinds.push(kind.clone()),
-            .Unary { arg, .. } => todo.push(arg),
-            .Binary { left, right, .. } => { todo.push(left); todo.push(right) },
-            .If { cond, then_e, else_e } => { todo.push(cond); todo.push(then_e); todo.push(else_e) },
-            .OrElse { opt, fallback } => { todo.push(opt); todo.push(fallback) },
+            .Unary { .. } | .Binary { .. } | .If { .. } | .OrElse { .. } => {},
+            _ => for part in operands { if pool.node(part) is .InputField(name) { reads.items.insert(name.clone()) } },
+        }
+        todo.append_copy(operands)
+    }
+}
+
+/// Every length of time that `reads` adds to a time, takes from one or measures one against: the
+/// `seconds(30)` of `now(c) + seconds(30)`. A walk has to let that long pass to see what comes after.
+priv fn add_spans(pool: temper_ir.ExprPool, rec: temper_ir.RecordIr, reads: Reads, mut spans: Set<temper_ir.ExprId>) {
+    let parts = [at for at in reads.seen.items_view()]
+    parts.sort_by { a, b => a.index().cmp(b.index()) }
+    let timed = Set.new<temper_ir.ExprId>()
+    for at in parts {
+        match pool.node(at) {
+            .CtxNow => { timed.insert(at) },
+            .RowField(name) | .OldField(name) | .NewField(name) => {
+                if rec.find_field(name) is .Some(f) && f.ty is .TTime { timed.insert(at) }
+            },
+            .Binary { op, left, right } => {
+                if timed.contains(left) {
+                    if pool.node(right) is .Lit(.VInt(_)) { spans.insert(right) }
+                    if op is .Add | .Sub { timed.insert(at) }
+                } else if timed.contains(right) && pool.node(left) is .Lit(.VInt(_)) {
+                    spans.insert(left)
+                }
+            },
+            _ => {},
         }
     }
 }
@@ -98,11 +127,23 @@ priv fn add_follow_reads(pool: temper_ir.ExprPool, follow: Vec<temper_ir.FollowO
 }
 
 /// Every caller and input a walk tries for one move. `sampled` says some mixes of input values
-/// were left out.
+/// were left out. A move that no time makes a difference to is `timeless`: its callers have one time
+/// between them, and `caller_at` brings it up to the record's.
 priv struct MovePlan {
     priv callers: Vec<temper_ir.Ctx>,
+    priv timeless: bool,
     priv inputs: Vec<Vec<temper_ir.FieldVal>>,
     priv sampled: bool,
+}
+
+/// Caller `c` of the plan, for a record whose last move was at `now_ms`, or none if that caller's time
+/// is before it.
+priv fn caller_at(p: MovePlan, c: u64, now_ms: i64) -> Option<temper_ir.Ctx> {
+    let ctx = p.callers[c].clone()
+    if ctx.now_ms >= now_ms { return .Some(ctx) }
+    if !p.timeless { return .None }
+    ctx.now_ms = now_ms
+    .Some(ctx)
 }
 
 /// A plan for each of the record's moves, in their order. An input that ends up only in fields no
@@ -118,14 +159,34 @@ priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<MovePla
         for r in reads { for f in r.fields.items_view() { live.insert(f.clone()) } }
         if live.len() == known { break }
     }
-    let literals = rules.literals.clone()
-    for r in reads { for v in r.literals { if !literals.contains(v) { literals.push(v.clone()) } } }
+    let spans = Set.new<temper_ir.ExprId>()
+    add_spans(app.exprs, rec, rules, mut spans)
+    for r in reads { add_spans(app.exprs, rec, r, mut spans) }
+    let literals: Vec<temper_ir.Value> = []
+    add_literals(app.exprs, rules, spans, mut literals)
+    for r in reads { add_literals(app.exprs, r, spans, mut literals) }
+    let clocks: Vec<i64> = [NOW_MS, 2 * NOW_MS]
+    for at in spans.items_view() {
+        if app.exprs.node(at) is .Lit(.VInt(n)) && n > 0 && !clocks.contains(NOW_MS.saturating_add(n)) {
+            clocks.push(NOW_MS.saturating_add(n))
+        }
+    }
+    clocks.sort()
     let plans: Vec<MovePlan> = []
     for i in 0..rec.moves.len() {
-        let callers = callers_for(reads[i], rules)
-        plans.push(plan_inputs(app.exprs, rec, rec.moves[i], reads[i].inputs, literals, callers))
+        let callers = callers_for(reads[i], rules, clocks)
+        let plan = plan_inputs(app.exprs, rec, rec.moves[i], reads[i], literals, callers)
+        plan.timeless = !reads[i].clock && !rules.clock
+        plans.push(plan)
     }
     plans
+}
+
+/// Adds the values `reads` names. A length of time only moves the clock on, so it is left out.
+priv fn add_literals(
+    pool: temper_ir.ExprPool, reads: Reads, spans: Set<temper_ir.ExprId>, mut literals: Vec<temper_ir.Value>,
+) {
+    for at in reads.literals { if pool.node(at) is .Lit(v) && !spans.contains(at) { add_value(mut literals, v.clone()) } }
 }
 
 /// The rules about `rec`: its own, then the app's.
@@ -139,8 +200,9 @@ priv fn rules_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<temper_ir
 
 /// One caller for each kind the move or a step rule tells apart: the causes named and one that
 /// isn't, two people where the person counts, and an agent of each kind named and one that isn't.
-/// Only a move that isn't a request can come from the platform.
-priv fn callers_for(reads: Reads, rules: Reads) -> Vec<temper_ir.Ctx> {
+/// Only a move that isn't a request can come from the platform. Where the time counts, each comes at
+/// every one of `times`.
+priv fn callers_for(reads: Reads, rules: Reads, times: Vec<i64>) -> Vec<temper_ir.Ctx> {
     let kinds = reads.agent_kinds.clone()
     for k in rules.agent_kinds { kinds.push(k.clone()) }
     let by_person = reads.caller_person || rules.caller_person
@@ -148,8 +210,7 @@ priv fn callers_for(reads: Reads, rules: Reads) -> Vec<temper_ir.Ctx> {
     kinds.push(unlike("other", kinds))
     let users: Vec<str> = ["u1"]
     if by_person { users.push("u2") }
-    let clocks: Vec<i64> = [NOW_MS]
-    if reads.clock || rules.clock { clocks.push(2 * NOW_MS) }
+    let clocks: Vec<i64> = if reads.clock || rules.clock { times.clone() } else { [NOW_MS] }
     let out: Vec<temper_ir.Ctx> = []
     let tried_unnamed = false
     for cause in [temper_ir.Cause.ByRequest, .ByTimer, .ByEffectAnswer, .ByIntent, .ByMessage] {
@@ -188,14 +249,16 @@ priv fn plan_inputs(
     pool: temper_ir.ExprPool,
     rec: temper_ir.RecordIr,
     mv: temper_ir.MoveIr,
-    read: Set<str>,
+    reads: Reads,
     literals: Vec<temper_ir.Value>,
     move callers: Vec<temper_ir.Ctx>,
 ) -> MovePlan {
     let domains: Vec<Vec<temper_ir.Value>> = []
     for d in mv.inputs {
         let values = values_of(d.ty, rec.statuses, literals)
-        if !read.contains(d.name) { values.truncate(1) }
+        if !reads.inputs.contains(d.name) { values.truncate(1) }
+        // Whether a collection holds an item takes two items to tell.
+        if reads.items.contains(d.name) && d.ty is .TStr { add_value(mut values, .VStr("b")) }
         let taken = [v.clone() for v in values if !always_refused(pool, mv, callers, d.name, v)]
         // With every value refused the move is still tried, and `step_move` is what refuses it.
         domains.push(if taken.is_empty() { values } else { taken })
@@ -214,7 +277,7 @@ priv fn plan_inputs(
             for i in 0..domains.len()
         ])
     }
-    MovePlan { callers, inputs, sampled: mixes.cut }
+    MovePlan { callers, timeless: false, inputs, sampled: mixes.cut }
 }
 
 /// Whether a guard turns `value` away whatever the record, the caller and the other inputs are. A
@@ -264,6 +327,22 @@ priv fn values_of(
             let held = [temper_ir.Value.VSome(v.clone()) for v in values_of(inner, statuses, literals)]
             held.push(.VNone)
             return held
+        },
+        .TList(item) => {
+            let items = values_of(item, statuses, literals)
+            items.truncate(2)
+            [.VList([]), .VList(items.slice(0, 1)), .VList(items)]
+        },
+        .TSet(item) => {
+            let items = values_of(item, statuses, literals)
+            items.truncate(2)
+            [.VSet([]), temper_ir.Value.set(items.slice(0, 1)), temper_ir.Value.set(items)]
+        },
+        .TMap(key, val) => {
+            let keys = values_of(key, statuses, literals)
+            let vals = values_of(val, statuses, literals)
+            let entries = [(keys[i].clone(), vals[i].clone()) for i in 0..std.num.min(2, std.num.min(keys.len(), vals.len()))]
+            [.VMap([]), temper_ir.Value.map(entries.slice(0, 1)), temper_ir.Value.map(entries)]
         },
     }
     for v in literals {

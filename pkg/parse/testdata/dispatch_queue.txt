@@ -1,0 +1,92 @@
+app dispatch_queue v3
+record Queue in queue_record: phase of [Open, Stalled, Closed]
+  fields title TStr, owner TUser, opened_by TOpt { 0: TUser }, capacity TInt, pending TList { 0: TStr }, queued TInt, running TInt, workers TSet { 0: TStr }, load TMap { 0: TStr, 1: TInt }, last_job TOpt { 0: TStr }, leased_at TTime, expires_at TTime
+  timer lease fires expire
+  predicate is_owner: (MakeSome(t.owner) Eq acting_for)
+  move open from nothing (title TStr, capacity TInt)
+    require (i.title Ne ''): A queue needs a title.
+    require ((i.capacity Ge 1) And (i.capacity Le 100)): A queue holds from 1 to 100 jobs.
+    status = Open
+    title = i.title
+    owner = caller_user
+    opened_by = acting_for
+    capacity = i.capacity
+    pending = []
+    queued = 0
+    running = 0
+    workers = Set()
+    load = Map()
+    last_job = Value.VNone
+    leased_at = now
+    expires_at = (now Add 30000)
+  move join from [Open] (worker TStr)
+    require (i.worker Ne ''): A worker needs a name.
+    require Not((i.worker in t.workers)): This worker joined already.
+    workers = union(t.workers, Set(i.worker))
+    load = put(t.load, i.worker, 0)
+  move leave from [Open] (worker TStr)
+    require ((get(t.load, i.worker) ?? 1) Eq 0): Only a worker with no job left can leave.
+    workers = exclude(t.workers, Set(i.worker))
+    load = remove(t.load, i.worker)
+  move enqueue from [Open] (job TStr)
+    require (i.job Ne ''): A job needs a name.
+    require ((t.queued Add t.running) Lt t.capacity): The queue is full.
+    require Not((i.job in t.pending)): This job is waiting already.
+    pending = append(t.pending, i.job)
+    queued = (t.queued Add 1)
+  move dispatch from [Open] (worker TStr)
+    require (t.queued Gt 0): No job is waiting.
+    require (i.worker in t.workers): Only a worker that joined gets a job.
+    require ((get(t.load, i.worker) ?? 0) Lt 1): This worker has a job already.
+    pending = tail(t.pending)
+    last_job = head(t.pending)
+    queued = (t.queued Sub 1)
+    running = (t.running Add 1)
+    load = put(t.load, i.worker, ((get(t.load, i.worker) ?? 0) Add 1))
+    leased_at = now
+    expires_at = (now Add 30000)
+    then [arm lease 30000()]
+  move finish from [Open] (worker TStr)
+    require (t.running Gt 0): No job is running.
+    require ((get(t.load, i.worker) ?? 0) Gt 0): This worker has no job.
+    running = (t.running Sub 1)
+    load = put(t.load, i.worker, ((get(t.load, i.worker) ?? 1) Sub 1))
+    then [if (t.running Eq 1) [cancel lease] else []]
+  move expire from [Open] ()
+    require cause is ByTimer: Only the lease running out stalls a queue.
+    require (t.running Gt 0): No job is running.
+    require (now Ge t.expires_at): The lease has not run out.
+    status = Stalled
+    running = 0
+    workers = Set()
+    load = Map()
+  move recover from [Stalled] ()
+    status = Open
+  move close from [Open, Stalled] ()
+    require (t.running Eq 0): A queue closes once its workers are done.
+    require (len(t.pending) Eq 0): A queue closes once it is empty.
+    status = Closed
+  Invariant within_capacity of Queue: ((t.queued Add t.running) Le t.capacity): A queue never holds more jobs than it has room for.
+  Invariant counts_never_negative of Queue: ((t.queued Ge 0) And (t.running Ge 0)): No count of jobs drops below zero.
+  Invariant lease_is_thirty_seconds of Queue: (t.expires_at Eq (t.leased_at Add 30000)): A lease runs out thirty seconds after it was given.
+  Invariant queued_counts_pending of Queue: (t.queued Eq len(t.pending)): The count of waiting jobs is how many are waiting.
+  Invariant every_worker_has_a_load of Queue: (t.workers Eq keys(t.load)): The workers are just those with a load.
+  StepRule closed_stays_closed of Queue: ((old.<status> Eq Closed) Implies (new.<status> Eq Closed)): A closed queue stays closed.
+  mark Indexed { 0: title }
+  mark Indexed { 0: expires_at }
+  mark StatusSays { status: Open, says: Handing out jobs }
+  mark StatusSays { status: Stalled, says: Workers went quiet }
+  mark StatusSays { status: Closed, says: Closed }
+  mark MoveSays { move_name: enqueue, says: Add a job }
+  mark MoveSays { move_name: dispatch, says: Hand the next job to a worker }
+  mark MoveSays { move_name: recover, says: Start again with new workers }
+roles [owner], groups [], agent kinds [worker]
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppPropose } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppDeploy } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppGiveGrant } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppTakeGrant } Always
+Permit HasRole { 0: owner } MovesOf { record: Queue, moves: [open, enqueue, expire] } Always
+Permit CallerPerson MovesOf { record: Queue, moves: [recover, close] } WhenHolds { 0: is_owner }
+Permit CallerAgentOfKind { 0: worker } MovesOf { record: Queue, moves: [join, leave, dispatch, finish] } Always
+Permit CallerPerson ReadsOf { record: Queue, all_fields: true, fields: [] } Always
+Permit CallerAgentOfKind { 0: worker } ReadsOf { record: Queue, all_fields: false, fields: [phase, pending, workers, load, expires_at] } Always

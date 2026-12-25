@@ -36,8 +36,7 @@ priv fn prove_record(
             let mv = rec.moves[m]
             if !starts_from(mv.from, old.row) { continue }
             for c in 0..plans[m].callers.len() {
-                let ctx = plans[m].callers[c]
-                if ctx.now_ms < old.now_ms { continue }
+                let .Some(ctx) = caller_at(plans[m], c, old.now_ms) else { continue }
                 for i in 0..plans[m].inputs.len() {
                     let next = match move temper_step.step_move(app, rec.name, old.row, mv.name, plans[m].inputs[i], ctx) {
                         .Ok(done) => done.next_row,
@@ -106,9 +105,10 @@ priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> boo
 }
 
 /// Whether the app means to turn this move away. A number too big to hold counts too: the move is
-/// refused and the record stays as it was, and only the huge numbers a walk may try get there.
+/// refused and the record stays as it was, and only the huge numbers a walk may try get there. So
+/// does a move that asks for the caller's user when there is no person behind the call.
 priv fn is_refusal(why: temper_step.StepRefusal) -> bool {
-    why is .GuardFailed { .. } | .WrongPlace { .. } | .Eval(.IntOverflow)
+    why is .GuardFailed { .. } | .WrongPlace { .. } | .Eval(.IntOverflow) | .Eval(.NoCallerUser)
 }
 
 priv fn eval_error(record_name: str, move_name: str, detail: str) -> AdmitError {

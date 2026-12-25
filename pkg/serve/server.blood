@@ -91,7 +91,7 @@ function refresh() {
           var tail = list.slice(-12).reverse().map(function(ev){
             return '#' + ev.seq + ' [' + ev.cause + '] ' + ev.move + ' -> ' + ev.to_status + '  hash=' + ev.event_hash;
           });
-          document.getElementById('events').textContent = tail.join('\n');
+          document.getElementById('events').textContent = tail.join(String.fromCharCode(10));
         } else {
           document.getElementById('chain').textContent = 'on peer node';
           document.getElementById('events').textContent = JSON.stringify(e, null, 2);
@@ -149,7 +149,7 @@ pub fn route(r: Request) -> Result<Call, Answer> {
     // An app and a record are named by identifiers. Anything else can't be in the store, and must not
     // reach a key's path.
     let app: str = parts[2].clone()
-    if !is_name(app) { return .Err(Answer.refuse(404, "there is no app `$app`")) }
+    if !is_name(app) { return .Err(Answer.refuse(404, "there is no automaton `$app`")) }
     if parts.len() == 4 && parts[3] == "sheet" { return if r.method == "GET" { .Ok(.Sheet { app }) } else { .Err(wrong_method("GET")) } }
     if parts.len() == 4 && parts[3] == "evolve" {
         if r.method != "POST" { return .Err(wrong_method("POST")) }

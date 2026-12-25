@@ -4,7 +4,7 @@ namespace temper_admit
 
 // ---- What can go wrong
 
-/// Why an expression has no translation. Nothing is ever left out or guessed.
+/// Why an expression has no translation.
 @derive(Eq, Hash, Show)
 pub enum SmtEncodeError {
     /// Fine in an app, but this encoder has no faithful way to say it.
@@ -20,6 +20,10 @@ pub struct SmtVar { pub symbol: str, pub label: str, pub names: Vec<str> }
 
 /// One question about one rule and one move. `script` ends in `(check-sat)`: `unsat` proves it, and
 /// after `sat` the values of `vars` are the counterexample.
+///
+/// `untold` is what of the move and of the rules assumed the solver isn't told, such as a guard on a
+/// list. The question then covers more rows and moves than there are. So `unsat` proves it all the same,
+/// and `sat` says nothing.
 @derive(Eq, Hash, Show)
 pub struct SmtObligation {
     pub record_name: str,
@@ -28,6 +32,7 @@ pub struct SmtObligation {
     pub sentence: str,
     pub script: str,
     pub vars: Vec<SmtVar>,
+    pub untold: Vec<str>,
 }
 
 // ---- The questions
@@ -95,19 +100,25 @@ priv fn obligation(
     rule: temper_ir.RuleIr,
     assumed: Vec<temper_ir.RuleIr>,
 ) -> SmtObligation fails { SmtEncodeError } {
-    let s = Script { text: "(set-option :produce-models true)\n(set-logic ALL)\n", named: 0, vars: [] }
+    let s = Script { text: "(set-option :produce-models true)\n(set-logic ALL)\n", named: 0, vars: [], untold: [] }
     for d in mv.inputs { declare_field(mut s, "in", "input", rec, d)? }
     declare_ctx(mut s)
     let before = match mv.from {
         .FirstMove => "",
         .Statuses(allowed) => {
             declare_row(mut s, rec, allowed)?
-            for r in assumed { let held = encode_rule(app, rec, r, mut s)?; s.assert(held) }
+            for r in assumed {
+                let held = try encode_rule(app, rec, r, mut s)
+                s.assume(held)?
+            }
             "cur"
         },
     }
     let scope = Scope { row: before, inputs: mv.inputs.clone(), ctx: true, ..no_scope() }
-    for g in mv.guards { let open = encode_condition(app, rec, scope, g.expr, mut s)?; s.assert(open) }
+    for g in mv.guards {
+        let open = try encode_condition(app, rec, scope, g.expr, mut s)
+        s.assume(open)?
+    }
     define_next_row(app, rec, mv, scope, mut s)?
     let goal = if rule.kind is .Invariant {
         encode_condition(app, rec, Scope { row: "next", ..no_scope() }, rule.expr, mut s)?
@@ -116,7 +127,7 @@ priv fn obligation(
     }
     s.assert("(not $goal)")
     s.text.push("(check-sat)\n")
-    let Script { text, vars, .. } = move s
+    let Script { text, vars, untold, .. } = move s
     SmtObligation {
         record_name: rec.name.clone(),
         move_name: mv.name.clone(),
@@ -124,6 +135,7 @@ priv fn obligation(
         sentence: rule.sentence.clone(),
         vars: [v.clone() for v in vars if !v.symbol.starts_with("ctx_") || is_read(text, v.symbol)],
         script: text,
+        untold,
     }
 }
 
@@ -162,10 +174,19 @@ priv fn define_next_row(
     let first = mv.from is .FirstMove
     let status = "cur_status"
     if mv.next_status is .Some(id) {
-        let t = encode_expr(app, rec, scope, id, mut s)?
-        if !(t.kind is .Plain(.Status)) { fail .Malformed("${mv.name} sets the status to ${t.kind.word()}") }
-        s.assert(t.ok)
-        status = t.val.clone()
+        match move (try encode_expr(app, rec, scope, id, mut s)) {
+            .Ok(t) => {
+                if !(t.kind is .Plain(.Status)) { fail .Malformed("${mv.name} sets the status to ${t.kind.word()}") }
+                s.assert(t.ok)
+                status = t.val.clone()
+            },
+            .Err(.Unsupported(what)) => {
+                s.leave_out(what)
+                s.declare("any_status", "any.${rec.status_field}", .Status, rec.statuses)
+                status = "any_status"
+            },
+            .Err(e) => fail e.clone(),
+        }
     } else if first {
         fail .Malformed("${mv.name} makes a row with no status")
     }
@@ -175,11 +196,19 @@ priv fn define_next_row(
     let written = Map.new<str, Term>()
     for u in mv.updates {
         let .Some(f) = rec.find_field(u.field) else { fail .Malformed("${mv.name} writes ${u.field}, which is no field of ${rec.name}") }
-        let t = encode_expr(app, rec, scope, u.expr, mut s)?
-        s.assert(t.ok)
-        written.insert(u.field.clone(), t.as_kind(kind_of(f.ty)?, u.field)?)
+        match move (try written_term(app, rec, scope, f, u.expr, mut s)) {
+            .Ok(t) => { written.insert(u.field.clone(), t) },
+            .Err(.Unsupported(what)) => {
+                // The field is then any value of its type, if the solver has the type at all.
+                s.leave_out(what)
+                declare_field(mut s, "any", "any", rec, f)?
+                if is_told(f.ty) { written.insert(u.field.clone(), field_term(rec.fields, "any", f.name)?) }
+            },
+            .Err(e) => fail e.clone(),
+        }
     }
     for f in rec.fields {
+        if !is_told(f.ty) { continue }
         let sym = field_symbol("next", f.name)?
         let label = "after.${f.name}"
         let t = match written.get_cloned(f.name) {
@@ -200,10 +229,33 @@ priv fn define_next_row(
     }
 }
 
+/// What `expr` leaves in field `f`.
+priv fn written_term(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, scope: Scope, f: temper_ir.FieldDecl, expr: temper_ir.ExprId, mut s: Script,
+) -> Term fails { SmtEncodeError } {
+    let want = kind_of(f.ty)?
+    let t = encode_expr(app, rec, scope, expr, mut s)?
+    s.assert(t.ok)
+    t.as_kind(want, f.name)?
+}
+
 // ---- The script
 
-/// A script as it is written: `named` counts the parts it gave a name to.
-priv struct Script { priv text: str, priv named: u64, priv vars: Vec<SmtVar> }
+/// A script as it is written: `named` counts the parts it gave a name to, and `untold` is what was
+/// left out of it.
+priv struct Script { priv text: str, priv named: u64, priv vars: Vec<SmtVar>, priv untold: Vec<str> }
+
+priv fn Script.leave_out(mut s: Script, what: str) { if !s.untold.contains(what) { s.untold.push(what.clone()) } }
+
+/// Asserts what the move or the rule before it gives to go on, or leaves it out if it can't be said.
+/// Assuming less can only make a rule harder to prove.
+priv fn Script.assume(mut s: Script, cond: Result<str, SmtEncodeError>) fails { SmtEncodeError } {
+    match cond {
+        .Ok(said) => s.assert(said),
+        .Err(.Unsupported(what)) => s.leave_out(what),
+        .Err(e) => fail e.clone(),
+    }
+}
 
 priv fn Script.assert(mut s: Script, cond: str) { if cond != "true" { s.text.push("(assert $cond)\n") } }
 
@@ -251,10 +303,13 @@ priv fn cause_tag(cause: temper_ir.Cause) -> u64 {
     match cause { .ByRequest => 0, .ByTimer => 1, .ByIntent => 2, .ByMessage => 3, .ByEffectAnswer => 4 }
 }
 
+/// Declares field `f`. One of a type the solver isn't told of is left out, and what reads it has no
+/// translation.
 priv fn declare_field(
     mut s: Script, prefix: str, says: str, rec: temper_ir.RecordIr, f: temper_ir.FieldDecl,
 ) fails { SmtEncodeError } {
     let sym = field_symbol(prefix, f.name)?
+    if !is_told(f.ty) { return }
     let label = "$says.${f.name}"
     let kind = kind_of(f.ty)?
     let names = names_for(rec, kind)
@@ -326,8 +381,14 @@ priv fn sort_of(ty: temper_ir.FieldType) -> Sort fails { SmtEncodeError } {
         .TUser => .User,
         .TTime => .Time,
         .TOpt(_) => fail .Unsupported("an option of an option"),
+        .TList(_) => fail .Unsupported("a list"),
+        .TSet(_) => fail .Unsupported("a set"),
+        .TMap(_, _) => fail .Unsupported("a map"),
     }
 }
+
+/// Whether the solver has values of type `ty`.
+priv fn is_told(ty: temper_ir.FieldType) -> bool { (try kind_of(ty)).is_ok() }
 
 priv fn kind_of(ty: temper_ir.FieldType) -> Kind fails { SmtEncodeError } {
     match ty { .TOpt(held) => .Opt(.Some(sort_of(held)?)), _ => .Plain(sort_of(ty)?) }
@@ -372,6 +433,9 @@ priv fn literal(rec: temper_ir.RecordIr, v: temper_ir.Value) -> Term fails { Smt
         .VStatus(name) => plain(.Status, "${status_tag(rec, name)?}"),
         .VNone => bare_none(),
         .VSome(held) => some_of(literal(rec, held)?)?,
+        .VList(_) => fail .Unsupported("a list"),
+        .VSet(_) => fail .Unsupported("a set"),
+        .VMap(_) => fail .Unsupported("a map"),
     }
 }
 
@@ -471,6 +535,10 @@ priv fn encode_node(
             known_ctx(scope)?
             Term { kind: .Opt(.Some(.User)), val: "ctx_acting_for", some: "(or (= ctx_who 0) (= ctx_who 1))", ok: "true" }
         },
+        .CtxUser => {
+            known_ctx(scope)?
+            Term { ok: "(or (= ctx_who 0) (= ctx_who 1))", ..plain(.User, "ctx_acting_for") }
+        },
         .CtxNow => { known_ctx(scope)?; plain(.Time, "ctx_now") },
         .CtxOwnId => { known_ctx(scope)?; plain(.Id, "ctx_own_id") },
         .CtxCauseIs(cause) => { known_ctx(scope)?; plain(.Bool, "(= ctx_cause ${cause_tag(cause)})") },
@@ -484,6 +552,16 @@ priv fn encode_node(
         .Binary { op, left, right } => encode_binary(op, term_of(done, left)?, term_of(done, right)?)?,
         .If { cond, then_e, else_e } => encode_if(term_of(done, cond)?, term_of(done, then_e)?, term_of(done, else_e)?)?,
         .OrElse { opt, fallback } => encode_or_else(term_of(done, opt)?, term_of(done, fallback)?)?,
+        .CollLen(coll) => {
+            // A collection has no translation, and what reads one stopped there. This is a text.
+            let t = term_of(done, coll)?
+            if !(t.kind is .Plain(.Str)) { fail .Malformed("expected a text and got ${t.kind.word()}") }
+            Term { ok: t.ok.clone(), ..plain(.Int, "(str.len ${t.val})") }
+        },
+        .MakeList(_) | .ListAppend { .. } | .ListHead(_) | .ListTail(_) => fail .Unsupported("a list"),
+        .MakeSet(_) | .SetUnion { .. } | .SetDiff { .. } | .SetAdd { .. } => fail .Unsupported("a set"),
+        .MakeMap(_) | .MapPut { .. } | .MapGet { .. } | .MapRemove { .. } | .MapKeys(_) => fail .Unsupported("a map"),
+        .CollContains { .. } => fail .Unsupported("what a collection holds"),
     }
 }
 
@@ -540,8 +618,17 @@ priv fn encode_binary(op: temper_ir.BinaryOp, a: Term, b: Term) -> Term fails { 
         .Le => plain(.Bool, encode_order(a, b, "<=")?),
         .Gt => plain(.Bool, encode_order(b, a, "<")?),
         .Ge => plain(.Bool, encode_order(b, a, "<=")?),
-        .Add => plain(.Int, "(+ ${int_val(a)?} ${int_val(b)?})"),
-        .Sub => plain(.Int, "(- ${int_val(a)?} ${int_val(b)?})"),
+        // A time and a length of time make a time, and two times the length between them.
+        .Add => if a.kind is .Plain(.Time) {
+            plain(.Time, "(+ ${a.val} ${int_val(b)?})")
+        } else {
+            plain(.Int, "(+ ${int_val(a)?} ${int_val(b)?})")
+        },
+        .Sub => if a.kind is .Plain(.Time) {
+            if b.kind is .Plain(.Time) { plain(.Int, "(- ${a.val} ${b.val})") } else { plain(.Time, "(- ${a.val} ${int_val(b)?})") }
+        } else {
+            plain(.Int, "(- ${int_val(a)?} ${int_val(b)?})")
+        },
         .Mul => plain(.Int, "(* ${int_val(a)?} ${int_val(b)?})"),
         .Div | .Mod => {
             let x = int_val(a)?

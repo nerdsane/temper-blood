@@ -542,7 +542,7 @@ priv fn predicates_of(app: temper_ir.AppIr, record: str, row: Option<temper_ir.R
     match move temper_step.holding_predicates(app, record, r, ctx) {
         .Ok(names) => names,
         // One that a `Forbid` rests on may be the one that has no value.
-        .Err(_) => fail Refusal { status: 403, reason: "a condition of the app's policy has no value here" },
+        .Err(_) => fail Refusal { status: 403, reason: "a condition of the automaton's policy has no value here" },
     }
 }
 
@@ -565,6 +565,7 @@ priv fn refusal_text(rec: temper_ir.RecordIr, move_name: str, why: temper_step.S
                 if actual is .Some(status) { "`$move_name` starts from $from, and this ${rec.name} is $status" } else { "there is no such ${rec.name} yet" }
             },
         },
+        .Eval(.NoCallerUser) => "`$move_name` needs a person behind the call",
         other => "`$move_name` can't be made: ${std.text.show(other)}",
     }
 }

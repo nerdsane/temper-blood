@@ -171,7 +171,7 @@ pub struct CannotCall { pub why: str }
 
 /// The request that effect `n` of `actor` makes through the door `name`.
 pub fn outbound(app: temper_ir.AppIr, edges: Edges, actor: str, n: u64, name: str, inputs: str) -> Outbound fails { CannotCall } {
-    let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the app has no door `$name`" } }
+    let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the automaton has no door `$name`" } }
     let origin = if edges.overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
     if origin.scheme != "http" {
         fail CannotCall { why: "this server speaks no TLS, so the door `$name` needs a --door-override to an http address" }

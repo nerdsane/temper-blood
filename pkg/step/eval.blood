@@ -1,7 +1,7 @@
 namespace temper_step
 
-/// Why an expression has no value. A valid app only meets `DivByZero` and `IntOverflow`; the rest
-/// say the app, or what it was given to read, is wrong.
+/// Why an expression has no value. An app whose types were checked only meets `DivByZero`,
+/// `IntOverflow` and `NoCallerUser`; the rest say the app, or what it was given to read, is wrong.
 @derive(Eq, Hash, Show)
 pub enum EvalError {
     BadExprId,
@@ -14,6 +14,8 @@ pub enum EvalError {
     TypeMismatch { expected: str, got: str },
     DivByZero,
     IntOverflow,
+    /// `CtxUser` was read for a caller with no person behind them.
+    NoCallerUser,
     /// A predicate or a rule was asked for on a record type the app doesn't have.
     UnknownRecord(str),
     UnknownPredicate(str),
@@ -47,6 +49,8 @@ priv enum Task {
     NeedBool,
     Choose { then_e: temper_ir.ExprId, else_e: temper_ir.ExprId },
     Fallback(temper_ir.ExprId),
+    /// The node's operands all have their values, which are the last ones made.
+    Apply(temper_ir.ExprId),
 }
 
 /// Keeps its own list of what is left to do instead of calling itself, because an app writes its
@@ -72,7 +76,16 @@ priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> te
                     },
                     .If { cond, then_e, else_e } => { todo.push(.Choose { then_e, else_e }); todo.push(.Read(cond)) },
                     .OrElse { opt, fallback } => { todo.push(.Fallback(fallback)); todo.push(.Read(opt)) },
-                    leaf => vals.push(read(leaf, env)?),
+                    other => {
+                        let parts = other.operands()
+                        if parts.is_empty() {
+                            vals.push(read(other, env)?)
+                        } else {
+                            todo.push(.Apply(at))
+                            parts.reverse()
+                            for part in parts { todo.push(.Read(part)) }
+                        }
+                    },
                 }
             },
             .Unary(op) => vals.push(unary(op, last(mut vals)?)?),
@@ -95,6 +108,15 @@ priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> te
                 .VSome(held) => vals.push(held.clone()),
                 .VNone => todo.push(.Read(fallback)),
                 other => fail mismatch("option", other),
+            },
+            .Apply(at) => {
+                let node = pool.node(at)
+                let count = node.operands().len()
+                if vals.len() < count { fail .BadExprId }
+                let from = vals.len() - count
+                let parts = vals.slice(from, vals.len())
+                vals.truncate(from)
+                vals.push(collection(node, parts)?)
             },
         }
     }
@@ -121,6 +143,11 @@ priv fn read(n: temper_ir.ExprNode, env: EvalEnv) -> temper_ir.Value fails { Eva
             .Some(user) => .VSome(.VUser(user)),
             .None => .VNone,
         },
+        // An agent that acts for nobody comes with an empty name.
+        .CtxUser => match ctx_of(env)?.principal.acting_for() {
+            .Some(user) if !user.is_empty() => .VUser(user),
+            _ => fail .NoCallerUser,
+        },
         .CtxNow => .VTime(ctx_of(env)?.now_ms),
         .CtxOwnId => .VId(ctx_of(env)?.own_id.clone()),
         .CtxCauseIs(cause) => .VBool(ctx_of(env)?.cause == cause),
@@ -130,8 +157,92 @@ priv fn read(n: temper_ir.ExprNode, env: EvalEnv) -> temper_ir.Value fails { Eva
             .Agent { kind, .. } => .VBool(kind == wanted),
             _ => .VBool(false),
         },
-        .Unary { .. } | .Binary { .. } | .If { .. } | .OrElse { .. } => fail .BadExprId,
+        // `[]`, `Set()` and `Map()` have no operands either.
+        other => collection(other, [])?,
     }
+}
+
+/// The value of a node that makes or reads a list, a set or a map, from its operands' values.
+priv fn collection(n: temper_ir.ExprNode, move parts: Vec<temper_ir.Value>) -> temper_ir.Value fails { EvalError } {
+    match n {
+        .MakeList(_) => .VList(parts),
+        .MakeSet(_) => temper_ir.Value.set(parts),
+        .MakeMap(_) => temper_ir.Value.map([(parts[2 * i].clone(), parts[2 * i + 1].clone()) for i in 0..parts.len() / 2]),
+        .CollLen(_) => .VInt(length_of(parts[0])?.to_i64()),
+        .CollContains { .. } => .VBool(match parts[0] {
+            .VList(items) => items.contains(parts[1]),
+            .VSet(items) => holds_item(items, parts[1]),
+            .VMap(entries) => entry_at(entries, parts[1]).is_some(),
+            other => fail mismatch("list, set or map", other),
+        }),
+        .ListAppend { .. } => {
+            let items = list_of(parts[0])?.to_owned()
+            items.push(parts[1].clone())
+            .VList(items)
+        },
+        .ListHead(_) => match list_of(parts[0])?.get_cloned(0) { .Some(v) => .VSome(v), .None => .VNone },
+        .ListTail(_) => {
+            let items = list_of(parts[0])?
+            .VList(items.slice(std.num.min(1, items.len()), items.len()))
+        },
+        .SetUnion { .. } => {
+            let items = set_of(parts[0])?.to_owned()
+            items.append_cloned(set_of(parts[1])?)
+            temper_ir.Value.set(items)
+        },
+        .SetDiff { .. } => {
+            let gone = set_of(parts[1])?
+            .VSet([x.clone() for x in set_of(parts[0])?.view_of() if !holds_item(gone, x)])
+        },
+        .SetAdd { .. } => {
+            let items = set_of(parts[0])?.to_owned()
+            items.push(parts[1].clone())
+            temper_ir.Value.set(items)
+        },
+        .MapPut { .. } => {
+            let entries = map_of(parts[0])?.to_owned()
+            entries.push((parts[1].clone(), parts[2].clone()))
+            temper_ir.Value.map(entries)
+        },
+        .MapGet { .. } => {
+            let entries = map_of(parts[0])?
+            if entry_at(entries, parts[1]) is .Some(i) { .VSome(entries[i].1.clone()) } else { .VNone }
+        },
+        .MapRemove { .. } => .VMap([e.clone() for e in map_of(parts[0])?.view_of() if e.0 != parts[1]]),
+        .MapKeys(_) => .VSet([e.0.clone() for e in map_of(parts[0])?.view_of()]),
+        _ => fail .BadExprId,
+    }
+}
+
+priv fn length_of(v: temper_ir.Value) -> u64 fails { EvalError } {
+    match v {
+        .VList(items) | .VSet(items) => items.len(),
+        .VMap(entries) => entries.len(),
+        .VStr(s) => std.text.char_count(s),
+        _ => fail mismatch("list, set, map or str", v),
+    }
+}
+
+/// Whether a set's items, which are sorted, have `x`.
+priv fn holds_item(items: Vec<temper_ir.Value>, x: temper_ir.Value) -> bool {
+    (try items.binary_search(x)).is_ok()
+}
+
+/// Where a map has `key`.
+priv fn entry_at(entries: Vec<(temper_ir.Value, temper_ir.Value)>, key: temper_ir.Value) -> Option<u64> {
+    entries.find_index { e => e.0 == key }
+}
+
+priv fn list_of(v: temper_ir.Value) -> view Vec<temper_ir.Value> fails { EvalError } {
+    match v { .VList(items) => items, _ => fail mismatch("list", v) }
+}
+
+priv fn set_of(v: temper_ir.Value) -> view Vec<temper_ir.Value> fails { EvalError } {
+    match v { .VSet(items) => items, _ => fail mismatch("set", v) }
+}
+
+priv fn map_of(v: temper_ir.Value) -> view Vec<(temper_ir.Value, temper_ir.Value)> fails { EvalError } {
+    match v { .VMap(entries) => entries, _ => fail mismatch("map", v) }
 }
 
 /// The value of a condition.
@@ -162,7 +273,8 @@ priv fn unary(op: temper_ir.UnaryOp, move v: temper_ir.Value) -> temper_ir.Value
     }
 }
 
-/// The operators that read both sides.
+/// The operators that read both sides. A time and a length of time make a time, and two times
+/// make the length between them.
 priv fn binary(op: temper_ir.BinaryOp, a: temper_ir.Value, b: temper_ir.Value) -> temper_ir.Value fails { EvalError } {
     match op {
         .Eq => .VBool(a == b),
@@ -171,7 +283,13 @@ priv fn binary(op: temper_ir.BinaryOp, a: temper_ir.Value, b: temper_ir.Value) -
         .Le => .VBool(!(compare(a, b)? is .Greater)),
         .Gt => .VBool(compare(a, b)? is .Greater),
         .Ge => .VBool(!(compare(a, b)? is .Less)),
-        .Add | .Sub | .Mul | .Div | .Mod => .VInt(arithmetic(op, int_of(a)?, int_of(b)?)?),
+        .Add | .Sub => if a is .VTime(from) {
+            if op is .Sub && b is .VTime(to) { return .VInt(arithmetic(op, from, to)?) }
+            .VTime(arithmetic(op, from, int_of(b)?)?)
+        } else {
+            .VInt(arithmetic(op, int_of(a)?, int_of(b)?)?)
+        },
+        .Mul | .Div | .Mod => .VInt(arithmetic(op, int_of(a)?, int_of(b)?)?),
         .And | .Or | .Implies => fail mismatch("a two-sided operator", a),
     }
 }
@@ -252,5 +370,8 @@ priv fn type_word(v: temper_ir.Value) -> str {
         .VUser(_) => "user",
         .VTime(_) => "time",
         .VNone | .VSome(_) => "option",
+        .VList(_) => "list",
+        .VSet(_) => "set",
+        .VMap(_) => "map",
     }
 }

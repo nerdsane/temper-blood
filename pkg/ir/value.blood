@@ -2,7 +2,10 @@ namespace temper_ir
 
 /// One value a record's field, a move's input or an expression holds.
 /// Times are milliseconds since the epoch.
-@derive(Eq, Hash, Show)
+///
+/// `Value.set` and `Value.map` make the last two. They keep one order, so two sets or maps that
+/// hold the same are `==` and hash alike, however they were made.
+@derive(Eq, Ord, Hash, Show)
 pub enum Value {
     VInt(i64),
     VBool(bool),
@@ -13,6 +16,28 @@ pub enum Value {
     VTime(i64),
     VNone,
     VSome(Value),
+    VList(Vec<Value>),
+    VSet(Vec<Value>),
+    VMap(Vec<(Value, Value)>),
+}
+
+/// The set of `items`: sorted, and each once.
+pub fn Value.set(move items: Vec<Value>) -> Value {
+    items.sort()
+    items.dedup()
+    .VSet(items)
+}
+
+/// The map of `entries`, sorted by key. Where a key comes twice, the later entry stands.
+pub fn Value.map(move entries: Vec<(Value, Value)>) -> Value {
+    // The sort is stable, so the later of two entries still comes later.
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let kept: Vec<(Value, Value)> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        if i + 1 < entries.len() && entries[i + 1].0 == entries[i].0 { continue }
+        kept.push(entries[i].clone())
+    }
+    .VMap(kept)
 }
 
 /// The type a field or input declares. `TId` names the record type its id is of.
@@ -28,9 +53,12 @@ pub enum FieldType {
     TTime,
     TMillis,
     TOpt(FieldType),
+    TList(FieldType),
+    TSet(FieldType),
+    TMap(FieldType, FieldType),
 }
 
-/// Whether `v` is a value of type `ty`.
+/// Whether `v` is a value of type `ty`. A set or a map out of order is of no type.
 pub fn Value.fits(v: Value, ty: FieldType) -> bool {
     match ty {
         .TInt => v is .VInt(_),
@@ -45,6 +73,22 @@ pub fn Value.fits(v: Value, ty: FieldType) -> bool {
             .VNone => true,
             .VSome(held) => held.fits(inner),
             _ => false,
+        },
+        .TList(item) => v is .VList(items) && items.all({ x => x.fits(item) }),
+        .TSet(item) => {
+            let .VSet(items) = v else { return false }
+            for i in 0..items.len() {
+                if !items[i].fits(item) || i > 0 && items[i - 1] >= items[i] { return false }
+            }
+            true
+        },
+        .TMap(key, val) => {
+            let .VMap(entries) = v else { return false }
+            for i in 0..entries.len() {
+                if !entries[i].0.fits(key) || !entries[i].1.fits(val) { return false }
+                if i > 0 && entries[i - 1].0 >= entries[i].0 { return false }
+            }
+            true
         },
     }
 }

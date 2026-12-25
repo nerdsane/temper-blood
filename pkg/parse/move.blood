@@ -327,7 +327,7 @@ priv fn target_record(
     } else {
         id_record(site, to) ?? fail wrong(pos_of(site.file, to), "say whose id this is, with `record: \"..\"`")
     }
-    site.app.find_record(name) ?? fail wrong(pos_of(site.file, at), "the app has no record `$name`")
+    site.app.find_record(name) ?? fail wrong(pos_of(site.file, at), "the automaton has no record `$name`")
 }
 
 /// Refuses an id at `to` that is known to be of another record than `record`.

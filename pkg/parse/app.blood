@@ -43,7 +43,7 @@ priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseErro
     for id in listed(file, module, "statements")? { app.statements.push(lower_statement(file, app, id)?) }
     for d in module.decls {
         if d.kind is .Type || is_app_value(d.name) { continue }
-        let .Some(rule) = lower_rule(file, app, d, mut pool)? else { fail unplaced(d, "the app's module") }
+        let .Some(rule) = lower_rule(file, app, d, mut pool)? else { fail unplaced(d, "the automaton's module") }
         app.rules.push(rule)
     }
     app.exprs = move pool
@@ -59,10 +59,10 @@ priv fn app_module(file: File) -> view Module fails { ParseError } {
             if module_of(file, import.name).is_none() { fail wrong(import.pos, "no module is named `${import.name}`") }
         }
         if val_of(m, "record").is_some() { continue }
-        if at.is_some() { fail wrong(m.pos, "a record's module needs `pure val record`, and only the app's module has none") }
+        if at.is_some() { fail wrong(m.pos, "a record's module needs `pure val record`, and only the automaton's module has none") }
         at = .Some(i)
     }
-    let .Some(found) = at else { fail wrong(Pos { line: 1, col: 1 }, "the file has no module for the app") }
+    let .Some(found) = at else { fail wrong(Pos { line: 1, col: 1 }, "the file has no module for the automaton") }
     let app = file.modules[found]
     let imported = [i.name.clone() for i in app.imports]
     for m in file.modules {
@@ -87,7 +87,7 @@ priv fn lower_record_decl(
     if d.kind is .Type || is_record_value(d.name) || is_paths(file, d) { return }
     for m in record.moves { if d.name == "${m.name}_guard" || d.name == "${m.name}_apply" { return } }
     if lower_rule(file, app, d, mut pool)? is .Some(rule) {
-        if rule.record_name != record.name { fail wrong(d.pos, "a rule about another record goes in the app's module") }
+        if rule.record_name != record.name { fail wrong(d.pos, "a rule about another record goes in the automaton's module") }
         app.records[r].rules.push(rule.clone())
         return
     }

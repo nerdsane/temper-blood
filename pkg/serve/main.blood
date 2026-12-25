@@ -2,15 +2,15 @@
 namespace temper_serve
 
 priv const HELP: str = """
-temper-blood: runs apps written in Quint
+temper-blood: runs automatons written in Quint
 
-  temper-blood admit <app.qnt>
-      Check an app. Prints its policy and what was proved of it, or the run that breaks a rule.
+  temper-blood admit <automaton.qnt>
+      Check an automaton. Prints its policy and what was proved of it, or the run that breaks a rule.
 
   temper-blood serve --node <name> --port <port> --store <dir> --data <dir> [--lease-ms 2000]
                      [--door-override <door>=http://<host>:<port>] [--vault-key <key>=<value>]
-      Run one node, serving HTTP on 127.0.0.1. Nodes given the same --store share their apps and
-      records: when one dies, another takes its records over once their leases end. Each node needs a
+      Run one node, serving HTTP on 127.0.0.1. Nodes given the same --store share their automatons
+      and records: when one dies, another takes its records over once their leases end. Each node needs a
       name and a --data directory of its own, and all of them the same --lease-ms and doors. The last
       two flags may be given more than once.
 

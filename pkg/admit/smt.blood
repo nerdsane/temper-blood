@@ -125,7 +125,7 @@ priv fn prove_rules(
 
 /// Why invariant `rule` has no translation, if it has none.
 priv fn cannot_say(app: temper_ir.AppIr, rec: temper_ir.RecordIr, rule: temper_ir.RuleIr) -> Option<str> {
-    let scratch = Script { text: "", named: 0, vars: [] }
+    let scratch = Script { text: "", named: 0, vars: [], untold: [] }
     let said = try encode_rule(app, rec, rule, mut scratch)
     if said is .Err(e) { .Some(encode_reason(e)) } else { .None }
 }
@@ -133,7 +133,7 @@ priv fn cannot_say(app: temper_ir.AppIr, rec: temper_ir.RecordIr, rule: temper_i
 priv fn encode_reason(e: SmtEncodeError) -> str {
     match e {
         .Unsupported(what) => "the solver isn't told of $what",
-        .Malformed(what) => "the app is wrong: $what",
+        .Malformed(what) => "the automaton is wrong: $what",
     }
 }
 
@@ -159,6 +159,10 @@ priv fn prove_rule(
         match read_answer(solver.name, out)? {
             .Unsat => {},
             .Unknown => return .Unknown { reason: "${solver.name} can't tell about ${q.move_name}" },
+            // The solver may have used just what it wasn't told of, so this is no counterexample.
+            .Sat if !q.untold.is_empty() => return .Unknown {
+                reason: "${q.move_name} could break it for all the solver knows, which isn't told of ${std.text.join(q.untold, " or ")}",
+            },
             .Sat => return .Counterexample {
                 record_name: q.record_name.clone(),
                 move_name: q.move_name.clone(),

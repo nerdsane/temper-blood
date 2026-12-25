@@ -73,6 +73,8 @@ pub enum AdmitError {
     PolicyIssues(Vec<temper_policy.PolicyIssue>),
     /// The app has no policy statement, so nobody could do anything with it.
     EmptyPolicy,
+    /// A value is used as something it isn't, so a move or a rule could never be worked out.
+    TypeErrors(Vec<temper_parse.TypeIssue>),
     Evolution(Vec<temper_ir.EvolveError>),
     RuleViolated(Counterexample),
     /// A move or a rule can't be worked out, which is a fault in the app and not a refusal.
@@ -81,7 +83,7 @@ pub enum AdmitError {
 
 // ---- Admission
 
-/// Checks `app`'s policy, then walks every record type with its rules checked at each step.
+/// Checks `app`'s policy and its types, then walks every record type with its rules checked at each step.
 pub fn admit_app(app: temper_ir.AppIr, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> { try admit(app, config) }
 
 /// Reads a Quint source as version `version` of an app and admits it.
@@ -118,11 +120,13 @@ priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { 
         if app.find_record(r.record_name) is .None {
             issues.push(temper_policy.PolicyIssue {
                 code: "UnknownRecord",
-                message: "Rule `${r.name}` is about `${r.record_name}`, which is not a record of this app.",
+                message: "Rule `${r.name}` is about `${r.record_name}`, which is not a record of this automaton.",
             })
         }
     }
     if !issues.is_empty() { fail .PolicyIssues(issues) }
+    let mistyped = temper_parse.check_types(app)
+    if !mistyped.is_empty() { fail .TypeErrors(mistyped) }
     let proofs: Vec<RecordProof> = []
     let advisories: Vec<str> = []
     for rec in app.records { proofs.push(prove_record(app, rec, config, mut advisories)?) }

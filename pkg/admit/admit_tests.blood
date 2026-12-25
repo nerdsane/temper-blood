@@ -305,8 +305,7 @@ test "a walk cut short admits the app and says so" {
 priv struct RecordModel { priv app: temper_ir.AppIr, priv plans: Vec<MovePlan> }
 
 priv fn try_move(m: RecordModel, s: State, a: Arrival) -> Option<State> {
-    let ctx = m.plans[a.move_at].callers[a.caller_at]
-    if ctx.now_ms < s.now_ms { return .None }
+    let ctx = caller_at(m.plans[a.move_at], a.caller_at, s.now_ms)?
     let rec = m.app.records[0]
     let stepped = temper_step.step_move(
         m.app, rec.name, s.row, rec.moves[a.move_at].name, m.plans[a.move_at].inputs[a.input_at], ctx,
@@ -343,7 +342,7 @@ priv fn model_of(source: str) -> RecordModel {
 
 test "verify's explorer counts the same states and transitions" {
     provide { std.sys.Host } {
-        for source in [fixture("shows")?, fixture("watchloop")?, NOTES.clone()] {
+        for source in [fixture("shows")?, fixture("watchloop")?, fixture("dispatch_queue")?, NOTES.clone()] {
             let .Some(a) = admitted(source) else { return }
             let seen = verify.spec<RecordModel, State, Arrival>(model_of(source)).try_explore(.{ name: "record" })
             let .Proved { stats: .Graph { states, edges, .. } } = seen.verdict else { std.test.fail_msg("not proved"); return }

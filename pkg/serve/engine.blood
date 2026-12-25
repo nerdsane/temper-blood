@@ -243,10 +243,10 @@ priv fn Engine.app(mut e: Engine, name: str) -> Result<u64, Answer> needs { std.
         BadApp { app, why } => return .Err(bad_app(app, why)),
         std.sys.IoError { .. } => return .Err(unclear()),
     }
-    match found { .Some(i) => .Ok(i), .None => .Err(Answer.refuse(404, "there is no app `$name`")) }
+    match found { .Some(i) => .Ok(i), .None => .Err(Answer.refuse(404, "there is no automaton `$name`")) }
 }
 
-priv fn bad_app(app: str, why: str) -> Answer { Answer.retry("the app $app can't be loaded: $why") }
+priv fn bad_app(app: str, why: str) -> Answer { Answer.retry("the automaton $app can't be loaded: $why") }
 
 priv fn unclear() -> Answer { Answer.retry("the store gave no clear answer") }
 
@@ -683,7 +683,7 @@ priv fn Engine.start(mut e: Engine, actor: str, d: u64, now: u64, work: u64, run
             handle(mut e.dbs[d].db, here, work, run)?
         },
         .Err(answer) => {
-            if run is .Timer { not_now(work, load_held(mut e.dbs[d].db)?, now, "its app can't be loaded") } else { done(work, answer) }
+            if run is .Timer { not_now(work, load_held(mut e.dbs[d].db)?, now, "its automaton can't be loaded") } else { done(work, answer) }
         },
     }
 }

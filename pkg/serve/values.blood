@@ -19,7 +19,8 @@ priv fn object(members: Vec<(str, str)>) -> str {
     out.to_str() ?? "{}"
 }
 
-/// A value as JSON. An id, a user and a status are texts, and a time is its milliseconds.
+/// A value as JSON. An id, a user and a status are texts, and a time is its milliseconds. A list and
+/// a set are arrays. A map is an object if its keys are texts, and else an array of `[key, value]`.
 pub fn value_json(v: temper_ir.Value) -> str {
     match v {
         .VInt(n) | .VTime(n) => "$n",
@@ -27,8 +28,38 @@ pub fn value_json(v: temper_ir.Value) -> str {
         .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => std.json.encode(s),
         .VNone => "null",
         .VSome(held) => value_json(held),
+        .VList(items) | .VSet(items) => array([value_json(x) for x in items]),
+        .VMap(entries) => {
+            let named: Vec<(str, str)> = []
+            for e in entries {
+                let .Some(key) = key_text(e.0) else {
+                    return array([array([value_json(p.0), value_json(p.1)]) for p in entries])
+                }
+                named.push((key, value_json(e.1)))
+            }
+            object(named)
+        },
     }
 }
+
+/// The text a map's key is in JSON, if it is one.
+priv fn key_text(v: temper_ir.Value) -> Option<str> {
+    match v { .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => .Some(s.clone()), _ => .None }
+}
+
+/// A map's key of type `ty`, from a member's name.
+priv fn key_from(name: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match ty {
+        .TStr => .Some(.VStr(name.clone())),
+        .TStatus => .Some(.VStatus(name.clone())),
+        .TId(_) => .Some(.VId(name.clone())),
+        .TUser => .Some(.VUser(name.clone())),
+        _ => .None,
+    }
+}
+
+/// A JSON array of items that are JSON already.
+priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
 
 /// What a JSON value means for a field of type `ty`, or `.None` if it can't be one.
 pub fn value_from(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
@@ -41,7 +72,38 @@ pub fn value_from(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper
         .TId(_) => .Some(.VId(n.as_str()?)),
         .TUser => .Some(.VUser(n.as_str()?)),
         .TOpt(inner) => if n.is_null() { .Some(.VNone) } else { .Some(.VSome(value_from(n, inner)?)) },
+        .TList(item) => .Some(.VList(items_from(n, item)?)),
+        .TSet(item) => .Some(temper_ir.Value.set(items_from(n, item)?)),
+        .TMap(key, val) => map_from(n, key, val),
     }
+}
+
+priv fn items_from(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<Vec<temper_ir.Value>> {
+    if !n.is_array() { return .None }
+    let items: Vec<temper_ir.Value> = []
+    let elems = n.elems()
+    while elems.next(n) is .Some(e) { items.push(value_from(e, ty)?) }
+    .Some(items)
+}
+
+/// A map from an object or from an array of `[key, value]`. One that gives a key twice is refused: a
+/// caller who does that can't have meant both.
+priv fn map_from(n: std.json.DocNode, key: temper_ir.FieldType, val: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
+    if n.is_object() {
+        let members = n.fields()
+        while members.next(n) is .Some(m) { entries.push((key_from(m.key_str(), key)?, value_from(m.value, val)?)) }
+    } else {
+        if !n.is_array() { return .None }
+        let pairs = n.elems()
+        while pairs.next(n) is .Some(pair) {
+            if !pair.is_array() || pair.len() != 2 { return .None }
+            entries.push((value_from(pair.at(0)?, key)?, value_from(pair.at(1)?, val)?))
+        }
+    }
+    let count = entries.len()
+    let made = temper_ir.Value.map(entries)
+    if made is .VMap(kept) && kept.len() == count { .Some(made) } else { .None }
 }
 
 /// What a caller is told a field should be.
@@ -56,6 +118,9 @@ priv fn type_words(ty: temper_ir.FieldType) -> str {
         .TId(record) => if record.is_empty() { "an id" } else { "the id of a $record" },
         .TUser => "a user",
         .TOpt(inner) => "${type_words(inner)}, or null",
+        .TList(item) => "a list, each item ${type_words(item)}",
+        .TSet(item) => "a list of different items, each ${type_words(item)}",
+        .TMap(key, val) => "a map from ${type_words(key)} to ${type_words(val)}",
     }
 }
 

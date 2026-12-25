@@ -60,9 +60,18 @@ priv fn lower_expr(site: Site, mut pool: temper_ir.ExprPool, id: NodeId) -> temp
             let else_e = lower_expr(site, mut pool, no)?
             pool.push(.If { cond: cond_e, then_e, else_e })
         },
-        .Record { .. } | .List(_) | .Lambda { .. } | .Applied { .. } | .Sum(_) | .Mapping { .. } =>
-            fail wrong(pos, "expected a single value: a number, a text, a bool, a status, an id or an option"),
+        .List(items) => pool.push(.MakeList(lower_all(site, mut pool, items)?)),
+        .Record { .. } | .Lambda { .. } | .Applied { .. } | .Sum(_) | .Mapping { .. } =>
+            fail wrong(pos, "expected a value: a number, a text, a bool, a status, an id, an option, a list, a set or a map"),
     }
+}
+
+priv fn lower_all(
+    site: Site, mut pool: temper_ir.ExprPool, ids: Vec<NodeId>,
+) -> Vec<temper_ir.ExprId> fails { ParseError } {
+    let all: Vec<temper_ir.ExprId> = Vec.with_capacity(ids.len())
+    for id in ids { all.push(lower_expr(site, mut pool, id)?) }
+    all
 }
 
 /// `None`, or a status of the record.
@@ -133,7 +142,68 @@ priv fn lower_call(
         }
         return predicate.expr
     }
-    fail wrong(pos, "unknown function `$name`")
+    lower_collection(site, mut pool, pos, name, args)?
+}
+
+/// What each function on a list, a set or a map takes. A record's own predicate of the same name
+/// comes before one of these.
+priv fn collection_takes(name: str) -> Option<(u64, str)> {
+    match name {
+        "length" | "size" => .Some((1, "a list, a set, a map or a text")),
+        "head" | "tail" => .Some((1, "a list")),
+        "keys" => .Some((1, "a map")),
+        "append" => .Some((2, "a list and an item")),
+        "contains" => .Some((2, "a list, a set or a map, and an item or a key")),
+        "in" => .Some((2, "an item and a set or a list")),
+        "union" | "exclude" => .Some((2, "two sets")),
+        "add" => .Some((2, "a set and an item")),
+        "has" | "get" | "remove" => .Some((2, "a map and a key")),
+        "put" => .Some((3, "a map, a key and a value")),
+        _ => .None,
+    }
+}
+
+/// `Set(..)`, `List(..)` or `Map(..)`, or a function on one.
+priv fn lower_collection(
+    site: Site, mut pool: temper_ir.ExprPool, pos: Pos, name: str, args: Vec<NodeId>,
+) -> temper_ir.ExprId fails { ParseError } {
+    if name == "Map" {
+        let entries: Vec<(temper_ir.ExprId, temper_ir.ExprId)> = []
+        for a in args {
+            let (key, value) = map_entry(site.file, a)?
+            let key_e = lower_expr(site, mut pool, key)?
+            entries.push((key_e, lower_expr(site, mut pool, value)?))
+        }
+        return pool.push(.MakeMap(entries))
+    }
+    if name == "Set" || name == "List" {
+        let items = lower_all(site, mut pool, args)?
+        return pool.push(if name == "Set" { .MakeSet(items) } else { .MakeList(items) })
+    }
+    let .Some((count, takes)) = collection_takes(name) else { fail wrong(pos, "unknown function `$name`") }
+    if args.len() != count { fail wrong(pos, "`$name` takes $takes") }
+    let a = lower_all(site, mut pool, args)?
+    pool.push(match name {
+        "length" | "size" => .CollLen(a[0]),
+        "head" => .ListHead(a[0]),
+        "tail" => .ListTail(a[0]),
+        "keys" => .MapKeys(a[0]),
+        "append" => .ListAppend { list: a[0], item: a[1] },
+        "contains" | "has" => .CollContains { coll: a[0], item: a[1] },
+        "in" => .CollContains { coll: a[1], item: a[0] },
+        "union" => .SetUnion { left: a[0], right: a[1] },
+        "exclude" => .SetDiff { left: a[0], right: a[1] },
+        "add" => .SetAdd { set: a[0], item: a[1] },
+        "get" => .MapGet { map: a[0], key: a[1] },
+        "remove" => .MapRemove { map: a[0], key: a[1] },
+        _ => .MapPut { map: a[0], key: a[1], val: a[2] },
+    })
+}
+
+/// The two sides of `key -> value`.
+priv fn map_entry(file: File, id: NodeId) -> (NodeId, NodeId) fails { ParseError } {
+    if shape(file, id) is .Mapping { key, value } { return (key, value) }
+    fail wrong(pos_of(file, id), "a map is written `Map(key -> value)`")
 }
 
 /// What a function of the context alone reads. A module's answer has the cause of every other
@@ -148,6 +218,7 @@ priv fn about_caller(name: str) -> Option<temper_ir.ExprNode> {
         "is_person" => .Some(.CtxIsPerson),
         "is_agent" => .Some(.CtxIsAgent),
         "acting_for" => .Some(.CtxActingFor),
+        "caller_user" => .Some(.CtxUser),
         "now" => .Some(.CtxNow),
         "own_id" => .Some(.CtxOwnId),
         _ => .None,

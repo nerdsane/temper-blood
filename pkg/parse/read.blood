@@ -61,6 +61,12 @@ priv fn arg_of(file: File, id: NodeId, name: str) -> Option<NodeId> {
     .None
 }
 
+/// The arguments of the call `name(..)`, however many.
+priv fn args_of(file: File, id: NodeId, name: str) -> [NodeId] from { file } fails { ParseError } {
+    if shape(file, id) is .Call { name: called, args } && called == name { return args.view_of() }
+    fail wrong(pos_of(file, id), "expected `$name(..)`")
+}
+
 /// A constructor of one argument, as `HasRole("owner")`.
 priv struct Built { priv name: str, priv arg: NodeId }
 

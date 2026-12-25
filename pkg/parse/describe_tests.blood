@@ -90,6 +90,7 @@ priv fn expr_text(app: temper_ir.AppIr, id: temper_ir.ExprId) -> str {
         .NewField(name) => "new.$name",
         .NewStatus => "new.<status>",
         .CtxActingFor => "acting_for",
+        .CtxUser => "caller_user",
         .CtxNow => "now",
         .CtxOwnId => "own_id",
         .CtxCauseIs(cause) => "cause is $cause",
@@ -100,7 +101,30 @@ priv fn expr_text(app: temper_ir.AppIr, id: temper_ir.ExprId) -> str {
         .Binary { op, left, right } => "(${expr_text(app, left)} $op ${expr_text(app, right)})",
         .If { cond, then_e, else_e } => "(if ${expr_text(app, cond)} ${expr_text(app, then_e)} else ${expr_text(app, else_e)})",
         .OrElse { opt, fallback } => "(${expr_text(app, opt)} ?? ${expr_text(app, fallback)})",
+        .MakeList(items) => "[${exprs_text(app, items)}]",
+        .MakeSet(items) => "Set(${exprs_text(app, items)})",
+        .MakeMap(entries) => {
+            let parts = ["${expr_text(app, e.0)} -> ${expr_text(app, e.1)}" for e in entries]
+            "Map(${std.text.join(parts, ", ")})"
+        },
+        .CollLen(coll) => "len(${expr_text(app, coll)})",
+        .CollContains { coll, item } => "(${expr_text(app, item)} in ${expr_text(app, coll)})",
+        .ListAppend { list, item } => "append(${exprs_text(app, [list, item])})",
+        .ListHead(list) => "head(${expr_text(app, list)})",
+        .ListTail(list) => "tail(${expr_text(app, list)})",
+        .SetUnion { left, right } => "union(${exprs_text(app, [left, right])})",
+        .SetDiff { left, right } => "exclude(${exprs_text(app, [left, right])})",
+        .SetAdd { set, item } => "add(${exprs_text(app, [set, item])})",
+        .MapPut { map, key, val } => "put(${exprs_text(app, [map, key, val])})",
+        .MapGet { map, key } => "get(${exprs_text(app, [map, key])})",
+        .MapRemove { map, key } => "remove(${exprs_text(app, [map, key])})",
+        .MapKeys(map) => "keys(${expr_text(app, map)})",
     }
+}
+
+priv fn exprs_text(app: temper_ir.AppIr, ids: Vec<temper_ir.ExprId>) -> str {
+    let parts = [expr_text(app, id) for id in ids]
+    std.text.join(parts, ", ")
 }
 
 priv fn value_text(v: temper_ir.Value) -> str {

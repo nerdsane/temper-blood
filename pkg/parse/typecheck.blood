@@ -1,0 +1,507 @@
+namespace temper_parse
+
+// The type of every expression an app writes, worked out before anything runs. What gets past here
+// can still divide by zero, go past 64 bits or ask for a person who isn't there. It never adds a
+// text to a number.
+
+/// Something an app writes that could never work, in words for whoever wrote it.
+@derive(Eq, Hash, Show)
+pub struct TypeIssue { pub record_name: str, pub place: str, pub message: str }
+
+/// Every place where `app` uses a value as something it isn't. An app with none reads, moves and
+/// checks its records without ever meeting a value of the wrong type.
+///
+/// Names that lead nowhere are `check_policy`'s to report, and passed over here.
+pub fn check_types(app: temper_ir.AppIr) -> Vec<TypeIssue> {
+    let issues: Vec<TypeIssue> = []
+    for rec in app.records {
+        if rec.initial_row is .Some(row) { check_initial(rec, row, mut issues) }
+        for p in rec.predicates {
+            let known = Known.new(app, rec, .Asks)
+            known.expect(.One(.TBool), p.expr, "predicate `${p.name}`", "a predicate", mut issues)
+        }
+        for m in rec.moves { check_move(app, rec, m, mut issues) }
+        for r in rec.rules { check_rule(app, rec, r, mut issues) }
+        for r in app.rules { if r.record_name == rec.name { check_rule(app, rec, r, mut issues) } }
+    }
+    issues
+}
+
+priv fn check_initial(rec: temper_ir.RecordIr, row: temper_ir.Row, mut issues: Vec<TypeIssue>) {
+    for f in rec.fields {
+        if row.get(f.name) is .Some(v) && !v.fits(f.ty) {
+            let given = value_type(v) ?? Ty.Open
+            let message = "the field `${f.name}` should be ${ty_of(f.ty).word()}, and is ${given.word()}"
+            issues.push(TypeIssue { record_name: rec.name.clone(), place: "`initial`", message })
+        }
+    }
+}
+
+priv fn check_rule(app: temper_ir.AppIr, rec: temper_ir.RecordIr, r: temper_ir.RuleIr, mut issues: Vec<TypeIssue>) {
+    let known = Known.new(app, rec, if r.kind is .Invariant { .Holds } else { .Steps })
+    known.expect(.One(.TBool), r.expr, "rule `${r.name}`", "a rule", mut issues)
+}
+
+priv fn check_move(app: temper_ir.AppIr, rec: temper_ir.RecordIr, m: temper_ir.MoveIr, mut issues: Vec<TypeIssue>) {
+    let known = Known.new(app, rec, if m.from is .FirstMove { .Starts } else { .Moves })
+    known.inputs = m.inputs.clone()
+    for i in 0..m.guards.len() {
+        known.expect(.One(.TBool), m.guards[i].expr, "guard ${i + 1} of `${m.name}`", "a guard", mut issues)
+    }
+    let place = "`${m.name}`"
+    if m.next_status is .Some(id) { known.expect(.One(.TStatus), id, place, "the status it leaves", mut issues) }
+    known.assign(rec.fields, m.updates, place, "the field ", "", mut issues)
+    check_follow(app, rec, mut known, m.follow, place, mut issues)
+}
+
+priv fn check_follow(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, mut known: Known, follow: Vec<temper_ir.FollowOn>,
+    place: str, mut issues: Vec<TypeIssue>,
+) {
+    for f in follow {
+        match f {
+            .Intent { move_name, inputs } => known.send(rec, move_name, inputs, place, mut issues),
+            .ArmTimer { timer_name, inputs, .. } => {
+                let fires = [t.fires.clone() for t in rec.timers if t.name == timer_name]
+                known.send(rec, if fires.is_empty() { "" } else { fires[0] }, inputs, place, mut issues)
+            },
+            .CancelTimer { .. } => {},
+            .SendToRecord { target_record, target_id_expr, move_name, inputs, .. } => {
+                known.expect(.One(.TId(target_record.clone())), target_id_expr, place, "the id it sends to", mut issues)
+                match app.find_record(target_record) {
+                    .Some(target) => known.send(target, move_name, inputs, place, mut issues),
+                    .None => known.read_all(inputs, place, mut issues),
+                }
+            },
+            .SendToApp { target_record, target_id_expr, inputs, .. } => {
+                known.expect(.One(.TId(target_record.clone())), target_id_expr, place, "the id it sends to", mut issues)
+                known.read_all(inputs, place, mut issues)
+            },
+            .CallOutside { inputs, .. } | .RunModule { inputs, .. } => known.read_all(inputs, place, mut issues),
+            .If { cond, then_f, else_f } => {
+                known.expect(.One(.TBool), cond, place, "the condition of an `if`", mut issues)
+                check_follow(app, rec, mut known, then_f, place, mut issues)
+                check_follow(app, rec, mut known, else_f, place, mut issues)
+            },
+        }
+    }
+}
+
+// ---- Types
+
+/// What is known of a value's type. `Open` is a part nothing says: what `None`, `[]`, `Set()` and
+/// `Map()` hold, and anything reported already. `One` is a type that holds no other.
+@derive(Eq)
+priv enum Ty { Open, One(temper_ir.FieldType), Opt(Ty), List(Ty), Set(Ty), Map(Ty, Ty) }
+
+/// A length of time is a number like any other.
+priv fn ty_of(ty: temper_ir.FieldType) -> Ty {
+    match ty {
+        .TMillis => .One(.TInt),
+        .TOpt(held) => .Opt(ty_of(held)),
+        .TList(item) => .List(ty_of(item)),
+        .TSet(item) => .Set(ty_of(item)),
+        .TMap(key, val) => .Map(ty_of(key), ty_of(val)),
+        _ => .One(ty.clone()),
+    }
+}
+
+/// The type of a value written out, or `.None` for a collection of mixed types.
+priv fn value_type(v: temper_ir.Value) -> Option<Ty> {
+    match v {
+        .VInt(_) => .Some(.One(.TInt)),
+        .VBool(_) => .Some(.One(.TBool)),
+        .VStr(_) => .Some(.One(.TStr)),
+        .VStatus(_) => .Some(.One(.TStatus)),
+        .VId(_) => .Some(.One(.TId(""))),
+        .VUser(_) => .Some(.One(.TUser)),
+        .VTime(_) => .Some(.One(.TTime)),
+        .VNone => .Some(.Opt(.Open)),
+        .VSome(held) => .Some(.Opt(value_type(held)?)),
+        .VList(items) => .Some(.List(shared_type(items)?)),
+        .VSet(items) => .Some(.Set(shared_type(items)?)),
+        .VMap(entries) => {
+            let keys = shared_type([e.0.clone() for e in entries])?
+            .Some(.Map(keys, shared_type([e.1.clone() for e in entries])?))
+        },
+    }
+}
+
+priv fn shared_type(items: Vec<temper_ir.Value>) -> Option<Ty> {
+    let ty: Ty = .Open
+    for v in items { ty = join(ty, value_type(v)?)? }
+    .Some(ty)
+}
+
+/// The type a value is of if it is of both `a` and `b`, or `.None` if none can be.
+priv fn join(a: Ty, b: Ty) -> Option<Ty> {
+    if b is .Open { return .Some(a.clone()) }
+    match a {
+        .Open => .Some(b.clone()),
+        .One(x) => {
+            let .One(y) = b else { return .None }
+            if x == y { return .Some(a.clone()) }
+            // A bare `Id` doesn't say what record it is of.
+            if x is .TId(of) && y is .TId(other) {
+                if of.is_empty() { return .Some(b.clone()) }
+                if other.is_empty() { return .Some(a.clone()) }
+            }
+            .None
+        },
+        .Opt(x) => if b is .Opt(y) { .Some(.Opt(join(x, y)?)) } else { .None },
+        .List(x) => if b is .List(y) { .Some(.List(join(x, y)?)) } else { .None },
+        .Set(x) => if b is .Set(y) { .Some(.Set(join(x, y)?)) } else { .None },
+        .Map(k, v) => if b is .Map(other_k, other_v) { .Some(.Map(join(k, other_k)?, join(v, other_v)?)) } else { .None },
+    }
+}
+
+/// The type as an app writes it.
+priv fn Ty.word(t: Ty) -> str {
+    match t {
+        .Open => "anything",
+        .One(ty) => match ty {
+            .TInt | .TMillis => "int",
+            .TBool => "bool",
+            .TStr => "str",
+            .TStatus => "a status",
+            .TId(record) => "${record}Id",
+            .TUser => "User",
+            .TTime => "Time",
+            _ => "$ty",
+        },
+        .Opt(held) => "Option[${held.word()}]",
+        .List(item) => "List[${item.word()}]",
+        .Set(item) => "Set[${item.word()}]",
+        .Map(key, val) => "Map[${key.word()}, ${val.word()}]",
+    }
+}
+
+// ---- What an expression reads
+
+/// Where an expression stands, which decides what it can read. A predicate and a step rule are asked
+/// about callers of every kind, so neither can count on a person.
+@derive(Copy, Eq)
+priv enum Stand {
+    /// A first move: its input and the caller, and no record.
+    Starts,
+    /// Any other move: the record too.
+    Moves,
+    /// A predicate: the record and the caller.
+    Asks,
+    /// An invariant: the record.
+    Holds,
+    /// A step rule: the record before and after, and the caller.
+    Steps,
+}
+
+/// The types worked out so far in one place. An expression used twice is worked out, and reported,
+/// once.
+priv struct Known {
+    priv app: view temper_ir.AppIr,
+    priv rec: view temper_ir.RecordIr,
+    priv stand: Stand,
+    priv inputs: Vec<temper_ir.FieldDecl>,
+    priv types: Map<temper_ir.ExprId, Ty>,
+}
+
+/// Why a node has no type.
+priv struct Clash { priv message: str }
+
+priv fn Known.new(app: temper_ir.AppIr, rec: temper_ir.RecordIr, stand: Stand) -> Known {
+    Known { app, rec, stand, inputs: [], types: Map.new<temper_ir.ExprId, Ty>() }
+}
+
+/// Reports `id` unless it is of type `want`.
+priv fn Known.expect(
+    mut known: Known, move want: Ty, id: temper_ir.ExprId, place: str, what: str, mut issues: Vec<TypeIssue>,
+) {
+    let got = known.type_at(id, place, mut issues)
+    if join(want, got).is_none() {
+        let message = "$what should be ${want.word()}, and is ${said(known, id)}${hint(want, got)}"
+        issues.push(TypeIssue { record_name: known.rec.name.clone(), place: place.clone(), message })
+    }
+}
+
+/// Checks what each of `declared` is given. `before` and `after` go around its name in a report.
+priv fn Known.assign(
+    mut known: Known, declared: Vec<temper_ir.FieldDecl>, given: Vec<temper_ir.FieldAssign>,
+    place: str, before: str, after: str, mut issues: Vec<TypeIssue>,
+) {
+    for a in given {
+        let ty: Ty = .Open
+        for d in declared { if d.name == a.field { ty = ty_of(d.ty) } }
+        known.expect(ty, a.expr, place, "$before`${a.field}`$after", mut issues)
+    }
+}
+
+/// Checks what the move `move_name` of `target` is given.
+priv fn Known.send(
+    mut known: Known, target: temper_ir.RecordIr, move_name: str, inputs: Vec<temper_ir.FieldAssign>,
+    place: str, mut issues: Vec<TypeIssue>,
+) {
+    match target.find_move(move_name) {
+        .Some(m) => known.assign(m.inputs, inputs, place, "the input ", " of `$move_name`", mut issues),
+        .None => known.read_all(inputs, place, mut issues),
+    }
+}
+
+/// Checks values whose types are declared somewhere this app can't see.
+priv fn Known.read_all(mut known: Known, inputs: Vec<temper_ir.FieldAssign>, place: str, mut issues: Vec<TypeIssue>) {
+    known.assign([], inputs, place, "the input ", "", mut issues)
+}
+
+/// The type of `id`, with every part that has none reported. A part comes after its operands in the
+/// pool, so this never has to call itself, however deep an app's expression goes.
+priv fn Known.type_at(mut known: Known, id: temper_ir.ExprId, place: str, mut issues: Vec<TypeIssue>) -> Ty {
+    let parts: Vec<temper_ir.ExprId> = []
+    let seen = Set.new<temper_ir.ExprId>()
+    let todo: Vec<temper_ir.ExprId> = [id]
+    while todo.try_pop() is .Some(at) {
+        if known.types.contains(at) || !seen.insert(at) { continue }
+        parts.push(at)
+        for operand in known.app.exprs.node(at).operands() { todo.push(operand) }
+    }
+    parts.sort_by { a, b => a.index().cmp(b.index()) }
+    for at in parts {
+        let ty = match move (try node_type(known, known.app.exprs.node(at))) {
+            .Ok(found) => found,
+            .Err(why) => {
+                issues.push(TypeIssue { record_name: known.rec.name.clone(), place: place.clone(), message: why.message.clone() })
+                Ty.Open
+            },
+        }
+        known.types.insert(at, ty)
+    }
+    known.typed(id)
+}
+
+/// The type found for `id`.
+priv fn Known.typed(known: Known, id: temper_ir.ExprId) -> Ty { known.types.get_cloned(id) ?? .Open }
+
+/// What `id` is, in a report: `the field `title` (str)`.
+priv fn said(known: Known, id: temper_ir.ExprId) -> str {
+    let what: str = match known.app.exprs.node(id) {
+        .RowField(name) | .OldField(name) | .NewField(name) => "the field `$name`",
+        .InputField(name) => "the input `$name`",
+        .RowStatus | .OldStatus | .NewStatus => "the status",
+        .CtxActingFor => "`acting_for(c)`",
+        .CtxUser => "`caller_user(c)`",
+        .CtxNow => "`now(c)`",
+        .CtxOwnId => "`own_id(c)`",
+        .Lit(.VInt(n)) => "`$n`",
+        .Lit(.VStr(s)) => "`\"$s\"`",
+        .Lit(.VStatus(s)) => "`$s`",
+        _ => "a value",
+    }
+    "$what (${known.typed(id).word()})"
+}
+
+/// How to put right the one mix-up that is easy to make.
+priv fn hint(a: Ty, b: Ty) -> str {
+    let user: Ty = .One(.TUser)
+    let maybe: Ty = .Opt(.One(.TUser))
+    if !(a == user && b == maybe) && !(a == maybe && b == user) { return "" }
+    ". `acting_for(c)` is `None` for a timer or another automaton: a move can use `caller_user(c)`, and `Some(user)` compares with `acting_for(c)` anywhere"
+}
+
+// ---- One node
+
+priv fn node_type(known: Known, node: temper_ir.ExprNode) -> Ty fails { Clash } {
+    match node {
+        .Lit(v) => value_type(v) ?? fail clash("a collection written out holds values of different types"),
+        .RowField(name) => { reads(known, [.Moves, .Asks, .Holds], "the record")?; field_ty(known, name)? },
+        .RowStatus => { reads(known, [.Moves, .Asks, .Holds], "the record")?; .One(.TStatus) },
+        .OldField(name) | .NewField(name) => { reads(known, [.Steps], "the record before and after")?; field_ty(known, name)? },
+        .OldStatus | .NewStatus => { reads(known, [.Steps], "the record before and after")?; .One(.TStatus) },
+        .InputField(name) => {
+            for d in known.inputs { if d.name == name { return ty_of(d.ty) } }
+            fail clash("there is no input `$name` here")
+        },
+        .CtxUser => {
+            if known.stand is .Starts | .Moves { return .One(.TUser) }
+            fail clash("`caller_user(c)` is only for a move. This is asked about callers with no person behind them too, so use `acting_for(c)`, as in `Some(t.owner) == acting_for(c)`")
+        },
+        .CtxActingFor => { reads_caller(known)?; .Opt(.One(.TUser)) },
+        .CtxNow => { reads_caller(known)?; .One(.TTime) },
+        .CtxOwnId => { reads_caller(known)?; .One(.TId(known.rec.name.clone())) },
+        .CtxCauseIs(_) | .CtxIsPerson | .CtxIsAgent | .CtxAgentKindIs(_) => { reads_caller(known)?; .One(.TBool) },
+        .Unary { op, arg } => match op {
+            .Not => { known.takes("not", .One(.TBool), arg)?; .One(.TBool) },
+            .Neg => { known.takes("-", .One(.TInt), arg)?; .One(.TInt) },
+            .IsSome => { known.takes("is_some", .Opt(.Open), arg)?; .One(.TBool) },
+            .MakeSome => .Opt(known.typed(arg)),
+        },
+        .Binary { op, left, right } => binary_type(known, op, left, right)?,
+        .If { cond, then_e, else_e } => {
+            known.takes("if", .One(.TBool), cond)?
+            same(known, "the two sides of an `if` are", then_e, else_e)?
+        },
+        .OrElse { opt, fallback } => {
+            let .Opt(held) = known.takes("or_else", .Opt(.Open), opt)? else { return known.typed(fallback) }
+            known.takes("or_else", held, fallback)?
+        },
+        .MakeList(items) => .List(all_same(known, "a list", items)?),
+        .MakeSet(items) => .Set(all_same(known, "a set", items)?),
+        .MakeMap(entries) => {
+            let keys = all_same(known, "a map's keys", [e.0 for e in entries])?
+            .Map(keys, all_same(known, "a map's values", [e.1 for e in entries])?)
+        },
+        .CollLen(coll) => {
+            if known.typed(coll) is .Open | .List(_) | .Set(_) | .Map(_, _) | .One(.TStr) { return .One(.TInt) }
+            fail clash("`length` and `size` take a list, a set, a map or a str, and get ${said(known, coll)}")
+        },
+        .CollContains { coll, item } => {
+            match known.typed(coll) {
+                .Open => {},
+                .List(held) | .Set(held) | .Map(held, _) => { known.takes("contains", held, item)? },
+                _ => fail clash("`contains`, `in` and `has` look in a list, a set or a map, and get ${said(known, coll)}"),
+            }
+            .One(.TBool)
+        },
+        .ListAppend { list, item } => {
+            let held = held_in(known.takes("append", .List(.Open), list)?)
+            .List(known.takes("append", held, item)?)
+        },
+        .ListHead(list) => .Opt(held_in(known.takes("head", .List(.Open), list)?)),
+        .ListTail(list) => known.takes("tail", .List(.Open), list)?,
+        .SetUnion { left, right } => {
+            let ty = known.takes("union", .Set(.Open), left)?
+            known.takes("union", ty, right)?
+        },
+        .SetDiff { left, right } => {
+            let ty = known.takes("exclude", .Set(.Open), left)?
+            known.takes("exclude", ty, right)?
+        },
+        .SetAdd { set, item } => {
+            let held = held_in(known.takes("add", .Set(.Open), set)?)
+            .Set(known.takes("add", held, item)?)
+        },
+        .MapPut { map, key, val } => {
+            let .Map(k, v) = known.takes("put", .Map(.Open, .Open), map)? else { return .Open }
+            let key_ty = known.takes("put", k, key)?
+            .Map(key_ty, known.takes("put", v, val)?)
+        },
+        .MapGet { map, key } => {
+            let .Map(k, v) = known.takes("get", .Map(.Open, .Open), map)? else { return .Open }
+            let _ = known.takes("get", k, key)?
+            .Opt(v)
+        },
+        .MapRemove { map, key } => {
+            let whole = known.takes("remove", .Map(.Open, .Open), map)?
+            let .Map(k, _) = whole else { return .Open }
+            let _ = known.takes("remove", k, key)?
+            whole
+        },
+        .MapKeys(map) => {
+            let .Map(k, _) = known.takes("keys", .Map(.Open, .Open), map)? else { return .Open }
+            .Set(k)
+        },
+    }
+}
+
+priv fn clash(message: str) -> Clash { Clash { message: message.clone() } }
+
+/// Refuses to read `what` where only the places `ok` can.
+priv fn reads(known: Known, ok: Vec<Stand>, what: str) fails { Clash } {
+    if ok.contains(known.stand) { return }
+    let here = match known.stand {
+        .Starts => "a first move",
+        .Moves => "a move",
+        .Asks => "a predicate",
+        .Holds => "an invariant",
+        .Steps => "a step rule",
+    }
+    fail clash("$here can't read $what")
+}
+
+priv fn reads_caller(known: Known) fails { Clash } {
+    reads(known, [.Starts, .Moves, .Asks, .Steps], "the caller or the time: it is about the record alone")?
+}
+
+priv fn field_ty(known: Known, name: str) -> Ty fails { Clash } {
+    match known.rec.find_field(name) {
+        .Some(f) => ty_of(f.ty),
+        .None => fail clash("`${known.rec.name}` has no field `$name`"),
+    }
+}
+
+/// The type of what `who` is given at `id`, which has to be of type `want`.
+priv fn Known.takes(known: Known, who: str, want: Ty, id: temper_ir.ExprId) -> Ty fails { Clash } {
+    let got = known.typed(id)
+    join(want, got) ?? fail clash("`$who` takes ${want.word()} here, and gets ${said(known, id)}${hint(want, got)}")
+}
+
+/// The one type of `a` and `b`.
+priv fn same(known: Known, what: str, a: temper_ir.ExprId, b: temper_ir.ExprId) -> Ty fails { Clash } {
+    let left = known.typed(a)
+    let right = known.typed(b)
+    join(left, right) ?? fail clash("$what of different types: ${said(known, a)} and ${said(known, b)}${hint(left, right)}")
+}
+
+priv fn all_same(known: Known, what: str, items: Vec<temper_ir.ExprId>) -> Ty fails { Clash } {
+    let ty: Ty = .Open
+    for i in 0..items.len() {
+        ty = join(ty, known.typed(items[i]))
+            ?? fail clash("$what can't hold ${said(known, items[0])} and ${said(known, items[i])}: all of it is of one type")
+    }
+    ty
+}
+
+/// What a list or a set of type `t` holds.
+priv fn held_in(t: Ty) -> Ty { match t { .List(held) | .Set(held) => held.clone(), _ => .Open } }
+
+priv fn binary_type(
+    known: Known, op: temper_ir.BinaryOp, left: temper_ir.ExprId, right: temper_ir.ExprId,
+) -> Ty fails { Clash } {
+    let a = known.typed(left)
+    let b = known.typed(right)
+    let sign = op_sign(op)
+    match op {
+        .And | .Or | .Implies => {
+            let _ = known.takes(sign, .One(.TBool), left)?
+            known.takes(sign, .One(.TBool), right)?
+        },
+        .Eq | .Ne => {
+            let _ = same(known, "`$sign` compares values", left, right)?
+            .One(.TBool)
+        },
+        .Lt | .Le | .Gt | .Ge => {
+            if join(a, b) is .Some(both) && both is .Open | .One(.TInt) | .One(.TTime) | .One(.TStr) { return .One(.TBool) }
+            fail clash("`$sign` takes two ints, two Times or two strs, and gets ${said(known, left)} and ${said(known, right)}")
+        },
+        .Add | .Sub => {
+            if a is .Open { return .Open }
+            if a is .One(.TInt) && b is .Open | .One(.TInt) { return .One(.TInt) }
+            if a is .One(.TTime) {
+                if b is .One(.TInt) { return a }
+                if op is .Sub && b is .One(.TTime) { return .One(.TInt) }
+                if b is .Open { return .Open }
+            }
+            let takes = if op is .Add { "two ints, or a Time and then an int" } else { "two ints, a Time and an int, or two Times" }
+            fail clash("`$sign` takes $takes, and gets ${said(known, left)} and ${said(known, right)}")
+        },
+        .Mul | .Div | .Mod => {
+            let _ = known.takes(sign, .One(.TInt), left)?
+            known.takes(sign, .One(.TInt), right)?
+        },
+    }
+}
+
+priv fn op_sign(op: temper_ir.BinaryOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .And => "and",
+        .Or => "or",
+        .Implies => "implies",
+    }
+}

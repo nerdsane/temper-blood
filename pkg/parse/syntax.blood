@@ -32,7 +32,7 @@ priv enum Shape {
     /// A type given types: `Option[int]`.
     Applied { name: str, args: Vec<NodeId> },
     Sum(Vec<Case>),
-    /// The type `key -> value`.
+    /// The type `key -> value`, or one entry of a map written out.
     Mapping { key: NodeId, value: NodeId },
 }
 
@@ -121,11 +121,18 @@ priv fn expect_word(mut p: Parser, what: str) -> str fails { ParseError } {
     word
 }
 
-/// The items of a list up to `close`, which may have a comma before it.
+/// The items of a list up to `close`, which may have a comma before it. One can be a map's entry,
+/// `key -> value`.
 priv fn parse_items(mut p: Parser, close: str) -> Vec<NodeId> fails { ParseError } {
     let items: Vec<NodeId> = []
     while !take(mut p, close) {
-        items.push(parse_expr(mut p)?)
+        let pos = peek(p).pos
+        let item = parse_expr(mut p)?
+        if take(mut p, "->") {
+            let value = parse_expr(mut p)?
+            item = add(mut p, pos, .Mapping { key: item, value })?
+        }
+        items.push(item)
         end_item(mut p, close)?
     }
     items

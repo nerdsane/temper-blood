@@ -90,7 +90,7 @@ test "every invariant of bloody_temper.qnt is proved, on both of its records" {
 
 test "no proof is empty: every move of the fixtures can be made from a row that keeps the rules" {
     provide { std.sys.Host } {
-        for name in ["watchloop", "shows", "bloody_temper"] {
+        for name in ["watchloop", "shows", "bloody_temper", "dispatch_queue"] {
             let .Some(app) = parsed(fixture(name)?) else { return }
             for rec in app.records {
                 let .Ok(asked) = encode_invariant_smt(app, rec, rec.rules[0]) else { std.test.fail_msg("not encoded"); return }
@@ -333,6 +333,12 @@ test "the solver and the evaluator agree on every operator" {
                 for op in [temper_ir.BinaryOp.Eq, .Lt, .Le, .Gt, .Ge] { ids.push(app.exprs.push(.Binary { op, left, right })) }
             }
         }
+        for text in texts { ids.push(app.exprs.push(.CollLen(text))) }
+        let times = [app.exprs.push(.Lit(.VTime(n))) for n in [-3i64, 0, 5]]
+        for time in times {
+            for op in [temper_ir.BinaryOp.Add, .Sub] { for n in numbers { ids.push(app.exprs.push(.Binary { op, left: time, right: n })) } }
+            for other in times { ids.push(app.exprs.push(.Binary { op: .Sub, left: time, right: other })) }
+        }
         // Values of every type, some of them written alike.
         let kinds: Vec<temper_ir.Value> = [
             .VInt(0), .VTime(0), .VBool(false), .VStr(""), .VId(""), .VUser(""), .VStatus("Selling"), .VStatus("SoldOut"),
@@ -354,7 +360,7 @@ test "the solver and the evaluator agree on every operator" {
         }
         let held = app.exprs.push(.Unary { op: .MakeSome, arg: numbers[4] })
         ids.push(app.exprs.push(.Binary { op: .Eq, left: held, right: mixed[9] }))
-        let s = Script { text: "(set-logic ALL)\n", named: 0, vars: [] }
+        let s = Script { text: "(set-logic ALL)\n", named: 0, vars: [], untold: [] }
         let claims = [agrees(app, id, mut s) for id in ids]
         assert claims.len() > 1000
         s.text.push("(assert (not (and ${std.text.join(claims, " ")})))\n(check-sat)\n")

@@ -1,7 +1,7 @@
 namespace temper_admit
 
-/// What an app may do and what was checked of it, as text for whoever approves it. A line break
-/// inside a name or a sentence is written as a space, so nothing an app says can pass for a line
+/// What an automaton may do and what was checked of it, as text for whoever approves it. A line break
+/// inside a name or a sentence is written as a space, so nothing an automaton says can pass for a line
 /// of the sheet.
 pub fn format_admit_sheet(admitted: AdmittedApp) -> str {
     let app = admitted.app
@@ -12,7 +12,7 @@ pub fn format_admit_sheet(admitted: AdmittedApp) -> str {
     out.push(temper_policy.format_policy_sheet(app))
     put_line(mut out, "")
     put_line(mut out, "Proofs")
-    put_line(mut out, "Each record type was run from nothing with sample callers, times and inputs, picked from the app's own conditions.")
+    put_line(mut out, "Each record type was run from nothing with sample callers, times and inputs, picked from the automaton's own conditions.")
     if admitted.proofs.is_empty() { put_line(mut out, "  None") }
     for p in admitted.proofs { put_proof(mut out, p) }
     put_line(mut out, "")
