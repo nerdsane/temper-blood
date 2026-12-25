@@ -1,0 +1,53 @@
+/// What Temper runs, and what of it has changed.
+namespace temper_gateway
+
+priv fn status_in(text: str) -> Status {
+    Status.read(std.bytes.of_str(text)) ?? Status { said: [], automatons: [] }
+}
+
+priv const TWO: str = r#"{"ok":true,"backend":"sqlite","automatons":[{"name":"desk","version":1,"bundle_hash":"aa","admitted_at":5},{"name":"hall","version":3,"bundle_hash":"bb","surface_version":2}]}"#
+
+test "a status is read with the page of each automaton, and what else it says is kept" {
+    let s = status_in(TWO)
+    assert s.said == [("ok", "true"), ("backend", "\"sqlite\"")]
+    assert s.automatons.len() == 2
+    assert s.automatons[0].name == "desk" && s.automatons[0].version == 1 && s.automatons[0].surface == 0
+    assert s.automatons[0].said.contains(("admitted_at", "5"))
+    assert s.automatons[1].surface == 2 && s.automatons[1].own_surface == 2
+}
+
+test "what is no status is none, and a name that can't go in a path is left out" {
+    for text in ["", "[]", "{}", r#"{"ok":false}"#] { assert Status.read(std.bytes.of_str(text)).is_none() }
+    assert status_in(r#"{"automatons":[{"name":"a/b","version":1},{"version":1}]}"#).automatons.is_empty()
+}
+
+test "an automaton has changed if its version, its bundle or its page has, and a new one has not" {
+    let old = status_in(TWO)
+    assert old.changed(old).is_empty()
+    for (was, now) in [("\"version\":1", "\"version\":2"), ("\"aa\"", "\"ab\""), ("\"bundle_hash\":\"aa\"", "\"bundle_hash\":\"aa\",\"surface_version\":1")] {
+        let next = status_in(TWO.replace(was, now)).changed(old)
+        assert next.len() == 1 && next[0].name == "desk"
+    }
+    assert old.changed(status_in(r#"{"automatons":[]}"#)).is_empty()
+}
+
+test "sockets are told the version and the page" {
+    let a = status_in(TWO).automatons[1].clone()
+    assert evolved_text(a) == r#"{"type":"EVOLVED","automaton":"hall","version":3,"bundle_hash":"bb","surface_version":2}"#
+}
+
+test "a page is the body, or the html of a JSON object" {
+    assert html_in(std.bytes.of_str("<p>hi</p>")) == .Some("<p>hi</p>")
+    assert html_in(std.bytes.of_str(r#"{"html":"<p>hi</p>"}"#)) == .Some("<p>hi</p>")
+    for text in ["", "  ", "{", "{}", r#"{"html":1}"#] { assert html_in(std.bytes.of_str(text)).is_none() }
+}
+
+priv fn accepts(flags: str) -> bool {
+    (try Config.parse("--temper http://127.0.0.1:1 --issuer x$flags".split(" "))).is_ok()
+}
+
+test "with --dynamic no automaton has to be named, and nothing else needs it but its own flags" {
+    assert accepts(" --dynamic") && accepts(" --dynamic --allow-constructor --surface-dir pages --ui desk=dist")
+    assert accepts(" --app desk=desk") && accepts(" --app desk=desk --ui desk=dist")
+    for flags in ["", " --ui desk=dist", " --app desk=desk --ui hall=dist", " --app desk=desk --allow-constructor", " --app desk=desk --surface-dir pages"] { assert !accepts(flags) }
+}

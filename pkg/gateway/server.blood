@@ -62,6 +62,13 @@ priv enum Why {
     Move { socket: u64, command: str, key: Key, lesson: Option<Lesson> },
     Tell { key: Key, subject: str },
     Board { conn: u64, board: u64, slug: str },
+    /// To know which automatons there are.
+    Look,
+    /// To answer a request with what Temper says. After one that `changes` something, look again.
+    Pass { conn: u64, keep_alive: bool, changes: bool },
+    /// To show an automaton's page, or to give it another.
+    Page { conn: u64, keep_alive: bool, app: str },
+    Dress { conn: u64, keep_alive: bool, app: str, body: Vec<u8> },
 }
 
 // ---- What the loop holds
@@ -142,6 +149,7 @@ pub linear struct Gateway {
     /// The token this gateway reads with, and when to make another.
     priv reader_token: str,
     priv reader_secs: u64,
+    priv live: Live,
     priv troubles: Vec<str>,
 }
 
@@ -173,6 +181,7 @@ pub fn Gateway.open(move config: Config, move issuer: Issuer) -> Gateway needs {
         next_n: BELL + 1,
         reader_token: "",
         reader_secs: 0,
+        live: Live {},
         troubles: [],
     }
 }
@@ -227,6 +236,7 @@ pub fn Gateway.turn(mut g: Gateway, orders: std.sync.Channel<Order>, done: std.s
     g.open_again()
     g.tell_records()
     g.watch_records()
+    g.look()
     g.hand_out(orders)
     for i in 0..g.conns.len_linear() {
         // An answer that has left makes room for the next request, which may have come with it.
@@ -247,7 +257,7 @@ priv fn Gateway.patience(g: Gateway) -> u64 needs { std.sys.Clock } {
 
 // ---- Connections
 
-priv fn Gateway.conn_at(g: Gateway, token: u64) -> Option<u64> { g.conns.find_index { c => c.token == token } }
+fn Gateway.conn_at(g: Gateway, token: u64) -> Option<u64> { g.conns.find_index { c => c.token == token } }
 
 priv fn Gateway.socket_at(g: Gateway, token: u64) -> Option<u64> { g.sockets.find_index { k => k.at == token } }
 
@@ -370,11 +380,22 @@ priv fn Conn.answer(mut c: Conn, a: Answer, keep_alive: bool) {
     if !keep_alive { c.last = true }
 }
 
+/// Answer the request that a connection waits for, if it is still there.
+fn Gateway.reply_to(mut g: Gateway, conn: u64, a: Answer, keep_alive: bool) { if g.conn_at(conn) is .Some(i) { g.conns[i].answer(a, keep_alive) } }
+
 /// Answer a request, or start on what it asks for.
 priv fn Gateway.route(mut g: Gateway, i: u64, r: Request) needs { Loop } {
     let parts = r.path.split("/")
+    if g.is_news(parts, r) { g.hold(i, r) } else { g.route_known(i, parts, r) }
+}
+
+/// Whether this part of a path stands for the automatons. Temper takes both words too.
+priv fn is_automatons(part: str) -> bool { part is "apps" | "automatons" }
+
+/// `route`, once it is known which automatons there are.
+fn Gateway.route_known(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) needs { Loop } {
     if r.method == "GET" && g.config.rules.boards.find_index({ b => b.path == r.path }) is .Some(at) { g.read_board(i, at, r); return }
-    if parts.len() == 6 && parts[1] == "apps" && parts[3] == "ws" {
+    if parts.len() == 6 && is_automatons(parts[1]) && parts[3] == "ws" {
         if r.method != "GET" { g.conns[i].answer(Answer.refuse(405, "this path takes GET"), r.keep_alive); return }
         match g.let_in(parts[2], parts[4], parts[5], r) {
             .Ok(key) => g.open_socket(i, key, r),
@@ -382,13 +403,14 @@ priv fn Gateway.route(mut g: Gateway, i: u64, r: Request) needs { Loop } {
         }
         return
     }
+    if g.config.dynamic && (g.serve_api(i, parts, r) || g.serve_surface(i, parts, r)) { return }
     g.conns[i].answer(g.page(parts, r), r.keep_alive)
 }
 
 /// The answer to a request that takes no more than this machine to answer.
 priv fn Gateway.page(g: Gateway, parts: Vec<str>, r: Request) -> Answer needs { Loop } {
-    if parts.len() == 5 && parts[1] == "apps" && parts[3] == "auth" && parts[4] == "guest" {
-        if g.config.temper_name(parts[2]).is_none() { return Answer.refuse(404, "there is no automaton `${parts[2]}`") }
+    if parts.len() == 5 && is_automatons(parts[1]) && parts[3] == "auth" && parts[4] == "guest" {
+        if g.known_as(parts[2]).is_none() { return Answer.refuse(404, "there is no automaton `${parts[2]}`") }
         if r.method != "POST" { return Answer.refuse(405, "this path takes POST") }
         let fresh = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return Answer.refuse(502, "this machine has no random numbers") }
         return g.issuer.guest(r.body, std.enc.hex_str(fresh.view_of()), wall_ms() / 1_000, g.config.guest_secs)
@@ -399,8 +421,8 @@ priv fn Gateway.page(g: Gateway, parts: Vec<str>, r: Request) -> Answer needs { 
         if g.config.uis.is_empty() { return not_found() }
         return Answer.redirect(302, "/apps/${g.config.uis[0].name}/ui/")
     }
-    if parts.len() < 4 || parts[1] != "apps" || parts[3] != "ui" { return not_found() }
-    let .Some(dir) = named(g.config.uis, parts[2]) else { return not_found() }
+    if parts.len() < 4 || !is_automatons(parts[1]) || parts[3] != "ui" { return not_found() }
+    let .Some(dir) = g.ui_dir(parts[2]) else { return not_found() }
     // Without the slash the page's own links would lead beside its files and not to them.
     if parts.len() == 4 { return Answer.redirect(301, if r.query.is_empty() { "${r.path}/" } else { "${r.path}/?${r.query}" }) }
     ui_file(dir, std.text.join(parts.slice(4, parts.len()), "/"))
@@ -420,7 +442,7 @@ priv fn Gateway.read_board(mut g: Gateway, i: u64, at: u64, r: Request) needs { 
 
 // ---- Calls to Temper
 
-priv fn Gateway.ask(mut g: Gateway, move errand: Errand, move why: Why) {
+fn Gateway.ask(mut g: Gateway, move errand: Errand, move why: Why) {
     let n = g.new_number()
     g.waiting.push(Order { n, errand })
     g.asked.insert(n, why)
@@ -477,13 +499,20 @@ priv fn Gateway.finish(mut g: Gateway, n: u64, reply: Reply) needs { Loop } {
             }
             g.conns[i].answer(answer, true)
         },
+        .Look => g.has_looked(reply),
+        .Pass { conn, keep_alive, changes } => {
+            if changes && reply is .Passed { status, .. } && status < 300 { g.look_soon() }
+            g.hand_back(conn, keep_alive, reply)
+        },
+        .Page { conn, keep_alive, app } => g.show_page(conn, keep_alive, app, reply),
+        .Dress { conn, keep_alive, app, body } => g.dress(conn, keep_alive, app, body, reply),
     }
 }
 
 /// What went wrong, for whoever runs this gateway.
 priv fn words_of(reply: Reply) -> str {
     match reply {
-        .Seen { .. } => "",
+        .Seen { .. } | .Found { .. } | .Passed { .. } => "",
         .Refused { status, body } => "$status $body",
         .Lost { why } => why.clone(),
     }
@@ -494,9 +523,10 @@ priv fn words_of(reply: Reply) -> str {
 /// The record a socket may open, or what turns it away. What the browser wants to know is in the query,
 /// because it can set no headers on a WebSocket.
 priv fn Gateway.let_in(g: Gateway, app: str, record: str, id: str, r: Request) -> Result<Key, Answer> {
-    if g.config.temper_name(app).is_none() || !is_id(record) || !is_id(id) { return .Err(Answer.refuse(404, "there is no such record")) }
+    let known = g.known_as(app)
+    if known.is_none() || !is_id(record) || !is_id(id) { return .Err(Answer.refuse(404, "there is no such record")) }
     if r.asked("token").is_none() { return .Err(Answer.refuse(401, "token required")) }
-    .Ok(Key { app: app.clone(), record: record.clone(), id: id.clone() })
+    .Ok(Key { app: known ?? app, record: record.clone(), id: id.clone() })
 }
 
 priv fn Gateway.open_socket(mut g: Gateway, i: u64, key: Key, r: Request) needs { Loop } {
@@ -528,7 +558,7 @@ priv fn Gateway.open_socket(mut g: Gateway, i: u64, key: Key, r: Request) needs 
 }
 
 /// Send a socket a message, if it is still there.
-priv fn Gateway.say(mut g: Gateway, socket: u64, text: str) {
+fn Gateway.say(mut g: Gateway, socket: u64, text: str) {
     if g.conn_at(socket) is .Some(i) && g.conns[i].linger_ms.is_none() { write_text(mut g.conns[i].sending, text) }
 }
 
@@ -645,15 +675,17 @@ priv fn Gateway.show(mut g: Gateway, socket: u64, key: Key, serial: u64, reply: 
     let .Some(j) = g.sockets[k].subs.find_index({ sub => sub.key == key && sub.serial == serial }) else { return }
     match reply {
         .Seen { snapshot } => {
+            let is_first = g.sockets[k].subs[j].sent.is_none()
+            let reason = if !is_first { "evolved" } else if g.sockets[k].subs[j].is_back { "reconnect" } else { "initial" }
             g.sockets[k].subs[j].sent = .Some(snapshot.position)
             g.observe(key, snapshot)
-            g.say(socket, snapshot_text(target_of(key), snapshot, if g.sockets[k].subs[j].is_back { "reconnect" } else { "initial" }, wall_ms()))
+            g.say(socket, snapshot_text(target_of(key), snapshot, reason, wall_ms()))
             // The watch may have seen more by now, and will not say it twice.
             if g.hub_of(serial) is .Some(h) && g.hubs[h].latest is .Some(latest) && latest.position > snapshot.position {
                 g.sockets[k].subs[j].sent = .Some(latest.position)
                 g.say(socket, snapshot_text(target_of(key), latest, "commit", wall_ms()))
             }
-            if key == g.sockets[k].own { g.arrive(k, snapshot) }
+            if is_first && key == g.sockets[k].own { g.arrive(k, snapshot) }
         },
         .Refused { status, body } if status < 500 => {
             g.say(socket, error_text(.None, status, body))
@@ -774,7 +806,7 @@ priv fn Gateway.answer_move(mut g: Gateway, socket: u64, command: str, key: Key,
             ack_text(command, snapshot, player)
         },
         .Refused { status, body } => error_text(.Some(command.clone()), status, body),
-        .Lost { why } => error_text(.Some(command.clone()), 502, std.json.encode(why)),
+        _ => error_text(.Some(command.clone()), 502, std.json.encode(words_of(reply))),
     }
     g.say(socket, text)
 }

@@ -38,10 +38,10 @@ pub enum Parsed {
     Bad { answer: Answer },
 }
 
-/// Both are read into memory before anything is known about them, so both need an end. The only body this
-/// server takes is an earlier token.
+/// Both are read into memory before anything is known about them, so both need an end. The longest body is an
+/// automaton's source on its way to Temper, which takes no more than this either.
 pub const HEAD_MAX: u64 = 16_384
-pub const BODY_MAX: u64 = 16_384
+pub const BODY_MAX: u64 = 1_048_576
 
 /// The first request in what a connection has sent.
 pub fn parse_request(sent: [u8]) -> Parsed {
@@ -134,13 +134,18 @@ priv fn phrase(status: u64) -> str {
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
         413 => "Content Too Large",
+        422 => "Unprocessable Content",
         426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Answer",
     }
