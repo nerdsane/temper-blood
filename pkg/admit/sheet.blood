@@ -1,0 +1,52 @@
+namespace temper_admit
+
+/// What an app may do and what was checked of it, as text for whoever approves it. A line break
+/// inside a name or a sentence is written as a space, so nothing an app says can pass for a line
+/// of the sheet.
+pub fn format_admit_sheet(admitted: AdmittedApp) -> str {
+    let app = admitted.app
+    let out = ""
+    put_line(mut out, "Admission of ${app.name}, version ${app.version}")
+    put_line(mut out, "Bundle ${admitted.bundle_hash}")
+    put_line(mut out, "")
+    out.push(temper_policy.format_policy_sheet(app))
+    put_line(mut out, "")
+    put_line(mut out, "Proofs")
+    put_line(mut out, "Each record type was run from nothing with sample callers, times and inputs, picked from the app's own conditions.")
+    if admitted.proofs.is_empty() { put_line(mut out, "  None") }
+    for p in admitted.proofs { put_proof(mut out, p) }
+    put_line(mut out, "")
+    put_line(mut out, "Advisories")
+    if admitted.advisories.is_empty() { put_line(mut out, "  None") }
+    for a in admitted.advisories { put_line(mut out, "  $a") }
+    out
+}
+
+priv fn put_proof(mut out: str, p: RecordProof) {
+    let reach = if p.exhaustive {
+        "Exhaustive: every state the samples lead to was checked"
+    } else {
+        "Bounded: the walk stopped early, so some states were not checked"
+    }
+    put_line(mut out, "  ${p.record_name}")
+    put_line(mut out, "    ${p.states_explored} states, ${p.transitions_explored} transitions")
+    put_line(mut out, "    $reach")
+    put_line(mut out, "    Statuses reached: ${listed(p.reachable_statuses)}")
+    put_line(mut out, "    Moves made: ${listed(p.reachable_moves)}")
+    if p.rules.is_empty() { put_line(mut out, "    No rules to check") }
+    for r in p.rules {
+        let word = if r.exhaustive { "Proved" } else { "Held" }
+        let where_checked = match r.kind {
+            .Invariant => "${r.checked_states} states",
+            .StepRule => "${r.checked_transitions} transitions",
+        }
+        put_line(mut out, "    $word on $where_checked: ${r.name}. ${r.sentence}")
+    }
+}
+
+priv fn put_line(mut out: str, line: str) {
+    out.push(line.replace("\n", " ").replace("\r", " "))
+    out.push("\n")
+}
+
+priv fn listed(names: Vec<str>) -> str { if names.is_empty() { "none" } else { std.text.join(names, ", ") } }

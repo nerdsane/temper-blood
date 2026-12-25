@@ -1,0 +1,166 @@
+namespace temper_admit
+
+/// A place in a record's life: its row, or none before its first move, and the time of its last
+/// move, since no later move can come before that.
+@derive(Eq, Hash)
+priv struct State { priv row: Option<temper_ir.Row>, priv now_ms: i64 }
+
+/// The move a state was first reached by, as places in the list of nodes and the move's plan.
+@derive(Copy)
+priv struct Arrival { priv from: u64, priv move_at: u64, priv caller_at: u64, priv input_at: u64 }
+
+priv struct Node { priv state: State, priv arrival: Option<Arrival>, priv depth: u64 }
+
+/// Makes every planned move from every state reached, nearest states first, and checks the rules
+/// on each. So the first broken rule comes with a shortest run to it.
+priv fn prove_record(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    config: AdmitConfig,
+    mut advisories: Vec<str>,
+) -> RecordProof fails { AdmitError } {
+    let plans = plan_moves(app, rec)
+    let nodes: Vec<Node> = [Node { state: State { row: .None, now_ms: 0 }, arrival: .None, depth: 0 }]
+    let seen = Set.new<State>()
+    let made = [false for _ in rec.moves]
+    let transitions: u64 = 0
+    let from_a_row: u64 = 0
+    let full = false
+    let deep = false
+    let at: u64 = 0
+    while at < nodes.len() {
+        let depth = nodes[at].depth
+        if depth >= config.max_depth { deep = true; break }
+        let old = nodes[at].state.clone()
+        for m in 0..rec.moves.len() {
+            let mv = rec.moves[m]
+            if !starts_from(mv.from, old.row) { continue }
+            for c in 0..plans[m].callers.len() {
+                let ctx = plans[m].callers[c]
+                if ctx.now_ms < old.now_ms { continue }
+                for i in 0..plans[m].inputs.len() {
+                    let next = match move temper_step.step_move(app, rec.name, old.row, mv.name, plans[m].inputs[i], ctx) {
+                        .Ok(done) => done.next_row,
+                        .Err(why) => {
+                            if is_refusal(why) { continue }
+                            fail eval_error(rec.name, mv.name, std.text.show(why))
+                        },
+                    }
+                    transitions = transitions + 1
+                    made[m] = true
+                    let arrival = Arrival { from: at, move_at: m, caller_at: c, input_at: i }
+                    if old.row is .Some(old_row) {
+                        from_a_row = from_a_row + 1
+                        let broken = temper_step.check_step_rules(app, rec.name, old_row, next, ctx)
+                        fail_if_broken(broken, rec, plans, nodes, arrival, next.status)?
+                    }
+                    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms }
+                    if seen.contains(state) { continue }
+                    fail_if_broken(temper_step.check_invariants(app, rec.name, next), rec, plans, nodes, arrival, next.status)?
+                    if seen.len() >= config.max_states_per_record { full = true; continue }
+                    seen.insert(state.clone())
+                    nodes.push(Node { state, arrival: .Some(arrival), depth: depth + 1 })
+                }
+            }
+        }
+        at = at + 1
+    }
+    let sampled = [rec.moves[m].name.clone() for m in 0..plans.len() if plans[m].sampled]
+    let exhaustive = !full && !deep && sampled.is_empty()
+    let statuses = Set.new<str>()
+    for s in seen.items_view() { if s.row is .Some(row) { statuses.insert(row.status.clone()) } }
+    let proof = RecordProof {
+        record_name: rec.name.clone(),
+        states_explored: seen.len(),
+        transitions_explored: transitions,
+        exhaustive,
+        reachable_statuses: [s.clone() for s in rec.statuses if statuses.contains(s)],
+        unreachable_statuses: [s.clone() for s in rec.statuses if !statuses.contains(s)],
+        reachable_moves: [rec.moves[m].name.clone() for m in 0..made.len() if made[m]],
+        unreachable_moves: [rec.moves[m].name.clone() for m in 0..made.len() if !made[m]],
+        rules: [
+            RuleVerdict {
+                name: r.name.clone(),
+                kind: r.kind,
+                sentence: r.sentence.clone(),
+                checked_states: if r.kind is .Invariant { seen.len() } else { 0 },
+                checked_transitions: if r.kind is .StepRule { from_a_row } else { 0 },
+                exhaustive,
+            }
+            for r in rules_of(app, rec)
+        ],
+    }
+    for s in proof.unreachable_statuses { advisories.push("${rec.name}: no run reached the status $s.") }
+    for m in proof.unreachable_moves { advisories.push("${rec.name}: no run could make the move $m.") }
+    for m in sampled { advisories.push("${rec.name}: $m takes more mixes of input values than were tried.") }
+    if full { advisories.push("${rec.name}: the walk stopped at ${config.max_states_per_record} states.") }
+    if deep { advisories.push("${rec.name}: the walk stopped at runs of ${config.max_depth} moves.") }
+    proof
+}
+
+priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> bool {
+    match from {
+        .FirstMove => row is .None,
+        .Statuses(allowed) => match row { .Some(r) => allowed.contains(r.status), .None => false },
+    }
+}
+
+/// Whether the app means to turn this move away. A number too big to hold counts too: the move is
+/// refused and the record stays as it was, and only the huge numbers a walk may try get there.
+priv fn is_refusal(why: temper_step.StepRefusal) -> bool {
+    why is .GuardFailed { .. } | .WrongPlace { .. } | .Eval(.IntOverflow)
+}
+
+priv fn eval_error(record_name: str, move_name: str, detail: str) -> AdmitError {
+    .StepEvalError { record_name: record_name.clone(), move_name: move_name.clone(), detail: detail.clone() }
+}
+
+/// Fails with the run that ends in `last` if a rule is broken after it.
+priv fn fail_if_broken(
+    broken: Result<Vec<temper_step.RuleViolation>, temper_step.EvalError>,
+    rec: temper_ir.RecordIr,
+    plans: Vec<MovePlan>,
+    nodes: Vec<Node>,
+    last: Arrival,
+    status: str,
+) -> () fails { AdmitError } {
+    match broken {
+        .Err(e) => fail eval_error(rec.name, rec.moves[last.move_at].name, "a rule: ${std.text.show(e)}"),
+        .Ok(rules) => {
+            if rules.is_empty() { return }
+            fail .RuleViolated(Counterexample {
+                record_name: rec.name.clone(),
+                rule_name: rules[0].rule_name.clone(),
+                sentence: rules[0].sentence.clone(),
+                trace: trace_to(rec, plans, nodes, last, status),
+            })
+        },
+    }
+}
+
+/// The run from no record through `last`, which left the record in `status`.
+priv fn trace_to(
+    rec: temper_ir.RecordIr,
+    plans: Vec<MovePlan>,
+    nodes: Vec<Node>,
+    last: Arrival,
+    status: str,
+) -> Vec<TraceStep> {
+    let steps: Vec<TraceStep> = []
+    let step = last
+    let left_in = status.clone()
+    loop {
+        steps.push(TraceStep {
+            move_name: rec.moves[step.move_at].name.clone(),
+            cause: plans[step.move_at].callers[step.caller_at].cause,
+            inputs: plans[step.move_at].inputs[step.input_at].clone(),
+            resulting_status: left_in.clone(),
+        })
+        let before = nodes[step.from]
+        let .Some(earlier) = before.arrival else { break }
+        if before.state.row is .Some(row) { left_in = row.status.clone() }
+        step = earlier
+    }
+    steps.reverse()
+    steps
+}

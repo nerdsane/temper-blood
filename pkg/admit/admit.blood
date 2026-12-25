@@ -1,0 +1,136 @@
+namespace temper_admit
+
+// ---- What an admission is given and gives back
+
+/// How far a record's walk goes. A walk that stops at one of these still admits an app that broke
+/// nothing on the way, but its proof says `exhaustive: false`.
+@derive(Copy, Eq, Show)
+pub struct AdmitConfig { pub max_states_per_record: u64, pub max_depth: u64 }
+
+pub fn AdmitConfig.default() -> AdmitConfig { AdmitConfig { max_states_per_record: 4096, max_depth: 12 } }
+
+/// One move of a counterexample, and the status it left the record in.
+@derive(Eq, Hash, Show)
+pub struct TraceStep {
+    pub move_name: str,
+    pub cause: temper_ir.Cause,
+    pub inputs: Vec<temper_ir.FieldVal>,
+    pub resulting_status: str,
+}
+
+/// A run from no record at all to a broken rule. No shorter run over the same inputs breaks one.
+@derive(Eq, Hash, Show)
+pub struct Counterexample {
+    pub record_name: str,
+    pub rule_name: str,
+    pub sentence: str,
+    pub trace: Vec<TraceStep>,
+}
+
+/// A rule nothing broke. An invariant is checked on states and a step rule on transitions, so the
+/// other count is 0.
+@derive(Eq, Hash, Show)
+pub struct RuleVerdict {
+    pub name: str,
+    pub kind: temper_ir.RuleKind,
+    pub sentence: str,
+    pub checked_states: u64,
+    pub checked_transitions: u64,
+    pub exhaustive: bool,
+}
+
+/// What the walk over one record type saw. `exhaustive` means it visited every state that the
+/// callers, times and input values it tried can lead to. They are samples picked from the app's
+/// own conditions, so it isn't a claim about every number or text there is.
+@derive(Eq, Hash, Show)
+pub struct RecordProof {
+    pub record_name: str,
+    pub states_explored: u64,
+    pub transitions_explored: u64,
+    pub exhaustive: bool,
+    pub reachable_statuses: Vec<str>,
+    pub unreachable_statuses: Vec<str>,
+    pub reachable_moves: Vec<str>,
+    pub unreachable_moves: Vec<str>,
+    pub rules: Vec<RuleVerdict>,
+}
+
+/// An app that may be deployed, and what was checked. `advisories` refuse nothing: they name what
+/// no run reached and where a walk stopped early.
+@derive(Show)
+pub struct AdmittedApp {
+    pub app: temper_ir.AppIr,
+    pub bundle_hash: str,
+    pub policy_summary: temper_policy.PolicySummary,
+    pub proofs: Vec<RecordProof>,
+    pub advisories: Vec<str>,
+}
+
+/// Why an app isn't admitted.
+@derive(Eq, Show)
+pub enum AdmitError {
+    Parse(temper_parse.ParseError),
+    PolicyIssues(Vec<temper_policy.PolicyIssue>),
+    /// The app has no policy statement, so nobody could do anything with it.
+    EmptyPolicy,
+    Evolution(Vec<temper_ir.EvolveError>),
+    RuleViolated(Counterexample),
+    /// A move or a rule can't be worked out, which is a fault in the app and not a refusal.
+    StepEvalError { record_name: str, move_name: str, detail: str },
+}
+
+// ---- Admission
+
+/// Checks `app`'s policy, then walks every record type with its rules checked at each step.
+pub fn admit_app(app: temper_ir.AppIr, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> { try admit(app, config) }
+
+/// Reads a Quint source as version `version` of an app and admits it.
+pub fn admit_quint(source: str, version: u64, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> {
+    try { admit(read(source, version)?, config)? }
+}
+
+/// Admits a source as the version after `current`, if every record stored under `current` stays
+/// valid. `expected_base_version` is the version the proposal was written on.
+pub fn admit_evolution(
+    current: temper_ir.AppIr,
+    proposed_source: str,
+    expected_base_version: u64,
+    config: AdmitConfig,
+) -> Result<AdmittedApp, AdmitError> {
+    try {
+        let proposed = read(proposed_source, current.version + 1)?
+        if temper_ir.check_evolution(current, proposed, expected_base_version) is .Err(errors) {
+            fail AdmitError.Evolution(errors.clone())
+        }
+        admit(proposed, config)?
+    }
+}
+
+priv fn read(source: str, version: u64) -> temper_ir.AppIr fails { AdmitError } {
+    match move temper_parse.parse_quint(source, version) { .Ok(app) => app, .Err(e) => fail .Parse(e) }
+}
+
+priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { AdmitError } {
+    if app.statements.is_empty() { fail .EmptyPolicy }
+    let issues = temper_policy.check_policy(app)
+    for r in app.rules {
+        // The walk goes record by record, so it would pass over this rule without a word.
+        if app.find_record(r.record_name) is .None {
+            issues.push(temper_policy.PolicyIssue {
+                code: "UnknownRecord",
+                message: "Rule `${r.name}` is about `${r.record_name}`, which is not a record of this app.",
+            })
+        }
+    }
+    if !issues.is_empty() { fail .PolicyIssues(issues) }
+    let proofs: Vec<RecordProof> = []
+    let advisories: Vec<str> = []
+    for rec in app.records { proofs.push(prove_record(app, rec, config, mut advisories)?) }
+    AdmittedApp {
+        app: app.clone(),
+        bundle_hash: temper_ir.bundle_hash(app),
+        policy_summary: temper_policy.summarize_policy(app),
+        proofs,
+        advisories,
+    }
+}

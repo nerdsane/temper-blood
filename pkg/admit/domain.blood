@@ -1,0 +1,308 @@
+namespace temper_admit
+
+// The callers, times and input values a walk tries. They come from the conditions the app writes
+// itself, so that each side of every condition gets a value, and what no condition reads gets one.
+
+/// The time every record is made at, unless a move reads the clock.
+priv const NOW_MS: i64 = 1000
+
+/// How many inputs a walk tries for one move, past changing one value at a time. A move that sets
+/// many fields multiplies the states by its inputs, and admission has to take milliseconds.
+/// Going over it never refuses an app: the proof then says it isn't exhaustive.
+priv const INPUTS_PER_MOVE: u64 = 32
+
+/// What some expressions read, and the values they compare with.
+priv struct Reads {
+    priv seen: Set<temper_ir.ExprId>,
+    priv fields: Set<str>,
+    priv inputs: Set<str>,
+    priv literals: Vec<temper_ir.Value>,
+    priv causes: Vec<temper_ir.Cause>,
+    priv agent_kinds: Vec<str>,
+    priv caller_type: bool,
+    priv caller_person: bool,
+    priv clock: bool,
+}
+
+priv fn no_reads() -> Reads {
+    Reads {
+        seen: Set.new<temper_ir.ExprId>(),
+        fields: Set.new<str>(),
+        inputs: Set.new<str>(),
+        literals: [],
+        causes: [],
+        agent_kinds: [],
+        caller_type: false,
+        caller_person: false,
+        clock: false,
+    }
+}
+
+priv fn add_reads(pool: temper_ir.ExprPool, id: temper_ir.ExprId, mut reads: Reads) {
+    let todo: Vec<temper_ir.ExprId> = [id]
+    while !todo.is_empty() {
+        let at = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if !reads.seen.insert(at) { continue }
+        match pool.node(at) {
+            .Lit(v) => reads.literals.push(v.clone()),
+            .RowField(name) | .OldField(name) | .NewField(name) => { reads.fields.insert(name.clone()) },
+            .InputField(name) => { reads.inputs.insert(name.clone()) },
+            .RowStatus | .OldStatus | .NewStatus | .CtxOwnId => {},
+            .CtxActingFor => { reads.caller_person = true },
+            .CtxNow => { reads.clock = true },
+            .CtxCauseIs(cause) => reads.causes.push(cause),
+            .CtxIsPerson | .CtxIsAgent => { reads.caller_type = true },
+            .CtxAgentKindIs(kind) => reads.agent_kinds.push(kind.clone()),
+            .Unary { arg, .. } => todo.push(arg),
+            .Binary { left, right, .. } => { todo.push(left); todo.push(right) },
+            .If { cond, then_e, else_e } => { todo.push(cond); todo.push(then_e); todo.push(else_e) },
+            .OrElse { opt, fallback } => { todo.push(opt); todo.push(fallback) },
+        }
+    }
+}
+
+/// Whether working out `id` can divide by zero, and so depends on every value it reads.
+priv fn divides(pool: temper_ir.ExprPool, id: temper_ir.ExprId) -> bool {
+    let reads = no_reads()
+    add_reads(pool, id, mut reads)
+    for at in reads.seen.items_view() { if pool.node(at) is .Binary { op: .Div | .Mod, .. } { return true } }
+    false
+}
+
+/// What decides whether `mv` is made and what it leaves in the fields of `live`.
+priv fn reads_of_move(pool: temper_ir.ExprPool, mv: temper_ir.MoveIr, live: Set<str>) -> Reads {
+    let reads = no_reads()
+    for g in mv.guards { add_reads(pool, g.expr, mut reads) }
+    if mv.next_status is .Some(id) { add_reads(pool, id, mut reads) }
+    for u in mv.updates { if live.contains(u.field) || divides(pool, u.expr) { add_reads(pool, u.expr, mut reads) } }
+    add_follow_reads(pool, mv.follow, mut reads)
+    reads
+}
+
+priv fn add_follow_reads(pool: temper_ir.ExprPool, follow: Vec<temper_ir.FollowOn>, mut reads: Reads) {
+    for f in follow {
+        match f {
+            .If { cond, then_f, else_f } => {
+                add_reads(pool, cond, mut reads)
+                add_follow_reads(pool, then_f, mut reads)
+                add_follow_reads(pool, else_f, mut reads)
+            },
+            .Intent { inputs, .. } | .ArmTimer { inputs, .. } | .SendToRecord { inputs, .. }
+            | .SendToApp { inputs, .. } | .CallOutside { inputs, .. } | .RunModule { inputs, .. } => {
+                for a in inputs { if divides(pool, a.expr) { add_reads(pool, a.expr, mut reads) } }
+            },
+            .CancelTimer { .. } => {},
+        }
+    }
+}
+
+/// Every caller and input a walk tries for one move. `sampled` says some mixes of input values
+/// were left out.
+priv struct MovePlan {
+    priv callers: Vec<temper_ir.Ctx>,
+    priv inputs: Vec<Vec<temper_ir.FieldVal>>,
+    priv sampled: bool,
+}
+
+/// A plan for each of the record's moves, in their order. An input that ends up only in fields no
+/// condition reads can change nothing a rule sees, so one value stands for all of them.
+priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<MovePlan> {
+    let rules = no_reads()
+    for r in rules_of(app, rec) { add_reads(app.exprs, r.expr, mut rules) }
+    let live = rules.fields.clone()
+    let reads: Vec<Reads> = []
+    loop {
+        let known = live.len()
+        reads = [reads_of_move(app.exprs, m, live) for m in rec.moves]
+        for r in reads { for f in r.fields.items_view() { live.insert(f.clone()) } }
+        if live.len() == known { break }
+    }
+    let literals = rules.literals.clone()
+    for r in reads { for v in r.literals { if !literals.contains(v) { literals.push(v.clone()) } } }
+    let plans: Vec<MovePlan> = []
+    for i in 0..rec.moves.len() {
+        let callers = callers_for(reads[i], rules)
+        plans.push(plan_inputs(app.exprs, rec, rec.moves[i], reads[i].inputs, literals, callers))
+    }
+    plans
+}
+
+/// The rules about `rec`: its own, then the app's.
+priv fn rules_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<temper_ir.RuleIr> {
+    let rules = rec.rules.clone()
+    for r in app.rules { if r.record_name == rec.name { rules.push(r.clone()) } }
+    rules
+}
+
+// ---- Callers
+
+/// One caller for each kind the move or a step rule tells apart: the causes named and one that
+/// isn't, two people where the person counts, and an agent of each kind named and one that isn't.
+/// Only a move that isn't a request can come from the platform.
+priv fn callers_for(reads: Reads, rules: Reads) -> Vec<temper_ir.Ctx> {
+    let kinds = reads.agent_kinds.clone()
+    for k in rules.agent_kinds { kinds.push(k.clone()) }
+    let by_person = reads.caller_person || rules.caller_person
+    let by_type = by_person || reads.caller_type || rules.caller_type || !kinds.is_empty()
+    kinds.push(unlike("other", kinds))
+    let users: Vec<str> = ["u1"]
+    if by_person { users.push("u2") }
+    let clocks: Vec<i64> = [NOW_MS]
+    if reads.clock || rules.clock { clocks.push(2 * NOW_MS) }
+    let out: Vec<temper_ir.Ctx> = []
+    let tried_unnamed = false
+    for cause in [temper_ir.Cause.ByRequest, .ByTimer, .ByEffectAnswer, .ByIntent, .ByMessage] {
+        if !reads.causes.contains(cause) && !rules.causes.contains(cause) {
+            if tried_unnamed { continue }
+            tried_unnamed = true
+        }
+        let principals: Vec<temper_ir.Principal> = []
+        for user in users {
+            principals.push(.Person(user.clone()))
+            if !by_type { continue }
+            for kind in kinds {
+                principals.push(.Agent { actor: "agent1", acting_for: user.clone(), kind: kind.clone() })
+            }
+        }
+        if by_type && !(cause is .ByRequest) { principals.push(.Platform) }
+        for now_ms in clocks {
+            for p in principals {
+                out.push(temper_ir.Ctx { principal: p.clone(), roles: [], groups: [], now_ms, cause, own_id: "id1" })
+            }
+        }
+    }
+    out
+}
+
+/// `text`, made longer until it is none of `taken`.
+priv fn unlike(text: str, taken: Vec<str>) -> str {
+    let out = text.clone()
+    while taken.contains(out) { out.push("x") }
+    out
+}
+
+// ---- Inputs
+
+priv fn plan_inputs(
+    pool: temper_ir.ExprPool,
+    rec: temper_ir.RecordIr,
+    mv: temper_ir.MoveIr,
+    read: Set<str>,
+    literals: Vec<temper_ir.Value>,
+    move callers: Vec<temper_ir.Ctx>,
+) -> MovePlan {
+    let domains: Vec<Vec<temper_ir.Value>> = []
+    for d in mv.inputs {
+        let values = values_of(d.ty, rec.statuses, literals)
+        if !read.contains(d.name) { values.truncate(1) }
+        let taken = [v.clone() for v in values if !always_refused(pool, mv, callers, d.name, v)]
+        // With every value refused the move is still tried, and `step_move` is what refuses it.
+        domains.push(if taken.is_empty() { values } else { taken })
+    }
+    let mixes = Mixes { limit: INPUTS_PER_MOVE, picks: [], cut: false }
+    let varied = [i for i in 0..domains.len() if domains[i].len() > 1]
+    let singles: u64 = 1
+    for i in varied { singles = singles + domains[i].len() - 1 }
+    mixes.limit = std.num.max(INPUTS_PER_MOVE, singles)
+    let pick = [0u64 for _ in domains]
+    for changes in 0..=varied.len() { mix(domains, varied, 0, changes, mut pick, mut mixes) }
+    let inputs: Vec<Vec<temper_ir.FieldVal>> = []
+    for p in mixes.picks {
+        inputs.push([
+            temper_ir.FieldVal { name: mv.inputs[i].name.clone(), value: domains[i][p[i]].clone() }
+            for i in 0..domains.len()
+        ])
+    }
+    MovePlan { callers, inputs, sampled: mixes.cut }
+}
+
+/// Whether a guard turns `value` away whatever the record, the caller and the other inputs are. A
+/// guard that needs one of those has no value here, and so decides nothing.
+priv fn always_refused(
+    pool: temper_ir.ExprPool,
+    mv: temper_ir.MoveIr,
+    callers: Vec<temper_ir.Ctx>,
+    name: str,
+    value: temper_ir.Value,
+) -> bool {
+    let input = [temper_ir.FieldVal { name: name.clone(), value: value.clone() }]
+    for ctx in callers {
+        let refused = false
+        for g in mv.guards {
+            match temper_step.eval_expr(pool, g.expr, temper_step.EvalEnv { inputs: input, ctx: .Some(ctx) }) {
+                .Ok(.VBool(false)) => { refused = true; break },
+                .Err(.DivByZero) => break,
+                _ => {},
+            }
+        }
+        if !refused { return false }
+    }
+    true
+}
+
+/// The values tried for an input of type `ty`, the plainest first: a few that every type has, and
+/// those the record's conditions name, with the numbers next to them.
+priv fn values_of(
+    ty: temper_ir.FieldType,
+    statuses: Vec<str>,
+    literals: Vec<temper_ir.Value>,
+) -> Vec<temper_ir.Value> {
+    let out: Vec<temper_ir.Value> = match ty {
+        .TInt | .TMillis => [.VInt(1), .VInt(0), .VInt(2), .VInt(-1), .VInt(3)],
+        .TBool => [.VBool(false), .VBool(true)],
+        .TStr => {
+            let named: Vec<str> = []
+            for v in literals { if v is .VStr(s) { named.push(s.clone()) } }
+            [.VStr(unlike("a", named)), .VStr("")]
+        },
+        .TStatus => [temper_ir.Value.VStatus(s.clone()) for s in statuses],
+        .TId(_) => [.VId("id1"), .VId("id2")],
+        .TUser => [.VUser("u1"), .VUser("u2")],
+        .TTime => [.VTime(NOW_MS), .VTime(0), .VTime(2 * NOW_MS)],
+        .TOpt(inner) => {
+            let held = [temper_ir.Value.VSome(v.clone()) for v in values_of(inner, statuses, literals)]
+            held.push(.VNone)
+            return held
+        },
+    }
+    for v in literals {
+        if !v.fits(ty) { continue }
+        add_value(mut out, v.clone())
+        match v {
+            .VInt(n) => { add_value(mut out, .VInt(n.checked_add(1) ?? n)); add_value(mut out, .VInt(n.checked_sub(1) ?? n)) },
+            .VTime(n) => { add_value(mut out, .VTime(n.checked_add(1) ?? n)); add_value(mut out, .VTime(n.checked_sub(1) ?? n)) },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn add_value(mut out: Vec<temper_ir.Value>, move v: temper_ir.Value) { if !out.contains(v) { out.push(v) } }
+
+/// Mixes of input values, each as the place of every input's value in its domain.
+priv struct Mixes { priv limit: u64, priv picks: Vec<Vec<u64>>, priv cut: bool }
+
+/// Adds every mix that changes exactly `changes` of the inputs in `varied[from..]` from their first
+/// value. Called for 0 changes, then 1, and so on, it puts the mixes that try each value first.
+priv fn mix(
+    domains: Vec<Vec<temper_ir.Value>>,
+    varied: Vec<u64>,
+    from: u64,
+    changes: u64,
+    mut pick: Vec<u64>,
+    mut mixes: Mixes,
+) {
+    if mixes.cut || varied.len() - from < changes { return }
+    if changes == 0 {
+        if mixes.picks.len() == mixes.limit { mixes.cut = true } else { mixes.picks.push(pick.clone()) }
+        return
+    }
+    let at = varied[from]
+    for v in 1..domains[at].len() {
+        pick[at] = v
+        mix(domains, varied, from + 1, changes - 1, mut pick, mut mixes)
+    }
+    pick[at] = 0
+    mix(domains, varied, from + 1, changes, mut pick, mut mixes)
+}

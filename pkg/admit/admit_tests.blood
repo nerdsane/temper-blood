@@ -1,0 +1,440 @@
+namespace temper_admit
+
+// ---- Helpers
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/$name.qnt")?
+}
+
+/// `source` with the one place that says `from` saying `to`.
+priv fn changed(source: str, from: str, to: str) -> str needs { std.test.Asserts } {
+    std.test.assert_eq("places with `$from`", source.split(from).len(), 2)
+    source.replace(from, to)
+}
+
+priv fn admitted(source: str) -> Option<AdmittedApp> needs { std.test.Asserts } {
+    match move admit_quint(source, 1, AdmitConfig.default()) {
+        .Ok(a) => .Some(a),
+        .Err(e) => { std.test.fail_msg("refused: ${std.text.show(e)}"); .None },
+    }
+}
+
+/// The run that breaks `rule` in `source`, made again move by move with nothing of the walk's: no
+/// rule breaks before the last move, and `rule` breaks after it.
+priv fn assert_breaks(source: str, rule: str, moves: Vec<str>) needs { std.test.Asserts } {
+    let refused = admit_quint(source, 1, AdmitConfig.default())
+    let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("`$rule` was not found broken"); return }
+    std.test.assert_eq("rule", found.rule_name, rule)
+    std.test.assert_eq("moves", std.text.join([s.move_name.clone() for s in found.trace], " "), std.text.join(moves, " "))
+    let .Ok(app) = temper_parse.parse_quint(source, 1) else { std.test.fail_msg("no app"); return }
+    let row: Option<temper_ir.Row> = .None
+    for i in 0..found.trace.len() {
+        let step = found.trace[i]
+        let ctx = temper_ir.Ctx { principal: .Person("rita"), roles: [], groups: [], now_ms: 5, cause: step.cause, own_id: "r1" }
+        let .Ok(done) = temper_step.step_move(app, found.record_name, row, step.move_name, step.inputs, ctx) else {
+            std.test.fail_msg("${step.move_name} is refused")
+            return
+        }
+        std.test.assert_eq("status after ${step.move_name}", step.resulting_status, done.next_row.status)
+        let .Ok(broken) = temper_step.check_invariants(app, found.record_name, done.next_row) else {
+            std.test.fail_msg("a rule can't be worked out")
+            return
+        }
+        let last = i + 1 == found.trace.len()
+        std.test.assert_eq("rules broken by move ${i + 1}", broken.len(), if last { 1 } else { 0 })
+        if last { std.test.assert_eq("rule broken again", broken[0].rule_name, rule) }
+        row = .Some(done.next_row.clone())
+    }
+}
+
+priv fn has_line(text: str, line: str) -> bool { text.lines().contains(line) }
+
+// ---- The fixtures
+
+test "shows.qnt is admitted with every status and move reached" {
+    provide { std.sys.Host } {
+        let .Some(a) = admitted(fixture("shows")?) else { return }
+        let p = a.proofs[0]
+        // A capacity of 1, 2 or 3 and as many sold or fewer is 2 + 3 + 4 rows in each of three
+        // statuses. 3 runs open, 1 + 3 + 6 sell, 9 close and 18 cancel.
+        assert p.states_explored == 27
+        assert p.transitions_explored == 40
+        assert p.exhaustive
+        assert p.reachable_statuses == ["Selling", "SoldOut", "Cancelled"]
+        assert p.unreachable_moves.is_empty()
+        assert [r.name.clone() for r in p.rules] == ["never_oversold", "sold_is_never_negative"]
+        assert a.advisories.is_empty()
+    }
+}
+
+test "bloody_temper.qnt is admitted with both of its records walked" {
+    provide { std.sys.Host } {
+        let .Some(a) = admitted(fixture("bloody_temper")?) else { return }
+        assert [p.record_name.clone() for p in a.proofs] == ["Wave", "Dispatch"]
+        for p in a.proofs {
+            assert p.states_explored > 0
+            assert p.unreachable_statuses.is_empty()
+            assert p.unreachable_moves.is_empty()
+            assert p.rules.len() == 2
+        }
+        // Wave's progress is three numbers and three texts at once, too many mixes to try them all.
+        assert !a.proofs[0].exhaustive
+        assert a.proofs[1].exhaustive
+        assert a.advisories == [
+            "Wave: update_progress takes more mixes of input values than were tried."
+            "Wave: ship takes more mixes of input values than were tried."
+        ]
+    }
+}
+
+test "watchloop.qnt is admitted with its three invariants checked on every state" {
+    provide { std.sys.Host } {
+        let .Some(a) = admitted(fixture("watchloop")?) else { return }
+        let p = a.proofs[0]
+        assert p.reachable_statuses == ["Idle", "Checking", "Escalated", "Halted", "Resolved"]
+        assert p.unreachable_moves.is_empty()
+        assert p.exhaustive
+        assert [r.name.clone() for r in p.rules] == ["within_budget", "retries_bounded", "halted_flag_matches"]
+        for r in p.rules { assert r.checked_states == p.states_explored && r.checked_states > 0 }
+        let sheet = format_admit_sheet(a)
+        assert has_line(sheet, "Admission of watchloop, version 1")
+        assert has_line(sheet, "Bundle ${a.bundle_hash}")
+        assert has_line(sheet, "Policy of watchloop, version 1")
+        assert has_line(sheet, "    ${p.states_explored} states, ${p.transitions_explored} transitions")
+        assert has_line(sheet, "    Exhaustive: every state the samples lead to was checked")
+        assert has_line(sheet, "    Proved on ${p.states_explored} states: within_budget. Spent budget never drops below zero or exceeds the hard ceiling.")
+        assert sheet.ends_with("\nAdvisories\n  None\n")
+    }
+}
+
+// ---- Broken on purpose
+
+test "a remediation without its budget check breaks within_budget" {
+    provide { std.sys.Host } {
+        let line = "    require(t.spent + i.cost <= t.budget, \"Remediation cannot exceed the hard budget ceiling.\"),\n"
+        assert_breaks(changed(fixture("watchloop")?, line, ""), "within_budget", ["create", "tick_check", "check_alert", "remediate"])
+    }
+}
+
+test "a third failed check that forgets the flag breaks halted_flag_matches" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("watchloop")?, "      retries: t.max_retries,\n      halted: true,\n", "      retries: t.max_retries,\n")
+        assert_breaks(source, "halted_flag_matches", ["create", "tick_check", "check_failed"])
+    }
+}
+
+test "a door checked by a module the app lacks is refused" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("watchloop")?, "    { name: \"door_auth\", source_hash: \"a7c91e04b51288f0\", form: SigningModule },\n", "")
+        let refused = admit_quint(source, 1, AdmitConfig.default())
+        let .Err(.PolicyIssues(issues)) = refused else { std.test.fail_msg("not refused for its policy"); return }
+        assert [i.code.clone() for i in issues] == ["UndeclaredMiddleware"]
+    }
+}
+
+test "an app with no policy statement is refused" {
+    provide { std.sys.Host } {
+        let .Ok(app) = temper_parse.parse_quint(fixture("shows")?, 1) else { std.test.fail_msg("no app"); return }
+        app.statements = []
+        assert admit_app(app, AdmitConfig.default()) is .Err(.EmptyPolicy)
+    }
+}
+
+test "a rule about a record the app lacks is refused, not passed over" {
+    provide { std.sys.Host } {
+        let .Ok(app) = temper_parse.parse_quint(fixture("shows")?, 1) else { std.test.fail_msg("no app"); return }
+        let stray = app.records[0].rules[0].clone()
+        stray.record_name = "Shwo"
+        app.rules = [stray]
+        let refused = admit_app(app, AdmitConfig.default())
+        let .Err(.PolicyIssues(issues)) = refused else { std.test.fail_msg("not refused"); return }
+        assert issues[0].code == "UnknownRecord"
+    }
+}
+
+test "a source that can't be read is refused with its place" {
+    assert admit_quint("\nmodule x {", 1, AdmitConfig.default()) is .Err(.Parse(e)) && e.line == 2
+}
+
+// ---- What a walk tries
+
+/// A note whose rules turn on who moves it, when, and what a move may never do.
+const NOTES: str = r#"
+module note_record {
+  import temper.* from "./temper"
+
+  type Phase = Open | Locked | Shredded
+  type Row = { phase: Phase, owner: Option[User], editor: Option[User], edited_at: Time, share: int, kind: str }
+  type Msg = NoMsgs
+  type Ask = NoAsks
+  type WriteIn = { kind: str }
+  type EditIn = { parts: int }
+
+  pure val record: RecordDecl = { name: "Note", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [
+    { name: "write", from: FirstMove },
+    { name: "edit", from: Statuses([Open]) },
+    { name: "lock", from: Statuses([Open]) },
+    { name: "shred", from: Statuses([Shredded]) },
+  ]
+  pure def write_guard(i: WriteIn, c: Ctx): bool = require(i.kind == "memo" or i.kind == "list", "A note is a memo or a list.")
+  pure def write_apply(i: WriteIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { phase: Open, owner: acting_for(c), editor: acting_for(c), edited_at: c.now, share: 0, kind: i.kind }, follow: [],
+  }
+  pure def edit_guard(t: Row, i: EditIn, c: Ctx): bool = and {
+    require(t.owner == acting_for(c), "Only its owner edits a note."),
+    require(i.parts > 0, "A note has a part or more."),
+  }
+  pure def edit_apply(t: Row, i: EditIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { ...t, phase: Open, editor: acting_for(c), edited_at: c.now, share: 100 / i.parts }, follow: [],
+  }
+  pure def lock_guard(t: Row, i: NoInput, c: Ctx): bool = require(t.kind == "list", "Only a list is locked.")
+  pure def lock_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, phase: Locked }, follow: [] }
+  pure def shred_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def shred_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: t, follow: [] }
+
+  val owner_edits: bool = rule(every(note_record_rows, n => n.editor == n.owner), "Only its owner edits a note.")
+  pure def time_runs_on(old: Row, new: Row): bool = step_rule(new.edited_at >= old.edited_at, "An edit is never older than the last.")
+  pure def locked_stays(old: Row, new: Row): bool = step_rule(old.phase == Locked implies new.phase == Locked, "A locked note stays locked.")
+}
+
+module notes {
+  import temper.* from "./temper"
+  import note_record as note_record
+  pure val roles: List[str] = ["owner"]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppGiveGrant), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppTakeGrant), when: Always },
+    { decide: Permit, who: CallerPerson, what: MovesOf({ record: "Note", moves: ["write", "edit", "lock"] }), when: Always },
+  ]
+}
+"#
+
+test "what no run reaches is advised, never refused" {
+    let answer = admit_quint(NOTES, 1, AdmitConfig.default())
+    assert answer is .Ok(_)
+    let .Ok(a) = answer else { return }
+    let p = a.proofs[0]
+    assert p.exhaustive
+    assert p.unreachable_statuses == ["Shredded"]
+    assert p.unreachable_moves == ["shred"]
+    assert a.advisories == ["Note: no run reached the status Shredded.", "Note: no run could make the move shred."]
+    assert p.rules[0].checked_transitions == 0
+    // Every rule was checked on something, the step rules on moves from a row that was there.
+    for r in p.rules { assert (if r.kind is .Invariant { r.checked_states } else { r.checked_transitions }) > 0 }
+}
+
+test "somebody else's edit is tried" {
+    let source = changed(NOTES, "    require(t.owner == acting_for(c), \"Only its owner edits a note.\"),\n", "")
+    let refused = admit_quint(source, 1, AdmitConfig.default())
+    let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("not found broken"); return }
+    assert found.rule_name == "owner_edits"
+    assert [s.move_name.clone() for s in found.trace] == ["write", "edit"]
+}
+
+test "a move that breaks a step rule is found by its last step" {
+    let source = changed(NOTES, "{ name: \"edit\", from: Statuses([Open]) }", "{ name: \"edit\", from: Statuses([Open, Locked]) }")
+    let refused = admit_quint(source, 1, AdmitConfig.default())
+    let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("not found broken"); return }
+    assert found.rule_name == "locked_stays"
+    assert found.sentence == "A locked note stays locked."
+    assert [s.resulting_status.clone() for s in found.trace] == ["Open", "Locked", "Open"]
+    assert found.trace[0].inputs == [temper_ir.FieldVal { name: "kind", value: .VStr("list") }]
+}
+
+test "a move of the timer's comes from no person" {
+    let guarded = changed(NOTES, "require(t.kind == \"list\", \"Only a list is locked.\")", "require(by_timer(c), \"Time locks it.\")")
+    let source = changed(guarded, "{ ...t, phase: Locked }", "{ ...t, phase: Locked, editor: acting_for(c) }")
+    let refused = admit_quint(changed(source, "n.editor == n.owner", "is_some(n.editor)"), 1, AdmitConfig.default())
+    let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("not found broken"); return }
+    assert [s.cause for s in found.trace] == [temper_ir.Cause.ByRequest, .ByTimer]
+}
+
+test "an input that gets to a rule through another field takes more than one value" {
+    provide { std.sys.Host } {
+        let zeroed = changed(fixture("watchloop")?, "      last_score: 100,\n", "      last_score: 0,\n")
+        let source = changed(zeroed, "{ ...t, phase: Halted, halted: true }", "{ ...t, phase: Halted, halted: true, retries: t.last_score }")
+        assert_breaks(source, "retries_bounded", ["create", "tick_check", "check_ok", "halt"])
+    }
+}
+
+test "a division nothing guards is a fault, though no rule reads what it gives" {
+    let source = changed(NOTES, "    require(i.parts > 0, \"A note has a part or more.\"),\n", "")
+    let refused = admit_quint(source, 1, AdmitConfig.default())
+    let .Err(.StepEvalError { record_name, move_name, detail }) = refused else { std.test.fail_msg("not refused"); return }
+    assert record_name == "Note"
+    assert move_name == "edit"
+    assert detail.contains("DivByZero")
+}
+
+test "a guard that divides before the guard that would have stopped it is a fault" {
+    let line = "    require(i.parts > 0, \"A note has a part or more.\"),\n"
+    let source = changed(NOTES, line, "    require(100 / i.parts > -999, \"Few parts.\"),\n$line")
+    let refused = admit_quint(source, 1, AdmitConfig.default())
+    assert refused is .Err(.StepEvalError { .. })
+}
+
+test "the largest number there is, named by a guard, breaks nothing" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("watchloop")?, "require(i.budget >= 0,", "require(i.budget >= 0 and i.budget <= 9223372036854775807,")
+        assert admitted(source).is_some()
+    }
+}
+
+test "a walk cut short admits the app and says so" {
+    provide { std.sys.Host } {
+        let source = fixture("shows")?
+        let shallow = admit_quint(source, 1, AdmitConfig { max_depth: 1, ..AdmitConfig.default() })
+        let .Ok(a) = shallow else { std.test.fail_msg("refused"); return }
+        assert !a.proofs[0].exhaustive
+        assert a.advisories.contains("Show: the walk stopped at runs of 1 moves.")
+        let small = admit_quint(source, 1, AdmitConfig { max_states_per_record: 5, ..AdmitConfig.default() })
+        let .Ok(b) = small else { std.test.fail_msg("refused"); return }
+        assert b.proofs[0].states_explored == 5
+        assert !b.proofs[0].rules[0].exhaustive
+        assert b.advisories.contains("Show: the walk stopped at 5 states.")
+        assert format_admit_sheet(b).contains("Bounded: ")
+    }
+}
+
+// ---- The walk against `verify`'s own
+
+/// A record as a model for `verify`: the same plans, stepped and checked by its explorer.
+priv struct RecordModel { priv app: temper_ir.AppIr, priv plans: Vec<MovePlan> }
+
+priv fn try_move(m: RecordModel, s: State, a: Arrival) -> Option<State> {
+    let ctx = m.plans[a.move_at].callers[a.caller_at]
+    if ctx.now_ms < s.now_ms { return .None }
+    let rec = m.app.records[0]
+    let stepped = temper_step.step_move(
+        m.app, rec.name, s.row, rec.moves[a.move_at].name, m.plans[a.move_at].inputs[a.input_at], ctx,
+    )
+    match stepped { .Ok(done) => .Some(State { row: .Some(done.next_row.clone()), now_ms: ctx.now_ms }), .Err(_) => .None }
+}
+
+impl verify.Model<State, Arrival> for RecordModel {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { row: .None, now_ms: 0 }) }
+    fn actions(m: Self, s: State, mut out: Vec<Arrival>) {
+        for p in 0..m.plans.len() {
+            for c in 0..m.plans[p].callers.len() {
+                for i in 0..m.plans[p].inputs.len() {
+                    let a = Arrival { from: 0, move_at: p, caller_at: c, input_at: i }
+                    if try_move(m, s, a).is_some() { out.push(a) }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: State, a: Arrival) -> Option<State> { try_move(m, s, a) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let .Some(row) = s.row else { return }
+        let .Ok(rules) = temper_step.check_invariants(m.app, m.app.records[0].name, row) else { return }
+        for r in rules { broken.push(verify.FailureId.invariant(r.rule_name, .Custom("invariant"))) }
+    }
+}
+
+priv fn model_of(source: str) -> RecordModel {
+    match move temper_parse.parse_quint(source, 1) {
+        .Ok(app) => { let plans = plan_moves(app, app.records[0]); RecordModel { app, plans } },
+        .Err(_) => RecordModel { app: temper_ir.AppIr.new("unread", "", 1), plans: [] },
+    }
+}
+
+test "verify's explorer counts the same states and transitions" {
+    provide { std.sys.Host } {
+        for source in [fixture("shows")?, fixture("watchloop")?, NOTES.clone()] {
+            let .Some(a) = admitted(source) else { return }
+            let seen = verify.spec<RecordModel, State, Arrival>(model_of(source)).try_explore(.{ name: "record" })
+            let .Proved { stats: .Graph { states, edges, .. } } = seen.verdict else { std.test.fail_msg("not proved"); return }
+            // Its first state is the record that isn't there yet, which the proof doesn't count.
+            std.test.assert_eq("states", a.proofs[0].states_explored + 1, states)
+            std.test.assert_eq("transitions", a.proofs[0].transitions_explored, edges)
+        }
+    }
+}
+
+test "verify's explorer finds the same shortest run" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("watchloop")?, "      retries: t.max_retries,\n      halted: true,\n", "      retries: t.max_retries,\n")
+        let seen = verify.spec<RecordModel, State, Arrival>(model_of(source)).try_explore(.{ name: "record" })
+        let .Violated { id, witness: .Trace { steps, .. }, .. } = seen.verdict else { std.test.fail_msg("not violated"); return }
+        assert id.op == "halted_flag_matches"
+        assert steps.len() == 3
+    }
+}
+
+// ---- Evolution
+
+/// `watchloop.qnt` with an optional field, a status and the move into it, and `initial` for the
+/// records stored before.
+priv fn evolved(source: str, initial: str) -> str needs { std.test.Asserts } {
+    let fields = changed(source, "    last_score: int,\n  }\n", "    last_score: int,\n    note: Option[str],\n  }\n")
+    let statuses = changed(fields, "Halted | Resolved\n", "Halted | Resolved | Archived\n")
+    let moves = changed(statuses, "    { name: \"resolve\", from: Statuses([Idle, Escalated, Halted]) },\n",
+        "    { name: \"resolve\", from: Statuses([Idle, Escalated, Halted]) },\n    { name: \"archive\", from: Statuses([Resolved]) },\n")
+    let made = changed(moves, "      last_score: 100,\n", "      last_score: 100,\n      note: None,\n")
+    changed(made, "  val within_budget: bool", "$initial  pure def archive_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def archive_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, phase: Archived }, follow: [] }
+
+  val within_budget: bool")
+}
+
+const INITIAL: str = "  pure val initial: Row = {
+    phase: Idle, title: \"\", budget: 0, spent: 0, retries: 0, max_retries: 1, halted: false, last_score: 0, note: None,
+  }
+"
+
+/// Evolves the admitted `watchloop.qnt` to `source` and gives why it is refused.
+priv fn evolution_errors(from: str, source: str, base: u64) -> Vec<temper_ir.EvolveError> needs { std.test.Asserts } {
+    let .Some(current) = admitted(from) else { return [] }
+    let answer = admit_evolution(current.app, source, base, AdmitConfig.default())
+    let .Err(.Evolution(errors)) = answer else { std.test.fail_msg("not refused for its evolution"); return [] }
+    errors.clone()
+}
+
+test "a new field, status and move are admitted as version 2" {
+    provide { std.sys.Host } {
+        let source = fixture("watchloop")?
+        let .Some(current) = admitted(source) else { return }
+        let answer = admit_evolution(current.app, evolved(source, INITIAL), 1, AdmitConfig.default())
+        let .Ok(next) = answer else { std.test.fail_msg("refused"); return }
+        assert next.app.version == 2
+        assert next.policy_summary.version == 2
+        assert next.bundle_hash != current.bundle_hash
+        assert next.proofs[0].reachable_statuses.contains("Archived")
+        assert next.proofs[0].reachable_moves.contains("archive")
+    }
+}
+
+test "an evolution written on another version is refused" {
+    provide { std.sys.Host } {
+        let source = fixture("watchloop")?
+        assert evolution_errors(source, evolved(source, INITIAL), 7) == [temper_ir.EvolveError.StaleBaseVersion { expected: 7, current: 1 }]
+    }
+}
+
+test "an added field with no value for stored records is refused" {
+    provide { std.sys.Host } {
+        let source = fixture("watchloop")?
+        assert evolution_errors(source, evolved(source, ""), 1)
+            == [temper_ir.EvolveError.MissingInitialForAddedField { record: "Probe", field: "note" }]
+    }
+}
+
+test "a removed status is refused" {
+    provide { std.sys.Host } {
+        let source = fixture("watchloop")?
+        assert evolution_errors(evolved(source, INITIAL), source, 1)
+            == [temper_ir.EvolveError.RemovedStatus { record: "Probe", status: "Archived" }]
+    }
+}
+
+test "an evolution that breaks a rule is refused" {
+    provide { std.sys.Host } {
+        let source = fixture("shows")?
+        let .Some(current) = admitted(source) else { return }
+        let worse = changed(source, "    require(t.sold + i.seats <= t.capacity, \"A sale fits in the seats left.\"),\n", "")
+        assert admit_evolution(current.app, worse, 1, AdmitConfig.default()) is .Err(.RuleViolated(_))
+    }
+}
