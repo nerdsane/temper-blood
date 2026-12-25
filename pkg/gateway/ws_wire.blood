@@ -1,0 +1,181 @@
+/// WebSocket (RFC 6455) as bytes: the handshake, the frames a client sends and those a server sends.
+namespace temper_gateway
+
+/// What the key of a handshake is hashed with (RFC 6455, 1.3).
+priv const MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The longest message a client may send, in one frame or in many.
+pub const MESSAGE_MAX: u64 = 16_384
+
+/// The codes this server closes with (RFC 6455, 7.4.1), and two of its own that tell a client not to come
+/// back: its player opened the record elsewhere, or the record is closed for good.
+pub const GOING_AWAY: u16 = 1001
+pub const BAD_PROTOCOL: u16 = 1002
+pub const NOT_TEXT: u16 = 1003
+pub const BAD_TEXT: u16 = 1007
+pub const TOO_BIG: u16 = 1009
+pub const OPENED_ELSEWHERE: u16 = 4409
+pub const RECORD_CLOSED: u16 = 4410
+
+/// `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
+pub fn accept_key(key: str) -> str {
+    let digest = std.crypto.sha1(std.bytes.of_str("$key$MAGIC"))
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// The key of a request that asks for a WebSocket, or what is wrong with it.
+pub fn upgrade_key(r: Request) -> Result<str, Answer> {
+    let asks = has_word(r.header("Upgrade") ?? "", "websocket") && has_word(r.header("Connection") ?? "", "upgrade")
+    if !asks || r.header("Sec-WebSocket-Version") != .Some("13") {
+        return .Err(Answer { headers: [("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13")], ..Answer.refuse(426, "this path takes a WebSocket, version 13") })
+    }
+    let key = r.header("Sec-WebSocket-Key") ?? ""
+    let raw = std.bytes.of_str(key)
+    let nonce = std.enc.base64_decode_vec(raw.view_of(), .Standard) catch { std.Malformed { .. } => [] }
+    if nonce.len() != 16 { return .Err(Answer.refuse(400, "the Sec-WebSocket-Key should be 16 bytes in base64")) }
+    .Ok(key)
+}
+
+pub fn write_upgrade(mut out: std.bytes.Bytes, key: str) {
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+}
+
+@derive(Eq, Show)
+pub enum Heard {
+    /// More bytes have to come.
+    Nothing,
+    Text { text: str },
+    Ping { data: Vec<u8> },
+    Pong,
+    /// The client is done. `code` is what it said, if it said why.
+    Close { code: Option<u16> },
+    /// The client broke the protocol, so close with this code.
+    Broken { code: u16 },
+}
+
+/// The message a client is in the middle of. Its frames may have pings between them.
+pub struct Reader { priv parts: std.bytes.Bytes, priv open: bool }
+
+pub fn Reader.new() -> Reader { Reader { parts: std.bytes.Bytes.new(), open: false } }
+
+/// Take the next message off the front of what a client has sent. After `Broken` or `Close` there is nothing
+/// more to read.
+pub fn Reader.next(mut r: Reader, mut sent: std.bytes.Bytes) -> Heard {
+    loop {
+        let frame = match frame_in(sent.view_of(), std.u64.saturating_sub(MESSAGE_MAX, r.parts.len())) {
+            .Ok(.Some(f)) => f.clone(),
+            .Ok(.None) => return .Nothing,
+            .Err(code) => return .Broken { code },
+        }
+        sent.consume(frame.used)
+        match frame.opcode {
+            CONTINUES | TEXT => {
+                // A message starts with its kind, and only the frames after that continue it.
+                if (frame.opcode == TEXT) == r.open { return .Broken { code: BAD_PROTOCOL } }
+                r.parts.push_bytes(frame.payload.view_of())
+                r.open = !frame.last
+                if r.open { continue }
+                let text = r.parts.to_str() catch { std.Malformed { .. } => return .Broken { code: BAD_TEXT } }
+                r.parts.clear()
+                return .Text { text }
+            },
+            BINARY => return .Broken { code: NOT_TEXT },
+            PING => return .Ping { data: frame.payload },
+            PONG => return .Pong,
+            CLOSE => return closing(frame.payload),
+            _ => return .Broken { code: BAD_PROTOCOL },
+        }
+    }
+}
+
+priv const CONTINUES: u8 = 0x0
+priv const TEXT: u8 = 0x1
+priv const BINARY: u8 = 0x2
+priv const CLOSE: u8 = 0x8
+priv const PING: u8 = 0x9
+priv const PONG: u8 = 0xa
+
+/// One frame from a client, in the first `used` bytes. Its payload is unmasked.
+priv struct Frame { last: bool, opcode: u8, payload: Vec<u8>, used: u64 }
+
+/// The first frame in `sent`, `.None` if it is not all there yet, or the code to close with. A length over
+/// `room` is refused before its bytes come, so nobody can make this server hold them.
+priv fn frame_in(sent: [u8], room: u64) -> Result<Option<Frame>, u16> {
+    if sent.len() < 2 { return .Ok(.None) }
+    let last = sent[0] & 0x80 != 0
+    let opcode = sent[0] & 0x0f
+    // No extension is agreed on, so the three bits for them are 0, and a client's frames are masked.
+    if sent[0] & 0x70 != 0 || sent[1] & 0x80 == 0 { return .Err(BAD_PROTOCOL) }
+    let short = (sent[1] & 0x7f).to_u64()
+    let is_control = opcode >= 0x8
+    if is_control && (!last || short > 125) { return .Err(BAD_PROTOCOL) }
+    let wide: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    if sent.len() < 2 + wide { return .Ok(.None) }
+    let size = if wide == 0 { short } else { 0 }
+    for i in 0..wide {
+        // Eight bytes may say more than any number here, so stop at the first that is too many.
+        if size > MESSAGE_MAX { return .Err(TOO_BIG) }
+        size = size * 256 + sent[2 + i].to_u64()
+    }
+    if !is_control && size > room { return .Err(TOO_BIG) }
+    let mask_at = 2 + wide
+    let start = mask_at + 4
+    if sent.len() < start + size { return .Ok(.None) }
+    let payload: Vec<u8> = [sent[start + i] ^ sent[mask_at + i % 4] for i in 0..size]
+    .Ok(.Some(Frame { last, opcode, payload, used: start + size }))
+}
+
+/// A close frame says nothing, or a code and a reason in UTF-8.
+priv fn closing(payload: Vec<u8>) -> Heard {
+    if payload.is_empty() { return .Close { code: .None } }
+    if payload.len() == 1 { return .Broken { code: BAD_PROTOCOL } }
+    let code = payload[0].to_u16() * 256 + payload[1].to_u16()
+    // 1004 to 1006 and 1015 are for programs to tell themselves, and what is not in these ranges is no code.
+    let known = (code >= 1000 && code <= 1014 && !(code >= 1004 && code <= 1006)) || (code >= 3000 && code <= 4999)
+    if !known { return .Broken { code: BAD_PROTOCOL } }
+    if (try std.Vec.to_str(payload.slice(2, payload.len()))).is_err() { return .Broken { code: BAD_TEXT } }
+    .Close { code: .Some(code) }
+}
+
+pub fn write_text(mut out: std.bytes.Bytes, text: str) { write_frame(mut out, TEXT, std.bytes.of_str(text)) }
+
+pub fn write_ping(mut out: std.bytes.Bytes) { write_frame(mut out, PING, []) }
+
+/// The answer to a ping holds what the ping did.
+pub fn write_pong(mut out: std.bytes.Bytes, data: Vec<u8>) { write_frame(mut out, PONG, data) }
+
+pub fn write_close(mut out: std.bytes.Bytes, code: u16) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(close_words(code))
+    write_frame(mut out, CLOSE, std.bytes.Bytes.into_vec(move payload))
+}
+
+priv fn close_words(code: u16) -> str {
+    match code {
+        GOING_AWAY => "Gone quiet",
+        BAD_PROTOCOL => "Bad frame",
+        NOT_TEXT => "Text only",
+        BAD_TEXT => "Not UTF-8",
+        TOO_BIG => "Message too long",
+        OPENED_ELSEWHERE => "Opened elsewhere",
+        RECORD_CLOSED => "Room closed",
+        _ => "",
+    }
+}
+
+/// One whole frame, unmasked, as a server sends them.
+priv fn write_frame(mut out: std.bytes.Bytes, opcode: u8, payload: Vec<u8>) {
+    let size = payload.len()
+    out.push_byte(0x80 | opcode)
+    if size < 126 {
+        out.push_byte(size.to_u8())
+    } else if size < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(size.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(size)
+    }
+    out.push_bytes(payload.view_of())
+}

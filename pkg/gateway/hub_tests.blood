@@ -1,0 +1,106 @@
+/// How often frames go, how often records are read, and who is said to be there.
+namespace temper_gateway
+
+priv fn at(id: str) -> Key { Key { app: "pub", record: "Table", id: id.clone() } }
+
+test "ten frames at once are two: the first, and the last once the gap is over" {
+    let l = Lanes {}
+    let went = [n for n in 0..10 if l.offer(at("a"), "POINT", "$n", 1_000, GAP_MS)]
+    assert went == [0]
+    assert l.next_ms() == .Some(1_040)
+    assert l.due(1_039, GAP_MS).is_empty()
+    assert l.due(1_040, GAP_MS) == [(at("a"), "POINT", "9")]
+    assert l.due(1_080, GAP_MS).is_empty() && l.next_ms() == .None
+}
+
+test "no two frames of a channel are closer than the gap, however many come" {
+    let l = Lanes {}
+    let sent: Vec<u64> = []
+    for ms in 0..1_000 {
+        for _ in l.due(ms, GAP_MS) { sent.push(ms) }
+        if l.offer(at("a"), "POINT", "$ms", ms, GAP_MS) { sent.push(ms) }
+    }
+    assert sent.len() == 25
+    for i in 1..sent.len() { assert sent[i] - sent[i - 1] >= GAP_MS }
+}
+
+test "channels and records take turns of their own, up to a number of them" {
+    let l = Lanes {}
+    assert l.offer(at("a"), "POINT", "1", 0, GAP_MS) && l.offer(at("a"), "WAVE", "1", 0, GAP_MS) && l.offer(at("b"), "POINT", "1", 0, GAP_MS)
+    for n in 0..LANES_MAX - 3 { assert l.offer(at("a"), "C$n", "1", 0, GAP_MS) }
+    assert !l.offer(at("a"), "MORE", "1", 0, GAP_MS)
+    // Those whose gap is over make room.
+    assert l.offer(at("a"), "MORE", "1", GAP_MS, GAP_MS)
+}
+
+test "a hub knows news from what it has, and slows down when there is none" {
+    let h = Hub { key: at("a"), serial: 1 }
+    assert h.take(Snapshot { position: 0, body: "null" }, false, 100) && h.read_ms == 100
+    assert h.take(Snapshot { position: 5, body: "{}" }, true, 200) && h.read_ms == 200
+    // Temper held it for as long as it does, so ask again.
+    assert !h.take(Snapshot { position: 5, body: "{}" }, true, 300) && h.read_ms == 325
+    // An answer that was overtaken by a later one.
+    assert !h.take(Snapshot { position: 4, body: "old" }, true, 400) && h.latest == .Some(Snapshot { position: 5, body: "{}" })
+    let waits = [{
+        h.take(Snapshot { position: 5, body: "{}" }, false, 0)
+        h.read_ms
+    } for _ in 0..7]
+    assert waits == [500, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000]
+    assert h.fail(0) && h.read_ms == 16_000 && !h.fail(0)
+    assert h.take(Snapshot { position: 6, body: "{}" }, true, 900) && h.read_ms == 900 && !h.failing
+}
+
+priv fn seat(open: bool) -> Seat { Seat { key: at("a"), subject: "ann", sockets: 1, open } }
+
+priv fn yes() -> Reply { .Seen { snapshot: Snapshot { position: 1, body: "{}" } } }
+
+test "a player is there from their first socket to their last" {
+    let s = seat(true)
+    assert s.next(0, "k1") == .Some((true, "k1"))
+    // One move at a time.
+    s.sockets = 0
+    assert s.next(0, "k2") == .None
+    s.heard(yes(), 0)
+    assert s.next(0, "k3") == .Some((false, "k3"))
+    s.heard(yes(), 0)
+    assert s.is_done() && s.next(0, "k4") == .None
+}
+
+test "a second socket says nothing new, and closing one of two does not either" {
+    let s = seat(true)
+    assert s.next(0, "k1").is_some()
+    s.heard(yes(), 0)
+    s.sockets = 2
+    assert s.next(0, "k2") == .None
+    s.sockets = 1
+    assert s.next(0, "k3") == .None && !s.is_done()
+}
+
+test "a record that is not there is told nothing until it is" {
+    let s = seat(false)
+    assert s.next(0, "k1") == .None
+    // The player made it, so the record knows of them, and only has to hear that they left.
+    s.open = true
+    assert s.next(0, "k2") == .None
+    s.sockets = 0
+    assert s.next(0, "k3") == .Some((false, "k3"))
+
+    let gone = seat(false)
+    assert gone.next(0, "k1") == .None
+    gone.sockets = 0
+    assert gone.next(0, "k2") == .None && gone.is_done()
+}
+
+test "a move without an answer is tried again under its own key, and a no is taken" {
+    let s = seat(true)
+    assert s.next(0, "k1") == .Some((true, "k1"))
+    s.heard(.Lost { why: "" }, 0)
+    assert s.next(499, "k2") == .None
+    assert s.next(500, "k2") == .Some((true, "k1"))
+    s.heard(.Refused { status: 503, body: "" }, 500)
+    // It may have been told that they came, so it has to hear that they left.
+    s.sockets = 0
+    assert s.next(1_500, "k3") == .Some((false, "k3"))
+    s.heard(.Refused { status: 409, body: "" }, 1_500)
+    assert s.is_done()
+}

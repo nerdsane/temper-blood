@@ -1,0 +1,240 @@
+/// What an app may ask of this gateway beyond passing its records on. Each rule names an app, a record or a
+/// move, and the fields it reads. The gateway knows no app, record or field by itself.
+///
+/// Rules read records as the browsers do, with maps as `[[k, v], ...]`.
+namespace temper_gateway
+
+/// A kind of record in an app, by the name that browsers know the app by.
+@derive(Eq, Show)
+pub struct Kind { pub app: str, pub record: str }
+
+/// The moves made for a player when they open a record and when they leave it.
+@derive(Eq, Show)
+pub struct PresenceRule { pub kind: Kind, pub connect: str, pub disconnect: str }
+
+/// Who may send on a channel, and who hears it: only the player whose turn it is, and only their own team
+/// while the team hides.
+@derive(Eq, Show)
+pub struct AimRule {
+    pub kind: Kind,
+    pub channel: str,
+    pub status_field: str,
+    pub active: str,
+    pub shooter: str,
+    pub turn_team: str,
+    pub players_team: str,
+    /// The fields that are above 0 while a team hides: this one for `team_a`, and the other for any other.
+    pub hide_a: str,
+    pub hide_b: str,
+    pub team_a: str,
+}
+
+/// When a record is over, so that nobody has to stay connected to it.
+@derive(Eq, Show)
+pub struct ClosedRule { pub kind: Kind, pub field: str, pub value: str }
+
+/// The longest text that a move's input may hold once it is trimmed.
+@derive(Eq, Show)
+pub struct TrimRule { pub app: str, pub name: str, pub input: str, pub most: u64 }
+
+/// A path that shows the players of one record in order. `names` is a field of the app's other records that
+/// says what each is called.
+@derive(Eq, Show)
+pub struct Board { pub path: str, pub app: str, pub record: str, pub id: str, pub games: str, pub wins: str, pub score: str, pub names: str }
+
+/// The field that says, once a move is made, which player made it. A user field holds them, and a map has
+/// them among its keys.
+@derive(Eq, Show)
+pub struct LearnRule { pub kind: Kind, pub name: str, pub field: str }
+
+@derive(Eq, Show)
+pub struct Rules {
+    pub presence: Vec<PresenceRule> = [],
+    pub aim: Vec<AimRule> = [],
+    pub closed: Vec<ClosedRule> = [],
+    /// The records that a player has open in one place at a time.
+    pub replace: Vec<Kind> = [],
+    pub trim: Vec<TrimRule> = [],
+    pub boards: Vec<Board> = [],
+    pub learn: Vec<LearnRule> = [],
+}
+
+// ---- Reading fields
+
+/// A user, on their own or in the case of a sum type.
+priv fn user_in(n: std.json.DocNode) -> Option<str> {
+    if n.as_str() is .Some(text) { return .Some(text) }
+    for name in ["Some", "Human", "value"] { if n.get(name) is .Some(held) && held.as_str() is .Some(text) { return .Some(text) } }
+    .None
+}
+
+/// The entries of a map whose keys are texts, each value as JSON.
+priv fn entries(n: std.json.DocNode) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if !n.is_array() { return all }
+    let each = n.elems()
+    while each.next(n) is .Some(pair) {
+        if pair.is_array() && pair.at(0) is .Some(key) && key.as_str() is .Some(name) && pair.at(1) is .Some(value) { all.push((name, value.encode())) }
+    }
+    all
+}
+
+/// The entries of the map in one field of a record.
+priv fn column(doc: std.json.Doc, name: str) -> Vec<(str, str)> { if doc.root().get(name) is .Some(map) { entries(map) } else { [] } }
+
+priv fn value_of(map: Vec<(str, str)>, key: str) -> Option<str> {
+    for (name, value) in map { if name == key { return .Some(value.clone()) } }
+    .None
+}
+
+/// The fields in a snapshot's body as JSON. A record that is not there has none, which is `null`.
+priv fn fields_in(body: str) -> str {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return "null" }
+    if doc.root().get("fields") is .Some(fields) { fields.encode() } else { "null" }
+}
+
+/// `fields_in`, to read. `null` has no member of any name.
+priv fn read(fields: str) -> std.json.Doc from { fields } { std.json.Doc.parse(fields) catch { std.json.Bad { .. } => std.json.Doc.new() } }
+
+// ---- What the rules say
+
+/// Who a frame on a channel goes to.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// Nobody: the rule does not let this sender send it now.
+    Drop,
+    /// Everyone else on the record, or with `only`, those players of them.
+    Relay { from: str, only: Option<Vec<str>> },
+}
+
+/// Who someone signed in as, and the player that an app knows them as.
+@derive(Eq, Show)
+pub struct Person { pub subject: str, pub player: str }
+
+/// Whether a person may send on `channel` while the record looks like `body`, and to whom. A channel with no
+/// rule takes everyone's frames.
+pub fn Rules.judge(r: Rules, kind: Kind, channel: str, who: Person, body: str) -> Verdict {
+    let .Some(at) = r.aim.find_index({ a => a.kind == kind && a.channel == channel }) else { return .Relay { from: who.subject.clone(), only: .None } }
+    let rule = r.aim[at]
+    let text = fields_in(body)
+    let doc = read(text)
+    let fields = doc.root()
+    let is_on = fields.get(rule.status_field) is .Some(status) && status.as_str() == .Some(rule.active.clone())
+    let is_theirs = fields.get(rule.shooter) is .Some(shooter) && user_in(shooter) == .Some(who.player.clone())
+    if !is_on || !is_theirs { return .Drop }
+    let team: str = if fields.get(rule.turn_team) is .Some(t) { t.encode() } else { "null" }
+    let hide = if team == std.json.encode(rule.team_a) { rule.hide_a } else { rule.hide_b }
+    let hides = fields.get(hide) is .Some(left) && (left.as_i64() ?? 0) > 0
+    if !hides { return .Relay { from: who.player.clone(), only: .None } }
+    let mates: Vec<str> = if fields.get(rule.players_team) is .Some(map) { [e.0.clone() for e in entries(map) if e.1 == team] } else { [] }
+    .Relay { from: who.player.clone(), only: .Some(mates) }
+}
+
+/// Whether a record that looks like this is over.
+pub fn Rules.is_over(r: Rules, kind: Kind, body: str) -> bool {
+    let .Some(at) = r.closed.find_index({ c => c.kind == kind }) else { return false }
+    let text = fields_in(body)
+    let doc = read(text)
+    doc.root().get(r.closed[at].field) is .Some(value) && value.as_str() == .Some(r.closed[at].value.clone())
+}
+
+/// A move's input as it may be sent on, with its text trimmed, or what is wrong with it.
+pub fn Rules.trimmed(r: Rules, app: str, name: str, input: std.json.DocNode) -> Result<str, str> {
+    let .Some(at) = r.trim.find_index({ t => t.app == app && t.name == name }) else { return .Ok(input.encode()) }
+    let rule = r.trim[at]
+    let members: Vec<(str, str)> = []
+    let each = input.fields()
+    while each.next(input) is .Some(member) {
+        let its = member.key_str()
+        if its == rule.input && member.value.as_str() is .Some(text) {
+            if std.text.char_count(text.trim()) > rule.most { return .Err("At most ${rule.most} characters.") }
+            members.push((its, std.json.encode(text.trim())))
+        } else {
+            members.push((its, member.value.encode()))
+        }
+    }
+    .Ok(object(members))
+}
+
+/// The field by which a move says who made it, if a rule names one.
+pub fn Rules.learns_from(r: Rules, kind: Kind, name: str) -> Option<str> {
+    let at = r.learn.find_index({ l => l.kind == kind && l.name == name })?
+    .Some(r.learn[at].field.clone())
+}
+
+/// A move that says who made it: who asked for it, the field that tells, the record as it was before, and
+/// the name its maker gave.
+@derive(Eq, Show)
+pub struct Lesson { pub subject: str, pub field: str, pub before: str, pub called: Option<str> }
+
+/// The player that the move shows its maker to be. `after` is the record as the move left it. Where several
+/// players are new, theirs is the one with the name they gave.
+pub fn Lesson.player(l: Lesson, after: str) -> Option<str> {
+    let text = fields_in(after)
+    let doc = read(text)
+    let value = doc.root().get(l.field)?
+    if !value.is_array() { return user_in(value) }
+    let now = entries(value)
+    if value_of(now, l.subject).is_some() { return .Some(l.subject.clone()) }
+    let was = fields_in(l.before)
+    let old = read(was)
+    let known = column(old, l.field)
+    let fresh = now.filter { e => value_of(known, e.0).is_none() }
+    if fresh.len() == 1 { return .Some(fresh[0].0.clone()) }
+    let theirs = fresh.filter { e => l.called is .Some(text) && e.1 == std.json.encode(text) }
+    if theirs.len() == 1 { .Some(theirs[0].0.clone()) } else { .None }
+}
+
+/// The names that a record gives the players of its app, for the boards.
+pub fn Rules.names_in(r: Rules, app: str, body: str) -> Vec<(str, str)> {
+    let fields: Vec<str> = []
+    for b in r.boards { if b.app == app && !fields.contains(b.names) { fields.push(b.names.clone()) } }
+    if fields.is_empty() { return [] }
+    let text = fields_in(body)
+    let doc = read(text)
+    let all: Vec<(str, str)> = []
+    for name in fields { for (player, called) in column(doc, name) { all.push((player.clone(), called.clone())) } }
+    all
+}
+
+/// The most players a board shows.
+priv const BOARD_MAX: u64 = 50
+
+@derive(Eq, Show)
+priv struct Standing { player: str, games: i64, wins: i64, score: i64 }
+
+/// A board as JSON. `names` are what players are called, as `names_in` gives them.
+pub fn Board.json(b: Board, slug: str, body: str, names: Map<str, str>) -> str {
+    let text = fields_in(body)
+    let doc = read(text)
+    let games = column(doc, b.games)
+    let wins = column(doc, b.wins)
+    let score = column(doc, b.score)
+    let rows = [Standing { player: g.0.clone(), games: number_of(games, g.0), wins: number_of(wins, g.0), score: number_of(score, g.0) } for g in games]
+    rows.sort_by { x, y => ahead(x, y) }
+    rows.truncate(BOARD_MAX)
+    let lines = [object([
+        ("userId", std.json.encode(s.player)),
+        ("name", names.get_cloned(s.player) ?? std.json.encode("Player ${tail_of(s.player)}")),
+        ("games", "${s.games}"),
+        ("wins", "${s.wins}"),
+        ("score", "${s.score}"),
+    ]) for s in rows]
+    object([("slug", std.json.encode(slug)), ("rows", "[${std.text.join(lines, ",")}]")])
+}
+
+priv fn number_of(map: Vec<(str, str)>, player: str) -> i64 { std.num.parse_i64(value_of(map, player) ?? "0") ?? 0 }
+
+/// Most wins first, then the highest score, then the most games.
+priv fn ahead(x: Standing, y: Standing) -> std.Ordering {
+    if x.wins != y.wins { return y.wins.cmp(x.wins) }
+    if x.score != y.score { return y.score.cmp(x.score) }
+    if x.games != y.games { return y.games.cmp(x.games) }
+    x.player.cmp(y.player)
+}
+
+/// The end of an id, to tell apart players with no name. Ids tend to start alike.
+priv fn tail_of(id: str) -> str {
+    let tail = id[std.u64.saturating_sub(id.len(), 4)..id.len()].clone()
+    std.text.ascii_upper_str(tail)
+}

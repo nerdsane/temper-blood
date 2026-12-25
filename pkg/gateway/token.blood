@@ -1,0 +1,135 @@
+/// The tokens this gateway signs its guests in with: JWTs signed with ES256 (RFC 7518, 3.4). Temper checks
+/// them with the public half of the key, so whoever holds the private half says who every guest is.
+namespace temper_gateway
+
+/// What a token says of who signed it, who it is for, and with which of the signer's keys.
+@derive(Eq, Show)
+pub struct Realm { pub issuer: str, pub audience: str, pub kid: str }
+
+/// Who signs. It holds the private key, so it has no `Show`.
+pub struct Issuer {
+    priv secret: [u8; 32],
+    /// The public key as its uncompressed point: 65 bytes that start with 4.
+    priv point: Vec<u8>,
+    priv realm: Realm,
+}
+
+@derive(Eq, Show)
+pub struct BadKey { why: str }
+
+/// The issuer whose private key is these 64 hex digits. What is wrong with them is said without them.
+pub fn Issuer.open(key_hex: str, realm: Realm) -> Issuer fails { BadKey } {
+    let raw = std.enc.hex_decode_vec(key_hex) catch { std.Malformed { .. } => fail BadKey { why: "the key should be 64 hex digits" } }
+    if raw.len() != 32 { fail BadKey { why: "the key should be 64 hex digits" } }
+    let secret = tls.array32(raw.view_of())
+    if !tls.p256_scalar_valid(secret) { fail BadKey { why: "the key is not a P-256 private key" } }
+    let point = std.bytes.Bytes.new()
+    tls.p256_public(secret, mut point)
+    Issuer { secret, point: std.bytes.Bytes.into_vec(move point), realm: realm.clone() }
+}
+
+/// 64 hex digits that are a new private key.
+pub fn new_key_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        // About one number in 2^32 is too large for the curve.
+        let raw = std.sys.Random.bytes(32)?
+        if tls.p256_scalar_valid(tls.array32(raw.view_of())) { return std.enc.hex_str(raw.view_of()) }
+    }
+}
+
+/// The public key as `temper-blood serve` reads it from `TEMPER_JWT_ES256_PUBLIC_KEY`.
+pub fn Issuer.public_hex(i: Issuer) -> str { std.enc.hex_str(i.point.view_of()) }
+
+/// A token for `subject`, good for `ttl_secs` from `now_secs`. It has no `kind`: Temper takes that for the kind
+/// of an agent, and would then not know the guest for a person.
+pub fn Issuer.sign(i: Issuer, subject: str, now_secs: u64, ttl_secs: u64) -> str {
+    let head = object([("alg", "\"ES256\""), ("typ", "\"JWT\""), ("kid", std.json.encode(i.realm.kid))])
+    let claims = object([
+        ("iss", std.json.encode(i.realm.issuer)),
+        ("aud", std.json.encode(i.realm.audience)),
+        ("sub", std.json.encode(subject)),
+        ("exp", "${now_secs + ttl_secs}"),
+        ("iat", "$now_secs"),
+    ])
+    let signed = "${wrapped(std.bytes.of_str(head))}.${wrapped(std.bytes.of_str(claims))}"
+    let der = tls.ecdsa_p256_sign(i.secret, std.crypto.sha256(std.bytes.of_str(signed)))
+    "$signed.${wrapped(raw_signature(der))}"
+}
+
+/// Who a token of this issuer's is for, if it still holds. A token of anyone else's says nothing.
+pub fn Issuer.verify(i: Issuer, token: str, now_secs: u64) -> Option<str> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let der = der_signature(unwrapped(parts[2])?)?
+    let digest = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}"))
+    if (try tls.ecdsa_verify(.P256, i.point, digest, der)).is_err() { return .None }
+    let head = std.json.Doc.parse_bytes(unwrapped(parts[0])?) catch { std.json.Bad { .. } => return .None }
+    if head.root().get("alg")?.as_str() != .Some("ES256") { return .None }
+    let doc = std.json.Doc.parse_bytes(unwrapped(parts[1])?) catch { std.json.Bad { .. } => return .None }
+    let claims = doc.root()
+    if claims.get("iss")?.as_str() != .Some(i.realm.issuer.clone()) || claims.get("aud")?.as_str() != .Some(i.realm.audience.clone()) { return .None }
+    if claims.get("exp")?.as_i64()? <= now_secs.to_i64() { return .None }
+    claims.get("sub")?.as_str()
+}
+
+priv fn wrapped(bytes: Vec<u8>) -> str { std.enc.base64_str(bytes.view_of(), .UrlNoPad) }
+
+priv fn unwrapped(part: str) -> Option<Vec<u8>> {
+    let raw = std.bytes.of_str(part)
+    (try std.enc.base64_decode_vec(raw.view_of(), .UrlNoPad)).ok()
+}
+
+/// A JWT's signature is `r` and `s` in 32 bytes each. The signer writes them in DER: a sequence of two
+/// numbers, in which a number has no spare zeros and its first bit is its sign.
+priv fn raw_signature(der: Vec<u8>) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    // Both are short, so every length is one byte: 0x30, all, 0x02, r's, r, 0x02, s's, s.
+    let at: u64 = 2
+    for _ in 0..2 {
+        let size = der[at + 1].to_u64()
+        let number = der.slice(at + 2, at + 2 + size)
+        for _ in size..32 { raw.push(0) }
+        for b in number.slice(std.u64.saturating_sub(size, 32), size) { raw.push(b) }
+        at += 2 + size
+    }
+    raw
+}
+
+/// The same signature in DER, as the verifier reads it.
+priv fn der_signature(raw: Vec<u8>) -> Option<Vec<u8>> {
+    if raw.len() != 64 { return .None }
+    let numbers: Vec<u8> = []
+    for half in [raw.slice(0, 32), raw.slice(32, 64)] {
+        let digits = half.slice(half.find_index({ b => b != 0 }) ?? 31, 32)
+        let positive = digits[0] < 0x80
+        numbers.push(0x02)
+        numbers.push((digits.len() + if positive { 0 } else { 1 }).to_u8())
+        if !positive { numbers.push(0) }
+        for b in digits { numbers.push(b) }
+    }
+    let der: Vec<u8> = [0x30, numbers.len().to_u8()]
+    for b in numbers { der.push(b) }
+    .Some(der)
+}
+
+/// A guest who comes back is known by the token they had.
+@derive(std.Json)
+priv struct GuestAsk { previous: Option<str> = .None }
+
+/// What every guest's name starts with. No other subject this gateway signs for does.
+priv const GUEST: str = "guest-"
+
+/// Sign a guest in: the one an earlier token of this gateway's names, or a new one called `fresh`.
+pub fn Issuer.guest(i: Issuer, body: Vec<u8>, fresh: str, now_secs: u64, ttl_secs: u64) -> Answer {
+    let ask = GuestAsk {}
+    if !body.is_empty() {
+        ask = std.json.decode_bytes(body) catch { std.json.Bad { .. } => return Answer.refuse(400, "the body should be a JSON object, and may have a previous token") }
+    }
+    let known: Option<str> = if ask.previous is .Some(token) { i.verify(token, now_secs) } else { .None }
+    let subject: str = if known is .Some(one) && one.starts_with(GUEST) { one.clone() } else { "$GUEST$fresh" }
+    Answer.json(200, object([
+        ("token", std.json.encode(i.sign(subject, now_secs, ttl_secs))),
+        ("subject", std.json.encode(subject)),
+        ("expiresAt", "${(now_secs + ttl_secs) * 1_000}"),
+    ]))
+}

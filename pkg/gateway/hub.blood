@@ -1,0 +1,155 @@
+/// What this gateway remembers of the records people have open: what each looks like, who is there, and the
+/// frames that wait for their turn. It is all plain data that one loop owns, and nothing here waits.
+namespace temper_gateway
+
+/// A record that some socket follows. One read at a time watches it for all of them.
+@derive(Eq, Show)
+pub struct Hub {
+    pub key: Key,
+    /// Tells the reads of this hub from those of an earlier one for the same record.
+    pub serial: u64,
+    /// The record as this gateway last read it, or `.None` before the first time.
+    pub latest: Option<Snapshot> = .None,
+    pub reading: bool = false,
+    /// When to read again.
+    pub read_ms: u64 = 0,
+    /// Whether the last read failed, so that what is wrong is said once.
+    pub failing: bool = false,
+    /// How many reads in a row were of no use.
+    pub misses: u64 = 0,
+}
+
+/// How soon to read again after a read that Temper held for as long as it does.
+priv const HELD_MS: u64 = 25
+
+/// How long to wait after so many tries in a row that were of no use: half a second, and twice as long each
+/// time up to 16 seconds. A Temper that is behind only falls further back if it is asked as often as before.
+pub fn wait_after(misses: u64) -> u64 { 500 << std.num.min(misses, 5) }
+
+/// Take what a read found. True if the record has moved.
+pub fn Hub.take(mut h: Hub, s: Snapshot, was_held: bool, now_ms: u64) -> bool {
+    h.reading = false
+    h.failing = false
+    // One read may be answered after a later one.
+    let is_new = if h.latest is .Some(old) { s.position > old.position } else { true }
+    if is_new { h.latest = .Some(s.clone()) }
+    if is_new || was_held {
+        h.misses = 0
+        h.read_ms = if is_new { now_ms } else { now_ms + HELD_MS }
+    } else {
+        h.read_ms = now_ms + wait_after(h.misses)
+        h.misses += 1
+    }
+    is_new
+}
+
+/// Take that a read failed. True if the one before did not.
+pub fn Hub.fail(mut h: Hub, now_ms: u64) -> bool {
+    let is_first = !h.failing
+    h.reading = false
+    h.failing = true
+    h.read_ms = now_ms + wait_after(h.misses)
+    h.misses += 1
+    is_first
+}
+
+// ---- Frames that no record keeps
+
+/// The shortest time between two frames of one socket on one channel, unless `--ephemeral-min-ms` says so.
+pub const GAP_MS: u64 = 40
+
+/// How many channels one socket may use within one gap.
+priv const LANES_MAX: u64 = 8
+
+/// One channel of a socket.
+@derive(Eq, Show)
+pub struct Lane { pub key: Key, pub channel: str, priv next_ms: u64, priv held: Option<str> }
+
+/// A socket's channels. The first frame goes at once. Of those that come before the gap is over only the
+/// last is kept, and it goes when the gap is over, so that what others see last is what the sender meant.
+@derive(Eq, Show)
+pub struct Lanes { priv all: Vec<Lane> = [] }
+
+/// Whether this frame may go now. If not, it waits in place of the one that waited before it.
+pub fn Lanes.offer(mut l: Lanes, key: Key, channel: str, data: str, now_ms: u64, gap_ms: u64) -> bool {
+    // A lane whose gap is over and that holds nothing says nothing more than no lane.
+    l.all.retain { lane => lane.held.is_some() || lane.next_ms > now_ms }
+    let .Some(at) = l.all.find_index({ lane => lane.key == key && lane.channel == channel }) else {
+        if l.all.len() >= LANES_MAX { return false }
+        l.all.push(Lane { key: key.clone(), channel: channel.clone(), next_ms: now_ms + gap_ms, held: .None })
+        return true
+    }
+    l.all[at].held = .Some(data.clone())
+    false
+}
+
+/// The frames whose turn has come.
+pub fn Lanes.due(mut l: Lanes, now_ms: u64, gap_ms: u64) -> Vec<(Key, str, str)> {
+    let all: Vec<(Key, str, str)> = []
+    for lane in mut l.all {
+        if lane.next_ms > now_ms { continue }
+        if lane.held.take() is .Some(data) {
+            all.push((lane.key.clone(), lane.channel.clone(), data))
+            lane.next_ms = now_ms + gap_ms
+        }
+    }
+    all
+}
+
+/// When the next frame's turn comes, if one waits.
+pub fn Lanes.next_ms(l: Lanes) -> Option<u64> {
+    let first: Option<u64> = .None
+    for lane in l.all { if lane.held.is_some() { first = .Some(std.num.min(first ?? lane.next_ms, lane.next_ms)) } }
+    first
+}
+
+// ---- Who is there
+
+/// A player who has a record open, or had it open and has yet to be said to have left. Several sockets of
+/// one player are one seat.
+@derive(Eq, Show)
+pub struct Seat {
+    pub key: Key,
+    pub subject: str,
+    pub sockets: u64,
+    /// Whether the record is there and not over. One that is not has nobody to be told.
+    pub open: bool,
+    /// What the record was last told: that they are there, or not. `.None` if that is not known.
+    pub told: Option<bool> = .None,
+    /// The move under way, or the one to try again: what it tells, and its idempotency key.
+    pub telling: Option<(bool, str)> = .None,
+    pub asking: bool = false,
+    pub again_ms: u64 = 0,
+    pub misses: u64 = 0,
+}
+
+/// What to tell the record now, if anything. `fresh` is a new idempotency key, and a move that is tried
+/// again keeps the one it had.
+pub fn Seat.next(mut s: Seat, now_ms: u64, fresh: str) -> Option<(bool, str)> {
+    if s.asking || now_ms < s.again_ms { return .None }
+    let is_there = s.sockets > 0
+    if !s.open { s.told = .Some(is_there) }
+    if s.told == .Some(is_there) { return .None }
+    let move_now: (bool, str) = if s.telling is .Some(before) && before.0 == is_there { before.clone() } else { (is_there, fresh.clone()) }
+    s.telling = .Some(move_now.clone())
+    s.asking = true
+    .Some(move_now)
+}
+
+/// Take what came of the move. A record that says no is not asked again, because a stranger who only watches
+/// is nobody to it. If there was no answer, nobody knows what it was told.
+pub fn Seat.heard(mut s: Seat, reply: Reply, now_ms: u64) {
+    s.asking = false
+    let unknown = reply is .Lost { .. } || (reply is .Refused { status, .. } && status >= 500)
+    if unknown {
+        s.told = .None
+        s.again_ms = now_ms + wait_after(s.misses)
+        s.misses += 1
+        return
+    }
+    s.misses = 0
+    if s.telling.take() is .Some(t) { s.told = .Some(t.0) }
+}
+
+/// Whether there is nothing more to say about someone who has left.
+pub fn Seat.is_done(s: Seat) -> bool { s.sockets == 0 && !s.asking && s.told == .Some(false) }

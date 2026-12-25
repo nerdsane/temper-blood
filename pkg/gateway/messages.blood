@@ -1,0 +1,127 @@
+/// What a browser and this gateway say to each other, one JSON object in each WebSocket message.
+///
+/// A browser sends MOVE, EPHEMERAL, SUBSCRIBE, UNSUBSCRIBE and PING. It is sent HELLO, SNAPSHOT, ACK, ERROR,
+/// EPHEMERAL and PONG. A MOVE or an EPHEMERAL that names no record is about the one in the socket's path.
+namespace temper_gateway
+
+/// Which record of the socket's app a message is about, if it says.
+@derive(Eq, Show)
+pub struct Target { pub record: str, pub id: str }
+
+@derive(Eq, Show)
+pub enum Ask {
+    /// `command` is the client's name for this move, which its answer gives back. `input` is a JSON object.
+    Move { command: str, name: str, input: str, target: Option<Target> },
+    /// `data` is JSON.
+    Ephemeral { channel: str, data: str, target: Option<Target> },
+    /// `is_back` if the client has seen the record before.
+    Subscribe { target: Target, is_back: bool },
+    Unsubscribe { target: Target },
+    Ping,
+}
+
+/// What is wrong with a message, and the move it was about if it named one.
+@derive(Eq, Show)
+pub struct BadAsk { pub command: Option<str>, pub why: str }
+
+/// The most an EPHEMERAL may hold. It goes to everyone on the record, many times a second.
+pub const EPHEMERAL_MAX: u64 = 2_048
+pub const CHANNEL_MAX: u64 = 32
+
+pub fn Ask.parse(text: str) -> Ask fails { BadAsk } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail wrong("the message is not JSON") }
+    let root = doc.root()
+    if !root.is_object() { fail wrong("the message should be a JSON object") }
+    match text_in(root, "type") ?? "" {
+        "PING" => .Ping,
+        "MOVE" => {
+            let command = text_in(root, "commandId") ?? ""
+            if !is_command(command) { fail wrong("the commandId should be 8 to 64 letters, digits, `_` or `-`") }
+            let name = text_in(root, "move") ?? ""
+            if name.is_empty() || name.len() > 64 || !std.bytes.of_str(name).all({ b => is_word_byte(b) }) { fail BadAsk { command: .Some(command), why: "the move is not a name" } }
+            let input: str = "{}"
+            if root.get("input") is .Some(given) && !given.is_null() {
+                if !given.is_object() { fail BadAsk { command: .Some(command), why: "the input should be a JSON object" } }
+                input = given.encode()
+            }
+            let target = target_in(root) catch { BadAsk { why, .. } => fail BadAsk { command: .Some(command), why } }
+            .Move { command, name, input, target }
+        },
+        "EPHEMERAL" => {
+            let channel = text_in(root, "channel") ?? ""
+            if channel.is_empty() || channel.len() > CHANNEL_MAX { fail wrong("the channel should be a name of up to $CHANNEL_MAX bytes") }
+            let .Some(data) = root.get("data") else { fail wrong("there is no data") }
+            let said = data.encode()
+            if said.len() > EPHEMERAL_MAX { fail wrong("the data is longer than $EPHEMERAL_MAX bytes") }
+            .Ephemeral { channel, data: said, target: target_in(root)? }
+        },
+        "SUBSCRIBE" => {
+            let .Some(target) = target_in(root)? else { fail wrong("there is no record") }
+            .Subscribe { target, is_back: root.get("lastPosition") is .Some(n) && n.is_number() }
+        },
+        "UNSUBSCRIBE" => {
+            let .Some(target) = target_in(root)? else { fail wrong("there is no record") }
+            .Unsubscribe { target }
+        },
+        _ => fail wrong("the type is none this gateway knows"),
+    }
+}
+
+priv fn wrong(why: str) -> BadAsk { BadAsk { command: .None, why: why.clone() } }
+
+priv fn text_in(n: std.json.DocNode, name: str) -> Option<str> { n.get(name)?.as_str() }
+
+priv fn is_command(text: str) -> bool { text.len() >= 8 && text.len() <= 64 && std.bytes.of_str(text).all { b => is_word_byte(b) || b == '-' } }
+
+/// The record a message names, `.None` if it names none.
+priv fn target_in(root: std.json.DocNode) -> Option<Target> fails { BadAsk } {
+    let record = text_in(root, "record")
+    let id = text_in(root, "id")
+    if record.is_none() && id.is_none() { return .None }
+    if record is .Some(r) && id is .Some(i) && is_id(r) && is_id(i) { return .Some(Target { record: r.clone(), id: i.clone() }) }
+    fail wrong("the record and the id should both be names")
+}
+
+// ---- What is sent
+
+pub fn hello_text(subject: str, now_ms: u64) -> str { object([("type", "\"HELLO\""), ("subject", std.json.encode(subject)), ("serverTime", "$now_ms")]) }
+
+pub fn pong_text(now_ms: u64) -> str { object([("type", "\"PONG\""), ("serverTime", "$now_ms")]) }
+
+/// A record as it is now. `reason` says why it is sent: `initial` or `reconnect` for the first one, and
+/// `commit` once it has moved.
+pub fn snapshot_text(target: Target, s: Snapshot, reason: str, now_ms: u64) -> str {
+    object([
+        ("type", "\"SNAPSHOT\""),
+        ("record", std.json.encode(target.record)),
+        ("id", std.json.encode(target.id)),
+        ("position", "${s.position}"),
+        ("data", s.body.clone()),
+        ("serverTime", "$now_ms"),
+        ("reason", std.json.encode(reason)),
+    ])
+}
+
+/// A move that was made, and the player it showed its maker to be.
+pub fn ack_text(command: str, s: Snapshot, player: Option<str>) -> str {
+    let members: Vec<(str, str)> = [("type", "\"ACK\""), ("commandId", std.json.encode(command)), ("position", "${s.position}"), ("result", s.body.clone())]
+    if player is .Some(id) { members.push(("playerId", std.json.encode(id))) }
+    object(members)
+}
+
+/// `error` is JSON.
+pub fn error_text(command: Option<str>, status: u64, error: str) -> str {
+    let named: str = if command is .Some(id) { std.json.encode(id) } else { "null" }
+    object([("type", "\"ERROR\""), ("commandId", named), ("status", "$status"), ("error", error.clone())])
+}
+
+pub fn ephemeral_text(target: Target, channel: str, from: str, data: str) -> str {
+    object([
+        ("type", "\"EPHEMERAL\""),
+        ("record", std.json.encode(target.record)),
+        ("id", std.json.encode(target.id)),
+        ("channel", std.json.encode(channel)),
+        ("from", std.json.encode(from)),
+        ("data", data.clone()),
+    ])
+}

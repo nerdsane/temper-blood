@@ -1,0 +1,114 @@
+/// Requests, messages and the files of a UI.
+namespace temper_gateway
+
+priv fn parsed(text: str) -> Parsed {
+    let raw = std.bytes.of_str(text)
+    parse_request(raw.view_of())
+}
+
+test "a request is read with its query and its body, and what follows is left" {
+    let text = "POST /a/b?x=1&token=a%2Eb HTTP/1.1\r\nHost: h\r\ncontent-length: 2\r\n\r\n{}GET"
+    let .Whole { request, used } = parsed(text) else { assert false; return }
+    assert request.method == "POST" && request.path == "/a/b" && request.body == ['{', '}'] && request.keep_alive
+    assert request.asked("token") == .Some("a.b") && request.asked("x") == .Some("1") && request.asked("y") == .None
+    assert request.header("HOST") == .Some("h") && used == text.len() - 3
+    for n in 0..text.len() - 3 { assert parsed(text[0..n].clone()) == .Partial }
+}
+
+test "a request that could be read in two ways is turned away" {
+    let cases: Vec<(str, u64)> = [
+        ("GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 501),
+        ("GET / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n", 413),
+        ("GET / HTTP/1.1\r\nContent-Length : 1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400),
+        ("GET / HTTP/2\r\n\r\n", 505),
+        ("hello\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nX: ${"x".repeat(HEAD_MAX)}", 431),
+    ]
+    for (text, status) in cases { assert parsed(text) is .Bad { answer } && answer.status == status }
+}
+
+test "an answer says what it holds" {
+    let out = std.bytes.Bytes.new()
+    write_answer(mut out, Answer.redirect(301, "/ui/"), false)
+    assert out.to_str()? == "HTTP/1.1 301 Moved Permanently\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\nX-Content-Type-Options: nosniff\r\nLocation: /ui/\r\nConnection: close\r\n\r\n/ui/\n"
+}
+
+// ---- Messages
+
+test "each message is read, and is about the record it names" {
+    assert Ask.parse(r#"{"type":"PING"}"#)? == .Ping
+    assert Ask.parse(r#"{"type":"MOVE","commandId":"abcd-1234","move":"go","input":{"n":1}}"#)? == .Move { command: "abcd-1234", name: "go", input: r#"{"n":1}"#, target: .None }
+    assert Ask.parse(r#"{"type":"MOVE","commandId":"abcd-1234","move":"go","record":"Hall","id":"h"}"#)? == .Move { command: "abcd-1234", name: "go", input: "{}", target: .Some(Target { record: "Hall", id: "h" }) }
+    assert Ask.parse(r#"{"type":"EPHEMERAL","channel":"POINT","data":[1]}"#)? == .Ephemeral { channel: "POINT", data: "[1]", target: .None }
+    assert Ask.parse(r#"{"type":"SUBSCRIBE","record":"Hall","id":"h","lastPosition":0}"#)? == .Subscribe { target: Target { record: "Hall", id: "h" }, is_back: true }
+    assert Ask.parse(r#"{"type":"UNSUBSCRIBE","record":"Hall","id":"h"}"#)? == .Unsubscribe { target: Target { record: "Hall", id: "h" } }
+}
+
+priv fn refused(text: str) -> Option<BadAsk> {
+    let asked = try Ask.parse(text)
+    if asked is .Err(bad) { .Some(bad.clone()) } else { .None }
+}
+
+test "a message that asks for nothing is an error, with the move's own name if it has one" {
+    for text in ["", "[]", "{}", r#"{"type":"JUMP"}"#, r#"{"type":"MOVE","commandId":"short","move":"go"}"#, r#"{"type":"SUBSCRIBE","record":"Hall"}"#, r#"{"type":"SUBSCRIBE","record":"Hall","id":"a/b"}"#, r#"{"type":"EPHEMERAL","channel":"POINT"}"#] {
+        assert refused(text) is .Some(bad) && bad.command.is_none()
+    }
+    for rest in [r#""move":"a/b""#, r#""move":"go","input":[1]"#, r#""move":"go","id":"h""#] {
+        assert refused("{\"type\":\"MOVE\",\"commandId\":\"abcd-1234\",$rest}") is .Some(bad) && bad.command == .Some("abcd-1234")
+    }
+    let long = "x".repeat(EPHEMERAL_MAX)
+    assert refused("{\"type\":\"EPHEMERAL\",\"channel\":\"POINT\",\"data\":\"$long\"}").is_some()
+}
+
+test "what is sent has the shape that browsers read" {
+    let hall = Target { record: "Hall", id: "h" }
+    assert hello_text("ann", 5) == r#"{"type":"HELLO","subject":"ann","serverTime":5}"#
+    assert snapshot_text(hall, Snapshot { position: 0, body: "null" }, "initial", 5) == r#"{"type":"SNAPSHOT","record":"Hall","id":"h","position":0,"data":null,"serverTime":5,"reason":"initial"}"#
+    assert ack_text("abcd-1234", Snapshot { position: 2, body: "{}" }, .Some("p1")) == r#"{"type":"ACK","commandId":"abcd-1234","position":2,"result":{},"playerId":"p1"}"#
+    assert error_text(.None, 400, "\"no\"") == r#"{"type":"ERROR","commandId":null,"status":400,"error":"no"}"#
+    assert ephemeral_text(hall, "POINT", "p1", "[1]") == r#"{"type":"EPHEMERAL","record":"Hall","id":"h","channel":"POINT","from":"p1","data":[1]}"#
+}
+
+// ---- Files
+
+test "no spelling of a path leads out of the UI" {
+    assert clean_path("assets//x.js") == .Some("assets/x.js") && clean_path("") == .Some("") && clean_path("a%20b") == .Some("a b")
+    for bad in ["../x", "a/../../x", "%2e%2e/x", "..%2fx", "a/%2E./x", ".env", "a/.git/x", "..%5cx", "a%00", "%zz"] { assert clean_path(bad) == .None }
+}
+
+test "files are told apart by their names" {
+    let cases: Vec<(str, str)> = [
+        ("index.html", "text/html; charset=utf-8"),
+        ("a/x.js", "application/javascript; charset=utf-8"),
+        ("x.CSS", "text/css; charset=utf-8"),
+        ("x.svg", "image/svg+xml"),
+        ("x.webmanifest", "application/manifest+json"),
+        ("x.png", "image/png"),
+        ("x.json", "application/json"),
+        ("x.woff2", "font/woff2"),
+        ("a.b/x", "application/octet-stream"),
+    ]
+    for (name, kind) in cases { assert media_type(name) == kind }
+}
+
+test "a page of the app is its index, and a missing file is missing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("gateway")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ui = "${dir.path()}/ui"
+        std.sys.Fs.make_dir_all("$ui/assets")?
+        for (name, text) in [("ui/index.html", "<p>"), ("ui/assets/x-1.js", "1"), ("secret.txt", "no")] {
+            let bytes = std.bytes.of_str(text)
+            std.sys.Fs.write_atomic("${dir.path()}/$name", bytes.view_of())?
+        }
+        let asset = ui_file(ui, "assets/x-1.js")
+        assert asset.status == 200 && asset.body == ['1'] && asset.headers == [("Cache-Control", "public, max-age=31536000, immutable")]
+        for page in ["", "index.html", "games/a/b"] {
+            let answer = ui_file(ui, page)
+            assert answer.status == 200 && answer.body == std.bytes.of_str("<p>") && answer.headers == [("Cache-Control", "no-cache")]
+        }
+        for missing in ["assets/x-2.js", "../secret.txt", "%2e%2e/secret.txt", "secret.txt"] { assert ui_file(ui, missing).status == 404 }
+    }
+}

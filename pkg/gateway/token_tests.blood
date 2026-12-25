@@ -1,0 +1,121 @@
+/// Guests' tokens: signed and checked, against the RFC's own example and against each way to forge one.
+namespace temper_gateway
+
+/// The private key of RFC 7515's ES256 example (A.3).
+priv const RFC_KEY: str = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"
+priv const RFC_TOKEN: str = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+
+priv const NOW: u64 = 1_700_000_000
+
+priv fn realm() -> Realm { Realm { issuer: "https://site.test/", audience: "records", kid: "k1" } }
+
+priv fn rfc_key_hex() -> str {
+    let raw = unwrapped(RFC_KEY) ?? []
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn issuer() -> Issuer fails { BadKey } { Issuer.open(rfc_key_hex(), realm())? }
+
+/// The claims of a token, unchecked.
+priv fn claims_of(token: str) -> str {
+    let raw = unwrapped(token.split(".")[1]) ?? []
+    std.Vec.to_str(raw) ?? ""
+}
+
+test "the public key is the RFC's, as Temper reads it" {
+    let x = unwrapped("f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU") ?? []
+    let y = unwrapped("x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0") ?? []
+    assert issuer()?.public_hex() == "04${std.enc.hex_str(x.view_of())}${std.enc.hex_str(y.view_of())}"
+}
+
+test "the RFC's signature holds, and not over anything else" {
+    let i = issuer()?
+    let parts = RFC_TOKEN.split(".")
+    let sig = der_signature(unwrapped(parts[2]) ?? []) ?? []
+    let good = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}"))
+    let other = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}A"))
+    let point = std.enc.hex_decode_vec(i.public_hex())?
+    assert (try tls.ecdsa_verify(.P256, point, good, sig)).is_ok()
+    assert (try tls.ecdsa_verify(.P256, point, other, sig)).is_err()
+}
+
+test "a token says who it is for and holds until it ends" {
+    let i = issuer()?
+    let token = i.sign("guest-1", NOW, 60)
+    assert token.split(".").len() == 3
+    assert (unwrapped(token.split(".")[2]) ?? []).len() == 64
+    assert claims_of(token) == r#"{"iss":"https://site.test/","aud":"records","sub":"guest-1","exp":1700000060,"iat":1700000000}"#
+    assert i.verify(token, NOW) == .Some("guest-1")
+    assert i.verify(token, NOW + 59) == .Some("guest-1")
+    assert i.verify(token, NOW + 60) == .None
+}
+
+test "signatures hold whatever the size of their numbers" {
+    // One in 128 of these has a number with a spare zero in front, and half have one that needs a zero.
+    let i = issuer()?
+    for n in 0..200 { assert i.verify(i.sign("guest-$n", NOW, 60), NOW) == .Some("guest-$n") }
+}
+
+test "a token that was changed, or is another's, says nothing" {
+    let i = issuer()?
+    let token = i.sign("guest-1", NOW, 60)
+    let parts = token.split(".")
+    let claims = wrapped(std.bytes.of_str(claims_of(token).replace("guest-1", "guest-2")))
+    assert i.verify("${parts[0]}.$claims.${parts[2]}", NOW) == .None
+    let head = wrapped(std.bytes.of_str(r#"{"alg":"none"}"#))
+    assert i.verify("$head.${parts[1]}.", NOW) == .None
+    assert i.verify("$head.${parts[1]}.${parts[2]}", NOW) == .None
+    assert i.verify("${parts[0]}.${parts[1]}", NOW) == .None
+    assert i.verify("", NOW) == .None
+    assert i.verify(RFC_TOKEN, 1_300_000_000) == .None
+
+    let site = Issuer.open(rfc_key_hex(), Realm { issuer: "https://other.test/", ..realm() })?
+    let use_for = Issuer.open(rfc_key_hex(), Realm { audience: "others", ..realm() })?
+    let key = Issuer.open("${"0".repeat(63)}1", realm())?
+    assert i.verify(site.sign("guest-1", NOW, 60), NOW) == .None
+    assert i.verify(use_for.sign("guest-1", NOW, 60), NOW) == .None
+    assert i.verify(key.sign("guest-1", NOW, 60), NOW) == .None
+}
+
+test "only a number of the curve is a key, and what is wrong is said without it" {
+    for bad in ["", "12", "z".repeat(64), "0".repeat(64), "f".repeat(64), "1".repeat(66)] {
+        let opened = try Issuer.open(bad, realm())
+        assert opened is .Err(e) && (bad.is_empty() || !e.why.contains(bad))
+    }
+}
+
+test "a new key is a key, and no two are the same" {
+    provide { std.sys.Random.Live } {
+        let one = new_key_hex()?
+        let other = new_key_hex()?
+        assert one.len() == 64 && one != other
+        assert Issuer.open(one, realm())?.public_hex().len() == 130
+    }
+}
+
+@derive(std.Json)
+priv struct Signed { token: str, subject: str, expiresAt: u64 }
+
+priv fn guest(i: Issuer, body: str, fresh: str, at: u64) -> Signed fails { std.json.Bad } {
+    let answer = i.guest(std.bytes.of_str(body), fresh, at, 60)
+    std.json.decode_bytes(answer.body)?
+}
+
+test "a guest is new, or who their last token says" {
+    let i = issuer()?
+    let first = guest(i, "", "aa11", NOW)?
+    assert first.subject == "guest-aa11" && first.expiresAt == 1_700_000_060_000
+    assert i.verify(first.token, NOW) == .Some("guest-aa11")
+    assert guest(i, "{}", "bb22", NOW)?.subject == "guest-bb22"
+    assert guest(i, r#"{"previous":null}"#, "bb22", NOW)?.subject == "guest-bb22"
+
+    let again = guest(i, object([("previous", std.json.encode(first.token))]), "bb22", NOW + 30)?
+    assert again.subject == "guest-aa11" && again.expiresAt == 1_700_000_090_000
+    // One that has ended or was made up keeps nobody.
+    assert guest(i, object([("previous", std.json.encode(first.token))]), "bb22", NOW + 60)?.subject == "guest-bb22"
+    assert guest(i, r#"{"previous":"a.b.c"}"#, "bb22", NOW)?.subject == "guest-bb22"
+    // This gateway signs for itself too, and nobody may go on as it.
+    let own = i.sign("temper-gateway", NOW, 60)
+    assert guest(i, object([("previous", std.json.encode(own))]), "bb22", NOW)?.subject == "guest-bb22"
+    assert i.guest(std.bytes.of_str("no"), "bb22", NOW, 60).status == 400
+}

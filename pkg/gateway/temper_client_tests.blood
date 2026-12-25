@@ -1,0 +1,80 @@
+/// Maps as the browsers read them, by what an OpenAPI document says of fields with made-up names.
+namespace temper_gateway
+
+/// A record with a map of each kind Temper writes, and with objects that only look like maps.
+priv const SCHEMAS: str = r#"{"Crate": {"type": "object", "properties": {
+  "id": {"type": "string"},
+  "place": {"type": "string", "enum": ["Open", "Shut"]},
+  "tally": {"type": "object", "additionalProperties": {"type": "integer"}},
+  "shelves": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "boolean"}}},
+  "rows": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "integer"}}},
+  "maybe": {"anyOf": [{"type": "object", "additionalProperties": {"type": "string"}}, {"type": "null"}]},
+  "odd": {"anyOf": [{"type": "object", "additionalProperties": {"type": "integer"}}, {"type": "array", "items": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "integer"}}]}}]},
+  "either": {"anyOf": [{"oneOf": [{"type": "string", "enum": ["None"]}]}, {"type": "object", "additionalProperties": {"type": "integer"}}]},
+  "holder": {"oneOf": [
+    {"type": "string", "enum": ["Nobody"]},
+    {"type": "object", "properties": {"Human": {"type": "string"}}, "required": ["Human"], "additionalProperties": false},
+    {"type": "object", "properties": {"Crew": {"type": "object", "additionalProperties": {"type": "integer"}}}, "required": ["Crew"], "additionalProperties": false}
+  ]}
+}}}"#
+
+/// These fields of a Crate, as a browser reads them.
+priv fn shown(fields: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(fields)?
+    in_pairs(SCHEMAS, "Crate", doc.root())
+}
+
+test "a map is a list of pairs, and in the order it came" {
+    assert shown(r#"{"tally":{"b":2,"a":1}}"#)? == r#"{"tally":[["b",2],["a",1]]}"#
+    assert shown(r#"{"tally":{}}"#)? == r#"{"tally":[]}"#
+    assert shown(r#"{"tally":{"a \"b\"":1}}"#)? == r#"{"tally":[["a \"b\"",1]]}"#
+}
+
+test "maps in maps, in lists, in options and in cases are pairs too" {
+    assert shown(r#"{"shelves":{"top":{"x":true}}}"#)? == r#"{"shelves":[["top",[["x",true]]]]}"#
+    assert shown(r#"{"rows":[{"a":1},{}]}"#)? == r#"{"rows":[[["a",1]],[]]}"#
+    assert shown(r#"{"maybe":{"a":"b"}}"#)? == r#"{"maybe":[["a","b"]]}"#
+    assert shown(r#"{"maybe":null}"#)? == r#"{"maybe":null}"#
+    assert shown(r#"{"either":{"a":1}}"#)? == r#"{"either":[["a",1]]}"#
+    assert shown(r#"{"holder":{"Crew":{"a":1}}}"#)? == r#"{"holder":{"Crew":[["a",1]]}}"#
+}
+
+test "what is not a map stays as it is" {
+    for same in [r#"{"id":"c1","place":"Open"}"#, r#"{"holder":"Nobody"}"#, r#"{"holder":{"Human":"ann"}}"#, r#"{"unknown":{"a":1}}"#, "{}"] { assert shown(same)? == same }
+    // A map already in pairs stays in pairs, and so do its values.
+    assert shown(r#"{"odd":[["k",{"a":1}]]}"#)? == r#"{"odd":[["k",[["a",1]]]]}"#
+    assert shown(r#"{"odd":{"a":1}}"#)? == r#"{"odd":[["a",1]]}"#
+}
+
+test "a record the document does not know is sent as it came" {
+    let doc = std.json.Doc.parse(r#"{"tally":{"a":1}}"#)?
+    assert in_pairs(SCHEMAS, "Barrel", doc.root()) == r#"{"tally":{"a":1}}"#
+    assert in_pairs("", "Crate", doc.root()) == r#"{"tally":{"a":1}}"#
+}
+
+test "a new field is noticed, so that the document is read again" {
+    let known = std.json.Doc.parse(r#"{"fields":{"id":"c","tally":{}}}"#)?
+    let newer = std.json.Doc.parse(r#"{"fields":{"id":"c","added":{}}}"#)?
+    let bare = std.json.Doc.parse(r#"{"position":1}"#)?
+    assert knows_fields(SCHEMAS, "Crate", known.root()) && knows_fields(SCHEMAS, "Crate", bare.root())
+    assert !knows_fields(SCHEMAS, "Crate", newer.root()) && !knows_fields(SCHEMAS, "Barrel", known.root()) && !knows_fields("", "Crate", known.root())
+}
+
+test "an answer has its position by either name and keeps the rest" {
+    let read = std.json.Doc.parse(r#"{"id":"c","fields":{"tally":{"a":1}},"event_seq":7}"#)?
+    assert for_browser(SCHEMAS, "Crate", read.root()) == Snapshot { position: 7, body: r#"{"position":7,"id":"c","fields":{"tally":[["a",1]]},"event_seq":7}"# }
+    let made = std.json.Doc.parse(r#"{"ok":true,"position":9,"event_seq":7,"tally":{"a":1},"fields":{}}"#)?
+    assert for_browser(SCHEMAS, "Crate", made.root()) == Snapshot { position: 9, body: r#"{"position":9,"ok":true,"event_seq":7,"tally":{"a":1},"fields":{}}"# }
+}
+
+test "a refusal says why where browsers look for it" {
+    assert refusal(std.bytes.of_str(r#"{"ok":false,"why":"Not now."}"#)) == r#"{"ok":false,"why":"Not now.","words":"Not now."}"#
+    assert refusal(std.bytes.of_str(r#"{"why":"a","words":"b"}"#)) == r#"{"why":"a","words":"b"}"#
+    assert refusal(std.bytes.of_str("out of order")) == "\"out of order\""
+    assert refusal([0xff]) == "null"
+}
+
+test "only plain names go in a path" {
+    for good in ["BigHall", "a-b_c.1", "x".repeat(96)] { assert is_id(good) }
+    for bad in ["", "a/b", "a'b", "a b", "a?b", "é", "x".repeat(97)] { assert !is_id(bad) }
+}

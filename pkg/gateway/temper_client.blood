@@ -1,0 +1,300 @@
+/// The calls this gateway makes to Temper, and how a record's fields are written for the browser.
+///
+/// Temper writes a map as an object, `{"k": v}`. The browsers read `[[k, v], ...]`, which keeps the order and
+/// takes any key. Which fields are maps is what the app's OpenAPI document says and nothing else is.
+namespace temper_gateway
+
+/// A record of an app. `app` is the name that Temper knows it by.
+@derive(Eq, Show)
+pub struct Key { pub app: str, pub record: str, pub id: str }
+
+/// What one record looked like at one position. `body` is JSON: `null` if there is no such record.
+@derive(Eq, Show)
+pub struct Snapshot { pub position: u64, pub body: str }
+
+/// Something to ask Temper. It holds a token, so it has no `Show`.
+pub enum Errand {
+    /// Read a record. With `beyond`, once it is past that position, or when Temper has held the read for as
+    /// long as it does.
+    Read { key: Key, token: str, beyond: Option<u64>, patience_ms: u64 },
+    /// Make a move. One with the same `once` as an earlier one is not made again.
+    Move { key: Key, token: str, name: str, input: str, once: str },
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    /// The record, as a read found it or as a move left it.
+    Seen { snapshot: Snapshot },
+    /// Temper said no. `body` is JSON.
+    Refused { status: u64, body: str },
+    /// There is no answer, and a move may have been made all the same.
+    Lost { why: str },
+}
+
+/// What a call needs from the system.
+pub bundle Abroad = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+
+/// How long a move may take, and a read that waits for nothing.
+priv const MOVE_MS: u64 = 60_000
+priv const READ_MS: u64 = 10_000
+
+/// The longest answer read into memory. Temper itself takes no more than this in one move.
+priv const ANSWER_MAX: u64 = 16_777_216
+
+// ---- What each app's fields are
+
+/// The OpenAPI documents read so far. Every worker reads them.
+pub struct Shapes { priv known: Vec<Shape> }
+
+/// One app's document, and when it was read.
+priv struct Shape { app: str, schemas: str, read_ms: u64 }
+
+/// How long a document that lacks a field stands before it is read again. An app may have been given a new
+/// version, but a field that no document explains must not cost a read each time.
+priv const SHAPE_MS: u64 = 10_000
+
+pub fn Shapes.new() -> Shapes { Shapes { known: [] } }
+
+/// The `components.schemas` of an app's OpenAPI document. One read before `after_ms` does not do.
+priv fn schemas_of(shapes: std.sync.Mutex<Shapes>, base: str, app: str, after_ms: u64) -> Option<str> needs { Abroad } {
+    let found: Option<Shape> = shapes.with { s => s.known.find { one => one.app == app } }
+    if found is .Some(one) && one.read_ms >= after_ms { return .Some(one.schemas.clone()) }
+    let answer = ask("GET", "$base/apps/$app/openapi.json", [], "", READ_MS) catch { Unanswered { .. } => return .None }
+    if answer.status != 200 { return .None }
+    let doc = std.json.Doc.parse_bytes(answer.body) catch { std.json.Bad { .. } => return .None }
+    let schemas = doc.root().get("components")?.get("schemas")?.encode()
+    let fresh = Shape { app: app.clone(), schemas: schemas.clone(), read_ms: elapsed_ms() }
+    shapes.with { s => {
+        s.known.retain { one => one.app != app }
+        s.known.push(fresh.clone())
+    } }
+    .Some(schemas)
+}
+
+/// Read an app's document before anyone needs it. The app may not be there yet, and then the first read of
+/// one of its records asks again.
+pub fn learn_shape(shapes: std.sync.Mutex<Shapes>, base: str, app: str) -> bool needs { Abroad } { schemas_of(shapes, base, app, 0).is_some() }
+
+// ---- Calls
+
+/// Milliseconds on a clock that only goes forward.
+priv fn elapsed_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+@derive(Eq, Show)
+priv struct Unanswered { why: str }
+
+priv fn ask(method: str, url: str, headers: Vec<(str, str)>, body: str, ms: u64) -> temper_remote.HttpResponse needs { Abroad } fails { Unanswered } {
+    temper_remote.send_http(temper_remote.HttpRequest {
+        method: method.clone(),
+        url: url.clone(),
+        headers: [temper_remote.Header { name: h.0.clone(), value: h.1.clone() } for h in headers],
+        body: std.bytes.of_str(body),
+        timeout_ms: ms,
+        max_response_bytes: ANSWER_MAX,
+    }) catch { e => fail Unanswered { why: "$e" } }
+}
+
+/// Do one errand at the Temper at `base`.
+pub fn run_errand(shapes: std.sync.Mutex<Shapes>, base: str, errand: Errand) -> Reply needs { Abroad } {
+    match errand {
+        .Read { key, token, beyond, patience_ms } => {
+            let headers: Vec<(str, str)> = [("Authorization", "Bearer $token")]
+            if beyond is .Some(position) { headers.push(("x-temper-min-position", "${position + 1}")) }
+            let ms = if beyond.is_some() { patience_ms } else { READ_MS }
+            let answer = ask("GET", url_of(base, key), headers, "", ms) catch { Unanswered { why } => return .Lost { why } }
+            match answer.status {
+                200 => seen(shapes, base, key, answer.body),
+                404 => .Seen { snapshot: Snapshot { position: 0, body: "null" } },
+                status => .Refused { status, body: refusal(answer.body) },
+            }
+        },
+        .Move { key, token, name, input, once } => {
+            let headers: Vec<(str, str)> = [("Authorization", "Bearer $token"), ("Content-Type", "application/json"), ("Idempotency-Key", once.clone())]
+            let answer = ask("POST", "${url_of(base, key)}/App.$name", headers, input, MOVE_MS) catch { Unanswered { why } => return .Lost { why } }
+            if answer.status >= 200 && answer.status < 300 { seen(shapes, base, key, answer.body) } else { .Refused { status: answer.status, body: refusal(answer.body) } }
+        },
+    }
+}
+
+/// Every part of a key is checked by `is_id` before it gets here, so none can end the quotes.
+priv fn url_of(base: str, key: Key) -> str { "$base/apps/${key.app}/tdata/${key.record}('${key.id}')" }
+
+/// The record in an answer, as the browsers read it.
+priv fn seen(shapes: std.sync.Mutex<Shapes>, base: str, key: Key, body: Vec<u8>) -> Reply needs { Abroad } {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .Lost { why: "Temper's answer is not JSON" } }
+    if !doc.root().is_object() { return .Lost { why: "Temper's answer is not a JSON object" } }
+    let schemas = schemas_of(shapes, base, key.app, 0) ?? ""
+    if !knows_fields(schemas, key.record, doc.root()) {
+        schemas = schemas_of(shapes, base, key.app, std.u64.saturating_sub(elapsed_ms(), SHAPE_MS)) ?? ""
+        // Fields sent as they came would be read as no fields at all, so say what is missing instead.
+        if schemas.is_empty() { return .Lost { why: "Temper does not say what the fields of ${key.app} are" } }
+    }
+    .Seen { snapshot: for_browser(schemas, key.record, doc.root()) }
+}
+
+/// Whether the document says what each of these fields is.
+priv fn knows_fields(schemas: str, record: str, body: std.json.DocNode) -> bool {
+    let doc = std.json.Doc.parse(schemas) catch { std.json.Bad { .. } => return false }
+    let .Some(fields) = body.get("fields") else { return true }
+    let .Some(schema) = doc.root().get(record) else { return false }
+    let .Some(properties) = schema.get("properties") else { return false }
+    let each = fields.fields()
+    while each.next(fields) is .Some(member) { if properties.get(member.key_str()).is_none() { return false } }
+    true
+}
+
+/// Temper's answer about a record with its position first and every map of its fields in pairs. What else
+/// the answer says stays as it is. `schemas` is the app's `components.schemas`.
+pub fn for_browser(schemas: str, record: str, body: std.json.DocNode) -> Snapshot {
+    let position = count_in(body, "position") ?? count_in(body, "event_seq") ?? 0
+    let members: Vec<(str, str)> = [("position", "$position")]
+    let each = body.fields()
+    while each.next(body) is .Some(member) {
+        let name = member.key_str()
+        if name != "position" { members.push((name.clone(), if name == "fields" { in_pairs(schemas, record, member.value) } else { member.value.encode() })) }
+    }
+    Snapshot { position, body: object(members) }
+}
+
+priv fn count_in(n: std.json.DocNode, name: str) -> Option<u64> {
+    let said = n.get(name)?.as_i64()?
+    if said < 0 { .None } else { .Some(said.to_u64()) }
+}
+
+/// A record's fields with each map in pairs, or as they are if the document does not know the record.
+priv fn in_pairs(schemas: str, record: str, fields: std.json.DocNode) -> str {
+    let doc = std.json.Doc.parse(schemas) catch { std.json.Bad { .. } => return fields.encode() }
+    let .Some(schema) = doc.root().get(record) else { return fields.encode() }
+    let out = std.bytes.Bytes.new()
+    write_value(mut out, fields, schema)
+    out.to_str() ?? "null"
+}
+
+/// Write a value of this schema with every map in it, however deep, in pairs.
+priv fn write_value(mut out: std.bytes.Bytes, n: std.json.DocNode, schema: std.json.DocNode) {
+    // One of several schemas is the first that the value could be of.
+    for choice in ["anyOf", "oneOf"] {
+        let .Some(ways) = schema.get(choice) else { continue }
+        let each = ways.elems()
+        while each.next(ways) is .Some(way) { if could_be(n, way) { write_value(mut out, n, way); return } }
+    }
+    if n.is_object() {
+        let values = values_of_map(schema)
+        out.push_str(if values.is_some() { "[" } else { "{" })
+        let each = n.fields()
+        let first = true
+        while each.next(n) is .Some(member) {
+            if !first { out.push_str(",") }
+            first = false
+            let name = member.key_str()
+            if values is .Some(its) {
+                out.push_str("[")
+                std.json.push_str(mut out, name)
+                out.push_str(",")
+                write_value(mut out, member.value, its)
+                out.push_str("]")
+                continue
+            }
+            std.json.push_str(mut out, name)
+            out.push_str(":")
+            if schema.get("properties") is .Some(all) && all.get(name) is .Some(its) { write_value(mut out, member.value, its) } else { member.value.encode_into(mut out) }
+        }
+        out.push_str(if values.is_some() { "]" } else { "}" })
+        return
+    }
+    if n.is_array() {
+        out.push_str("[")
+        // A tuple says what each of its items is, and a list what all of them are.
+        let starts = schema.get("prefixItems")
+        let rest = schema.get("items")
+        let each = n.elems()
+        let at: u64 = 0
+        while each.next(n) is .Some(item) {
+            if at > 0 { out.push_str(",") }
+            if starts is .Some(tuple) && tuple.at(at) is .Some(its) {
+                write_value(mut out, item, its)
+            } else if rest is .Some(its) {
+                write_value(mut out, item, its)
+            } else {
+                item.encode_into(mut out)
+            }
+            at += 1
+        }
+        out.push_str("]")
+        return
+    }
+    n.encode_into(mut out)
+}
+
+/// What a map's values are, if this is the schema of a map: an object that takes any name.
+priv fn values_of_map(schema: std.json.DocNode) -> Option<std.json.DocNode> from { schema } {
+    let any = schema.get("additionalProperties")?
+    if any.as_bool() == .Some(false) { .None } else { .Some(any) }
+}
+
+/// Whether a value may be of this schema, by its type, its names and the texts it may be.
+priv fn could_be(n: std.json.DocNode, schema: std.json.DocNode) -> bool {
+    if schema.get("anyOf") is .Some(ways) { return fits_any(n, ways) }
+    if schema.get("oneOf") is .Some(ways) { return fits_any(n, ways) }
+    let .Some(kind) = schema.get("type") else { return true }
+    match kind.as_str() ?? "" {
+        "null" => n.is_null(),
+        "boolean" => n.is_bool(),
+        "integer" | "number" => n.is_number(),
+        "string" => {
+            if !n.is_str() { return false }
+            let .Some(texts) = schema.get("enum") else { return true }
+            let each = texts.elems()
+            while each.next(texts) is .Some(text) { if text.as_str() == n.as_str() { return true } }
+            false
+        },
+        "array" => n.is_array(),
+        "object" => n.is_object() && has_required(n, schema) && has_no_other(n, schema),
+        _ => true,
+    }
+}
+
+priv fn fits_any(n: std.json.DocNode, ways: std.json.DocNode) -> bool {
+    let each = ways.elems()
+    while each.next(ways) is .Some(way) { if could_be(n, way) { return true } }
+    false
+}
+
+priv fn has_required(n: std.json.DocNode, schema: std.json.DocNode) -> bool {
+    let .Some(names) = schema.get("required") else { return true }
+    let each = names.elems()
+    while each.next(names) is .Some(name) { if n.get(name.as_str() ?? "").is_none() { return false } }
+    true
+}
+
+/// Whether an object that takes no name but its own has no other.
+priv fn has_no_other(n: std.json.DocNode, schema: std.json.DocNode) -> bool {
+    if schema.get("additionalProperties") is .Some(any) && any.as_bool() == .Some(false) {
+        let each = n.fields()
+        while each.next(n) is .Some(member) {
+            if !(schema.get("properties") is .Some(all) && all.get(member.key_str()).is_some()) { return false }
+        }
+    }
+    true
+}
+
+/// What Temper said no with, for a browser to show. It says why in `why`, and browsers look for `words`.
+priv fn refusal(body: Vec<u8>) -> str {
+    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return "null" }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return std.json.encode(text) }
+    let root = doc.root()
+    if !root.is_object() || root.get("words").is_some() { return root.encode() }
+    let .Some(why) = root.get("why") else { return root.encode() }
+    let members: Vec<(str, str)> = []
+    let each = root.fields()
+    while each.next(root) is .Some(member) { members.push((member.key_str(), member.value.encode())) }
+    members.push(("words", why.encode()))
+    object(members)
+}
+
+/// Whether a text can name a record or be an id in a path as it is.
+pub fn is_id(text: str) -> bool {
+    !text.is_empty() && text.len() <= 96 && std.bytes.of_str(text).all { b => is_word_byte(b) || b == '-' || b == '.' }
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }

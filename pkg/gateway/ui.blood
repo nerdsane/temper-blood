@@ -1,0 +1,71 @@
+/// The files of an app's built UI, as a browser asks for them under `/apps/<app>/ui/`.
+namespace temper_gateway
+
+/// A file is read whole before it is sent, so one needs an end.
+priv const FILE_MAX: u64 = 67_108_864
+
+/// The file at `path` under `dir`. A path that names no file and does not look like one is a page of the
+/// app's own, which its `index.html` draws.
+pub fn ui_file(dir: str, path: str) -> Answer needs { std.sys.Fs } {
+    let .Some(name) = clean_path(path) else { return not_found() }
+    let wanted: str = if name.is_empty() { INDEX } else { name }
+    if read_file(dir, wanted) is .Some(answer) { return answer }
+    if last_part(wanted).contains(".") { return not_found() }
+    read_file(dir, INDEX) ?? not_found()
+}
+
+priv const INDEX: str = "index.html"
+
+priv fn not_found() -> Answer { Answer.text(404, "not found\n") }
+
+priv fn read_file(dir: str, name: str) -> Option<Answer> needs { std.sys.Fs } {
+    let got = (try std.sys.Fs.read_regular_bounded("$dir/$name", FILE_MAX)).ok()?
+    // The build names each of its assets after what is in it, so one never changes. Anything else may.
+    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+    .Some(Answer { status: 200, kind: media_type(name), headers: [("Cache-Control", cache)], body: std.bytes.Bytes.into_vec(move got) })
+}
+
+/// A request's path as a file's under the UI's directory, or `.None` if it could lead anywhere else. It is
+/// decoded first, so that no spelling of `..` gets by. No part may start with a dot, which keeps hidden
+/// files hidden too.
+pub fn clean_path(path: str) -> Option<str> {
+    let parts = [p.clone() for p in decoded(path)?.split("/") if !p.is_empty()]
+    if parts.any({ p => p.starts_with(".") || p.contains("\\") || p.contains("\0") }) { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn last_part(name: str) -> str { name[(std.text.rfind(name, "/") catch { std.NotFound => return name.clone() }) + 1..name.len()].clone() }
+
+/// What a file is, by the end of its name.
+pub fn media_type(name: str) -> str {
+    let file = last_part(name)
+    let dot = std.text.rfind(file, ".") catch { std.NotFound => return "application/octet-stream" }
+    for (ending, kind) in MEDIA_TYPES { if is_same(file[dot + 1..file.len()], ending) { return kind.clone() } }
+    "application/octet-stream"
+}
+
+priv const MEDIA_TYPES: [(str, str); 23] = [
+    ("html", "text/html; charset=utf-8"),
+    ("js", "application/javascript; charset=utf-8"),
+    ("mjs", "application/javascript; charset=utf-8"),
+    ("css", "text/css; charset=utf-8"),
+    ("json", "application/json"),
+    ("map", "application/json"),
+    ("webmanifest", "application/manifest+json"),
+    ("wasm", "application/wasm"),
+    ("txt", "text/plain; charset=utf-8"),
+    ("svg", "image/svg+xml"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+    ("ico", "image/x-icon"),
+    ("mp3", "audio/mpeg"),
+    ("ogg", "audio/ogg"),
+    ("wav", "audio/wav"),
+    ("m4a", "audio/mp4"),
+    ("mp4", "video/mp4"),
+    ("woff", "font/woff"),
+    ("woff2", "font/woff2"),
+]

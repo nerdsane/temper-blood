@@ -1,0 +1,198 @@
+/// What the command line asks for. Every flag names an app, a record or a move, and none is built in.
+namespace temper_gateway
+
+/// Two names of one thing, or a name and its value.
+@derive(Eq, Show)
+pub struct Named { pub name: str, pub value: str }
+
+/// It may hold the private key, so it has no `Show`.
+pub struct Config {
+    pub listen: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 8790 },
+    /// Where Temper is, with no slash at the end.
+    pub temper: str = "",
+    /// What browsers call each app, and what Temper does.
+    pub apps: Vec<Named> = [],
+    /// The directory of each app's built UI.
+    pub uis: Vec<Named> = [],
+    pub realm: Realm = Realm { issuer: "", audience: "records", kid: "k1" },
+    pub key_hex: Option<str> = .None,
+    pub pubkey_out: Option<str> = .None,
+    pub print_pubkey: bool = false,
+    /// Who this gateway reads records as.
+    pub reader: str = "temper-gateway",
+    pub gap_ms: u64 = GAP_MS,
+    /// How long Temper may hold a read before this gateway asks again.
+    pub patience_ms: u64 = 20_000,
+    pub guest_secs: u64 = 43_200,
+    pub rules: Rules = Rules {},
+}
+
+@derive(Eq, Show)
+pub struct BadArgs { why: str }
+
+/// What Temper calls the app that browsers call `name`.
+pub fn Config.temper_name(c: Config, name: str) -> Option<str> { named(c.apps, name) }
+
+priv fn named(all: Vec<Named>, name: str) -> Option<str> {
+    let at = all.find_index({ n => n.name == name })?
+    .Some(all[at].value.clone())
+}
+
+/// Read `serve`'s flags. Each is `--name value` but for `--print-pubkey`, which has no value.
+pub fn Config.parse(args: Vec<str>) -> Config fails { BadArgs } {
+    let c = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--print-pubkey" { c.print_pubkey = true; i += 1; continue }
+        if i + 1 == args.len() { fail BadArgs { why: "$flag needs a value" } }
+        let value: str = args[i + 1].clone()
+        i += 2
+        match flag {
+            "--listen" => { c.listen = address_in(value)? },
+            "--temper" => {
+                if !value.starts_with("http://") && !value.starts_with("https://") { fail BadArgs { why: "--temper should be like http://127.0.0.1:8080" } }
+                c.temper = std.text.trim_matches(value, "/")
+            },
+            "--app" => c.apps.push(app_in(flag, value)?),
+            "--ui" => c.uis.push(app_in(flag, value)?),
+            "--issuer" => { c.realm.issuer = value },
+            "--audience" => { c.realm.audience = value },
+            "--kid" => { c.realm.kid = value },
+            "--key-hex" => { c.key_hex = .Some(value) },
+            "--pubkey-out" => { c.pubkey_out = .Some(value) },
+            "--reader-subject" => { c.reader = value },
+            "--ephemeral-min-ms" => { c.gap_ms = number_in(flag, value)? },
+            "--keepalive-ms" => { c.patience_ms = number_in(flag, value)? },
+            "--guest-ttl-secs" => { c.guest_secs = number_in(flag, value)? },
+            _ => c.rules.add(flag, value)?,
+        }
+    }
+    if c.temper.is_empty() || c.realm.issuer.is_empty() || c.apps.is_empty() { fail BadArgs { why: "serve needs --temper, --issuer and at least one --app" } }
+    c.check_names()?
+    c
+}
+
+priv fn number_in(flag: str, value: str) -> u64 fails { BadArgs } {
+    std.num.parse_u64(value) catch { _ => fail BadArgs { why: "$flag should be a number" } }
+}
+
+/// `<ip>:<port>`, with an IPv6 address in brackets.
+priv fn address_in(value: str) -> std.sys.SocketAddr fails { BadArgs } {
+    let bad = BadArgs { why: "--listen should be like 127.0.0.1:8790 or [::]:8790" }
+    let at = std.text.rfind(value, ":") catch { std.NotFound => fail bad }
+    let port = std.num.parse_u16(value[at + 1..value.len()]) catch { _ => fail bad }
+    let said = value[0..at].clone()
+    let host: str = if said == "localhost" { "127.0.0.1" } else { std.text.trim_matches(said, "[]") }
+    match std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => fail bad } {
+        .V4(ip) => .V4 { ip, port },
+        .V6(ip) => .V6 { ip, port },
+    }
+}
+
+/// The two sides of the first `=`, neither of them empty.
+priv fn pair_in(flag: str, value: str, shape: str) -> (str, str) fails { BadArgs } {
+    let at = std.text.find(value, "=") catch { std.NotFound => 0 }
+    if at == 0 || at + 1 == value.len() { fail BadArgs { why: "$flag should be $shape" } }
+    (value[0..at].clone(), value[at + 1..value.len()].clone())
+}
+
+/// An app's name goes in paths as it is.
+priv fn app_in(flag: str, value: str) -> Named fails { BadArgs } {
+    let (name, its) = pair_in(flag, value, "<app>=<value>")?
+    if !is_id(name) { fail BadArgs { why: "$flag should start with an app's name" } }
+    if flag == "--app" && !is_id(its) { fail BadArgs { why: "--app $name should give the name that Temper knows it by" } }
+    Named { name, value: its }
+}
+
+/// `<app>/<Record>=<rest>` with so many parts in the rest.
+priv fn kind_and_parts(flag: str, value: str, shape: str, count: u64) -> (Kind, Vec<str>) fails { BadArgs } {
+    let (name, rest) = pair_in(flag, value, shape)?
+    let parts = rest.split(",")
+    if parts.len() != count || parts.any({ p => p.is_empty() }) { fail BadArgs { why: "$flag should be $shape" } }
+    (kind_in(flag, name)?, parts)
+}
+
+priv fn kind_in(flag: str, name: str) -> Kind fails { BadArgs } {
+    let parts = name.split("/")
+    if parts.len() != 2 || !parts.all({ p => is_id(p) }) { fail BadArgs { why: "$flag should name a record as <app>/<Record>" } }
+    Kind { app: parts[0].clone(), record: parts[1].clone() }
+}
+
+/// Add the rule that a flag asks for.
+priv fn Rules.add(mut r: Rules, flag: str, value: str) fails { BadArgs } {
+    match flag {
+        "--presence" => {
+            let (kind, p) = kind_and_parts(flag, value, "<app>/<Record>=<connect move>,<disconnect move>", 2)?
+            r.presence.push(PresenceRule { kind, connect: p[0].clone(), disconnect: p[1].clone() })
+        },
+        "--aim-rule" => {
+            let (kind, p) = kind_and_parts(flag, value, "<app>/<Record>=<channel>,<status field>,<active>,<shooter>,<turn team>,<players' teams>,<hide a>,<hide b>,<team a>", 9)?
+            r.aim.push(AimRule {
+                kind,
+                channel: p[0].clone(),
+                status_field: p[1].clone(),
+                active: p[2].clone(),
+                shooter: p[3].clone(),
+                turn_team: p[4].clone(),
+                players_team: p[5].clone(),
+                hide_a: p[6].clone(),
+                hide_b: p[7].clone(),
+                team_a: p[8].clone(),
+            })
+        },
+        "--closed-rule" => {
+            let (kind, p) = kind_and_parts(flag, value, "<app>/<Record>=<field>,<value>", 2)?
+            r.closed.push(ClosedRule { kind, field: p[0].clone(), value: p[1].clone() })
+        },
+        "--replace" => r.replace.push(kind_in(flag, value)?),
+        "--trim-text" => {
+            let shape = "<app>/<move>=<input>,<most characters>"
+            let (kind, p) = kind_and_parts(flag, value, shape, 2)?
+            r.trim.push(TrimRule { app: kind.app, name: kind.record, input: p[0].clone(), most: std.num.parse_u64(p[1]) catch { _ => fail BadArgs { why: "$flag should be $shape" } } })
+        },
+        "--leaderboard" => {
+            let shape = "/<path>=<app>/<Record>/<id>,<games>,<wins>,<score>,<names>"
+            let (path, rest) = pair_in(flag, value, shape)?
+            let p = rest.split(",")
+            let source = p[0].split("/")
+            if !path.starts_with("/") || p.len() != 5 || source.len() != 3 || !source.all({ s => is_id(s) }) { fail BadArgs { why: "$flag should be $shape" } }
+            r.boards.push(Board {
+                path,
+                app: source[0].clone(),
+                record: source[1].clone(),
+                id: source[2].clone(),
+                games: p[1].clone(),
+                wins: p[2].clone(),
+                score: p[3].clone(),
+                names: p[4].clone(),
+            })
+        },
+        "--learn" => {
+            let shape = "<app>/<Record>=<move>:<field>,..."
+            let (name, rest) = pair_in(flag, value, shape)?
+            let kind = kind_in(flag, name)?
+            for part in rest.split(",") {
+                let halves = part.split(":")
+                if halves.len() != 2 || halves.any({ h => h.is_empty() }) { fail BadArgs { why: "$flag should be $shape" } }
+                r.learn.push(LearnRule { kind: kind.clone(), name: halves[0].clone(), field: halves[1].clone() })
+            }
+        },
+        _ => fail BadArgs { why: "serve has no $flag" },
+    }
+}
+
+/// A flag about an app that no `--app` names would do nothing, which is not what anyone who wrote it meant.
+priv fn Config.check_names(c: Config) fails { BadArgs } {
+    let r = c.rules
+    let names: Vec<(str, str)> = []
+    for x in c.uis { names.push(("--ui", x.name.clone())) }
+    for x in r.presence { names.push(("--presence", x.kind.app.clone())) }
+    for x in r.aim { names.push(("--aim-rule", x.kind.app.clone())) }
+    for x in r.closed { names.push(("--closed-rule", x.kind.app.clone())) }
+    for x in r.replace { names.push(("--replace", x.app.clone())) }
+    for x in r.trim { names.push(("--trim-text", x.app.clone())) }
+    for x in r.boards { names.push(("--leaderboard", x.app.clone())) }
+    for x in r.learn { names.push(("--learn", x.kind.app.clone())) }
+    for (flag, name) in names { if c.temper_name(name).is_none() { fail BadArgs { why: "$flag is about $name, which no --app names" } } }
+}

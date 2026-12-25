@@ -1,0 +1,139 @@
+/// WebSocket frames and handshakes, by the examples of RFC 6455 and by what a client may not send.
+namespace temper_gateway
+
+/// A frame as a browser sends one. `first` is its first byte: the last-frame bit and the opcode.
+priv fn masked(first: u8, payload: Vec<u8>) -> Vec<u8> {
+    let mask: Vec<u8> = [0x37, 0xfa, 0x21, 0x3d]
+    let out = std.bytes.Bytes.new()
+    write_frame(mut out, 0, payload)
+    let all = std.bytes.Bytes.into_vec(move out)
+    let head = all.len() - payload.len()
+    all[0] = first
+    all[1] |= 0x80
+    let frame = all.slice(0, head)
+    for b in mask { frame.push(b) }
+    for i in 0..payload.len() { frame.push(payload[i] ^ mask[i % 4]) }
+    frame
+}
+
+priv fn text_frame(first: u8, text: str) -> Vec<u8> { masked(first, std.bytes.of_str(text)) }
+
+/// All there is to hear in these bytes, up to where more have to come or nothing more counts.
+priv fn hear_all(chunks: Vec<Vec<u8>>) -> Vec<Heard> {
+    let r = Reader.new()
+    let sent = std.bytes.Bytes.new()
+    let all: Vec<Heard> = []
+    for chunk in chunks {
+        sent.push_bytes(chunk.view_of())
+        loop {
+            let one = r.next(mut sent)
+            if one is .Nothing { break }
+            let is_last = one is .Close { .. } | .Broken { .. }
+            all.push(one)
+            if is_last { return all }
+        }
+    }
+    all
+}
+
+priv fn written(write: |mut std.bytes.Bytes| -> ()) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn long(n: u64) -> str { "x".repeat(n) }
+
+test "the handshake's key is answered as the RFC says" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+priv fn upgrade(drop: str, put: (str, str)) -> Request {
+    let headers: Vec<(str, str)> = [("upgrade", "WebSocket"), ("Connection", "keep-alive, Upgrade"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")]
+    headers.retain { h => h.0 != drop }
+    headers.push(put.clone())
+    Request { method: "GET", path: "/", query: "", headers, body: [], keep_alive: true }
+}
+
+test "a request upgrades only if it asks for this version with a whole key" {
+    assert upgrade_key(upgrade("", ("Host", "x"))) == .Ok("dGhlIHNhbXBsZSBub25jZQ==")
+    let cases: Vec<(str, (str, str), u64)> = [
+        ("upgrade", ("Host", "x"), 426),
+        ("Connection", ("Connection", "close"), 426),
+        ("Sec-WebSocket-Version", ("Sec-WebSocket-Version", "8"), 426),
+        ("Sec-WebSocket-Key", ("Host", "x"), 400),
+        ("Sec-WebSocket-Key", ("Sec-WebSocket-Key", "c2hvcnQ="), 400),
+    ]
+    for (drop, put, status) in cases {
+        assert upgrade_key(upgrade(drop, put)) is .Err(answer) && answer.status == status
+    }
+}
+
+test "the RFC's masked Hello is heard" {
+    assert hear_all([[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]]) == [.Text { text: "Hello" }]
+}
+
+test "every way to write a length is read, one byte at a time too" {
+    for n in [0u64, 1, 125, 126, 127, 65_535 / 4, MESSAGE_MAX] {
+        let frame = text_frame(0x81, long(n))
+        assert hear_all([frame.clone()]) == [.Text { text: long(n) }]
+        if n > 127 { continue }
+        assert hear_all([[b] for b in frame]) == [.Text { text: long(n) }]
+    }
+    // Five bytes may also be said in eight, as long as they are five.
+    assert hear_all([[0x81, 0xff, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 'o', 'k']]) == [.Text { text: "ok" }]
+}
+
+test "a message in pieces is one, with a ping between them" {
+    let chunks: Vec<Vec<u8>> = [text_frame(0x01, "He"), text_frame(0x89, "mid"), text_frame(0x00, "ll"), text_frame(0x80, "o"), text_frame(0x81, "again")]
+    assert hear_all(chunks) == [.Ping { data: std.bytes.of_str("mid") }, .Text { text: "Hello" }, .Text { text: "again" }]
+    // A letter may be cut in two.
+    assert hear_all([masked(0x01, [0xc3]), masked(0x80, [0xa9])]) == [.Text { text: "é" }]
+}
+
+test "pongs and goodbyes are heard" {
+    assert hear_all([masked(0x8a, []), masked(0x88, [])]) == [.Pong, .Close { code: .None }]
+    assert hear_all([masked(0x88, [0x03, 0xe8, 'b', 'y', 'e'])]) == [.Close { code: .Some(1000) }]
+    assert hear_all([masked(0x88, [0x11, 0x39])]) == [.Close { code: .Some(4409) }]
+}
+
+test "what the protocol does not allow ends the connection" {
+    let cases: Vec<(Vec<Vec<u8>>, u16)> = [
+        // Not masked.
+        ([[0x81, 0x02, 'o', 'k']], BAD_PROTOCOL),
+        // A bit of an extension nobody agreed on, and opcodes that mean nothing.
+        ([text_frame(0xc1, "ok")], BAD_PROTOCOL),
+        ([text_frame(0x83, "ok")], BAD_PROTOCOL),
+        ([masked(0x8b, [])], BAD_PROTOCOL),
+        // A piece of no message, and a message inside another.
+        ([text_frame(0x80, "ok")], BAD_PROTOCOL),
+        ([text_frame(0x01, "a"), text_frame(0x81, "b")], BAD_PROTOCOL),
+        // A ping in pieces, and one that is too long.
+        ([text_frame(0x09, "a")], BAD_PROTOCOL),
+        ([text_frame(0x89, long(126))], BAD_PROTOCOL),
+        // A goodbye of one byte, and with codes that are not for the wire.
+        ([masked(0x88, [0x03])], BAD_PROTOCOL),
+        ([masked(0x88, [0x03, 0xed])], BAD_PROTOCOL),
+        ([masked(0x88, [0x00, 0x05])], BAD_PROTOCOL),
+        ([masked(0x82, [1, 2])], NOT_TEXT),
+        ([masked(0x81, [0xff, 0xfe])], BAD_TEXT),
+        ([masked(0x88, [0x03, 0xe8, 0xff])], BAD_TEXT),
+        ([text_frame(0x81, long(MESSAGE_MAX + 1))], TOO_BIG),
+        // Too long in all, though no piece is.
+        ([text_frame(0x01, long(MESSAGE_MAX)), text_frame(0x80, "x")], TOO_BIG),
+        // The length alone is enough to know.
+        ([[0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]], TOO_BIG),
+    ]
+    for (chunks, code) in cases { assert hear_all(chunks) == [.Broken { code }] }
+}
+
+test "a server's frames are not masked and say their length in the shortest way" {
+    assert written({ mut out => write_text(mut out, "Hello") }) == [0x81, 0x05, 'H', 'e', 'l', 'l', 'o']
+    assert written({ mut out => write_pong(mut out, [1, 2]) }) == [0x8a, 0x02, 1, 2]
+    assert written({ mut out => write_ping(mut out) }) == [0x89, 0x00]
+    assert written({ mut out => write_text(mut out, long(126)) }).slice(0, 4) == [0x81, 126, 0, 126]
+    assert written({ mut out => write_text(mut out, long(65_535)) }).slice(0, 4) == [0x81, 126, 0xff, 0xff]
+    assert written({ mut out => write_text(mut out, long(65_536)) }).slice(0, 10) == [0x81, 127, 0, 0, 0, 0, 0, 1, 0, 0]
+    let bye = written({ mut out => write_close(mut out, OPENED_ELSEWHERE) })
+    assert bye.slice(0, 4) == [0x88, 18, 0x11, 0x39] && bye.slice(4, bye.len()) == std.bytes.of_str("Opened elsewhere")
+}

@@ -1,0 +1,130 @@
+/// What each rule says of records, and the flags that ask for them.
+namespace temper_gateway
+
+/// Flags for an app that is no app anyone made.
+priv fn flags(more: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["--temper", "http://127.0.0.1:1/", "--issuer", "https://site.test/", "--app", "pub=inner"]
+    for m in more { all.push(m.clone()) }
+    all
+}
+
+priv fn rules(more: Vec<str>) -> Rules fails { BadArgs } { Config.parse(flags(more))?.rules }
+
+priv fn aiming() -> Rules fails { BadArgs } { rules(["--aim-rule", "pub/Table=POINT,stage,Live,holder,side,sides,veil_a,veil_b,Red"])? }
+
+priv fn table() -> Kind { Kind { app: "pub", record: "Table" } }
+
+priv fn who(name: str) -> Person { Person { subject: "sub-$name", player: name.clone() } }
+
+/// A table where Ann holds the turn for Red.
+priv fn body(stage: str, veil_a: i64, veil_b: i64) -> str {
+    "{\"position\":3,\"fields\":{\"stage\":\"$stage\",\"holder\":{\"Human\":\"ann\"},\"side\":\"Red\",\"sides\":[[\"ann\",\"Red\"],[\"amy\",\"Red\"],[\"bob\",\"Blue\"]],\"veil_a\":$veil_a,\"veil_b\":$veil_b}}"
+}
+
+test "only whoever has the turn may point, and only while it lasts" {
+    let r = aiming()?
+    assert r.judge(table(), "POINT", who("ann"), body("Live", 0, 0)) == .Relay { from: "ann", only: .None }
+    assert r.judge(table(), "POINT", who("bob"), body("Live", 0, 0)) == .Drop
+    assert r.judge(table(), "POINT", who("ann"), body("Over", 0, 0)) == .Drop
+    assert r.judge(table(), "POINT", who("ann"), "null") == .Drop
+}
+
+test "a hidden side is seen by its own" {
+    let r = aiming()?
+    assert r.judge(table(), "POINT", who("ann"), body("Live", 2, 0)) == .Relay { from: "ann", only: .Some(["ann", "amy"]) }
+    // The other side's veil hides the other side.
+    assert r.judge(table(), "POINT", who("ann"), body("Live", 0, 2)) == .Relay { from: "ann", only: .None }
+}
+
+test "a channel or a record with no rule is open to all, by the name they signed in with" {
+    let r = aiming()?
+    assert r.judge(table(), "WAVE", who("bob"), "null") == .Relay { from: "sub-bob", only: .None }
+    assert r.judge(Kind { app: "pub", record: "Hall" }, "POINT", who("bob"), "null") == .Relay { from: "sub-bob", only: .None }
+}
+
+test "a record is over when its field says so" {
+    let r = rules(["--closed-rule", "pub/Table=stage,Over"])?
+    assert r.is_over(table(), body("Over", 0, 0))
+    assert !r.is_over(table(), body("Live", 0, 0)) && !r.is_over(table(), "null")
+    assert !r.is_over(Kind { app: "pub", record: "Hall" }, body("Over", 0, 0))
+}
+
+priv fn trim(r: Rules, name: str, input: str) -> Result<str, str> fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(input)?
+    r.trimmed("pub", name, doc.root())
+}
+
+test "a text is trimmed before it is measured, and letters are counted" {
+    let r = rules(["--trim-text", "pub/name_side=name,5"])?
+    assert trim(r, "name_side", r#"{"name":"  Reds  ","n":1}"#)? == .Ok(r#"{"name":"Reds","n":1}"#)
+    assert trim(r, "name_side", r#"{"name":"ééééé"}"#)? == .Ok(r#"{"name":"ééééé"}"#)
+    assert trim(r, "name_side", r#"{"name":"   "}"#)? == .Ok(r#"{"name":""}"#)
+    assert trim(r, "name_side", r#"{"name":"Dragon"}"#)? == .Err("At most 5 characters.")
+    assert trim(r, "other", r#"{"name":"  Dragons "}"#)? == .Ok(r#"{"name":"  Dragons "}"#)
+}
+
+test "a move shows who made it, by a user or by a map's new key" {
+    let r = rules(["--learn", "pub/Table=open:owner,join:names"])?
+    assert r.learns_from(table(), "open") == .Some("owner") && r.learns_from(table(), "leave") == .None
+    let open = Lesson { subject: "sub", field: "owner", before: "null", called: .None }
+    assert open.player(r#"{"fields":{"owner":{"Some":"p1"}}}"#) == .Some("p1")
+    assert open.player(r#"{"fields":{"owner":"p1"}}"#) == .Some("p1")
+    assert open.player(r#"{"fields":{"owner":null}}"#) == .None
+
+    let join = Lesson { subject: "sub", field: "names", before: r#"{"fields":{"names":[["p1","Ann"]]}}"#, called: .Some("Cy") }
+    assert join.player(r#"{"fields":{"names":[["p1","Ann"],["p2","Bob"]]}}"#) == .Some("p2")
+    // Two came at once, so the name they gave tells them apart, if only one gave it.
+    assert join.player(r#"{"fields":{"names":[["p1","Ann"],["p2","Bob"],["p3","Cy"]]}}"#) == .Some("p3")
+    assert join.player(r#"{"fields":{"names":[["p1","Ann"],["p2","Cy"],["p3","Cy"]]}}"#) == .None
+    // Where players go by the name they signed in with, there is nothing to guess.
+    assert join.player(r#"{"fields":{"names":[["p1","Ann"],["p2","Cy"],["sub","Cy"]]}}"#) == .Some("sub")
+}
+
+test "a board has the best first, by the names of the app's other records" {
+    let r = rules(["--leaderboard", "/api/top=pub/Totals/all,played,won,points,names"])?
+    let names: Map<str, str> = Map.new()
+    for (player, called) in r.names_in("pub", r#"{"fields":{"names":[["p1","Ann"]],"other":[["p2","Bob"]]}}"#) { names.insert(player.clone(), called.clone()) }
+    assert r.names_in("else", r#"{"fields":{"names":[["p1","Ann"]]}}"#).is_empty()
+    let totals = r#"{"fields":{"played":[["p1",3],["p2-abcd",3],["p3-wxyz",9]],"won":[["p1",1],["p2-abcd",2]],"points":[["p1",50],["p3-wxyz",70]]}}"#
+    assert r.boards[0].json("top", totals, names) == r#"{"slug":"top","rows":[{"userId":"p2-abcd","name":"Player ABCD","games":3,"wins":2,"score":0},{"userId":"p1","name":"Ann","games":3,"wins":1,"score":50},{"userId":"p3-wxyz","name":"Player WXYZ","games":9,"wins":0,"score":70}]}"#
+    assert r.boards[0].json("top", "null", names) == r#"{"slug":"top","rows":[]}"#
+}
+
+// ---- Flags
+
+test "every flag is read, and what is left out is as the help says" {
+    let c = Config.parse(flags(["--listen", "0.0.0.0:80", "--ui", "pub=/srv/ui", "--ephemeral-min-ms", "5", "--print-pubkey", "--presence", "pub/Table=in,out", "--replace", "pub/Table"]))?
+    assert c.listen is .V4 { ip, port } && ip == std.sys.Ipv4Addr.UNSPECIFIED && port == 80
+    assert c.temper == "http://127.0.0.1:1" && c.temper_name("pub") == .Some("inner") && c.temper_name("inner") == .None
+    assert c.gap_ms == 5 && c.print_pubkey && c.realm.audience == "records" && c.realm.kid == "k1" && c.guest_secs == 43_200
+    assert c.rules.presence == [PresenceRule { kind: table(), connect: "in", disconnect: "out" }] && c.rules.replace == [table()]
+    assert Config.parse(flags(["--listen", "[::1]:8790"]))?.listen is .V6 { ip, port, .. } && ip == std.sys.Ipv6Addr.LOCALHOST && port == 8790
+}
+
+test "a flag that says nothing useful is refused by name" {
+    let cases: Vec<Vec<str>> = [
+        ["--listen", "8790"],
+        ["--listen", "nowhere:1"],
+        ["--app", "a/b=c"],
+        ["--app", "x"],
+        ["--ui", "nobody=/srv"],
+        ["--presence", "pub/Table=in"],
+        ["--presence", "Table=in,out"],
+        ["--presence", "nobody/Table=in,out"],
+        ["--aim-rule", "pub/Table=a,b"],
+        ["--closed-rule", "pub/Table=stage"],
+        ["--replace", "pub"],
+        ["--trim-text", "pub/m=name,many"],
+        ["--leaderboard", "api=pub/T/all,a,b,c,d"],
+        ["--leaderboard", "/api=pub/T,a,b,c,d"],
+        ["--learn", "pub/Table=open"],
+        ["--guest-ttl-secs", "long"],
+        ["--what"],
+        ["--what", "is"],
+    ]
+    for more in cases {
+        let read = try Config.parse(flags(more))
+        assert read is .Err(e) && e.why.contains(more[0])
+    }
+    assert (try Config.parse(["--app", "a=b"])).is_err()
+}

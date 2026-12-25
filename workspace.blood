@@ -15,5 +15,6 @@ Workspace {
         "pkg/remote"
         "pkg/modules"
         "pkg/serve"
+        "pkg/gateway"
     ]
 }

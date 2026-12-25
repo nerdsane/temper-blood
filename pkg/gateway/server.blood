@@ -1,0 +1,839 @@
+/// The gateway itself: one loop that owns every browser's connection and all that is known of the records
+/// they have open.
+///
+/// The loop never waits for Temper. It hands each call to a worker task, and a bell wakes it when the answer
+/// is there, so a read that Temper holds or a move that is slow keeps nobody else waiting. Only the loop
+/// touches what is in `Gateway`, so nothing in it needs a lock.
+namespace temper_gateway
+
+/// How many calls to Temper are under way at most, and how many of them may be reads that it holds. A call
+/// takes a thread, of which the task pool has 256 on a small machine. The reads leave room for moves.
+priv const CALLS_MAX: u64 = 224
+priv const HELD_MAX: u64 = 160
+
+/// How many of those one socket may have. A person makes one move at a time.
+priv const MOVES_MAX: u64 = 32
+
+/// How many records one socket may follow.
+priv const SUBS_MAX: u64 = 8
+
+/// How often a socket is pinged, so that nothing between here and the browser takes it for dead, and how
+/// long one may say nothing at all, not even to a ping.
+priv const PING_MS: u64 = 25_000
+priv const SILENT_MS: u64 = 75_000
+
+/// How long a connection may stay open with no request, and how long this side waits for a browser to hang
+/// up after a close frame.
+priv const QUIET_MS: u64 = 30_000
+priv const LINGER_MS: u64 = 2_000
+
+/// How much may wait for a browser that does not read.
+priv const UNSENT_MAX: u64 = 1_048_576
+
+/// The longest the loop waits when nothing is due.
+priv const TICK_MS: u64 = 250
+
+/// The tokens of the listener and of the workers' bell. Connections count up from the next one.
+priv const LISTENER: u64 = 0
+priv const BELL: u64 = 1
+
+// ---- Workers
+
+pub struct Order { n: u64, errand: Errand }
+pub struct Finished { n: u64, reply: Reply }
+
+/// Be one worker until `orders` is closed.
+pub fn take_orders(orders: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, bell: std.sys.Waker, shapes: std.sync.Mutex<Shapes>, temper: str) needs { Abroad } {
+    loop {
+        let order = orders.recv() catch { std.sync.ChannelClosed => return }
+        // It has room for any number, and it is open until every worker has gone.
+        let _ = done.send(Finished { n: order.n, reply: run_errand(shapes, temper, order.errand) }).is_ok()
+        bell.wake()
+    }
+}
+
+/// What a call to Temper is for. `socket` and `conn` are the token of a connection, which may be gone by
+/// the time there is an answer.
+priv enum Why {
+    /// To see a hub's record move.
+    Watch { key: Key, serial: u64, is_held: bool },
+    /// To show a socket a record that it asked to follow, as it may see it.
+    Open { socket: u64, key: Key, serial: u64 },
+    Move { socket: u64, command: str, key: Key, lesson: Option<Lesson> },
+    Tell { key: Key, subject: str },
+    Board { conn: u64, board: u64, slug: str },
+}
+
+// ---- What the loop holds
+
+priv linear struct Conn {
+    fd: std.os.Fd,
+    token: u64,
+    received: std.bytes.Bytes,
+    sending: std.bytes.Bytes,
+    /// Bytes of `sending` that have left.
+    sent: u64,
+    /// When it last did something.
+    active_ms: u64,
+    /// It speaks WebSocket now.
+    is_socket: bool,
+    /// Its request waits for Temper.
+    waiting: bool,
+    /// Close it once everything is sent.
+    last: bool,
+    /// It has been told goodbye. Close it once its browser hangs up, or then at the latest.
+    linger_ms: Option<u64>,
+    /// Whether the poller also watches for room to write.
+    watches_room: bool,
+    broken: bool,
+}
+
+/// One browser's WebSocket. It holds a token, so it has no `Show`.
+priv struct Socket {
+    /// The token of its connection.
+    at: u64,
+    /// The record in its path, by the name that browsers call its app.
+    own: Key,
+    subject: str,
+    token: str,
+    reader: Reader,
+    subs: Vec<Sub>,
+    lanes: Lanes,
+    /// How many of its moves are under way.
+    moves: u64,
+    heard_ms: u64,
+    pinged_ms: u64,
+    /// Whether it counts in its player's seat.
+    seated: bool,
+}
+
+/// A record a socket follows.
+priv struct Sub {
+    key: Key,
+    serial: u64,
+    /// Whether the browser had the record before.
+    is_back: bool,
+    /// The position it was last sent, or `.None` until its own read has shown that it may see the record.
+    sent: Option<u64>,
+    /// When to read it, until a read has shown it.
+    again_ms: Option<u64>,
+    misses: u64,
+}
+
+pub linear struct Gateway {
+    priv config: Config,
+    priv issuer: Issuer,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv conns: Vec<Conn>,
+    priv sockets: Vec<Socket>,
+    priv hubs: Vec<Hub>,
+    priv seats: Vec<Seat>,
+    /// The player each subject was seen to be, by app and subject, where that is not the subject itself.
+    priv players: Map<str, str>,
+    /// What each player of an app with a board is called, as JSON.
+    priv names: Map<str, str>,
+    /// Calls that wait for a worker, the ones under way, and what each of them is for.
+    priv waiting: Vec<Order>,
+    priv under_way: u64,
+    priv held: u64,
+    priv asked: Map<u64, Why>,
+    priv next_n: u64,
+    /// The token this gateway reads with, and when to make another.
+    priv reader_token: str,
+    priv reader_secs: u64,
+    priv troubles: Vec<str>,
+}
+
+/// What the loop itself needs from the system.
+pub bundle Loop = { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
+
+pub fn Gateway.open(move config: Config, move issuer: Issuer) -> Gateway needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(config.listen, .{})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Gateway {
+        config,
+        issuer,
+        listener,
+        poller,
+        conns: Vec.new_linear<Conn>(),
+        sockets: [],
+        hubs: [],
+        seats: [],
+        players: Map.new(),
+        names: Map.new(),
+        waiting: [],
+        under_way: 0,
+        held: 0,
+        asked: Map.new(),
+        next_n: BELL + 1,
+        reader_token: "",
+        reader_secs: 0,
+        troubles: [],
+    }
+}
+
+pub fn Gateway.close(move g: Gateway) needs { std.sys.Net, std.sys.Poll } {
+    let Gateway { listener, poller, conns, .. } = move g
+    Vec.drain_with(move conns) { move c => Conn.close(move c) }
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // The process is done with it either way.
+    let _ = (try std.sys.Poll.close(mut p)).is_ok()
+}
+
+priv fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Gateway.port(g: Gateway) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(g.listener)? }
+
+/// What wakes this gateway's `turn`, for its workers. There is one for each gateway.
+pub fn Gateway.bell(mut g: Gateway) -> std.sys.Waker fails { std.sys.IoError } { g.poller.waker(std.sys.Token { raw: BELL })? }
+
+/// What went wrong since the last call.
+pub fn Gateway.take_troubles(mut g: Gateway) -> Vec<str> { std.mem.replace(mut g.troubles, []) }
+
+/// How many workers there is work for.
+pub fn Gateway.workers(g: Gateway) -> u64 { g.under_way }
+
+/// Milliseconds since 1970.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+/// Wait for something to do, then do all there is.
+pub fn Gateway.turn(mut g: Gateway, orders: std.sync.Channel<Order>, done: std.sync.Channel<Finished>) needs { Loop } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut g.poller, mut events, .Some(g.patience() * 1_000_000))?
+    for event in events {
+        if event.token.raw == LISTENER { g.accept(); continue }
+        let .Some(i) = g.conn_at(event.token.raw) else { continue }
+        g.conns[i].receive()
+        g.hear(i)
+    }
+    while done.try_recv() is .Ok(one) {
+        g.under_way -= 1
+        g.finish(one.n, one.reply)
+    }
+    g.sweep()
+    g.send_held()
+    g.open_again()
+    g.tell_records()
+    g.watch_records()
+    g.hand_out(orders)
+    for i in 0..g.conns.len_linear() {
+        // An answer that has left makes room for the next request, which may have come with it.
+        g.hear(i)
+        g.conns[i].send()
+        g.watch_room(i)
+    }
+}
+
+/// How long until something is due.
+priv fn Gateway.patience(g: Gateway) -> u64 needs { std.sys.Clock } {
+    let now = elapsed_ms()
+    let next = now + TICK_MS
+    for h in g.hubs { if !h.reading { next = std.num.min(next, h.read_ms) } }
+    for k in g.sockets { if k.lanes.next_ms() is .Some(at) { next = std.num.min(next, at) } }
+    std.u64.saturating_sub(next, now)
+}
+
+// ---- Connections
+
+priv fn Gateway.conn_at(g: Gateway, token: u64) -> Option<u64> { g.conns.find_index { c => c.token == token } }
+
+priv fn Gateway.socket_at(g: Gateway, token: u64) -> Option<u64> { g.sockets.find_index { k => k.at == token } }
+
+/// Take every connection that is waiting to be let in.
+priv fn Gateway.accept(mut g: Gateway) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    loop {
+        // Whatever goes wrong with one connection, the next turn asks again.
+        let fd = std.sys.Net.accept_nonblocking(g.listener) catch { std.sys.IoError { .. } => return }
+        let token = g.new_number()
+        let watched = (try std.sys.Poll.register_fd(mut g.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))).is_ok()
+        g.conns.push_linear(Conn {
+            fd,
+            token,
+            received: std.bytes.Bytes.new(),
+            sending: std.bytes.Bytes.new(),
+            sent: 0,
+            active_ms: elapsed_ms(),
+            is_socket: false,
+            waiting: false,
+            last: false,
+            linger_ms: .None,
+            watches_room: false,
+            broken: !watched,
+        })
+    }
+}
+
+/// A number that nothing else in this gateway has.
+priv fn Gateway.new_number(mut g: Gateway) -> u64 {
+    g.next_n += 1
+    g.next_n
+}
+
+/// Read what has come.
+priv fn Conn.receive(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
+    let n = std.sys.Net.recv_upto(c.fd, mut c.received, 65_536) catch { e => {
+        if !would_block(e) { c.broken = true }
+        return
+    } }
+    // One whole request or message may wait behind the one being answered. More than that is not a browser's.
+    if n == 0 || c.received.len() > HEAD_MAX + BODY_MAX + 131_072 { c.broken = true }
+    c.active_ms = elapsed_ms()
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || (e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))
+}
+
+/// Send what the connection takes now.
+priv fn Conn.send(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
+    while !c.broken && c.sent < c.sending.len() {
+        let n = std.sys.Net.send_from(c.fd, c.sending, c.sent) catch { e => {
+            if !would_block(e) || (c.is_socket && c.sending.len() - c.sent > UNSENT_MAX) { c.broken = true }
+            return
+        } }
+        c.sent += n
+        c.active_ms = elapsed_ms()
+    }
+    c.sending.clear()
+    c.sent = 0
+}
+
+/// Have the poller say when there is room to send the rest, and only while there is a rest.
+priv fn Gateway.watch_room(mut g: Gateway, i: u64) needs { std.sys.Poll } {
+    let wants = !g.conns[i].sending.is_empty()
+    if g.conns[i].broken || wants == g.conns[i].watches_room { return }
+    let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: g.conns[i].token }
+    if (try std.sys.Poll.modify_fd(mut g.poller, g.conns[i].fd.borrow(), token, interest)).is_err() { g.conns[i].broken = true }
+    g.conns[i].watches_room = wants
+}
+
+/// Ping the sockets, and close what is finished, broken or silent.
+priv fn Gateway.sweep(mut g: Gateway) needs { std.sys.Clock, std.sys.Net } {
+    let now = elapsed_ms()
+    for k in 0..g.sockets.len() {
+        let .Some(i) = g.conn_at(g.sockets[k].at) else { continue }
+        if now >= g.sockets[k].heard_ms + SILENT_MS { g.conns[i].broken = true; continue }
+        if now < g.sockets[k].pinged_ms + PING_MS { continue }
+        g.sockets[k].pinged_ms = now
+        write_ping(mut g.conns[i].sending)
+    }
+    let i: u64 = 0
+    while i < g.conns.len_linear() {
+        let c = g.conns[i]
+        let is_done = c.last && c.sending.is_empty()
+        let is_quiet = !c.is_socket && !c.waiting && now >= c.active_ms + QUIET_MS
+        let is_late = c.linger_ms is .Some(until) && now >= until
+        let token = c.token
+        if !(c.broken || is_done || is_quiet || is_late) { i += 1; continue }
+        g.leave(token)
+        // Closing the socket takes it out of the poller too.
+        if g.conns.try_remove(i) is .Some(gone) { Conn.close(move gone) }
+    }
+    g.hubs.retain { h => g.sockets.any { k => k.subs.any { sub => sub.serial == h.serial } } }
+    g.seats.retain { s => !s.is_done() }
+}
+
+// ---- Requests
+
+/// Do what connection `i` has sent.
+priv fn Gateway.hear(mut g: Gateway, i: u64) needs { Loop } {
+    if g.conns[i].is_socket { g.hear_socket(i); return }
+    // One answer at a time, so that nobody makes this gateway hold more than one file for them.
+    while !g.conns[i].is_socket && !g.conns[i].waiting && !g.conns[i].last && !g.conns[i].broken && g.conns[i].sending.is_empty() {
+        match parse_request(g.conns[i].received.view_of()) {
+            .Partial => return,
+            .Bad { answer } => g.conns[i].answer(answer, false),
+            .Whole { request, used } => {
+                g.conns[i].received.consume(used)
+                g.route(i, request)
+            },
+        }
+    }
+}
+
+priv fn Conn.answer(mut c: Conn, a: Answer, keep_alive: bool) {
+    write_answer(mut c.sending, a, keep_alive)
+    c.waiting = false
+    if !keep_alive { c.last = true }
+}
+
+/// Answer a request, or start on what it asks for.
+priv fn Gateway.route(mut g: Gateway, i: u64, r: Request) needs { Loop } {
+    let parts = r.path.split("/")
+    if r.method == "GET" && g.config.rules.boards.find_index({ b => b.path == r.path }) is .Some(at) { g.read_board(i, at, r); return }
+    if parts.len() == 6 && parts[1] == "apps" && parts[3] == "ws" {
+        if r.method != "GET" { g.conns[i].answer(Answer.refuse(405, "this path takes GET"), r.keep_alive); return }
+        match g.let_in(parts[2], parts[4], parts[5], r) {
+            .Ok(key) => g.open_socket(i, key, r),
+            .Err(answer) => g.conns[i].answer(answer, r.keep_alive),
+        }
+        return
+    }
+    g.conns[i].answer(g.page(parts, r), r.keep_alive)
+}
+
+/// The answer to a request that takes no more than this machine to answer.
+priv fn Gateway.page(g: Gateway, parts: Vec<str>, r: Request) -> Answer needs { Loop } {
+    if parts.len() == 5 && parts[1] == "apps" && parts[3] == "auth" && parts[4] == "guest" {
+        if g.config.temper_name(parts[2]).is_none() { return Answer.refuse(404, "there is no app `${parts[2]}`") }
+        if r.method != "POST" { return Answer.refuse(405, "this path takes POST") }
+        let fresh = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return Answer.refuse(502, "this machine has no random numbers") }
+        return g.issuer.guest(r.body, std.enc.hex_str(fresh.view_of()), wall_ms() / 1_000, g.config.guest_secs)
+    }
+    if r.method != "GET" { return Answer.refuse(405, "this path takes GET") }
+    if r.path == "/healthz" { return Answer.text(200, "ok") }
+    if r.path == "/" {
+        if g.config.uis.is_empty() { return not_found() }
+        return Answer.redirect(302, "/apps/${g.config.uis[0].name}/ui/")
+    }
+    if parts.len() < 4 || parts[1] != "apps" || parts[3] != "ui" { return not_found() }
+    let .Some(dir) = named(g.config.uis, parts[2]) else { return not_found() }
+    // Without the slash the page's own links would lead beside its files and not to them.
+    if parts.len() == 4 { return Answer.redirect(301, if r.query.is_empty() { "${r.path}/" } else { "${r.path}/?${r.query}" }) }
+    ui_file(dir, std.text.join(parts.slice(4, parts.len()), "/"))
+}
+
+// ---- Boards
+
+priv fn Gateway.read_board(mut g: Gateway, i: u64, at: u64, r: Request) needs { Loop } {
+    let b = g.config.rules.boards[at].clone()
+    let key = Key { app: b.app.clone(), record: b.record, id: b.id }
+    // A request that wants its connection closed is rare here, and one closed later does no harm.
+    g.conns[i].waiting = true
+    let token = g.conns[i].token
+    let errand = g.read_as_reader(key, .None)
+    g.ask(errand, .Board { conn: token, board: at, slug: r.asked("slug") ?? b.app })
+}
+
+// ---- Calls to Temper
+
+priv fn Gateway.ask(mut g: Gateway, move errand: Errand, move why: Why) {
+    let n = g.new_number()
+    g.waiting.push(Order { n, errand })
+    g.asked.insert(n, why)
+}
+
+/// Give the workers as much as may be under way, first come first served.
+priv fn Gateway.hand_out(mut g: Gateway, orders: std.sync.Channel<Order>) {
+    for order in move std.mem.replace(mut g.waiting, []) {
+        if g.under_way >= CALLS_MAX { g.waiting.push(order); continue }
+        g.under_way += 1
+        // It has room for any number, and it is open for as long as the loop runs.
+        let _ = orders.send(order).is_ok()
+    }
+}
+
+/// The record as Temper knows it. Every key here has an app that a flag names.
+priv fn Gateway.at_temper(g: Gateway, key: Key) -> Key { Key { app: g.config.temper_name(key.app) ?? key.app, ..key.clone() } }
+
+/// A read that this gateway makes for itself.
+priv fn Gateway.read_as_reader(mut g: Gateway, key: Key, beyond: Option<u64>) -> Errand needs { std.sys.Clock } {
+    let now = wall_ms() / 1_000
+    if now >= g.reader_secs {
+        g.reader_token = g.issuer.sign(g.config.reader, now, 3_600)
+        g.reader_secs = now + 3_000
+    }
+    .Read { key: g.at_temper(key), token: g.reader_token.clone(), beyond, patience_ms: g.config.patience_ms }
+}
+
+/// Take an answer of Temper's to what asked for it.
+priv fn Gateway.finish(mut g: Gateway, n: u64, reply: Reply) needs { Loop } {
+    let .Some(why) = g.asked.remove(n) else { return }
+    let now = elapsed_ms()
+    match why {
+        .Watch { key, serial, is_held } => {
+            if is_held { g.held -= 1 }
+            let .Some(h) = g.hubs.find_index({ h => h.serial == serial }) else { return }
+            if reply is .Seen { snapshot } {
+                if g.hubs[h].take(snapshot, is_held, now) { g.has_moved(key, serial, snapshot) }
+            } else if g.hubs[h].fail(now) {
+                g.troubles.push("cannot read ${key.app}/${key.record}/${key.id}: ${words_of(reply)}")
+            }
+        },
+        .Open { socket, key, serial } => g.show(socket, key, serial, reply),
+        .Move { socket, command, key, lesson } => g.answer_move(socket, command, key, lesson, reply),
+        .Tell { key, subject } => {
+            if g.seats.find_index({ s => s.key == key && s.subject == subject }) is .Some(at) { g.seats[at].heard(reply, now) }
+        },
+        .Board { conn, board, slug } => {
+            let .Some(i) = g.conn_at(conn) else { return }
+            let answer = if reply is .Seen { snapshot } {
+                Answer.json(200, g.config.rules.boards[board].json(slug, snapshot.body, g.names))
+            } else {
+                Answer.refuse(502, "the board cannot be read now")
+            }
+            g.conns[i].answer(answer, true)
+        },
+    }
+}
+
+/// What went wrong, for whoever runs this gateway.
+priv fn words_of(reply: Reply) -> str {
+    match reply {
+        .Seen { .. } => "",
+        .Refused { status, body } => "$status $body",
+        .Lost { why } => why.clone(),
+    }
+}
+
+// ---- Sockets
+
+/// The record a socket may open, or what turns it away. What the browser wants to know is in the query,
+/// because it can set no headers on a WebSocket.
+priv fn Gateway.let_in(g: Gateway, app: str, record: str, id: str, r: Request) -> Result<Key, Answer> {
+    if g.config.temper_name(app).is_none() || !is_id(record) || !is_id(id) { return .Err(Answer.refuse(404, "there is no such record")) }
+    if r.asked("token").is_none() { return .Err(Answer.refuse(401, "token required")) }
+    .Ok(Key { app: app.clone(), record: record.clone(), id: id.clone() })
+}
+
+priv fn Gateway.open_socket(mut g: Gateway, i: u64, key: Key, r: Request) needs { Loop } {
+    let token = r.asked("token") ?? ""
+    let .Some(subject) = g.issuer.verify(token, wall_ms() / 1_000) else { g.conns[i].answer(Answer.refuse(401, "bad token"), r.keep_alive); return }
+    let ws_key = match upgrade_key(r) {
+        .Ok(k) => k.clone(),
+        .Err(answer) => { g.conns[i].answer(answer, r.keep_alive); return },
+    }
+    write_upgrade(mut g.conns[i].sending, ws_key)
+    g.conns[i].is_socket = true
+    let at = g.conns[i].token
+    let now = elapsed_ms()
+    g.sockets.push(Socket {
+        at,
+        own: key.clone(),
+        subject: subject.clone(),
+        token,
+        reader: Reader.new(),
+        subs: [],
+        lanes: Lanes {},
+        moves: 0,
+        heard_ms: now,
+        pinged_ms: now,
+        seated: false,
+    })
+    g.say(at, hello_text(subject, wall_ms()))
+    g.follow(g.sockets.len() - 1, key, r.asked("lastPosition").is_some())
+}
+
+/// Send a socket a message, if it is still there.
+priv fn Gateway.say(mut g: Gateway, socket: u64, text: str) {
+    if g.conn_at(socket) is .Some(i) && g.conns[i].linger_ms.is_none() { write_text(mut g.conns[i].sending, text) }
+}
+
+priv fn Gateway.say_error(mut g: Gateway, socket: u64, command: Option<str>, status: u64, why: str) { g.say(socket, error_text(command, status, std.json.encode(why))) }
+
+/// Do what a socket's messages ask for.
+priv fn Gateway.hear_socket(mut g: Gateway, i: u64) needs { Loop } {
+    let at = g.conns[i].token
+    while !g.conns[i].broken {
+        // What a socket sends after it was closed is not read.
+        let .Some(k) = g.socket_at(at) else { g.conns[i].received.clear(); return }
+        let heard = g.sockets[k].reader.next(mut g.conns[i].received)
+        if heard is .Nothing { return }
+        g.sockets[k].heard_ms = elapsed_ms()
+        match heard {
+            .Text { text } => g.do_ask(k, text),
+            .Ping { data } => write_pong(mut g.conns[i].sending, data),
+            .Close { .. } => {
+                // It has said goodbye first, so there is nothing to wait for once it has its answer.
+                write_close(mut g.conns[i].sending, 1000)
+                g.conns[i].last = true
+                g.leave(at)
+            },
+            .Broken { code } => g.hang_up(at, code),
+            .Nothing | .Pong => {},
+        }
+    }
+}
+
+/// Close a socket with a code, and wait a little for its browser to do the same: hanging up at once could
+/// lose the code on its way.
+priv fn Gateway.hang_up(mut g: Gateway, socket: u64, code: u16) needs { std.sys.Clock } {
+    if g.conn_at(socket) is .Some(i) {
+        write_close(mut g.conns[i].sending, code)
+        g.conns[i].linger_ms = .Some(elapsed_ms() + LINGER_MS)
+    }
+    g.leave(socket)
+}
+
+/// Forget a socket. Its player has left if they have no other on the record.
+priv fn Gateway.leave(mut g: Gateway, socket: u64) {
+    let .Some(k) = g.socket_at(socket) else { return }
+    let .Some(gone) = g.sockets.try_remove(k) else { return }
+    if !gone.seated { return }
+    if g.seats.find_index({ s => s.key == gone.own && s.subject == gone.subject }) is .Some(at) { g.seats[at].sockets -= 1 }
+}
+
+priv fn Gateway.do_ask(mut g: Gateway, k: u64, text: str) needs { Loop } {
+    let at = g.sockets[k].at
+    let own = g.sockets[k].own.clone()
+    let ask = Ask.parse(text) catch { BadAsk { command, why } => { g.say_error(at, command, 400, why); return } }
+    match ask {
+        .Ping => g.say(at, pong_text(wall_ms())),
+        .Subscribe { target, is_back } => g.follow(k, key_of(own, .Some(target)), is_back),
+        .Unsubscribe { target } => {
+            let key = key_of(own, .Some(target))
+            if key != own { g.unfollow(k, key) }
+        },
+        .Move { command, name, input, target } => g.start_move(k, command, name, input, key_of(own, target)),
+        .Ephemeral { channel, data, target } => {
+            let key = key_of(own, target)
+            let now = elapsed_ms()
+            // A frame that nobody may have takes no turn from one that they may.
+            if g.verdict(k, key, channel) is .Relay { .. } && g.sockets[k].lanes.offer(key, channel, data, now, g.config.gap_ms) { g.relay(k, key, channel, data) }
+        },
+    }
+}
+
+priv fn key_of(own: Key, target: Option<Target>) -> Key {
+    if target is .Some(t) { Key { app: own.app.clone(), record: t.record.clone(), id: t.id.clone() } } else { own.clone() }
+}
+
+priv fn target_of(key: Key) -> Target { Target { record: key.record.clone(), id: key.id.clone() } }
+
+priv fn kind_of(key: Key) -> Kind { Kind { app: key.app.clone(), record: key.record.clone() } }
+
+// ---- Following records
+
+/// Have a socket follow a record. It hears of it once a read of its own has shown that it may.
+priv fn Gateway.follow(mut g: Gateway, k: u64, key: Key, is_back: bool) needs { std.sys.Clock } {
+    let at = g.sockets[k].at
+    if g.sockets[k].subs.any({ sub => sub.key == key }) { return }
+    if g.sockets[k].subs.len() >= SUBS_MAX { g.say_error(at, .None, 400, "a socket may follow $SUBS_MAX records"); return }
+    let serial = if g.hubs.find_index({ h => h.key == key }) is .Some(h) {
+        g.hubs[h].serial
+    } else {
+        let n = g.new_number()
+        g.hubs.push(Hub { key: key.clone(), serial: n })
+        n
+    }
+    g.sockets[k].subs.push(Sub { key: key.clone(), serial, is_back, sent: .None, again_ms: .Some(elapsed_ms()), misses: 0 })
+}
+
+priv fn Gateway.unfollow(mut g: Gateway, k: u64, key: Key) { if g.sockets[k].subs.find_index({ sub => sub.key == key }) is .Some(j) { let _ = g.sockets[k].subs.try_remove(j) } }
+
+/// Read each record that a socket has yet to be shown, as the player themselves.
+priv fn Gateway.open_again(mut g: Gateway) needs { std.sys.Clock } {
+    let now = elapsed_ms()
+    for k in 0..g.sockets.len() {
+        for j in 0..g.sockets[k].subs.len() {
+            if !(g.sockets[k].subs[j].again_ms is .Some(due) && now >= due) { continue }
+            g.sockets[k].subs[j].again_ms = .None
+            let key = g.sockets[k].subs[j].key.clone()
+            let serial = g.sockets[k].subs[j].serial
+            let errand = Errand.Read { key: g.at_temper(key), token: g.sockets[k].token.clone(), beyond: .None, patience_ms: 0 }
+            g.ask(errand, .Open { socket: g.sockets[k].at, key, serial })
+        }
+    }
+}
+
+/// Show a socket the record that its own read found.
+priv fn Gateway.show(mut g: Gateway, socket: u64, key: Key, serial: u64, reply: Reply) needs { std.sys.Clock } {
+    let .Some(k) = g.socket_at(socket) else { return }
+    let .Some(j) = g.sockets[k].subs.find_index({ sub => sub.key == key && sub.serial == serial }) else { return }
+    match reply {
+        .Seen { snapshot } => {
+            g.sockets[k].subs[j].sent = .Some(snapshot.position)
+            g.observe(key, snapshot)
+            g.say(socket, snapshot_text(target_of(key), snapshot, if g.sockets[k].subs[j].is_back { "reconnect" } else { "initial" }, wall_ms()))
+            // The watch may have seen more by now, and will not say it twice.
+            if g.hub_of(serial) is .Some(h) && g.hubs[h].latest is .Some(latest) && latest.position > snapshot.position {
+                g.sockets[k].subs[j].sent = .Some(latest.position)
+                g.say(socket, snapshot_text(target_of(key), latest, "commit", wall_ms()))
+            }
+            if key == g.sockets[k].own { g.arrive(k, snapshot) }
+        },
+        .Refused { status, body } if status < 500 => {
+            g.say(socket, error_text(.None, status, body))
+            g.unfollow(k, key)
+        },
+        _ => {
+            g.say_error(socket, .None, 502, "the record cannot be read now")
+            g.sockets[k].subs[j].again_ms = .Some(elapsed_ms() + wait_after(g.sockets[k].subs[j].misses))
+            g.sockets[k].subs[j].misses += 1
+        },
+    }
+}
+
+priv fn Gateway.hub_of(g: Gateway, serial: u64) -> Option<u64> { g.hubs.find_index { h => h.serial == serial } }
+
+/// A player has their record open: close the place they had it open before, and tell the record.
+priv fn Gateway.arrive(mut g: Gateway, k: u64, s: Snapshot) needs { std.sys.Clock } {
+    let at = g.sockets[k].at
+    let key = g.sockets[k].own.clone()
+    let subject: str = g.sockets[k].subject.clone()
+    let kind = kind_of(key)
+    if g.config.rules.is_over(kind, s.body) { g.hang_up(at, RECORD_CLOSED); return }
+    if g.config.rules.presence.any({ p => p.kind == kind }) {
+        let open = g.is_open(key, s)
+        if g.seats.find_index({ seat => seat.key == key && seat.subject == subject }) is .Some(i) {
+            g.seats[i].sockets += 1
+            g.seats[i].open = open
+        } else {
+            g.seats.push(Seat { key: key.clone(), subject: subject.clone(), sockets: 1, open })
+        }
+        g.sockets[k].seated = true
+    }
+    // Only now, so that the player's seat is never empty in between.
+    if g.config.rules.replace.contains(kind) {
+        let older = [o.at for o in g.sockets if o.at != at && o.own == key && o.subject == subject]
+        for one in older { g.hang_up(one, OPENED_ELSEWHERE) }
+    }
+}
+
+/// Whether a record is there and not over.
+priv fn Gateway.is_open(g: Gateway, key: Key, s: Snapshot) -> bool { s.body != "null" && !g.config.rules.is_over(kind_of(key), s.body) }
+
+/// Learn what players are called.
+priv fn Gateway.observe(mut g: Gateway, key: Key, s: Snapshot) { for (player, called) in g.config.rules.names_in(key.app, s.body) { g.names.insert(player.clone(), called.clone()) } }
+
+/// Read each record that is not being read, and have Temper hold the read until the record moves.
+priv fn Gateway.watch_records(mut g: Gateway) needs { std.sys.Clock } {
+    let now = elapsed_ms()
+    for h in 0..g.hubs.len() {
+        if g.hubs[h].reading || now < g.hubs[h].read_ms { continue }
+        g.hubs[h].reading = true
+        let key = g.hubs[h].key.clone()
+        let known: Option<u64> = if g.hubs[h].latest is .Some(s) { .Some(s.position) } else { .None }
+        let is_held = known.is_some() && g.held < HELD_MAX
+        if is_held { g.held += 1 }
+        let errand = g.read_as_reader(key, if is_held { known } else { .None })
+        g.ask(errand, .Watch { key, serial: g.hubs[h].serial, is_held })
+    }
+}
+
+/// Send a record that has moved to everyone who follows it.
+priv fn Gateway.has_moved(mut g: Gateway, key: Key, serial: u64, s: Snapshot) needs { std.sys.Clock } {
+    g.observe(key, s)
+    let text = snapshot_text(target_of(key), s, "commit", wall_ms())
+    let is_over = g.config.rules.is_over(kind_of(key), s.body)
+    let open = g.is_open(key, s)
+    for seat in mut g.seats { if seat.key == key { seat.open = open } }
+    let over: Vec<u64> = []
+    for k in 0..g.sockets.len() {
+        let .Some(j) = g.sockets[k].subs.find_index({ sub => sub.serial == serial }) else { continue }
+        let .Some(sent) = g.sockets[k].subs[j].sent else { continue }
+        if s.position > sent {
+            g.sockets[k].subs[j].sent = .Some(s.position)
+            g.say(g.sockets[k].at, text)
+        }
+        // Whoever only looks on from another record stays.
+        if is_over && g.sockets[k].own == key { over.push(g.sockets[k].at) }
+    }
+    for one in over { g.hang_up(one, RECORD_CLOSED) }
+}
+
+// ---- Moves
+
+priv fn Gateway.start_move(mut g: Gateway, k: u64, command: str, name: str, input: str, key: Key) {
+    let at = g.sockets[k].at
+    if g.sockets[k].moves >= MOVES_MAX { g.say_error(at, .Some(command.clone()), 429, "$MOVES_MAX moves are under way already"); return }
+    let doc = std.json.Doc.parse(input) catch { std.json.Bad { .. } => return }
+    let sent = match g.config.rules.trimmed(key.app, name, doc.root()) {
+        .Ok(text) => text.clone(),
+        .Err(why) => {
+            g.say(at, error_text(.Some(command.clone()), 400, object([("code", "\"BAD_FRAME\""), ("words", std.json.encode(why))])))
+            return
+        },
+    }
+    let lesson: Option<Lesson> = if g.config.rules.learns_from(kind_of(key), name) is .Some(field) {
+        .Some(Lesson { subject: g.sockets[k].subject.clone(), field, before: g.body_of(key), called: text_in(doc.root(), "name") })
+    } else {
+        .None
+    }
+    g.sockets[k].moves += 1
+    let errand = Errand.Move { key: g.at_temper(key), token: g.sockets[k].token.clone(), name: name.clone(), input: sent, once: command.clone() }
+    g.ask(errand, .Move { socket: at, command: command.clone(), key: key.clone(), lesson })
+}
+
+/// A record as it was last read, or `null`.
+priv fn Gateway.body_of(g: Gateway, key: Key) -> str {
+    if g.hubs.find_index({ h => h.key == key }) is .Some(h) && g.hubs[h].latest is .Some(s) { s.body.clone() } else { "null" }
+}
+
+priv fn Gateway.answer_move(mut g: Gateway, socket: u64, command: str, key: Key, lesson: Option<Lesson>, reply: Reply) {
+    if g.socket_at(socket) is .Some(k) { g.sockets[k].moves -= 1 }
+    let text = match reply {
+        .Seen { snapshot } => {
+            // The move may have made the record, and its maker may leave before anyone reads it.
+            let open = g.is_open(key, snapshot)
+            for seat in mut g.seats { if seat.key == key { seat.open = open } }
+            let player: Option<str> = if lesson is .Some(l) { g.learn(key, l, snapshot) } else { .None }
+            ack_text(command, snapshot, player)
+        },
+        .Refused { status, body } => error_text(.Some(command.clone()), status, body),
+        .Lost { why } => error_text(.Some(command.clone()), 502, std.json.encode(why)),
+    }
+    g.say(socket, text)
+}
+
+/// Learn from a move which player its maker is.
+priv fn Gateway.learn(mut g: Gateway, key: Key, l: Lesson, s: Snapshot) -> Option<str> {
+    let player = l.player(s.body)?
+    if player != l.subject { g.players.insert("${key.app} ${l.subject}", player.clone()) }
+    .Some(player)
+}
+
+// ---- Frames that no record keeps
+
+/// Who may have a frame of this socket's. One about a record that the socket has not been shown goes to
+/// nobody.
+priv fn Gateway.verdict(g: Gateway, k: u64, key: Key, channel: str) -> Verdict {
+    if !g.sockets[k].subs.any({ sub => sub.key == key && sub.sent.is_some() }) { return .Drop }
+    let subject = g.sockets[k].subject
+    g.config.rules.judge(kind_of(key), channel, Person { subject: subject.clone(), player: g.player_of(key.app, subject) }, g.body_of(key))
+}
+
+/// The player that a subject is in an app. Temper knows them by their subject unless a move said otherwise.
+priv fn Gateway.player_of(g: Gateway, app: str, subject: str) -> str { g.players.get_cloned("$app $subject") ?? subject.clone() }
+
+/// Pass a frame on to everyone else who may have it.
+priv fn Gateway.relay(mut g: Gateway, k: u64, key: Key, channel: str, data: str) {
+    let .Relay { from, only } = g.verdict(k, key, channel) else { return }
+    let sender = g.sockets[k].at
+    let text = ephemeral_text(target_of(key), channel, from, data)
+    let to: Vec<u64> = []
+    for o in g.sockets {
+        if o.at == sender || !o.subs.any({ sub => sub.key == key && sub.sent.is_some() }) { continue }
+        if only is .Some(players) && !players.contains(g.player_of(key.app, o.subject)) { continue }
+        to.push(o.at)
+    }
+    for one in to { g.say(one, text) }
+}
+
+/// Send the frames whose turn has come, if they may still go.
+priv fn Gateway.send_held(mut g: Gateway) needs { std.sys.Clock } {
+    let now = elapsed_ms()
+    for k in 0..g.sockets.len() { for (key, channel, data) in g.sockets[k].lanes.due(now, g.config.gap_ms) { g.relay(k, key, channel, data) } }
+}
+
+// ---- Who is there
+
+/// Tell each record who has come and who has left.
+priv fn Gateway.tell_records(mut g: Gateway) needs { std.sys.Clock, std.sys.Random } {
+    let now = elapsed_ms()
+    for i in 0..g.seats.len() {
+        let key = g.seats[i].key.clone()
+        let subject: str = g.seats[i].subject.clone()
+        let .Some(at) = g.config.rules.presence.find_index({ p => p.kind == kind_of(key) }) else { continue }
+        // Without random numbers nobody is told, and the next turn tries again.
+        let raw = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return }
+        let .Some((is_there, once)) = g.seats[i].next(now, "presence-${std.enc.hex_str(raw.view_of())}") else { continue }
+        let name = if is_there { g.config.rules.presence[at].connect.clone() } else { g.config.rules.presence[at].disconnect.clone() }
+        // The player's own token may have ended while they were here.
+        let token = g.issuer.sign(subject, wall_ms() / 1_000, 120)
+        g.ask(.Move { key: g.at_temper(key), token, name, input: "{}", once }, .Tell { key, subject })
+    }
+}
