@@ -638,10 +638,11 @@ priv fn clear(config: pg.Config, app: str) needs { Dial } fails { pg.Error } {
 test "a real Postgres tells the same story" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let .Some(config) = real_postgres() else { return }
-        clear(config, "blood_temper")?
-        let got = match (try story(config, source("fixtures/bloody_temper.qnt")?)) { .Ok(said) => said.clone(), .Err(why) => [std.text.show(why)].to_vec() }
+        clear(config, "blood_temper_story")?
+        let text = source("fixtures/bloody_temper.qnt")?.replace("module blood_temper", "module blood_temper_story")
+        let got = match (try story(config, text)) { .Ok(said) => said.clone(), .Err(why) => [std.text.show(why)].to_vec() }
         assert std.text.join(got, "\n") == std.text.join(story_told(), "\n")
-        clear(config, "blood_temper")?
+        clear(config, "blood_temper_story")?
     }
 }
 
@@ -686,8 +687,8 @@ test "a real Postgres takes every real app, and the next version of each" {
 test "stores that race on a real Postgres lose no move and make no record twice" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let .Some(config) = real_postgres() else { return }
-        let app = parsed(source("pkg/parse/testdata/arena.qnt")?)
-        clear(config, "arena")?
+        let app = parsed(source("pkg/parse/testdata/arena.qnt")?.replace("module arena", "module arena_race"))
+        clear(config, "arena_race")?
         // They race to make the tables too.
         let done = scope {
             let a = fork { open_many_there(config, app, "mira", 25) }
@@ -704,6 +705,6 @@ test "stores that race on a real Postgres lose no move and make no record twice"
         let hall = s.read_record("Hall", "h", me)?
         assert (hall.event_seq, hall.get("told")) == (100, .Some(.VInt(100)))
         assert s.read_history("Hall", "h", 1, me)?.chain_valid
-        clear(config, "arena")?
+        clear(config, "arena_race")?
     }
 }
