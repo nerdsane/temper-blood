@@ -1,0 +1,133 @@
+/// The `temper-blood` command.
+namespace temper_serve
+
+priv const HELP: str = """
+temper-blood: runs apps written in Quint
+
+  temper-blood admit <app.qnt>
+      Check an app. Prints its policy and what was proved of it, or the run that breaks a rule.
+
+  temper-blood serve --node <name> --port <port> --store <dir> --data <dir> [--lease-ms 2000]
+                     [--door-override <door>=http://<host>:<port>] [--vault-key <key>=<value>]
+      Run one node, serving HTTP on 127.0.0.1. Nodes given the same --store share their apps and
+      records: when one dies, another takes its records over once their leases end. Each node needs a
+      name and a --data directory of its own, and all of them the same --lease-ms and doors. The last
+      two flags may be given more than once.
+
+  temper-blood --help
+"""
+
+/// What `serve` was asked to do.
+priv struct Serve { node: str = "", port: u16 = 0, store: str = "", data: str = "", lease_ms: u64 = 2_000, edges: Edges = Edges.none() }
+
+@derive(Eq, Show)
+priv struct BadArgs { why: str }
+
+/// Read `serve`'s flags, each `--name value`. What is wrong with a key is said without its value.
+priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
+    let s = Serve {}
+    let has_port = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 == args.len() { fail BadArgs { why: "$flag needs a value" } }
+        let value: str = args[i + 1].clone()
+        let number = (try std.num.parse_u64(value)).ok()
+        match flag {
+            "--node" => { s.node = value },
+            "--store" => { s.store = value },
+            "--data" => { s.data = value },
+            "--port" => {
+                if (number ?? 65_536) > 65_535 { fail BadArgs { why: "--port should be a number up to 65535" } }
+                s.port = (number ?? 0).to_u16()
+                has_port = true
+            },
+            "--lease-ms" => {
+                let .Some(n) = number else { fail BadArgs { why: "--lease-ms should be a number" } }
+                s.lease_ms = n
+            },
+            "--door-override" => {
+                let .Some((door, address)) = name_and_value(value) else { fail BadArgs { why: "--door-override should be <door>=http://<host>:<port>" } }
+                let .Some(origin) = Origin.parse(address) else { fail BadArgs { why: "--door-override $door should lead to http://<host>:<port>" } }
+                s.edges.overrides.insert(door, origin)
+            },
+            "--vault-key" => {
+                let .Some((key, secret)) = name_and_value(value) else { fail BadArgs { why: "--vault-key should be <key>=<value>" } }
+                // It goes in a header, which a line break would end.
+                if std.bytes.of_str(secret).any({ b => b < ' ' || b >= 127 }) { fail BadArgs { why: "--vault-key $key has a character that can't go in a header" } }
+                s.edges.vault.insert(key, secret)
+            },
+            _ => fail BadArgs { why: "serve has no $flag" },
+        }
+        i += 2
+    }
+    if s.node.is_empty() || s.store.is_empty() || s.data.is_empty() || !has_port { fail BadArgs { why: "serve needs --node, --port, --store and --data" } }
+    s
+}
+
+/// The two sides of the first `=`.
+priv fn name_and_value(text: str) -> Option<(str, str)> {
+    let at = std.bytes.of_str(text).find_index({ b => b == '=' })?
+    let name = text[0..at].clone()
+    if !is_name(name) { return .None }
+    .Some((name, text[at + 1..text.len()].clone()))
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("temper-blood: $why")
+    2
+}
+
+/// Check the app in one file, and say what was proved or what is wrong.
+priv fn admit(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let source = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return complain("cannot read $path as text") }
+    let start = std.sys.Clock.now()
+    let admitted = temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default())
+    let took = ms_since(start)
+    match admitted {
+        .Ok(a) => {
+            std.sys.Stdio.write_out("${temper_admit.format_admit_sheet(a)}\nadmitted in $took ms\n") ?? ()
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.write_out("NOT ADMITTED: ${admit_error_text(e)}\nrefused in $took ms\n") ?? ()
+            1
+        },
+    }
+}
+
+/// Run a node until the process is killed. There is nothing to do on the way out: what was
+/// acknowledged is stored, and the next owner needs nothing from this one.
+priv fn serve(move s: Serve) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let Serve { node, port, store, data, lease_ms, edges } = move s
+    let engine = Engine.open(node, store, data, lease_ms, move edges) catch {
+        StartError.LeaseTooShort => return complain("--lease-ms $lease_ms is too short to renew a lease in"),
+        StartError.BadRegistry => return complain("$store/$NODES_KEY does not read back"),
+        std.sys.IoError { path, .. } => return complain("cannot use $path"),
+    }
+    let server = Server.open(move engine, port) catch { std.sys.IoError { .. } => return complain("cannot listen on 127.0.0.1:$port") }
+    defer Server.close(move server)
+    let bound = server.port() ?? port
+    std.sys.Stdio.eprintln("temper-blood: node $node serves http://127.0.0.1:$bound from $store")
+    loop {
+        server.turn(TICK_MS) catch { std.sys.IoError { .. } => return complain("cannot wait for the network") }
+        for trouble in server.take_troubles() { std.sys.Stdio.eprintln("temper-blood: $trouble") }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
+    match args[0] {
+        "admit" => if args.len() == 2 { admit(args[1]) } else { complain("admit takes one file") },
+        "serve" => {
+            let s = read_flags(args.slice(1, args.len())) catch { BadArgs { why } => return complain(why) }
+            serve(move s)
+        },
+        "--help" | "-h" | "help" => {
+            std.sys.Stdio.write_out("$HELP\n") ?? ()
+            0
+        },
+        _ => complain("there is no command ${args[0]}. Try --help"),
+    }
+}

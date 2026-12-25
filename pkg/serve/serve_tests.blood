@@ -1,0 +1,587 @@
+/// The server from the outside: whole engines that share a store and run real Quint apps, the HTTP
+/// bytes and routes, and one server over real sockets. In most of these the test moves the clock and
+/// plays the doors. `scripts/demo_watchloop.sh` does the same with processes and `kill -9`.
+namespace temper_serve
+
+priv const LEASE_MS: u64 = 1_500
+
+// ---- Helpers
+
+priv fn watchloop() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("fixtures/watchloop.qnt")? }
+
+/// `source` with the one place that says `from` saying `to`.
+priv fn edited(source: str, from: str, to: str) -> str needs { std.test.Asserts } {
+    std.test.assert_eq("places with `$from`", source.split(from).len(), 2)
+    source.replace(from, to)
+}
+
+/// `watchloop` with one more field, which stored records get a value for.
+priv fn with_note(source: str) -> str needs { std.test.Asserts } {
+    let typed = edited(source, "    last_score: int,\n  }", "    last_score: int,\n    note: str,\n  }")
+    let made = edited(typed, "      last_score: 100,\n", "      last_score: 100,\n      note: \"\",\n")
+    edited(made, "  val within_budget: bool", "  pure val initial: Row = {
+    phase: Idle, title: \"\", budget: 0, spent: 0, retries: 0, max_retries: 1, halted: false, last_score: 100, note: \"added\",
+  }
+
+  val within_budget: bool")
+}
+
+/// Records that write to each other and to themselves, with a field not everyone may read.
+const NOTES: str = r#"
+module note_record {
+  import temper.* from "./temper"
+
+  type NoteId = Id
+  type Phase = Open | Done
+  type Row = { phase: Phase, heard: int, counted: int, told: int, untold: int, secret: str }
+  type Msg = NoMsgs
+  type Ask = NoAsks
+  type OpenIn = { secret: str }
+  type TellIn = { to: NoteId }
+
+  pure val record: RecordDecl = { name: "Note", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [
+    { name: "open", from: FirstMove },
+    { name: "tell", from: Statuses([Open]) },
+    { name: "hear", from: Statuses([Open]) },
+    { name: "count", from: Statuses([Open]) },
+    { name: "told_it", from: Statuses([Open]) },
+    { name: "not_told", from: Statuses([Open]) },
+    { name: "close", from: Statuses([Open]) },
+  ]
+  pure val tell_paths: Paths = { applied: Some("told_it"), failed: Some("not_told"), unknown: None, refused: None }
+
+  pure def open_guard(i: OpenIn, c: Ctx): bool = true
+  pure def open_apply(i: OpenIn, c: Ctx): Move[Row, Do, Msg, Ask] =
+    { next: { phase: Open, heard: 0, counted: 0, told: 0, untold: 0, secret: i.secret }, follow: [] }
+  pure def tell_guard(t: Row, i: TellIn, c: Ctx): bool = true
+  pure def tell_apply(t: Row, i: TellIn, c: Ctx): Move[Row, Do, Msg, Ask] =
+    { next: t, follow: [Intent(DoCount(Nothing)), SendToRecord({ to: i.to, msg: DoHear(Nothing), paths: tell_paths })] }
+  pure def hear_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_message(c), "Another note says it.")
+  pure def hear_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, heard: t.heard + 1 }, follow: [] }
+  pure def count_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_intent(c), "It counts by itself.")
+  pure def count_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, counted: t.counted + 1 }, follow: [] }
+  pure def told_it_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The other note answers.")
+  pure def told_it_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, told: t.told + 1 }, follow: [] }
+  pure def not_told_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The other note answers.")
+  pure def not_told_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, untold: t.untold + 1 }, follow: [] }
+  pure def close_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def close_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, phase: Done }, follow: [] }
+
+  val heard_counts: bool = rule(every(note_record_rows, n => n.heard >= 0), "A note never hears less than nothing.")
+}
+
+module notes {
+  import temper.* from "./temper"
+  import note_record as note_record
+
+  pure val roles: List[str] = ["owner"]
+  pure val agent_kinds: List[str] = ["judge"]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Note", moves: ["open", "tell", "hear", "count", "told_it", "not_told", "close"] }), when: Always },
+    { decide: Permit, who: CallerPerson, what: ReadsOf({ record: "Note", fields: OnlyFields(["phase", "heard", "counted", "told", "untold"]) }), when: Always },
+    { decide: Permit, who: CallerAgentOfKind("judge"), what: ReadsOf({ record: "Note", fields: AllFields }), when: Always },
+  ]
+}
+"#
+
+/// A clock that starts in 2026, like a real one.
+priv fn set_clock() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.nanos(1_798_000_000_000_000_000)) }
+
+priv fn engine(name: str) -> Engine needs { std.sys.Clock, std.sys.Fs } fails { StartError, std.sys.IoError } {
+    let edges = Edges.none()
+    edges.overrides.insert("target_health", Origin { scheme: "http", host: "127.0.0.1", port: 18_080 })
+    edges.vault.insert("probe_token", "s3cret")
+    Engine.open(name, "/store", "/data-$name", LEASE_MS, move edges)?
+}
+
+/// Let time pass on a node, a tick at a time. Nobody asks it for anything.
+priv fn pass(mut e: Engine, ms: u64) needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    for _ in 0..ms / TICK_MS {
+        std.sys.Clock.Test.advance(std.time.millis(TICK_MS.to_i64()))
+        e.tick()
+        e.dispatch()
+    }
+}
+
+/// The answer to one command, however many ticks it takes.
+priv fn ask(mut e: Engine, place: Place, command: Command) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    let actor = match e.actor_of(place) { .Ok(name) => name.clone(), .Err(answer) => return answer.clone() }
+    let id = e.tell(actor, command)
+    for _ in 0..400 {
+        for (at, answer) in e.take_answers() { if at == id { return answer.clone() } }
+        pass(mut e, TICK_MS)
+    }
+    Answer.refuse(500, "no answer came")
+}
+
+priv fn owner() -> Caller { Caller { person: .Some("rita"), roles: ["owner"] } }
+
+priv fn probe(id: str) -> Place { Place { app: "watchloop", record: "Probe", id: id.clone() } }
+
+priv fn note(id: str) -> Place { Place { app: "notes", record: "Note", id: id.clone() } }
+
+priv fn make(mut e: Engine, place: Place, name: str, req_id: str, inputs: str) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    ask(mut e, place, .Move { caller: owner(), move_name: name.clone(), req_id: if req_id.is_empty() { .None } else { .Some(req_id.clone()) }, inputs: inputs.clone() })
+}
+
+priv fn look(mut e: Engine, place: Place) -> str needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } { ask(mut e, place, .Read { caller: owner() }).body }
+
+/// Whether every one of `parts` is in `text`. Says which one is not.
+priv fn has(text: str, parts: Vec<str>) -> bool needs { std.test.Asserts } {
+    for part in parts { if !text.contains(part) { std.test.fail_msg("no $part in $text"); return false } }
+    true
+}
+
+priv const CREATE: str = "{\"title\":\"api\",\"budget\":10,\"max_retries\":2}"
+
+// ---- Whole nodes
+
+test "a probe checks its target by itself, and a node that dies between the call and the answer loses nothing" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert a.admit(source).status == 200
+        assert has(make(mut a, probe("p1"), "create", "c1", CREATE).body, ["\"status\":\"Idle\"", "\"pending_timers\":1", "\"node\":\"a\"", "\"epoch\":1"])
+        assert a.take_calls().is_empty()
+        pass(mut a, 5_200)
+        let calls = a.take_calls()
+        assert calls.len() == 1 && calls[0].door == "target_health"
+        assert has(look(mut a, probe("p1")), ["\"status\":\"Checking\"", "\"name\":\"check_timeout\"", "\"pending_timers\":1", "\"pending_effects\":1"])
+        assert ask(mut b, probe("p1"), .Read { caller: owner() }).status == 503
+
+        // From here nothing runs on `a`, which is how a killed process looks to `b`. The call goes out
+        // again from there, with the same key, and its answer moves the record on.
+        for _ in 0..80 { if b.calls.is_empty() { pass(mut b, 1_000) } }
+        let again = b.take_calls()
+        assert again.len() >= 1 && again[0].request.to_str()? == calls[0].request.to_str()? && again[0].actor == "watchloop:Probe:p1"
+        b.settle(again[0].actor, again[0].n, .Applied, "{\"score\":98,\"cost\":2,\"extra\":true}")
+        pass(mut b, 100)
+        assert has(look(mut b, probe("p1")), ["\"node\":\"b\"", "\"status\":\"Idle\"", "\"spent\":2", "\"pending_effects\":0"])
+        assert has(ask(mut b, probe("p1"), .Events { caller: owner() }).body, ["\"chain_valid\":true", "\"cause\":\"effect_answer\""])
+
+        // What `a` is told now changes nothing, and neither does a second answer to the same call.
+        a.settle("watchloop:Probe:p1", 1, .Failed, "{}")
+        b.settle("watchloop:Probe:p1", 1, .Failed, "{}")
+        pass(mut a, 100)
+        pass(mut b, 100)
+        assert has(make(mut b, probe("p1"), "create", "c1", CREATE).body, ["\"duplicate\":true", "\"event_seq\":1"])
+        assert ask(mut a, probe("p1"), .Read { caller: owner() }).status == 503
+    }
+}
+
+test "two failed checks halt a probe, with no timer left" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        assert make(mut a, probe("p"), "create", "", CREATE).status == 200
+        for outcome in [Outcome.Failed, Outcome.Applied] {
+            pass(mut a, 5_200)
+            let calls = a.take_calls()
+            assert calls.len() == 1
+            // The second answer has no cost, which `check_ok` needs, so it counts as a failure.
+            a.settle(calls[0].actor, calls[0].n, outcome, "{\"score\":98}")
+            pass(mut a, 100)
+        }
+        assert has(look(mut a, probe("p")), ["\"status\":\"Halted\"", "\"retries\":2", "\"halted\":true", "\"pending_timers\":0", "\"pending_effects\":0"])
+        assert a.take_troubles().len() == 1
+        pass(mut a, 20_000)
+        assert a.take_calls().is_empty()
+    }
+}
+
+test "a check that nobody answers ends by the status's own timer" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        assert make(mut a, probe("p"), "create", "", CREATE).status == 200
+        pass(mut a, 5_200)
+        assert has(look(mut a, probe("p")), ["\"status\":\"Checking\""])
+        pass(mut a, 15_200)
+        assert has(ask(mut a, probe("p"), .Events { caller: owner() }).body, ["\"move\":\"check_failed\"", "\"cause\":\"timer\"", "\"chain_valid\":true"])
+    }
+}
+
+test "a refused move says why in the app's words and leaves nothing behind" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        let p = probe("p")
+        let nobody = Caller {}
+        assert ask(mut a, p, .Move { caller: nobody.clone(), move_name: "create", req_id: .None, inputs: CREATE }).status == 403
+        assert ask(mut a, p, .Read { caller: nobody.clone() }).status == 403
+        assert ask(mut a, p, .Events { caller: nobody }).status == 403
+        assert ask(mut a, p, .Read { caller: owner() }).status == 404
+        assert has(make(mut a, p, "resume", "", "{}").body, ["there is no such Probe yet"])
+        let untitled = make(mut a, p, "create", "r1", "{\"title\":\"\",\"budget\":10,\"max_retries\":2}")
+        assert untitled.status == 400 && has(untitled.body, ["\"reason\":\"A watchdog needs a title.\""])
+
+        // The refused request's id is free, and the one that took effect is not.
+        assert make(mut a, p, "create", "r1", CREATE).status == 200
+        assert make(mut a, p, "create", "r1", CREATE).body.contains("\"duplicate\":true")
+        assert make(mut a, p, "halt", "r1", "{}").status == 400
+        assert has(make(mut a, p, "create", "r2", CREATE).body, ["exists already"])
+        assert has(make(mut a, p, "tick_check", "", "{}").body, ["Only the durable poll timer starts a check."])
+        assert make(mut a, p, "fly", "", "{}").status == 404
+        for inputs in ["{\"cost\":\"5\"}", "{}", "{\"cost\":5,\"extra\":1}", "{\"cost\":5,\"cost\":6}", "{\"cost\":1.5}"] {
+            assert make(mut a, p, "remediate", "", inputs).status == 400
+        }
+        assert has(look(mut a, p), ["\"event_seq\":1", "\"txid\":1"])
+        assert a.take_troubles().is_empty()
+
+        assert ask(mut a, Place { app: "nope", record: "Probe", id: "p" }, .Read { caller: owner() }).status == 404
+        assert ask(mut a, Place { app: "watchloop", record: "Nope", id: "p" }, .Read { caller: owner() }).status == 404
+    }
+}
+
+test "records write to each other once each, and hear what came of it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let admitted = a.admit(NOTES)
+        assert admitted.status == 200 && has(admitted.body, ["\"app\":\"notes\""])
+        for id in ["x", "y:1", "z"] { assert make(mut a, note(id), "open", "", "{\"secret\":\"$id\"}").status == 200 }
+        assert make(mut a, note("z"), "close", "", "{}").status == 200
+        assert make(mut a, note("x"), "tell", "t1", "{\"to\":\"y:1\"}").status == 200
+        assert make(mut a, note("x"), "tell", "t2", "{\"to\":\"z\"}").status == 200
+        // Long enough for every effect to have been sent again if its answer had been lost.
+        pass(mut a, 5_000)
+        assert a.take_troubles().len() == 1
+        assert has(look(mut a, note("x")), ["\"counted\":2", "\"told\":1", "\"untold\":1", "\"heard\":0", "\"pending_effects\":0"])
+        assert has(look(mut a, note("y:1")), ["\"heard\":1"])
+        assert has(look(mut a, note("z")), ["\"heard\":0", "\"status\":\"Done\""])
+
+        // The same message again is answered and changes nothing.
+        let twice = ask(mut a, note("y:1"), .Arrive { from: "notes:Note:x", n: 2, from_app: .None, move_name: "hear", inputs: "{}" })
+        assert twice.status == 200 && has(look(mut a, note("y:1")), ["\"heard\":1"])
+        // Another app comes with no role of this one.
+        assert ask(mut a, note("y:1"), .Arrive { from: "other:R:1", n: 1, from_app: .Some("other"), move_name: "hear", inputs: "{}" }).status == 403
+    }
+}
+
+test "a caller reads the fields the policy lets them, in the row, the log and a move's answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(NOTES).status == 200
+        let opened = make(mut a, note("x"), "open", "", "{\"secret\":\"hush\"}")
+        assert opened.status == 200 && !opened.body.contains("secret") && !opened.body.contains("hush")
+        for command in [Command.Read { caller: owner() }, Command.Events { caller: owner() }] {
+            let answer = ask(mut a, note("x"), command)
+            assert answer.status == 200 && has(answer.body, ["\"heard\":0"]) && !answer.body.contains("hush")
+        }
+        let judge = Caller { agent: .Some("j"), agent_kind: .Some("judge") }
+        assert has(ask(mut a, note("x"), .Read { caller: judge }).body, ["\"secret\":\"hush\""])
+        assert ask(mut a, note("x"), .Read { caller: Caller { agent: .Some("j") } }).status == 403
+    }
+}
+
+test "a new version is one conditional write that every node follows, and old records go on under it" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert a.admit(source).status == 200
+        // The same app again is no change, and another under its name is refused.
+        assert b.admit(source).status == 200
+        assert b.admit(with_note(source)).status == 409
+        assert make(mut a, probe("p"), "create", "", CREATE).status == 200
+
+        assert b.evolve("watchloop", 1, with_note(source), Caller {}).status == 403
+        assert b.evolve("nope", 1, source, owner()).status == 404
+        assert b.evolve("watchloop", 1, "module x {", owner()).status == 422
+        assert b.evolve("watchloop", 1, NOTES, owner()).status == 422
+        let next = b.evolve("watchloop", 1, with_note(source), owner())
+        assert next.status == 200 && has(next.body, ["\"version\":2"])
+        assert a.evolve("watchloop", 1, with_note(source), owner()).status == 409
+        assert has(a.sheet("watchloop").body, ["watchloop, version 2"]) && a.sheet("watchloop").plain
+
+        // `a` still holds the record. Its next move is made under the version `b` deployed.
+        assert has(look(mut a, probe("p")), ["\"app_version\":2", "\"note\":\"added\""])
+        assert has(make(mut a, probe("p"), "halt", "", "{}").body, ["\"app_version\":2", "\"note\":\"added\"", "\"event_seq\":2"])
+        assert has(ask(mut a, probe("p"), .Events { caller: owner() }).body, ["\"chain_valid\":true"])
+        for (version, text) in [("v1", source.clone()), ("v2", with_note(source))] {
+            assert a.bucket.get("apps/watchloop/$version.qnt")? is .Some(kept) && kept.body == bytes(text)
+        }
+        assert a.health().apps == ["watchloop"]
+    }
+}
+
+test "an app that breaks its own rule is refused with the run that breaks it" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let guard = "    require(t.spent + i.cost <= t.budget, \"Remediation cannot exceed the hard budget ceiling.\"),\n"
+        let refused = a.admit(edited(source, guard, ""))
+        assert refused.status == 422 && has(refused.body, ["\"rule\":\"within_budget\"", "\"move\":\"remediate\""])
+        assert a.health().apps.is_empty()
+    }
+}
+
+/// The log of the probe in database `d`, read past the cores, which would notice a write of the test's.
+priv fn events_of(mut e: Engine, d: u64) -> str needs { std.sys.Fs } fails { storage.DbError, BadActor, std.sys.IoError, BadApp } {
+    let .Some(i) = e.registry.find(e.bucket, "watchloop")? else { return "" }
+    let here = Here { app: e.registry.at(i).app, place: probe("p"), node: "a", now_ms: 0 }
+    let held = load_held(mut e.dbs[d].db)?
+    events(mut e.dbs[d].db, here, held, owner())?.body
+}
+
+test "a changed event breaks the chain, and a changed app is not run" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        assert make(mut a, probe("p"), "create", "", CREATE).status == 200
+        assert make(mut a, probe("p"), "halt", "", "{}").status == 200
+        let .Some(d) = a.dbs.find_index({ x => x.actor == "watchloop:Probe:p" }) else { std.test.fail_msg("no database"); return }
+        let .Some(event) = a.dbs[d].db.get(event_key(2))? else { std.test.fail_msg("no event"); return }
+        let forged = edited(std.text.from_utf8_slice(event.view_of())?, "\"cause\":\"request\"", "\"cause\":\"timer\"")
+        assert events_of(mut a, d)?.contains("\"chain_valid\":true")
+        let _ = a.dbs[d].db.apply(1, [.Put { key: event_key(2), val: std.bytes.of_str(forged) }])?
+        assert events_of(mut a, d)?.contains("\"chain_valid\":false")
+
+        let path = "/store/apps/watchloop/current.json"
+        let changed = edited(std.sys.Fs.read_text(path)?, "Remediation cost must be positive.", "Remediation costs something.")
+        std.sys.Fs.write_atomic(path, bytes(changed))?
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert b.sheet("watchloop").status == 503
+    }
+}
+
+// ---- Doors
+
+/// The request `watchloop`'s door gets for these inputs, or why there is none.
+priv fn request_for(source: str, edges: Edges, inputs: str) -> str needs { std.test.Asserts } {
+    let .Ok(a) = temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) else { std.test.fail_msg("not admitted"); return "" }
+    let made = try outbound(a.app, edges, "watchloop:Probe:p", 1, "target_health", inputs)
+    match made {
+        .Ok(call) => call.request.to_str() ?? "",
+        .Err(CannotCall { why }) => "cannot: $why",
+    }
+}
+
+test "a door's request carries its key and stays on its path" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    let edges = Edges.none()
+    let ask = "{\"method\":\"POST\",\"path\":\"/health\",\"body\":\"{}\"}"
+    assert request_for(source, edges, ask).contains("speaks no TLS")
+    edges.overrides.insert("target_health", Origin { scheme: "http", host: "status.example.com", port: 80 })
+    assert request_for(source, edges, ask).contains("resolves no names")
+    edges.overrides.insert("target_health", Origin { scheme: "http", host: "localhost", port: 81 })
+    edges.vault.insert("probe_token", "s3cret")
+    edges.vault.insert("other", "never sent")
+    let sent = request_for(source, edges, ask)
+    assert sent.starts_with("POST /health HTTP/1.1\r\nHost: localhost:81\r\n") && sent.ends_with("Content-Length: 2\r\n\r\n{}")
+    assert has(sent, ["\r\nX-Key-probe-token: s3cret\r\n", "\r\nIdempotency-Key: "]) && !sent.contains("never sent")
+    for path in ["health", "/../admin", "/%2e%2e/admin", "/a b", "/a\\r\\nX: y", "/a#b"] {
+        assert request_for(source, edges, "{\"method\":\"GET\",\"path\":\"$path\",\"body\":\"\"}").starts_with("cannot: ")
+    }
+    assert request_for(source, edges, "{\"method\":\"GET / HTTP/1.1\\r\\n\",\"path\":\"/\"}").starts_with("cannot: ")
+}
+
+test "a door's address" {
+    assert Origin.parse("http://127.0.0.1:18080") == .Some(Origin { scheme: "http", host: "127.0.0.1", port: 18_080 })
+    assert Origin.parse("https://a.example/") == .Some(Origin { scheme: "https", host: "a.example", port: 443 })
+    for wrong in ["", "127.0.0.1:80", "ftp://h", "http://", "http://h:0", "http://h:65536", "http://h:x", "http://h/path", "http://h:1:2"] {
+        assert Origin.parse(wrong) == .None
+    }
+}
+
+test "a door's answer is read once it is whole" {
+    let text = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\n{\"a\":1}"
+    let sent = bytes(text)
+    for n in 0..sent.len() {
+        assert parse_reply(sent.slice(0, n).view_of(), false) == .Partial
+        assert parse_reply(sent.slice(0, n).view_of(), true) == .Broken
+    }
+    let whole: Heard = .Whole { status: 200, body: bytes("{\"a\":1}") }
+    assert parse_reply(sent.view_of(), false) == whole
+    let chunked = bytes("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n")
+    assert parse_reply(chunked.view_of(), false) == whole
+    assert parse_reply(bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a").view_of(), false) == .Partial
+    let unsized = bytes("HTTP/1.0 200 OK\r\n\r\n{\"a\":1}")
+    assert parse_reply(unsized.view_of(), false) == .Partial && parse_reply(unsized.view_of(), true) == whole
+    assert parse_reply(bytes("HTTP/1.1 204 No Content\r\n\r\n").view_of(), false) == .Whole { status: 204, body: [] }
+    for wrong in ["SSH-2.0-x\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"] {
+        assert parse_reply(bytes(wrong).view_of(), false) == .Broken
+    }
+}
+
+// ---- HTTP
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn turned_back(text: str) -> u64 { if parse_request(bytes(text)) is .Bad { answer } { answer.status } else { 0 } }
+
+test "a request is read once all of it is there, and what follows is left alone" {
+    let text = "POST /apps?x=1 HTTP/1.1\r\nHost: h\r\ncontent-LENGTH:  4 \r\n\r\n{\"a\""
+    let sent = bytes(text)
+    for n in 0..sent.len() { assert parse_request(sent.slice(0, n)) == .Partial }
+    let want = Request { method: "POST", path: "/apps", headers: [("Host", "h"), ("content-LENGTH", "4")], body: bytes("{\"a\""), keep_alive: true }
+    assert parse_request(sent) == .Whole { request: want.clone(), used: sent.len() }
+    assert parse_request(bytes("${text}GET / HTTP/1.1\r\n\r\n")) == .Whole { request: want.clone(), used: sent.len() }
+    assert want.header("HOST") == .Some("h") && want.header("x") == .None
+}
+
+test "a request that two readers could read differently is refused" {
+    assert turned_back("GET /\r\n\r\n") == 400
+    assert turned_back("GET / HTTP/2.0\r\n\r\n") == 505
+    assert turned_back("GET / HTTP/1.1\r\nContent-Length : 3\r\n\r\n") == 400
+    for length in ["", "-1", "+1", "1 1", "0x1", "1, 1"] { assert turned_back("POST / HTTP/1.1\r\nContent-Length: $length\r\n\r\n") == 400 }
+    assert turned_back("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == 400
+    assert turned_back("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+    assert turned_back("POST / HTTP/1.1\r\nContent-Length: ${BODY_MAX + 1}\r\n\r\n") == 413
+    assert turned_back("x".repeat(HEAD_MAX + 1)) == 431
+}
+
+priv fn meaning(method: str, path: str, headers: Vec<(str, str)>, body: str) -> Result<Call, u64> {
+    match route(Request { method: method.clone(), path: path.clone(), headers: headers.clone(), body: bytes(body), keep_alive: true }) {
+        .Ok(call) => .Ok(call),
+        .Err(answer) => .Err(answer.status),
+    }
+}
+
+test "each path means one thing" {
+    let as_owner: Vec<(str, str)> = [("x-caller-role", "owner, staff"), ("X-Caller-Person", "rita")]
+    let caller = Caller { person: .Some("rita"), roles: ["owner", "staff"] }
+    let place = Place { app: "w", record: "Probe", id: "a/b:c" }
+    assert meaning("GET", "/health", [], "") == .Ok(.Health)
+    assert meaning("POST", "/apps", [], "module x {}") == .Ok(.Admit { source: "module x {}" })
+    assert meaning("POST", "/apps", [], "{\"source\":\"module x {}\"}") == .Ok(.Admit { source: "module x {}" })
+    assert meaning("GET", "/apps/w/sheet", [], "") == .Ok(.Sheet { app: "w" })
+    assert meaning("POST", "/apps/w/evolve", as_owner, "{\"base_version\":1,\"source\":\"s\"}") == .Ok(.Evolve { app: "w", base: 1, source: "s", caller: caller.clone() })
+    assert meaning("GET", "/apps/w/Probe/a%2Fb:c", as_owner, "") == .Ok(.Tell { place: place.clone(), command: .Read { caller: caller.clone() } })
+    assert meaning("GET", "/apps/w/Probe/a%2Fb:c/events", [], "") == .Ok(.Tell { place: place.clone(), command: .Events { caller: Caller {} } })
+    let moves = meaning("POST", "/apps/w/Probe/a%2Fb:c/create", as_owner, "{\"title\":\"a\",\"req_id\":\"r\",\"n\":1}")
+    assert moves == .Ok(.Tell { place: place.clone(), command: .Move { caller: caller.clone(), move_name: "create", req_id: .Some("r"), inputs: "{\"title\":\"a\",\"n\":1}" } })
+    assert meaning("POST", "/apps/w/Probe/a%2Fb:c/halt", [], "") == .Ok(.Tell { place, command: .Move { caller: Caller {}, move_name: "halt", req_id: .None, inputs: "{}" } })
+
+    for body in ["{", "[]", "{\"req_id\":1}", "{\"req_id\":\"\"}", "{} x"] { assert meaning("POST", "/apps/w/Probe/p/create", [], body) == .Err(400) }
+    assert meaning("POST", "/apps/w/evolve", [], "{\"source\":\"s\"}") == .Err(400) && meaning("POST", "/apps", [], "{\"src\":\"s\"}") == .Err(400)
+    assert meaning("GET", "/apps/w/Probe/%zz", [], "") == .Err(400) && meaning("GET", "/apps/w/Probe/", [], "") == .Err(400)
+    for path in ["/", "/health/x", "/apps/w", "/apps/w/x", "/apps/%2E%2E/sheet", "/apps/a%2Fb/sheet", "/apps/w/Pr:obe/p", "/apps/w/Probe/p/x/y"] { assert meaning("GET", path, [], "") == .Err(404) }
+    assert meaning("GET", "/apps", [], "") == .Err(405) && meaning("GET", "/apps/w/Probe/p/create", [], "") == .Err(405) && meaning("DELETE", "/apps/w/Probe/p", [], "") == .Err(405)
+}
+
+test "who the headers say is calling" {
+    assert Caller {}.principal() == .Anonymous
+    assert Caller { person: .Some("rita"), roles: ["owner"] }.principal() == .Person("rita")
+    assert Caller { roles: ["owner"] }.principal() == .Person("owner")
+    assert Caller { person: .Some("rita"), agent: .Some("a1"), agent_kind: .Some("judge") }.principal() == .Agent { actor: "a1", acting_for: "rita", kind: "judge" }
+}
+
+test "serve's flags" {
+    let given: Vec<str> = ["--node", "n1", "--port", "18001", "--store", "/s", "--data", "/d", "--lease-ms", "1500", "--door-override", "t=http://127.0.0.1:1", "--vault-key", "k=a=b"]
+    let s = read_flags(given)?
+    assert s.node == "n1" && s.port == 18_001 && s.store == "/s" && s.data == "/d" && s.lease_ms == 1_500
+    assert s.edges.overrides.lookup("t") == .Some(Origin { scheme: "http", host: "127.0.0.1", port: 1 }) && s.edges.vault.lookup("k") == .Some("a=b")
+    for wrong in [["--port", "x"], ["--port", "65536"], ["--lease-ms", "-1"], ["--nod", "n"], ["--node", ""], ["--door-override", "t"], ["--door-override", "t=h:1"], ["--vault-key", "k=se\r\ncret"], ["--vault-key", "secret"]] {
+        let args: Vec<str> = given.clone()
+        for word in wrong { args.push(word.clone()) }
+        let read = try read_flags(args)
+        match read {
+            .Ok(_) => std.test.fail_msg("${wrong[0]} ${wrong[1]} was taken"),
+            // What was wrong with a key must not say the key.
+            .Err(BadArgs { why }) => { assert !why.contains("cret") },
+        }
+    }
+    assert (try read_flags([])).is_err()
+}
+
+// ---- Real sockets
+
+/// Run the server until the client has `want`, or for ten seconds.
+priv fn hear(mut s: Server, client: std.os.Fd, want: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        s.turn(1)?
+        let n = std.sys.Net.recv_upto(client, mut got, 65_536) catch { e => { if would_block(e) { continue } else { fail e } } }
+        if n == 0 || (got.to_str() ?? "").contains(want) { break }
+    }
+    got.to_str() ?? ""
+}
+
+priv fn send_text(client: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.of_str(text)
+    let b = std.bytes.Bytes.from_vec(move out)
+    let _ = std.sys.Net.send_from(client, b, 0)?
+}
+
+/// Let the server turn until its calls have ended, and give back what it asked of the door.
+priv fn play_door(mut s: Server, door: std.os.Fd, reply: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let caller = loop {
+        s.turn(1)?
+        break std.sys.Net.accept_nonblocking(door) catch { e => { if would_block(e) { continue } else { fail e } } }
+    }
+    defer std.sys.Net.close_quiet(move caller)
+    std.sys.Net.set_nonblocking(caller, true)?
+    let asked = hear(mut s, caller, "\r\n\r\n")?
+    if !reply.is_empty() { send_text(caller, reply)? }
+    asked
+}
+
+test "over real sockets, clients are answered and doors are called" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-serve")?
+        defer std.r#test.TempDir.close(move dir)?
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let edges = Edges.none()
+        edges.overrides.insert("target_health", Origin { scheme: "http", host: "127.0.0.1", port: std.sys.Net.local_port(door)? })
+        edges.vault.insert("probe_token", "s3cret")
+        let engine = Engine.open("a", dir.join("store")?, dir.join("a")?, 2_000, move edges)?
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        // A poll every fifth of a second, so the test does not take long.
+        let source = edited(watchloop()?, "WaitFor(seconds(5))", "WaitFor(millis(200))")
+        send_text(client, "POST /apps HTTP/1.1\r\nContent-Length: ${source.len()}\r\n\r\n$source")?
+        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 200 OK", "\"version\":1"])
+        // Two requests in one write.
+        let create = "POST /apps/watchloop/Probe/p/create HTTP/1.1\r\nX-Caller-Role: owner\r\nContent-Length: ${CREATE.len()}\r\n\r\n$CREATE"
+        send_text(client, "${create}GET /apps/watchloop/sheet HTTP/1.1\r\n\r\n")?
+        assert has(hear(mut server, client, "Advisories")?, ["\"status\":\"Idle\"", "Content-Type: text/plain"])
+
+        let asked = play_door(mut server, door, "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n{\"score\":98,\"cost\":2} ")?
+        assert has(asked, ["GET /health HTTP/1.1\r\n", "X-Key-probe-token: s3cret\r\n"])
+        // A door that breaks off after the request, and one that says no.
+        let _ = play_door(mut server, door, "")?
+        let _ = play_door(mut server, door, "HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n")?
+        for _ in 0..50 { server.turn(TICK_MS)? }
+        send_text(client, "GET /apps/watchloop/Probe/p HTTP/1.1\r\nX-Caller-Person: rita\r\n\r\n")?
+        assert has(hear(mut server, client, "}\n")?, ["\"spent\":2", "\"status\":\"Halted\"", "\"retries\":2", "\"pending_effects\":0"])
+        assert server.reaches.len_linear() == 0
+
+        send_text(client, "hello\r\n\r\n")?
+        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 400 Bad Request\r\n"])
+    }
+}

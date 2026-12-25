@@ -1,0 +1,248 @@
+/// The apps every node of a store runs.
+///
+/// `apps/<app>/current.json` holds the version an app is at, with its source. One conditional write
+/// of it is what deploys a version, so all nodes agree on it, and each reads it before every run.
+/// `apps/<app>/v<version>.qnt` keeps each version's source on its own. It is written once its version
+/// is current, by whoever deploys or first loads it, so it never holds a version that lost a race.
+namespace temper_serve
+
+priv const APPS_PREFIX: str = "apps/"
+
+@derive(std.Json)
+priv struct Current { app: str, version: u64, bundle_hash: str, admit_ms: f64, source: str }
+
+/// An app as this node has read it. `etag` is that of the `current.json` it came from.
+priv struct Loaded { etag: str, admitted: temper_admit.AdmittedApp, admit_ms: f64 }
+
+pub struct Registry { priv apps: Vec<Loaded> }
+
+/// The store holds an app that this server can't read as one it admitted.
+@derive(Eq, Show)
+pub struct BadApp { app: str, why: str }
+
+pub fn Registry.new() -> Registry { Registry { apps: [] } }
+
+priv fn current_key(app: str) -> str { "$APPS_PREFIX$app/current.json" }
+
+/// The names of the apps in the store.
+pub fn app_names(bucket: FsBucket) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let page = bucket.list(APPS_PREFIX, .None, std.u64.MAX)?
+    [key.split("/")[1].clone() for key in page.keys if key.ends_with("/current.json")]
+}
+
+pub fn Registry.at(r: Registry, i: u64) -> view temper_admit.AdmittedApp { r.apps[i].admitted }
+
+/// Where the current version of `app` is in this node's memory, read again if the store has a newer
+/// one. `.None` if there is no such app.
+pub fn Registry.find(mut r: Registry, bucket: FsBucket, app: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, BadApp } {
+    let .Some(object) = bucket.get(current_key(app))? else { return .None }
+    let at = r.apps.find_index { a => a.admitted.app.name == app }
+    if at is .Some(i) && r.apps[i].etag == object.etag { return at }
+    let current: Current = std.json.decode_bytes(object.body) catch { std.json.Bad { .. } => fail BadApp { app: app.clone(), why: "it does not read back" } }
+    // What was proved when it was deployed is proved again here, because a file can change.
+    let admitted = match move temper_admit.admit_quint(current.source, current.version, temper_admit.AdmitConfig.default()) {
+        .Ok(a) => a,
+        .Err(_) => fail BadApp { app: app.clone(), why: "its source is no longer admitted" },
+    }
+    if admitted.bundle_hash != current.bundle_hash || admitted.app.name != app { fail BadApp { app: app.clone(), why: "its source is not the one that was deployed" } }
+    archive(bucket, current)?
+    .Some(r.keep(Loaded { etag: object.etag.clone(), admitted, admit_ms: current.admit_ms }))
+}
+
+priv fn Registry.keep(mut r: Registry, move app: Loaded) -> u64 {
+    if r.apps.find_index({ a => a.admitted.app.name == app.admitted.app.name }) is .Some(i) {
+        r.apps[i] = app
+        return i
+    }
+    r.apps.push(app)
+    r.apps.len() - 1
+}
+
+priv fn archive(bucket: FsBucket, c: Current) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = bucket.put_if_absent("$APPS_PREFIX${c.app}/v${c.version}.qnt", std.bytes.of_str(c.source))?
+}
+
+// ---- Deploying
+
+@derive(std.Json)
+priv struct Deployed {
+    ok: bool = true,
+    app: str,
+    version: u64,
+    bundle_hash: str,
+    admit_ms: f64,
+    proofs: Vec<ShownProof>,
+    advisories: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ShownProof {
+    record: str,
+    states: u64,
+    transitions: u64,
+    exhaustive: bool,
+    reachable_statuses: Vec<str>,
+    unreachable_statuses: Vec<str>,
+    unreachable_moves: Vec<str>,
+    rules: Vec<ShownRule>,
+}
+
+@derive(std.Json)
+priv struct ShownRule { name: str, kind: str, sentence: str, checked: u64, exhaustive: bool }
+
+@derive(std.Json)
+priv struct NotAdmitted { ok: bool = false, code: str, error: str, issues: Vec<Issue>, counterexample: Option<ShownRun> }
+
+@derive(std.Json)
+priv struct Issue { code: str, message: str }
+
+/// A run from nothing to a broken rule.
+@derive(std.Json)
+priv struct ShownRun { record: str, rule: str, sentence: str, trace: Vec<ShownStep> }
+
+@derive(std.Json)
+priv struct ShownStep {
+    @std.Json(rename: "move")
+    move_name: str,
+    cause: str,
+    @std.Json(raw)
+    inputs: str,
+    status: str,
+}
+
+priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64) -> Answer {
+    let proofs = [ShownProof {
+        record: p.record_name.clone(),
+        states: p.states_explored,
+        transitions: p.transitions_explored,
+        exhaustive: p.exhaustive,
+        reachable_statuses: p.reachable_statuses.clone(),
+        unreachable_statuses: p.unreachable_statuses.clone(),
+        unreachable_moves: p.unreachable_moves.clone(),
+        rules: [ShownRule {
+            name: v.name.clone(),
+            kind: if v.kind is .Invariant { "invariant" } else { "step_rule" },
+            sentence: v.sentence.clone(),
+            checked: v.checked_states + v.checked_transitions,
+            exhaustive: v.exhaustive,
+        } for v in p.rules],
+    } for p in a.proofs]
+    Answer { status: 200, body: std.json.encode(Deployed {
+        app: a.app.name.clone(),
+        version: a.app.version,
+        bundle_hash: a.bundle_hash.clone(),
+        admit_ms,
+        proofs,
+        advisories: a.advisories.clone(),
+    }) }
+}
+
+/// Why a source is not admitted, as text for a person. The first line says what is wrong.
+pub fn admit_error_text(e: temper_admit.AdmitError) -> str {
+    match e {
+        .Parse(p) => "line ${p.line}, column ${p.col}: ${p.message}",
+        .PolicyIssues(issues) => std.text.join(["${i.code}: ${i.message}" for i in issues], "\n"),
+        .EmptyPolicy => "the app has no policy statement, so nobody could do anything with it",
+        .Evolution(errors) => std.text.join([evolve_error_text(v) for v in errors], "\n"),
+        .StepEvalError { record_name, move_name, detail } => "`$move_name` of $record_name can't be worked out: $detail",
+        .RuleViolated(c) => {
+            let lines: Vec<str> = ["the rule ${c.rule_name} of ${c.record_name} breaks: ${c.sentence}"]
+            for i in 0..c.trace.len() {
+                let s = c.trace[i]
+                lines.push("  ${i + 1}. ${s.move_name} ${inputs_json(s.inputs)} by ${cause_text(s.cause)} -> ${s.resulting_status}")
+            }
+            std.text.join(lines, "\n")
+        },
+    }
+}
+
+priv fn evolve_error_text(e: temper_ir.EvolveError) -> str {
+    match e {
+        .StaleBaseVersion { expected, current } => "this change was made to version $expected, and the app is at version $current",
+        .RemovedRecord { record } => "the record type $record can't be removed",
+        .RemovedStatus { record, status } => "$record can't lose its status $status",
+        .IncompatibleFieldType { record, field, was, now } => "`$field` of $record is ${type_words(was)} in stored records, and can't become ${type_words(now)}",
+        .MissingInitialForAddedField { record, field } => "stored records would have no value for the new field `$field` of $record. Give it one in `initial`",
+        .WrongInitialForAddedField { record, field, ty } => "the value `initial` gives `$field` of $record should be ${type_words(ty)}",
+    }
+}
+
+priv fn not_admitted(e: temper_admit.AdmitError) -> Answer {
+    let stale = e is .Evolution(errors) && errors.any({ v => v is .StaleBaseVersion { .. } })
+    let issues: Vec<Issue> = if e is .PolicyIssues(found) { [Issue { code: i.code.clone(), message: i.message.clone() } for i in found] } else { [] }
+    let run: Option<ShownRun> = if e is .RuleViolated(c) {
+        .Some(ShownRun {
+            record: c.record_name.clone(),
+            rule: c.rule_name.clone(),
+            sentence: c.sentence.clone(),
+            trace: [ShownStep { move_name: s.move_name.clone(), cause: cause_text(s.cause), inputs: inputs_json(s.inputs), status: s.resulting_status.clone() } for s in c.trace],
+        })
+    } else { .None }
+    let code: str = match e {
+        .Parse(_) => "Parse",
+        .PolicyIssues(_) => "PolicyIssues",
+        .EmptyPolicy => "EmptyPolicy",
+        .Evolution(_) => if stale { "StaleBaseVersion" } else { "Evolution" },
+        .StepEvalError { .. } => "StepEvalError",
+        .RuleViolated(_) => "RuleViolated",
+    }
+    let error: str = admit_error_text(e).lines()[0].clone()
+    Answer { status: if stale { 409 } else { 422 }, body: std.json.encode(NotAdmitted { code, error, issues, counterexample: run }) }
+}
+
+/// Milliseconds since `start`, to the microsecond.
+pub fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() - start) / 1_000).to_f64() / 1_000.0
+}
+
+/// Admit an app that is not in the store yet and deploy it as version 1. The same app sent again
+/// gets the same answer.
+pub fn Registry.admit(mut r: Registry, bucket: FsBucket, source: str) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BadApp } {
+    let start = std.sys.Clock.now()
+    let admitted = match move temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) {
+        .Ok(a) => a,
+        .Err(e) => return not_admitted(e),
+    }
+    let admit_ms = ms_since(start)
+    let name: str = admitted.app.name.clone()
+    let hash: str = admitted.bundle_hash.clone()
+    let current = Current { app: name.clone(), version: 1, bundle_hash: hash.clone(), admit_ms, source: source.clone() }
+    if bucket.put_if_absent(current_key(name), std.bytes.of_str(std.json.encode(current)))? is .Some(etag) {
+        archive(bucket, current)?
+        let answer = deployed(admitted, admit_ms)
+        let _ = r.keep(Loaded { etag: etag.clone(), admitted, admit_ms })
+        return answer
+    }
+    let .Some(i) = r.find(bucket, name)? else { return Answer.retry("the app is being deployed") }
+    let there = r.at(i)
+    if there.app.version == 1 && there.bundle_hash == hash { return deployed(there, r.apps[i].admit_ms) }
+    Answer.refuse(409, "the app $name is here already, at version ${there.app.version}. Change it with POST /apps/$name/evolve")
+}
+
+/// Deploy a source as the version after `base`, if that is still the current one. Only a caller the
+/// app's own policy lets propose and deploy may.
+pub fn Registry.evolve(mut r: Registry, bucket: FsBucket, name: str, base: u64, source: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BadApp } {
+    let .Some(i) = r.find(bucket, name)? else { return Answer.refuse(404, "there is no app `$name`") }
+    let app = r.apps[i].admitted.app
+    let ctx = caller.ctx(0, "")
+    if temper_policy.decide_app_change(app, .AppPropose, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
+    if temper_policy.decide_app_change(app, .AppDeploy, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
+    let start = std.sys.Clock.now()
+    let admitted = match move temper_admit.admit_evolution(app, source, base, temper_admit.AdmitConfig.default()) {
+        .Ok(a) => a,
+        .Err(e) => return not_admitted(e),
+    }
+    let admit_ms = ms_since(start)
+    if admitted.app.name != name { return Answer.refuse(422, "the source is of the app `${admitted.app.name}`, not of `$name`") }
+    let next = Current { app: name.clone(), version: admitted.app.version, bundle_hash: admitted.bundle_hash.clone(), admit_ms, source: source.clone() }
+    let old: str = r.apps[i].etag.clone()
+    match bucket.put_if_match(current_key(name), old, std.bytes.of_str(std.json.encode(next)))? {
+        .Stored { etag } => {
+            archive(bucket, next)?
+            let answer = deployed(admitted, admit_ms)
+            let _ = r.keep(Loaded { etag: etag.clone(), admitted, admit_ms })
+            answer
+        },
+        .Changed | .Missing => Answer.refuse(409, "StaleBaseVersion: another version of $name was deployed meanwhile"),
+    }
+}

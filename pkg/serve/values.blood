@@ -1,0 +1,139 @@
+/// Rows and inputs as JSON, read back by the types the app declares.
+///
+/// A stored row holds each field by name, so a record written under one version of an app reads
+/// back under the next: a field that is gone is left behind, and an added one takes the value the
+/// record type's `initial` gives it.
+namespace temper_serve
+
+/// A JSON object of members that are JSON already.
+priv fn object(members: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..members.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, members[i].0)
+        out.push_str(":")
+        out.push_str(members[i].1)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+/// A value as JSON. An id, a user and a status are texts, and a time is its milliseconds.
+pub fn value_json(v: temper_ir.Value) -> str {
+    match v {
+        .VInt(n) | .VTime(n) => "$n",
+        .VBool(b) => "$b",
+        .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => std.json.encode(s),
+        .VNone => "null",
+        .VSome(held) => value_json(held),
+    }
+}
+
+/// What a JSON value means for a field of type `ty`, or `.None` if it can't be one.
+pub fn value_from(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match ty {
+        .TInt | .TMillis => .Some(.VInt(n.as_i64()?)),
+        .TTime => .Some(.VTime(n.as_i64()?)),
+        .TBool => .Some(.VBool(n.as_bool()?)),
+        .TStr => .Some(.VStr(n.as_str()?)),
+        .TStatus => .Some(.VStatus(n.as_str()?)),
+        .TId(_) => .Some(.VId(n.as_str()?)),
+        .TUser => .Some(.VUser(n.as_str()?)),
+        .TOpt(inner) => if n.is_null() { .Some(.VNone) } else { .Some(.VSome(value_from(n, inner)?)) },
+    }
+}
+
+/// What a caller is told a field should be.
+priv fn type_words(ty: temper_ir.FieldType) -> str {
+    match ty {
+        .TInt => "a whole number",
+        .TMillis => "a length of time in milliseconds",
+        .TTime => "a time in milliseconds",
+        .TBool => "true or false",
+        .TStr => "a string",
+        .TStatus => "a status",
+        .TId(record) => if record.is_empty() { "an id" } else { "the id of a $record" },
+        .TUser => "a user",
+        .TOpt(inner) => "${type_words(inner)}, or null",
+    }
+}
+
+pub fn inputs_json(inputs: Vec<temper_ir.FieldVal>) -> str {
+    object([(v.name.clone(), value_json(v.value)) for v in inputs])
+}
+
+/// The inputs `mv` takes, read from a JSON object. With `strict`, a member it doesn't take is
+/// refused, and without it, passed over. An optional input nobody gives is none.
+pub fn inputs_for(mv: temper_ir.MoveIr, text: str, strict: bool) -> Vec<temper_ir.FieldVal> fails { Refusal } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail bad_input("the inputs are not JSON") }
+    let root = doc.root()
+    if !root.is_object() { fail bad_input("the inputs should be a JSON object") }
+    let inputs: Vec<temper_ir.FieldVal> = []
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        let name = member.key_str()
+        let .Some(at) = mv.inputs.find_index({ d => d.name == name }) else {
+            if strict { fail bad_input("`${mv.name}` takes no `$name`") }
+            continue
+        }
+        let .Some(value) = value_from(member.value, mv.inputs[at].ty) else {
+            fail bad_input("`$name` should be ${type_words(mv.inputs[at].ty)}")
+        }
+        if inputs.any({ v => v.name == name }) { fail bad_input("`$name` is given twice") }
+        inputs.push(temper_ir.FieldVal { name, value })
+    }
+    for d in mv.inputs {
+        if inputs.any({ v => v.name == d.name }) { continue }
+        if !(d.ty is .TOpt(_)) { fail bad_input("`${mv.name}` needs `${d.name}`, ${type_words(d.ty)}") }
+        inputs.push(temper_ir.FieldVal { name: d.name.clone(), value: .VNone })
+    }
+    inputs
+}
+
+priv fn bad_input(reason: str) -> Refusal { Refusal { status: 400, reason: reason.clone() } }
+
+// ---- Rows
+
+@derive(std.Json)
+priv struct SavedRow { status: str, @std.Json(raw) fields: str }
+
+/// A whole row, as a record's actor stores it.
+pub fn row_json(row: temper_ir.Row) -> str {
+    let fields = [(f.name.clone(), value_json(f.value)) for f in row.fields_view()]
+    std.json.encode(SavedRow { status: row.status.clone(), fields: object(fields) })
+}
+
+/// A stored row as a row of `rec`. With `fill`, a field added since it was stored takes its
+/// initial value. Without it, as for a log's old rows, the field stays absent.
+pub fn row_from(rec: temper_ir.RecordIr, text: str, fill: bool) -> temper_ir.Row fails { BadActor } {
+    let saved: SavedRow = std.json.decode(text) catch { std.json.Bad { .. } => fail BadActor { row: "record" } }
+    let doc = std.json.Doc.parse(saved.fields) catch { std.json.Bad { .. } => fail BadActor { row: "record" } }
+    let row = temper_ir.Row.new(saved.status)
+    for f in rec.fields {
+        if doc.root().get(f.name) is .Some(n) {
+            let .Some(value) = value_from(n, f.ty) else { fail BadActor { row: "record" } }
+            row.set(f.name, value)
+        } else if fill {
+            // Admission refused any version that adds a field without one.
+            let .Some(initial) = rec.initial_row else { fail BadActor { row: "record" } }
+            let .Some(value) = initial.get(f.name) else { fail BadActor { row: "record" } }
+            row.set(f.name, value.to_owned())
+        }
+    }
+    row
+}
+
+/// The fields of `row` in `allowed`, as the app declares them: its status under the name of the
+/// status field, and the others under their own.
+priv fn shown_row(rec: temper_ir.RecordIr, row: temper_ir.Row, allowed: Vec<str>) -> str {
+    let members: Vec<(str, str)> = []
+    for name in allowed {
+        if name == rec.status_field {
+            members.push((name.clone(), std.json.encode(row.status)))
+        } else if row.get(name) is .Some(value) {
+            members.push((name.clone(), value_json(value)))
+        }
+    }
+    object(members)
+}

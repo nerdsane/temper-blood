@@ -2,6 +2,7 @@ Package {
     name: "temper_serve"
     version: "0.1.0"
     src: "."
+    entry: "temper_serve.main"
     deps: [
         Dep { name: "ownership", caps: [] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }

@@ -1,0 +1,474 @@
+/// The HTTP side of a node: which request means what, and one loop that serves connections and drives
+/// the engine.
+///
+/// Everything runs in one thread. The loop waits for the network at most `TICK_MS`, so timers fire and
+/// leases are renewed whether or not anyone is connected.
+namespace temper_serve
+
+/// How long a request may wait for its answer. Long enough for an actor to load and for a store that
+/// fails once to be tried again.
+priv const ANSWER_MS: u64 = 10_000
+
+/// How long a connection may stay open with nothing to do.
+priv const QUIET_MS: u64 = 30_000
+
+/// The token of the listener. Connections count up from 1.
+priv const LISTENER: u64 = 0
+
+// ---- What a request means ----
+
+@derive(Eq, Show)
+pub enum Call {
+    Health,
+    /// Deploy this Quint source as a new app.
+    Admit { source: str },
+    /// Deploy it as the version of `app` after `base`.
+    Evolve { app: str, base: u64, source: str, caller: Caller },
+    Sheet { app: str },
+    Tell { place: Place, command: Command },
+}
+
+@derive(std.Json)
+priv struct SourceBody { source: str }
+
+@derive(std.Json)
+priv struct EvolveBody { base_version: u64, source: str }
+
+/// What this request asks for, or the answer that turns it away.
+pub fn route(r: Request) -> Result<Call, Answer> {
+    let parts: Vec<str> = []
+    for part in r.path.split("/") {
+        let .Some(text) = percent_decode(part) else { return .Err(Answer.refuse(400, "the path has a broken % in it")) }
+        parts.push(text)
+    }
+    // `parts[0]` is what comes before the first slash, which is nothing.
+    if parts.len() == 2 && parts[1] == "health" { return if r.method == "GET" { .Ok(.Health) } else { .Err(wrong_method("GET")) } }
+    if parts.len() < 2 || parts[1] != "apps" { return .Err(no_path()) }
+    if parts.len() == 2 {
+        if r.method != "POST" { return .Err(wrong_method("POST")) }
+        return match source_in(r.body) { .Ok(source) => .Ok(.Admit { source: source.clone() }), .Err(a) => .Err(a.clone()) }
+    }
+    // An app and a record are named by identifiers. Anything else can't be in the store, and must not
+    // reach a key's path.
+    let app: str = parts[2].clone()
+    if !is_name(app) { return .Err(Answer.refuse(404, "there is no app `$app`")) }
+    if parts.len() == 4 && parts[3] == "sheet" { return if r.method == "GET" { .Ok(.Sheet { app }) } else { .Err(wrong_method("GET")) } }
+    if parts.len() == 4 && parts[3] == "evolve" {
+        if r.method != "POST" { return .Err(wrong_method("POST")) }
+        let body: EvolveBody = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } =>
+            return .Err(Answer.refuse(400, "the body should be a JSON object with a base_version and a source"))
+        }
+        return .Ok(.Evolve { app, base: body.base_version, source: body.source, caller: caller_of(r) })
+    }
+    if parts.len() != 5 && parts.len() != 6 { return .Err(no_path()) }
+    if !is_name(parts[3]) { return .Err(Answer.refuse(404, "$app has no record type `${parts[3]}`")) }
+    if parts[4].is_empty() { return .Err(Answer.refuse(400, "the record's id is empty")) }
+    let place = Place { app, record: parts[3].clone(), id: parts[4].clone() }
+    let caller = caller_of(r)
+    if parts.len() == 5 { return if r.method == "GET" { .Ok(.Tell { place, command: .Read { caller } }) } else { .Err(wrong_method("GET")) } }
+    if parts[5] == "events" && r.method == "GET" { return .Ok(.Tell { place, command: .Events { caller } }) }
+    if r.method != "POST" { return .Err(wrong_method("POST")) }
+    match move_in(r.body) {
+        .Ok((req_id, inputs)) => .Ok(.Tell { place, command: .Move { caller, move_name: parts[5].clone(), req_id: req_id.clone(), inputs: inputs.clone() } }),
+        .Err(a) => .Err(a.clone()),
+    }
+}
+
+priv fn no_path() -> Answer { Answer.refuse(404, "no such path") }
+
+priv fn is_name(text: str) -> bool {
+    !text.is_empty() && std.bytes.of_str(text).all { b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+}
+
+/// The Quint text of a body: all of it, or the `source` of a JSON object.
+priv fn source_in(body: Vec<u8>) -> Result<str, Answer> {
+    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return .Err(Answer.refuse(400, "the body is not UTF-8")) }
+    if !text.trim().starts_with("{") { return .Ok(text) }
+    let b: SourceBody = std.json.decode(text) catch { std.json.Bad { .. } => return .Err(Answer.refuse(400, "the body should be Quint text, or a JSON object with a source")) }
+    .Ok(b.source)
+}
+
+/// A move's inputs as a JSON object, and the `req_id` that may stand among them.
+priv fn move_in(body: Vec<u8>) -> Result<(Option<str>, str), Answer> {
+    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return .Err(Answer.refuse(400, "the body is not UTF-8")) }
+    if text.trim().is_empty() { return .Ok((.None, "{}")) }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Err(Answer.refuse(400, "the body is not JSON")) }
+    let root = doc.root()
+    if !root.is_object() { return .Err(Answer.refuse(400, "the body should be a JSON object")) }
+    let req_id: Option<str> = .None
+    let inputs: Vec<(str, str)> = []
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        let name = member.key_str()
+        if name != "req_id" { inputs.push((name, member.value.encode())); continue }
+        let .Some(req) = member.value.as_str() else { return .Err(Answer.refuse(400, "`req_id` should be a string")) }
+        if req.is_empty() { return .Err(Answer.refuse(400, "`req_id` is empty")) }
+        req_id = .Some(req)
+    }
+    .Ok((req_id, object(inputs)))
+}
+
+/// Who the headers say is calling. `X-Caller-Role` may name several roles with commas between them.
+priv fn caller_of(r: Request) -> Caller {
+    Caller {
+        person: r.header("X-Caller-Person"),
+        agent: r.header("X-Caller-Agent"),
+        agent_kind: r.header("X-Caller-Agent-Kind"),
+        roles: [role.trim().clone() for role in (r.header("X-Caller-Role") ?? "").split(",") if !role.trim().is_empty()],
+    }
+}
+
+priv fn wrong_method(right: str) -> Answer { Answer.refuse(405, "this path takes $right") }
+
+// ---- Connections ----
+
+/// The request a connection waits on.
+@derive(Copy)
+priv struct Waiting { id: u64, since_ms: u64, keep_alive: bool }
+
+priv linear struct Conn {
+    fd: std.os.Fd,
+    token: u64,
+    received: std.bytes.Bytes,
+    sending: std.bytes.Bytes,
+    /// Bytes of `sending` that have left.
+    sent: u64,
+    waiting: Option<Waiting>,
+    /// When it last did something.
+    active_ms: u64,
+    /// Close it once everything is sent.
+    last: bool,
+    /// Whether the poller also watches for room to write.
+    watches_room: bool,
+    broken: bool,
+}
+
+/// A request through a door, on its way out or waiting for its answer.
+priv linear struct Reach {
+    fd: std.os.Fd,
+    token: u64,
+    call: Outbound,
+    /// The connection stands.
+    open: bool = false,
+    /// Bytes of the request that have left.
+    sent: u64 = 0,
+    received: std.bytes.Bytes,
+    since_ms: u64,
+    /// What came of it, once that is known.
+    end: Option<(Outcome, str)> = .None,
+}
+
+pub linear struct Server {
+    priv engine: Engine,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv conns: Vec<Conn>,
+    priv reaches: Vec<Reach>,
+    priv next_token: u64,
+}
+
+/// Serve this engine on 127.0.0.1. Port 0 takes any free one; `Server.port` says which.
+pub fn Server.open(move engine: Engine, port: u16) -> Server needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer Engine.close(move engine)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), reaches: Vec.new_linear<Reach>(), next_token: LISTENER + 1 }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Server { engine, listener, poller, conns, reaches, .. } = move s
+    Vec.drain_with(move conns) { move c => Conn.close(move c) }
+    Vec.drain_with(move reaches) { move c => Reach.close(move c) }
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    Engine.close(move engine)
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // The process is done with it either way.
+    let _ = (try std.sys.Poll.close(mut p)).is_ok()
+}
+
+priv fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(s.listener)? }
+
+/// What went wrong since the last call.
+pub fn Server.take_troubles(mut s: Server) -> Vec<str> { s.engine.take_troubles() }
+
+/// Wait for the network for at most `wait_ms`, then do all there is to do.
+pub fn Server.turn(mut s: Server, wait_ms: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let patience = if s.engine.has_work() { 0 } else { wait_ms * 1_000_000 }
+    let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(patience))?
+    for event in events {
+        if event.token.raw == LISTENER {
+            s.accept()
+        } else if s.conns.find_index({ c => c.token == event.token.raw }) is .Some(i) {
+            s.conns[i].receive()
+            s.answer_requests(i)
+        } else if s.reaches.find_index({ c => c.token == event.token.raw }) is .Some(i) {
+            s.go_on(i, event)
+        }
+    }
+    s.engine.tick()
+    s.engine.dispatch()
+    s.reach_out()
+    s.bring_back()
+    s.hand_out()
+    for i in 0..s.conns.len_linear() {
+        // An answer may have made room for the next request, which came in the same read.
+        s.answer_requests(i)
+        s.conns[i].send()
+        s.watch(i)
+    }
+    s.sweep()
+}
+
+/// Take every connection that is waiting to be let in.
+priv fn Server.accept(mut s: Server) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    loop {
+        // Whatever goes wrong with one connection, the next turn asks again.
+        let fd = std.sys.Net.accept_nonblocking(s.listener) catch { std.sys.IoError { .. } => return }
+        let token = s.next_token
+        s.next_token += 1
+        let watched = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+            && (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))).is_ok()
+        s.conns.push_linear(Conn {
+            fd,
+            token,
+            received: std.bytes.Bytes.new(),
+            sending: std.bytes.Bytes.new(),
+            sent: 0,
+            waiting: .None,
+            active_ms: elapsed_ms(),
+            last: false,
+            watches_room: false,
+            broken: !watched,
+        })
+    }
+}
+
+/// Milliseconds on a clock that only goes forward.
+priv fn elapsed_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Read what has come. A client that hangs up takes its request's answer with it.
+priv fn Conn.receive(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
+    let n = std.sys.Net.recv_upto(c.fd, mut c.received, 65_536) catch { e => {
+        if !would_block(e) { c.broken = true }
+        return
+    } }
+    // One whole request may wait behind the one being answered. More than that is not a client's.
+    if n == 0 || c.received.len() > HEAD_MAX + BODY_MAX + 65_536 { c.broken = true }
+    c.active_ms = elapsed_ms()
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || (e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))
+}
+
+/// Start on the requests a connection has sent, one at a time and in order.
+priv fn Server.answer_requests(mut s: Server, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+    while s.conns[i].waiting.is_none() && !s.conns[i].last && !s.conns[i].broken {
+        match parse_request(s.conns[i].received.view_of()) {
+            .Partial => return,
+            .Bad { answer } => s.conns[i].answer(answer, false),
+            .Whole { request, used } => {
+                s.conns[i].received.consume(used)
+                match route(request) {
+                    .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
+                    .Ok(.Health) => {
+                        let body = std.json.encode(s.engine.health())
+                        s.conns[i].answer(Answer { status: 200, body }, request.keep_alive)
+                    },
+                    .Ok(.Admit { source }) => {
+                        let answer = s.engine.admit(source)
+                        s.conns[i].answer(answer, request.keep_alive)
+                    },
+                    .Ok(.Evolve { app, base, source, caller }) => {
+                        let answer = s.engine.evolve(app, base, source, caller)
+                        s.conns[i].answer(answer, request.keep_alive)
+                    },
+                    .Ok(.Sheet { app }) => {
+                        let answer = s.engine.sheet(app)
+                        s.conns[i].answer(answer, request.keep_alive)
+                    },
+                    .Ok(.Tell { place, command }) => match s.engine.actor_of(place) {
+                        .Ok(actor) => {
+                            let id = s.engine.tell(actor, command)
+                            s.conns[i].wait_for(id, request.keep_alive)
+                        },
+                        .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
+                    },
+                }
+                s.hand_out()
+            },
+        }
+    }
+}
+
+priv fn Conn.wait_for(mut c: Conn, id: u64, keep_alive: bool) needs { std.sys.Clock } {
+    c.waiting = .Some(Waiting { id, since_ms: elapsed_ms(), keep_alive })
+}
+
+priv fn Conn.answer(mut c: Conn, answer: Answer, keep_alive: bool) {
+    write_response(mut c.sending, answer, keep_alive)
+    if !keep_alive { c.last = true }
+}
+
+/// Give each answer to the connection that waits for it. Its client may have gone.
+priv fn Server.hand_out(mut s: Server) {
+    for (id, answer) in s.engine.take_answers() {
+        let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(w) && w.id == id }) else { continue }
+        if s.conns[i].waiting.take() is .Some(w) { s.conns[i].answer(answer, w.keep_alive) }
+    }
+}
+
+/// Send what the connection takes now.
+priv fn Conn.send(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
+    while !c.broken && c.sent < c.sending.len() {
+        let n = std.sys.Net.send_from(c.fd, c.sending, c.sent) catch { e => {
+            if !would_block(e) { c.broken = true }
+            return
+        } }
+        c.sent += n
+        c.active_ms = elapsed_ms()
+    }
+    c.sending.clear()
+    c.sent = 0
+}
+
+/// Have the poller say when there is room to send the rest, and only while there is a rest.
+priv fn Server.watch(mut s: Server, i: u64) needs { std.sys.Poll } {
+    let wants = !s.conns[i].sending.is_empty()
+    if s.conns[i].broken || wants == s.conns[i].watches_room { return }
+    let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: s.conns[i].token }
+    if (try std.sys.Poll.modify_fd(mut s.poller, s.conns[i].fd.borrow(), token, interest)).is_err() { s.conns[i].broken = true }
+    s.conns[i].watches_room = wants
+}
+
+/// Close what is finished, broken or silent, and stop waiting for answers that take too long.
+priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
+    let now = elapsed_ms()
+    let i: u64 = 0
+    while i < s.conns.len_linear() {
+        if s.conns[i].waiting is .Some(w) && now >= w.since_ms + ANSWER_MS {
+            s.conns[i].waiting = .None
+            // The next turn sends it.
+            s.conns[i].answer(Answer.retry("no answer in time, and the request may have taken effect"), w.keep_alive)
+        }
+        let done = s.conns[i].last && s.conns[i].sending.is_empty()
+        let quiet = s.conns[i].waiting.is_none() && now >= s.conns[i].active_ms + QUIET_MS
+        if !(s.conns[i].broken || done || quiet) { i += 1; continue }
+        // Closing the socket takes it out of the poller too.
+        if s.conns.try_remove(i) is .Some(c) { Conn.close(move c) }
+    }
+}
+
+// ---- Doors ----
+
+/// Start on the calls that records have asked for. Connecting does not wait, so a door that is slow
+/// to answer costs this node nothing.
+priv fn Server.reach_out(mut s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    for call in move s.engine.take_calls() {
+        let started = std.sys.Net.connect_start(call.address) catch { std.sys.IoError { .. } => {
+            s.engine.settle(call.actor, call.n, .Failed, "{}")
+            continue
+        } }
+        let (fd, open) = match move started { .Connected { fd } => (move fd, true), .InProgress { fd } => (move fd, false) }
+        let token = s.next_token
+        s.next_token += 1
+        let interest = std.sys.Interest.of(.Readable).with(.Writable)
+        let watched = (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token }, interest)).is_ok()
+        s.reaches.push_linear(Reach {
+            fd,
+            token,
+            call,
+            open,
+            received: std.bytes.Bytes.new(),
+            since_ms: elapsed_ms(),
+            end: if watched { .None } else { .Some((.Failed, "{}")) },
+        })
+    }
+}
+
+/// Do what a call is ready for: finish connecting, send, or read the answer.
+priv fn Server.go_on(mut s: Server, i: u64, event: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if s.reaches[i].end.is_some() { return }
+    if !s.reaches[i].open {
+        if (try std.sys.Net.connect_finish(s.reaches[i].fd)).is_err() { s.reaches[i].cut_off(); return }
+        s.reaches[i].open = true
+    }
+    if event.writable && s.reaches[i].send() {
+        // With nothing left to send, only the answer is worth waking for.
+        let token = std.sys.Token { raw: s.reaches[i].token }
+        if (try std.sys.Poll.modify_fd(mut s.poller, s.reaches[i].fd.borrow(), token, std.sys.Interest.of(.Readable))).is_err() { s.reaches[i].cut_off() }
+    }
+    if event.readable { s.reaches[i].receive() }
+}
+
+/// Send what the door takes now. True once the whole request has left.
+priv fn Reach.send(mut c: Reach) -> bool needs { std.sys.Net } {
+    while c.end.is_none() && c.sent < c.call.request.len() {
+        let n = std.sys.Net.send_from(c.fd, c.call.request, c.sent) catch { e => {
+            if !would_block(e) { c.cut_off() }
+            return false
+        } }
+        c.sent += n
+    }
+    c.end.is_none()
+}
+
+/// Read what has come of the answer, and see whether it is whole.
+priv fn Reach.receive(mut c: Reach) needs { std.sys.Net } {
+    if c.end.is_some() { return }
+    let n = std.sys.Net.recv_upto(c.fd, mut c.received, 65_536) catch { e => {
+        if !would_block(e) { c.cut_off() }
+        return
+    } }
+    match parse_reply(c.received.view_of(), n == 0) {
+        .Partial => {},
+        .Broken => c.cut_off(),
+        // Any other status is the door's word that it did not do what was asked.
+        .Whole { status, body } => c.end = .Some(if status >= 200 && status < 300 { (.Applied, answer_members(body)) } else { (.Failed, "{}") }),
+    }
+}
+
+/// An answer's body, if it is the JSON object a move can take its inputs from.
+priv fn answer_members(body: Vec<u8>) -> str {
+    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return "{}" }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "{}" }
+    if doc.root().is_object() { doc.root().encode() } else { "{}" }
+}
+
+priv fn Reach.close(move c: Reach) needs { std.sys.Net } {
+    let Reach { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// It did not happen if the door never got the whole request, and otherwise nobody knows.
+priv fn Reach.cut_off(mut c: Reach) {
+    c.end = .Some((if c.sent < c.call.request.len() { .Failed } else { .Unknown }, "{}"))
+}
+
+/// Tell the records whose calls have ended, or have taken as long as their door allows.
+priv fn Server.bring_back(mut s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let now = elapsed_ms()
+    let i: u64 = 0
+    while i < s.reaches.len_linear() {
+        if s.reaches[i].end.is_none() && now >= s.reaches[i].since_ms + s.reaches[i].call.deadline_ms { s.reaches[i].cut_off() }
+        let .Some((outcome, answer)) = s.reaches[i].end.clone() else { i += 1; continue }
+        let actor: str = s.reaches[i].call.actor.clone()
+        let n = s.reaches[i].call.n
+        if s.reaches.try_remove(i) is .Some(c) { Reach.close(move c) }
+        s.engine.settle(actor, n, outcome, answer)
+    }
+}

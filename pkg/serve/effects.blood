@@ -1,0 +1,237 @@
+/// What a committed move sets going outside its own record, and how it is kept until it is done.
+///
+/// Such a follow-on is saved in the commit of the move that asks for it, with a timer of its own.
+/// It leaves once that commit is stored, and it stays until its answer commits. If the node dies in
+/// between, the timer fires on whichever node takes the record over, and it is sent again. The other
+/// record drops a message it has had before, and a door gets the same idempotency key each time.
+/// A door that may be called at most once is never called again: its outcome is unknown.
+namespace temper_serve
+
+/// A follow-on that leaves the record. `inputs` is a JSON object.
+@derive(Eq, Show, std.Json)
+pub enum Work {
+    /// A later move on this same record.
+    Intent { move_name: str, @std.Json(raw) inputs: str },
+    /// A move on the record whose actor is `to`. `from_app` is set if that is another app's.
+    Send { to: str, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str },
+    /// A request through the door `door`.
+    Call { door: str, @std.Json(raw) inputs: str },
+    Module { name: str },
+}
+
+/// `n` counts from 1 in its record and is never used again.
+@derive(Eq, Show, std.Json)
+pub struct Effect {
+    pub n: u64,
+    pub work: Work,
+    /// The move on this record that each outcome goes on to.
+    pub applied: Option<str>,
+    pub failed: Option<str>,
+    pub unknown: Option<str>,
+    pub refused: Option<str>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Outcome {
+    Applied,
+    /// It did not happen.
+    Failed,
+    /// It may have happened.
+    Unknown,
+    /// It was turned away, or this server can't do it.
+    Refused,
+}
+
+/// The move `outcome` goes on to. An app that names none for an unknown or a refused one gets the
+/// move it names for a failure.
+pub fn Effect.path(e: Effect, outcome: Outcome) -> Option<str> {
+    match outcome {
+        .Applied => e.applied.clone(),
+        .Failed => e.failed.clone(),
+        .Unknown => if e.unknown is .Some(m) { .Some(m.clone()) } else { e.failed.clone() },
+        .Refused => if e.refused is .Some(m) { .Some(m.clone()) } else { e.failed.clone() },
+    }
+}
+
+/// How long to wait for an effect's answer before sending it again.
+priv const RESEND_MS: u64 = 1_000
+
+/// `f` as an effect, or `.None` if it is a timer's, which the record keeps itself.
+priv fn effect_of(app: temper_ir.AppIr, n: u64, f: temper_step.EmittedFollowOn) -> Option<Effect> {
+    let none = temper_ir.EffectPaths.none()
+    match f {
+        .ArmTimer { .. } | .CancelTimer { .. } => .None,
+        .Intent { move_name, inputs } => .Some(effect(n, .Intent { move_name: move_name.clone(), inputs: inputs_json(inputs) }, none)),
+        .SendToRecord { target_record, target_id, move_name, inputs, paths } => {
+            let to = Place { app: app.name.clone(), record: target_record.clone(), id: target_id.clone() }.actor()
+            .Some(effect(n, .Send { to, from_app: .None, move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths))
+        },
+        .SendToApp { alias, target_record, target_id, move_name, inputs, paths } => {
+            // Admission refused an alias that no import declares.
+            let other: str = alias.clone()
+            for i in app.imports { if i.alias == alias { other = i.app.clone() } }
+            let to = Place { app: other, record: target_record.clone(), id: target_id.clone() }.actor()
+            .Some(effect(n, .Send { to, from_app: .Some(app.name.clone()), move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths))
+        },
+        .CallOutside { destination, inputs, paths } => .Some(effect(n, .Call { door: destination.clone(), inputs: inputs_json(inputs) }, paths)),
+        .RunModule { mod_name, paths, .. } => .Some(effect(n, .Module { name: mod_name.clone() }, paths)),
+    }
+}
+
+priv fn effect(n: u64, move work: Work, paths: temper_ir.EffectPaths) -> Effect {
+    Effect {
+        n,
+        work,
+        applied: paths.applied.clone(),
+        failed: paths.failed.clone(),
+        unknown: paths.unknown.clone(),
+        refused: paths.refused.clone(),
+    }
+}
+
+/// How long after `work` leaves it is sent again if nothing has come back. A door has its deadline
+/// first.
+priv fn resend_ms(app: temper_ir.AppIr, work: Work) -> u64 {
+    if work is .Call { door, .. } && find_door(app, door) is .Some(d) { return d.deadline_ms + 2 * RESEND_MS }
+    RESEND_MS
+}
+
+/// Whether `work` must not be sent a second time.
+priv fn once_only(app: temper_ir.AppIr, work: Work) -> bool {
+    work is .Call { door, .. } && find_door(app, door) is .Some(d) && d.at_most_once
+}
+
+// ---- Doors
+
+/// Where this node's doors lead, and the keys it holds for them. A key's value goes into a request
+/// and nowhere else: not into a log, an error or a record. So this has no `Show`.
+pub struct Edges {
+    /// An address to use in place of the one a door declares, by the door's name.
+    pub overrides: Map<str, Origin>,
+    pub vault: Map<str, str>,
+}
+
+pub fn Edges.none() -> Edges { Edges { overrides: Map.new(), vault: Map.new() } }
+
+@derive(Eq, Show)
+pub struct Origin { pub scheme: str, pub host: str, pub port: u16 }
+
+/// Read `http://host:port`.
+pub fn Origin.parse(text: str) -> Option<Origin> {
+    let halves = text.split("://")
+    if halves.len() != 2 || !(halves[0] is "http" | "https") { return .None }
+    let rest = halves[1].split("/")[0].clone()
+    if halves[1] != rest && halves[1] != "$rest/" { return .None }
+    let parts = rest.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { return .None }
+    let port: u64 = if parts.len() == 2 { (try std.num.parse_u64(parts[1])).ok()? } else if halves[0] == "http" { 80 } else { 443 }
+    if port == 0 || port > 65_535 { return .None }
+    .Some(Origin { scheme: halves[0].clone(), host: parts[0].clone(), port: port.to_u16() })
+}
+
+/// A `DestinationDoor`, as far as a call needs it.
+priv struct Door {
+    origin: Origin,
+    path_prefix: str,
+    deadline_ms: u64,
+    honours_keys: bool,
+    at_most_once: bool,
+    keys: Vec<str>,
+}
+
+priv fn find_door(app: temper_ir.AppIr, name: str) -> Option<Door> {
+    for d in app.doors {
+        let .DestinationDoor { name: door, scheme, host, port, path_prefix, deadline_ms, honours_keys, at_most_once, keys, .. } = d else { continue }
+        if door != name { continue }
+        return .Some(Door {
+            origin: Origin { scheme: scheme.clone(), host: host.clone(), port },
+            path_prefix: path_prefix.clone(),
+            deadline_ms,
+            honours_keys,
+            at_most_once,
+            keys: keys.clone(),
+        })
+    }
+    .None
+}
+
+/// A request ready to send. `request` may hold a key, so nothing may print it.
+pub struct Outbound {
+    pub actor: str,
+    pub n: u64,
+    pub door: str,
+    pub address: std.sys.SocketAddr,
+    pub request: std.bytes.Bytes,
+    pub deadline_ms: u64,
+}
+
+/// Why a call can't be made at all.
+@derive(Eq, Show)
+pub struct CannotCall { pub why: str }
+
+/// The request that effect `n` of `actor` makes through the door `name`.
+pub fn outbound(app: temper_ir.AppIr, edges: Edges, actor: str, n: u64, name: str, inputs: str) -> Outbound fails { CannotCall } {
+    let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the app has no door `$name`" } }
+    let origin = if edges.overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
+    if origin.scheme != "http" {
+        fail CannotCall { why: "this server speaks no TLS, so the door `$name` needs a --door-override to an http address" }
+    }
+    let ip: str = if origin.host == "localhost" { "127.0.0.1" } else { origin.host.clone() }
+    let address = std.sys.SocketAddr.parse_ip(ip, origin.port) catch { std.Malformed { .. } =>
+        fail CannotCall { why: "this server resolves no names, so the door `$name` needs a --door-override to an IP address" }
+    }
+    let ask = read_ask(inputs)?
+    let path = "${without_slash(door.path_prefix)}${ask.path}"
+    if !is_plain_path(path) { fail CannotCall { why: "the request's path is not one a door may be given" } }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("${ask.verb} $path HTTP/1.1\r\nHost: ${origin.host}:${origin.port}\r\nAccept: application/json\r\nConnection: close\r\n")
+    if door.honours_keys {
+        // The same for every sending of this effect, and safe in a header whatever the record's id is.
+        let hash = std.hash.blake3(std.bytes.of_str("$actor\n$n"))
+        out.push_str("Idempotency-Key: ${std.enc.hex_str(hash[0..16])}\r\n")
+    }
+    for key in door.keys {
+        if edges.vault.get_view(key) is .Some(secret) { out.push_str("${key_header(key)}: $secret\r\n") }
+    }
+    if !ask.body.is_empty() { out.push_str("Content-Type: application/json\r\n") }
+    if !ask.body.is_empty() || !(ask.verb is "GET" | "HEAD") { out.push_str("Content-Length: ${ask.body.len()}\r\n") }
+    out.push_str("\r\n${ask.body}")
+    Outbound { actor: actor.clone(), n, door: name.clone(), address, request: out, deadline_ms: door.deadline_ms }
+}
+
+/// The header a door's key goes in: `X-Key-probe-token` for `probe_token`.
+priv fn key_header(key: str) -> str { "X-Key-${key.replace("_", "-")}" }
+
+/// What an app asks of a door.
+priv struct DoorAsk { verb: str = "GET", path: str = "/", body: str = "" }
+
+priv fn read_ask(inputs: str) -> DoorAsk fails { CannotCall } {
+    let doc = std.json.Doc.parse(inputs) catch { std.json.Bad { .. } => fail CannotCall { why: "the request does not read back" } }
+    let ask = DoorAsk {}
+    let root = doc.root()
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        let name = member.key_str()
+        let .Some(text) = member.value.as_str() else { fail CannotCall { why: "the request's `$name` is not a text" } }
+        match name {
+            "method" => { ask.verb = text },
+            "path" => { ask.path = text },
+            "body" => { ask.body = text },
+            _ => fail CannotCall { why: "a request has a method, a path and a body, and no `$name`" },
+        }
+    }
+    if !(ask.verb is "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") { fail CannotCall { why: "the request's method is not one this server sends" } }
+    if !ask.path.starts_with("/") { fail CannotCall { why: "the request's path does not start with a slash" } }
+    ask
+}
+
+priv fn without_slash(path: str) -> str { if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() } }
+
+/// Whether a path is safe in a request line and stays under the door's prefix. A record's own text
+/// can end up in it.
+priv fn is_plain_path(path: str) -> bool {
+    if !path.starts_with("/") || std.bytes.of_str(path).any({ b => b <= ' ' || b >= 127 || b == '#' || b == '\\' }) { return false }
+    let .Some(plain) = percent_decode(path.split("?")[0]) else { return false }
+    !plain.split("/").any { part => part == ".." || part == "." }
+}
