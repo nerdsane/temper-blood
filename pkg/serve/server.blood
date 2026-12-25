@@ -121,8 +121,17 @@ pub enum Call {
     Admit { source: str },
     /// Deploy it as the version of `app` after `base`.
     Evolve { app: str, base: u64, source: str, caller: Caller },
-    Sheet { app: str },
-    Tell { place: Place, command: Command },
+    /// The proof sheet, as text or as JSON lines.
+    Sheet { app: str, lines: bool = false },
+    OpenApi { app: str },
+    /// Retire the app for good.
+    Retire { app: str, caller: Caller },
+    /// Send the app's moves as they are made.
+    Watch { app: str, caller: Caller },
+    List { app: str, record: str, ask: ListAsk, caller: Caller },
+    Knock { knock: Knock },
+    /// With `unikon`, the answer is written the way UniKon reads a record.
+    Tell { place: Place, command: Command, unikon: bool = false },
 }
 
 @derive(std.Json)
@@ -131,8 +140,11 @@ priv struct SourceBody { source: str }
 @derive(std.Json)
 priv struct EvolveBody { base_version: u64, source: str }
 
-/// What this request asks for, or the answer that turns it away.
-pub fn route(r: Request) -> Result<Call, Answer> {
+/// What this request asks for, by what its headers say of its caller.
+pub fn route(r: Request) -> Result<Call, Answer> { route_as(r, "", caller_of(r)) }
+
+/// What this request asks for, or the answer that turns it away. `query` is what its path ended in.
+pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> {
     if r.path == "/" { return if r.method == "GET" { .Ok(.Index) } else { .Err(wrong_method("GET")) } }
     let parts: Vec<str> = []
     for part in r.path.split("/") {
@@ -141,6 +153,9 @@ pub fn route(r: Request) -> Result<Call, Answer> {
     }
     // `parts[0]` is what comes before the first slash, which is nothing.
     if parts.len() == 2 && parts[1] == "health" { return if r.method == "GET" { .Ok(.Health) } else { .Err(wrong_method("GET")) } }
+    if parts.len() >= 4 && parts[1] == "hooks" { return knock_in(r, parts) }
+    // One store is one tenant's, so which one is named changes nothing.
+    if parts.len() == 5 && parts[1] == "tenants" && parts[3] == "apps" { return retire_in(r, parts[4], caller) }
     if parts.len() < 2 || parts[1] != "apps" { return .Err(no_path()) }
     if parts.len() == 2 {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
@@ -150,26 +165,113 @@ pub fn route(r: Request) -> Result<Call, Answer> {
     // reach a key's path.
     let app: str = parts[2].clone()
     if !is_name(app) { return .Err(Answer.refuse(404, "there is no automaton `$app`")) }
-    if parts.len() == 4 && parts[3] == "sheet" { return if r.method == "GET" { .Ok(.Sheet { app }) } else { .Err(wrong_method("GET")) } }
+    if parts.len() == 3 { return if r.method == "DELETE" { retire_in(r, app, caller) } else { .Err(no_path()) } }
+    if parts.len() == 4 && parts[3] is "sheet" | "$$sheet" | "openapi.json" | "stream" {
+        if r.method != "GET" { return .Err(wrong_method("GET")) }
+        return .Ok(match parts[3] {
+            "openapi.json" => .OpenApi { app },
+            "stream" => .Watch { app, caller: caller.clone() },
+            "$$sheet" => .Sheet { app, lines: !(r.header("Accept") ?? "").contains("text/plain") },
+            _ => .Sheet { app },
+        })
+    }
     if parts.len() == 4 && parts[3] == "evolve" {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
         let body: EvolveBody = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } =>
             return .Err(Answer.refuse(400, "the body should be a JSON object with a base_version and a source"))
         }
-        return .Ok(.Evolve { app, base: body.base_version, source: body.source, caller: caller_of(r) })
+        return .Ok(.Evolve { app, base: body.base_version, source: body.source, caller: caller.clone() })
     }
+    if unikon_in(r, query, caller, app, parts) is .Some(found) { return found }
     if parts.len() != 5 && parts.len() != 6 { return .Err(no_path()) }
     if !is_name(parts[3]) { return .Err(Answer.refuse(404, "$app has no record type `${parts[3]}`")) }
     if parts[4].is_empty() { return .Err(Answer.refuse(400, "the record's id is empty")) }
     let place = Place { app, record: parts[3].clone(), id: parts[4].clone() }
-    let caller = caller_of(r)
-    if parts.len() == 5 { return if r.method == "GET" { .Ok(.Tell { place, command: .Read { caller } }) } else { .Err(wrong_method("GET")) } }
-    if parts[5] == "events" && r.method == "GET" { return .Ok(.Tell { place, command: .Events { caller } }) }
+    if parts.len() == 5 { return if r.method == "GET" { .Ok(.Tell { place, command: .Read { caller: caller.clone() } }) } else { .Err(wrong_method("GET")) } }
+    if parts[5] == "events" && r.method == "GET" { return .Ok(.Tell { place, command: .Events { caller: caller.clone() } }) }
     if r.method != "POST" { return .Err(wrong_method("POST")) }
     match move_in(r.body) {
-        .Ok((req_id, inputs)) => .Ok(.Tell { place, command: .Move { caller, move_name: parts[5].clone(), req_id: req_id.clone(), inputs: inputs.clone() } }),
+        .Ok((req_id, inputs)) => .Ok(.Tell { place, command: .Move { caller: caller.clone(), move_name: parts[5].clone(), req_id: req_id.clone(), inputs: inputs.clone() } }),
         .Err(a) => .Err(a.clone()),
     }
+}
+
+priv fn retire_in(r: Request, app: str, caller: Caller) -> Result<Call, Answer> {
+    if r.method != "DELETE" { return .Err(wrong_method("DELETE")) }
+    if !is_name(app) { return .Err(Answer.refuse(404, "there is no automaton `$app`")) }
+    .Ok(.Retire { app: app.clone(), caller: caller.clone() })
+}
+
+/// `/hooks/<app>/<route>`. A route may be named by its path, which can have slashes in it.
+priv fn knock_in(r: Request, parts: Vec<str>) -> Result<Call, Answer> {
+    if r.method != "POST" { return .Err(wrong_method("POST")) }
+    if !is_name(parts[2]) { return .Err(Answer.refuse(404, "there is no automaton `${parts[2]}`")) }
+    let route = std.text.join(parts.slice(3, parts.len()), "/")
+    .Ok(.Knock { knock: Knock { app: parts[2].clone(), route, signature: r.header("X-Signature-256"), event: r.header("X-Event-Id"), body: r.body.clone() } })
+}
+
+/// The paths UniKon calls: `<Record>`, `<Record>('<id>')` and `<Record>('<id>')/App.<move>`, under the
+/// app or under its `tdata`. `.None` for any other. Without `tdata` only a name with a capital is a
+/// list's, because the small ones under an app are this server's own.
+priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<str>) -> Option<Result<Call, Answer>> {
+    let under = parts[3] == "tdata"
+    let rest = parts.slice(if under { 4 } else { 3 }, parts.len())
+    if rest.is_empty() || rest.len() > 2 { return .None }
+    let .Some((record, id)) = keyed(rest[0]) else {
+        let capital = !rest[0].is_empty() && rest[0].byte(0) >= 'A' && rest[0].byte(0) <= 'Z'
+        if rest.len() != 1 || !is_name(rest[0]) || !(under || capital) { return .None }
+        if r.method != "GET" { return .Some(.Err(wrong_method("GET"))) }
+        return .Some(match ListAsk.parse(query) {
+            .Ok(ask) => .Ok(.List { app: app.clone(), record: rest[0].clone(), ask, caller: caller.clone() }),
+            .Err(a) => .Err(a.clone()),
+        })
+    }
+    if !is_name(record) { return .Some(.Err(Answer.refuse(404, "$app has no record type `$record`"))) }
+    if id.is_empty() { return .Some(.Err(Answer.refuse(400, "the record's id is empty"))) }
+    let place = Place { app: app.clone(), record, id }
+    if rest.len() == 1 {
+        return .Some(if r.method == "GET" { .Ok(.Tell { place, command: .Read { caller: caller.clone() }, unikon: true }) } else { .Err(wrong_method("GET")) })
+    }
+    let before: str = "App."
+    if !rest[1].starts_with(before) { return .None }
+    if r.method != "POST" { return .Some(.Err(wrong_method("POST"))) }
+    .Some(match move_in(r.body) {
+        .Ok((in_body, inputs)) => {
+            let key = r.header("Idempotency-Key")
+            let req_id: Option<str> = if key.is_some() { key } else { in_body.clone() }
+            .Ok(.Tell { place, command: .Move { caller: caller.clone(), move_name: rest[1][before.len()..rest[1].len()].clone(), req_id, inputs: inputs.clone() }, unikon: true })
+        },
+        .Err(a) => .Err(a.clone()),
+    })
+}
+
+/// The two parts of `<Record>('<id>')`. An id may have a quote in it, because it ends at the last one.
+priv fn keyed(part: str) -> Option<(str, str)> {
+    if !part.ends_with("')") { return .None }
+    let at = (try std.text.find(part, "('")).ok()?
+    if at + 4 > part.len() { return .None }
+    .Some((part[0..at].clone(), part[at + 2..part.len() - 2].clone()))
+}
+
+priv fn time_in(n: std.json.DocNode, name: str) -> u64 { if n.get(name) is .Some(t) { std.num.max(t.as_i64() ?? 0, 0).to_u64() } else { 0 } }
+
+/// An answer about a record as UniKon reads it: its id, and its fields with its times among them. A
+/// move's answer keeps the rest of what it says.
+priv fn for_unikon(a: Answer) -> Answer {
+    if a.status != 200 { return a.clone() }
+    let doc = std.json.Doc.parse(a.body) catch { std.json.Bad { .. } => return a.clone() }
+    let root = doc.root()
+    let row: str = if root.get("row") is .Some(n) { n.encode() } else { "{}" }
+    let id: str = if root.get("id") is .Some(n) { n.encode() } else { "null" }
+    let members: Vec<(str, str)> = [("id", id), ("fields", with_times(row, time_in(root, "created"), time_in(root, "updated")))]
+    if root.get("move").is_some() {
+        let each = root.fields()
+        while each.next(root) is .Some(member) {
+            let name = member.key_str()
+            if !(name is "id" | "row" | "created" | "updated") { members.push((name, member.value.encode())) }
+        }
+    }
+    Answer { body: object(members), ..a.clone() }
 }
 
 priv fn no_path() -> Answer { Answer.refuse(404, "no such path") }
@@ -206,23 +308,29 @@ priv fn move_in(body: Vec<u8>) -> Result<(Option<str>, str), Answer> {
     .Ok((req_id, object(inputs)))
 }
 
-/// Who the headers say is calling. `X-Caller-Role` may name several roles with commas between them.
-priv fn caller_of(r: Request) -> Caller {
-    Caller {
-        person: r.header("X-Caller-Person"),
-        agent: r.header("X-Caller-Agent"),
-        agent_kind: r.header("X-Caller-Agent-Kind"),
-        roles: [role.trim().clone() for role in (r.header("X-Caller-Role") ?? "").split(",") if !role.trim().is_empty()],
-    }
-}
-
 priv fn wrong_method(right: str) -> Answer { Answer.refuse(405, "this path takes $right") }
 
 // ---- Connections ----
 
 /// The request a connection waits on.
 @derive(Copy)
-priv struct Waiting { id: u64, since_ms: u64, keep_alive: bool }
+priv struct Waiting { id: u64, since_ms: u64, keep_alive: bool, unikon: bool }
+
+/// A connection that hears of an app's moves.
+priv struct Watcher {
+    app: str,
+    caller: Caller,
+    /// When the token it came with ends, by the wall clock.
+    until_ms: Option<u64>,
+    /// When it was last sent something.
+    told_ms: u64,
+}
+
+/// How often a watched app's indexes are read for the moves of other nodes, how long a watcher hears
+/// nothing before a line says the connection stands, and how much may wait for one that does not read.
+priv const LOOK_MS: u64 = 500
+priv const PING_MS: u64 = 15_000
+priv const BACKLOG_MAX: u64 = 1_048_576
 
 priv linear struct Conn {
     fd: std.os.Fd,
@@ -232,6 +340,7 @@ priv linear struct Conn {
     /// Bytes of `sending` that have left.
     sent: u64,
     waiting: Option<Waiting>,
+    watcher: Option<Watcher>,
     /// When it last did something.
     active_ms: u64,
     /// Close it once everything is sent.
@@ -263,20 +372,22 @@ pub linear struct Server {
     priv conns: Vec<Conn>,
     priv reaches: Vec<Reach>,
     priv next_token: u64,
-    priv auth_token: Option<str>,
+    priv gate: Gate,
+    /// When to look for the moves of other nodes next.
+    priv look_ms: u64,
 }
 
 /// Serve this engine on 127.0.0.1. Port 0 takes any free one; `Server.port` says which.
 pub fn Server.open(move engine: Engine, port: u16) -> Server needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, port, .None)?
+    Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, port, Gate {})?
 }
 
-/// Serve this engine on `bind`:`port`, optionally requiring `Authorization: Bearer <token>` on writes.
+/// Serve this engine on `bind`:`port` to whoever `gate` lets in.
 pub fn Server.open_bound(
     move engine: Engine,
     bind: std.sys.Ipv4Addr,
     port: u16,
-    auth_token: Option<str>,
+    move gate: Gate,
 ) -> Server needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     errdefer Engine.close(move engine)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: bind, port }, .{})?
@@ -285,7 +396,7 @@ pub fn Server.open_bound(
     let poller = std.sys.Poll.open()?
     errdefer close_poller(mut poller)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), reaches: Vec.new_linear<Reach>(), next_token: LISTENER + 1, auth_token: auth_token.clone() }
+    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), reaches: Vec.new_linear<Reach>(), next_token: LISTENER + 1, gate, look_ms: 0 }
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
@@ -332,6 +443,7 @@ pub fn Server.turn(mut s: Server, wait_ms: u64) needs { std.sys.Clock, std.sys.F
     s.reach_out()
     s.bring_back()
     s.hand_out()
+    s.tell_watchers()
     for i in 0..s.conns.len_linear() {
         // An answer may have made room for the next request, which came in the same read.
         s.answer_requests(i)
@@ -357,6 +469,7 @@ priv fn Server.accept(mut s: Server) needs { std.sys.Clock, std.sys.Net, std.sys
             sending: std.bytes.Bytes.new(),
             sent: 0,
             waiting: .None,
+            watcher: .None,
             active_ms: elapsed_ms(),
             last: false,
             watches_room: false,
@@ -385,44 +498,20 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 
 /// Start on the requests a connection has sent, one at a time and in order.
 priv fn Server.answer_requests(mut s: Server, i: u64) needs { std.sys.Clock, std.sys.Fs } {
-    while s.conns[i].waiting.is_none() && !s.conns[i].last && !s.conns[i].broken {
+    // A watcher's connection takes no more requests.
+    if s.conns[i].watcher.is_some() { s.conns[i].received.clear(); return }
+    while s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && !s.conns[i].last && !s.conns[i].broken {
         match parse_request(s.conns[i].received.view_of()) {
             .Partial => return,
             .Bad { answer } => s.conns[i].answer(answer, false),
             .Whole { request, used } => {
+                let query = query_of(s.conns[i].received.view_of())
                 s.conns[i].received.consume(used)
-                if s.auth_token is .Some(tok) && request.method != "GET" && request.header("authorization") != .Some("Bearer $tok") {
-                    s.conns[i].answer(Answer.refuse(401, "missing or invalid Authorization Bearer token"), request.keep_alive)
-                    s.hand_out()
-                    continue
-                }
-                match route(request) {
+                match s.gate.check(request, wall_ms()) {
                     .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
-                    .Ok(.Index) => {
-                        s.conns[i].answer(Answer { status: 200, body: INDEX_HTML.clone(), html: true }, request.keep_alive)
-                    },
-                    .Ok(.Health) => {
-                        let body = std.json.encode(s.engine.health())
-                        s.conns[i].answer(Answer { status: 200, body }, request.keep_alive)
-                    },
-                    .Ok(.Admit { source }) => {
-                        let answer = s.engine.admit(source)
-                        s.conns[i].answer(answer, request.keep_alive)
-                    },
-                    .Ok(.Evolve { app, base, source, caller }) => {
-                        let answer = s.engine.evolve(app, base, source, caller)
-                        s.conns[i].answer(answer, request.keep_alive)
-                    },
-                    .Ok(.Sheet { app }) => {
-                        let answer = s.engine.sheet(app)
-                        s.conns[i].answer(answer, request.keep_alive)
-                    },
-                    .Ok(.Tell { place, command }) => match s.engine.actor_of(place) {
-                        .Ok(actor) => {
-                            let id = s.engine.tell(actor, command)
-                            s.conns[i].wait_for(id, request.keep_alive)
-                        },
+                    .Ok(admitted) => match route_as(request, query, admitted.caller) {
                         .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
+                        .Ok(call) => s.start_on(i, call, request.keep_alive, admitted.until_ms),
                     },
                 }
                 s.hand_out()
@@ -431,8 +520,54 @@ priv fn Server.answer_requests(mut s: Server, i: u64) needs { std.sys.Clock, std
     }
 }
 
-priv fn Conn.wait_for(mut c: Conn, id: u64, keep_alive: bool) needs { std.sys.Clock } {
-    c.waiting = .Some(Waiting { id, since_ms: elapsed_ms(), keep_alive })
+/// Milliseconds since 1970.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+/// Do what connection `i` asks for: answer it, or have it wait for its answer.
+priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, until_ms: Option<u64>) needs { std.sys.Clock, std.sys.Fs } {
+    let answer = match call {
+        .Index => Answer { status: 200, body: INDEX_HTML.clone(), html: true },
+        .Health => Answer { status: 200, body: std.json.encode(s.engine.health()) },
+        .Admit { source } => s.engine.admit(source),
+        .Evolve { app, base, source, caller } => s.engine.evolve(app, base, source, caller),
+        .Sheet { app, lines } => s.engine.sheet(app, lines),
+        .OpenApi { app } => s.engine.open_api(app),
+        .Retire { app, caller } => s.retire(app, caller),
+        .List { app, record, ask, caller } => s.engine.list(app, record, ask, caller),
+        .Watch { app, caller } => match s.engine.watch(app, caller) {
+            .Some(answer) => answer,
+            .None => {
+                write_stream_head(mut s.conns[i].sending)
+                s.conns[i].watcher = .Some(Watcher { app: app.clone(), caller: caller.clone(), until_ms, told_ms: elapsed_ms() })
+                return
+            },
+        },
+        .Knock { knock } => match s.engine.hear(knock) {
+            .Ok((actor, command)) => { s.conns[i].wait_for(s.engine.tell(actor, command), keep_alive, false); return },
+            .Err(answer) => answer.clone(),
+        },
+        .Tell { place, command, unikon } => match s.engine.actor_of(place) {
+            .Ok(actor) => { s.conns[i].wait_for(s.engine.tell(actor, command), keep_alive, unikon); return },
+            .Err(answer) => answer.clone(),
+        },
+    }
+    s.conns[i].answer(answer, keep_alive)
+}
+
+/// Retire an app, and hang up on its doors and its watchers.
+priv fn Server.retire(mut s: Server, app: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+    let answer = s.engine.retire(app, caller)
+    if answer.status != 200 { return answer }
+    for i in 0..s.reaches.len_linear() {
+        // Nobody is told what comes of it: the record takes no more moves.
+        if is_of(app, s.reaches[i].call.actor) && s.reaches[i].end.is_none() { s.reaches[i].cut_off() }
+    }
+    for i in 0..s.conns.len_linear() { if s.conns[i].watcher is .Some(w) && w.app == app { s.conns[i].last = true } }
+    answer
+}
+
+priv fn Conn.wait_for(mut c: Conn, id: u64, keep_alive: bool, unikon: bool) needs { std.sys.Clock } {
+    c.waiting = .Some(Waiting { id, since_ms: elapsed_ms(), keep_alive, unikon })
 }
 
 priv fn Conn.answer(mut c: Conn, answer: Answer, keep_alive: bool) {
@@ -444,7 +579,38 @@ priv fn Conn.answer(mut c: Conn, answer: Answer, keep_alive: bool) {
 priv fn Server.hand_out(mut s: Server) {
     for (id, answer) in s.engine.take_answers() {
         let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(w) && w.id == id }) else { continue }
-        if s.conns[i].waiting.take() is .Some(w) { s.conns[i].answer(answer, w.keep_alive) }
+        if s.conns[i].waiting.take() is .Some(w) { s.conns[i].answer(if w.unikon { for_unikon(answer) } else { answer }, w.keep_alive) }
+    }
+}
+
+/// Send each watcher the moves it may hear of, and let go of those whose token or app has ended.
+priv fn Server.tell_watchers(mut s: Server) needs { std.sys.Clock, std.sys.Fs } {
+    let now = elapsed_ms()
+    let apps: Vec<str> = []
+    for i in 0..s.conns.len_linear() { if s.conns[i].watcher is .Some(w) && !apps.contains(w.app) { apps.push(w.app.clone()) } }
+    let gone: Vec<str> = []
+    if !apps.is_empty() && now >= s.look_ms {
+        s.look_ms = now + LOOK_MS
+        gone = [app.clone() for app in apps if s.engine.look_around(app).is_some()]
+    }
+    // They are taken even with nobody watching, so that they do not pile up.
+    let news = s.engine.take_news()
+    for i in 0..s.conns.len_linear() {
+        let .Some(w) = s.conns[i].watcher.take() else { continue }
+        for n in news {
+            if n.app != w.app { continue }
+            let .Some(text) = s.engine.news_for(n, w.caller) else { continue }
+            s.conns[i].sending.push_str("event: move\ndata: $text\n\n")
+            w.told_ms = now
+        }
+        if now >= w.told_ms + PING_MS {
+            s.conns[i].sending.push_str(": still here\n\n")
+            w.told_ms = now
+        }
+        if gone.contains(w.app) || (w.until_ms is .Some(end) && wall_ms() >= end) { s.conns[i].last = true }
+        // It would hold this node's memory for as long as it does not read.
+        if s.conns[i].sending.len() > BACKLOG_MAX { s.conns[i].broken = true }
+        s.conns[i].watcher = .Some(w)
     }
 }
 
@@ -483,7 +649,7 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
             s.conns[i].answer(Answer.retry("no answer in time, and the request may have taken effect"), w.keep_alive)
         }
         let done = s.conns[i].last && s.conns[i].sending.is_empty()
-        let quiet = s.conns[i].waiting.is_none() && now >= s.conns[i].active_ms + QUIET_MS
+        let quiet = s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && now >= s.conns[i].active_ms + QUIET_MS
         if !(s.conns[i].broken || done || quiet) { i += 1; continue }
         // Closing the socket takes it out of the poller too.
         if s.conns.try_remove(i) is .Some(c) { Conn.close(move c) }

@@ -9,10 +9,17 @@ temper-blood: runs automatons written in Quint
 
   temper-blood serve --node <name> --port <port> --store <dir> --data <dir> [--lease-ms 2000]
                      [--door-override <door>=http://<host>:<port>] [--vault-key <key>=<value>]
+                     [--vault-file <path>]
       Run one node, serving HTTP on 127.0.0.1. Nodes given the same --store share their automatons
       and records: when one dies, another takes its records over once their leases end. Each node needs a
-      name and a --data directory of its own, and all of them the same --lease-ms and doors. The last
-      two flags may be given more than once.
+      name and a --data directory of its own, and all of them the same --lease-ms, doors, keys and
+      tokens. --door-override and --vault-key may be given more than once.
+
+      --vault-file (or TEMPER_VAULT_FILE) names a file of KEY=VALUE lines that only its owner can read.
+      A --vault-key is used in place of the file's key of that name.
+      TEMPER_JWT_SECRET makes callers prove who they are, with HS256 tokens signed with it, and
+      TEMPER_JWT_AUDIENCE says who those tokens have to be for. Without a secret the X-Caller-*
+      headers are believed. TEMPER_AUTH_TOKEN is a bearer token that every write has to bring.
 
   temper-blood --help
 """
@@ -26,6 +33,7 @@ priv struct Serve {
     data: str = "",
     lease_ms: u64 = 2_000,
     edges: Edges = Edges.none(),
+    vault_file: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -64,16 +72,49 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
             },
             "--vault-key" => {
                 let .Some((key, secret)) = name_and_value(value) else { fail BadArgs { why: "--vault-key should be <key>=<value>" } }
-                // It goes in a header, which a line break would end.
-                if std.bytes.of_str(secret).any({ b => b < ' ' || b >= 127 }) { fail BadArgs { why: "--vault-key $key has a character that can't go in a header" } }
+                if !fits_header(secret) { fail BadArgs { why: "--vault-key $key has a character that can't go in a header" } }
                 s.edges.vault.insert(key, secret)
             },
+            "--vault-file" => { s.vault_file = .Some(value) },
             _ => fail BadArgs { why: "serve has no $flag" },
         }
         i += 2
     }
     if s.node.is_empty() || s.store.is_empty() || s.data.is_empty() || !has_port { fail BadArgs { why: "serve needs --node, --port, --store and --data" } }
     s
+}
+
+/// A key's value goes in a header, which a line break would end.
+priv fn fits_header(secret: str) -> bool { std.bytes.of_str(secret).all { b => b >= ' ' && b < 127 } }
+
+/// The keys in a file that only its owner can read, one `KEY=VALUE` to a line. An empty line and one
+/// that starts with `#` say nothing. What is wrong is said without any value.
+pub fn read_vault(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { BadArgs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail BadArgs { why: "cannot read the vault file $path" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    // The file that was opened is the one that is asked about, whatever the name leads to by now.
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail BadArgs { why: "cannot read the vault file $path" } }
+    if !(stat.kind is .File) { fail BadArgs { why: "the vault file $path is not a file" } }
+    if stat.mode & 0o077 != 0 { fail BadArgs { why: "others can read the vault file $path. Give it mode 600" } }
+    let got = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Fs.read_some(fd, mut got) catch { std.sys.IoError { .. } => fail BadArgs { why: "cannot read the vault file $path" } }
+        if n == 0 { break }
+    }
+    vault_lines(got.to_str() catch { std.Malformed { .. } => fail BadArgs { why: "the vault file $path is not UTF-8" } })?
+}
+
+priv fn vault_lines(text: str) -> Vec<(str, str)> fails { BadArgs } {
+    let keys: Vec<(str, str)> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() || lines[i].trim().starts_with("#") { continue }
+        let .Some((key, secret)) = name_and_value(lines[i].trim()) else { fail BadArgs { why: "line ${i + 1} of the vault file should be <key>=<value>" } }
+        if !fits_header(secret) { fail BadArgs { why: "line ${i + 1} of the vault file: $key has a character that can't go in a header" } }
+        if keys.any({ k => k.0 == key }) { fail BadArgs { why: "line ${i + 1} of the vault file: $key is there twice" } }
+        keys.push((key, secret))
+    }
+    keys
 }
 
 /// The two sides of the first `=`.
@@ -110,14 +151,24 @@ priv fn admit(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
 /// Run a node until the process is killed. There is nothing to do on the way out: what was
 /// acknowledged is stored, and the next owner needs nothing from this one.
 priv fn serve(move s: Serve) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let Serve { node, bind, port, store, data, lease_ms, edges } = move s
-    let auth_token = std.sys.Env.var_non_empty("TEMPER_AUTH_TOKEN")
+    let Serve { node, bind, port, store, data, lease_ms, edges, vault_file } = move s
+    let path: Option<str> = if vault_file.is_some() { vault_file } else { std.sys.Env.var_non_empty("TEMPER_VAULT_FILE") }
+    if path is .Some(p) {
+        let keys = read_vault(p) catch { BadArgs { why } => return complain(why) }
+        for (key, secret) in keys { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
+    }
+    let gate = Gate {
+        token: std.sys.Env.var_non_empty("TEMPER_AUTH_TOKEN"),
+        jwt_secret: std.sys.Env.var_non_empty("TEMPER_JWT_SECRET"),
+        audience: std.sys.Env.var_non_empty("TEMPER_JWT_AUDIENCE"),
+    }
+    if gate.audience.is_some() && gate.jwt_secret.is_none() { return complain("TEMPER_JWT_AUDIENCE does nothing without TEMPER_JWT_SECRET") }
     let engine = Engine.open(node, store, data, lease_ms, move edges) catch {
         StartError.LeaseTooShort => return complain("--lease-ms $lease_ms is too short to renew a lease in"),
         StartError.BadRegistry => return complain("$store/$NODES_KEY does not read back"),
         std.sys.IoError { path, .. } => return complain("cannot use $path"),
     }
-    let server = Server.open_bound(move engine, bind, port, auth_token) catch { std.sys.IoError { .. } => return complain("cannot listen on ${bind.text()}:$port") }
+    let server = Server.open_bound(move engine, bind, port, move gate) catch { std.sys.IoError { .. } => return complain("cannot listen on ${bind.text()}:$port") }
     defer Server.close(move server)
     let bound = server.port() ?? port
     std.sys.Stdio.eprintln("temper-blood: node $node serves http://${bind.text()}:$bound from $store")

@@ -1,0 +1,669 @@
+/// The wire UniKon speaks: descriptions, lists, records and moves by its paths, callers proved by
+/// tokens, signed hooks, retiring an app, and the stream of its moves.
+namespace temper_serve
+
+/// Parcels that a carrier's hook moves on, that beat by a timer, and whose secret few may read.
+const INBOX: str = r#"
+module parcel_record {
+  import temper.* from "./temper"
+
+  type ParcelId = Id
+  type Place = Waiting | Held | Gone
+  type Row = { place: Place, label: str, weight: int, tags: Set[str], stops: List[str], counts: str -> int, due: Option[Time], by: str, secret: str }
+  type Msg = NoMsgs
+  type Ask = NoAsks
+  type FileIn = { label: str, weight: int, tags: Set[str], due: Option[Time], secret: str }
+  type ArrivedIn = { by: str }
+
+  pure val record: RecordDecl = { name: "Parcel", status: "place" }
+  pure val moves: List[MoveDecl[Place]] = [
+    { name: "file", from: FirstMove },
+    { name: "beat", from: Statuses([Waiting]) },
+    { name: "arrived", from: Statuses([Waiting]) },
+    { name: "release", from: Statuses([Held]) },
+  ]
+  pure val timers: List[TimerDecl] = [{ name: "pulse", fires: "beat", when: WaitFor(seconds(1)) }]
+
+  pure def file_guard(i: FileIn, c: Ctx): bool = require(i.label != "", "A parcel needs a label.")
+  pure def file_apply(i: FileIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { place: Waiting, label: i.label, weight: i.weight, tags: i.tags, stops: [], counts: Map(), due: i.due, by: "", secret: i.secret },
+    follow: [ArmTimer({ timer: "pulse", input: DoBeat(Nothing) })],
+  }
+  pure def beat_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_timer(c), "It beats by itself.")
+  pure def beat_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: t, follow: [ArmTimer({ timer: "pulse", input: DoBeat(Nothing) })] }
+  pure def arrived_guard(t: Row, i: ArrivedIn, c: Ctx): bool = true
+  pure def arrived_apply(t: Row, i: ArrivedIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, place: Held, by: i.by }, follow: [CancelTimer("pulse")] }
+  pure def release_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def release_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, place: Gone }, follow: [] }
+
+  pure def is_held(t: Row, c: Ctx): bool = t.place == Held
+  val labelled: bool = rule(every(parcel_record_rows, p => p.label != ""), "Every parcel has a label.")
+}
+
+module inbox {
+  import temper.* from "./temper"
+  import parcel_record as parcel_record
+
+  pure val roles: List[str] = ["owner"]
+  pure val groups: List[str] = ["staff"]
+  pure val modules: List[ModuleDecl] = [{ name: "check", source_hash: "dd44", form: VerifyingModule, input: "", answer: "" }]
+  pure val doors: List[DoorDecl] = [
+    KeyDoor({ name: "probe_token" }),
+    KeyDoor({ name: "spare" }),
+    RouteDoor({ name: "carrier", path: "/carrier/v1", middleware: "check", keys: ["probe_token"], target_record: "Parcel", target_move: "arrived" }),
+    RouteDoor({ name: "keyless", path: "/keyless", middleware: "check", keys: ["spare"], target_record: "Parcel", target_move: "arrived" }),
+  ]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDelete), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Parcel", moves: ["file", "beat", "release"] }), when: Always },
+    { decide: Permit, who: InGroup("staff"), what: MovesOf({ record: "Parcel", moves: ["file", "release"] }), when: Always },
+    { decide: Permit, who: CallerHook, what: MovesOf({ record: "Parcel", moves: ["arrived"] }), when: Always },
+    { decide: Permit, who: InGroup("staff"), what: ReadsOf({ record: "Parcel", fields: AllFields }), when: Always },
+    { decide: Permit, who: CallerPerson, what: ReadsOf({ record: "Parcel", fields: OnlyFields(["place", "label", "weight"]) }), when: Always },
+    { decide: Permit, who: CallerAgent, what: ReadsOf({ record: "Parcel", fields: OnlyFields(["label"]) }), when: WhenHolds("is_held") },
+  ]
+}
+"#
+
+priv const STAFF: str = "X-Caller-Person: kim\r\nX-Caller-Group: staff"
+priv const OWNER: str = "X-Caller-Person: rita\r\nX-Caller-Role: owner"
+
+/// The bytes of a request. `headers` has no line break at its end.
+priv fn sent(line: str, headers: str, body: str) -> str {
+    let more = if headers.is_empty() { "" } else { "$headers\r\n" }
+    "$line HTTP/1.1\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// What a node answers to these bytes: everything the server does but the sockets.
+priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.test.Asserts } {
+    let bytes = bytes(text)
+    let .Whole { request, .. } = parse_request(bytes) else { std.test.fail_msg("not a request: $text"); return Answer.refuse(500, "") }
+    let admitted = match gate.check(request, wall_ms()) { .Ok(a) => a.clone(), .Err(answer) => return answer.clone() }
+    let call = match route_as(request, query_of(bytes), admitted.caller) { .Ok(c) => c.clone(), .Err(answer) => return answer.clone() }
+    match call {
+        .Admit { source } => e.admit(source),
+        .Sheet { app, lines } => e.sheet(app, lines),
+        .OpenApi { app } => e.open_api(app),
+        .Retire { app, caller } => e.retire(app, caller),
+        .List { app, record, ask, caller } => e.list(app, record, ask, caller),
+        .Knock { knock } => match e.hear(knock) {
+            .Ok((actor, command)) => ask(mut e, Place.of(actor) ?? parcel("?"), command),
+            .Err(answer) => answer.clone(),
+        },
+        .Tell { place, command, unikon } => {
+            let answer = ask(mut e, place, command)
+            if unikon { for_unikon(answer) } else { answer }
+        },
+        other => { std.test.fail_msg("not one of these: $other"); Answer.refuse(500, "") },
+    }
+}
+
+priv fn parcel(id: str) -> Place { Place { app: "inbox", record: "Parcel", id: id.clone() } }
+
+/// File a parcel by UniKon's path, and let a little time pass.
+priv fn file(mut e: Engine, id: str, label: str, weight: u64) needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.test.Asserts } {
+    let body = "{\"label\":\"$label\",\"weight\":$weight,\"tags\":[\"b\",\"a\"],\"secret\":\"s-$id\"}"
+    let answer = web(mut e, Gate {}, sent("POST /apps/inbox/Parcel('$id')/App.file", STAFF, body))
+    std.test.assert_eq("filing $id: ${answer.body}", answer.status, 200)
+    pass(mut e, 100)
+}
+
+/// The list a query gives, as the ids in it.
+priv fn ids_of(mut e: Engine, headers: str, query: str) -> Vec<str> needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.test.Asserts } {
+    let answer = web(mut e, Gate {}, sent("GET /apps/inbox/Parcel$query", headers, ""))
+    if answer.status != 200 { return ["${answer.status}"] }
+    let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return ["not JSON"] }
+    let .Some(rows) = doc.root().get("rows") else { return ["no rows"] }
+    let ids: Vec<str> = []
+    let each = rows.elems()
+    while each.next(rows) is .Some(row) { if row.get("id") is .Some(id) { ids.push(id.as_str() ?? "?") } }
+    ids
+}
+
+priv fn texts(parts: [str]) -> Vec<str> { [part.clone() for part in parts] }
+
+/// The text of a member of a JSON object.
+priv fn member(text: str, name: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
+    if doc.root().get(name) is .Some(n) { n.as_str() ?? n.encode() } else { "" }
+}
+
+/// The JSON at the end of these names, or nothing if there is none.
+priv fn under(text: str, names: Vec<str>) -> str {
+    let at: str = text.clone()
+    for name in names {
+        let doc = std.json.Doc.parse(at) catch { std.json.Bad { .. } => return "" }
+        let next: str = if doc.root().get(name) is .Some(n) { n.encode() } else { "" }
+        at = next
+    }
+    at
+}
+
+// ---- Descriptions
+
+test "openapi.json describes every record, move and key in the shape UniKon reads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        let answer = web(mut a, Gate {}, sent("GET /apps/inbox/openapi.json", "", ""))
+        assert answer.status == 200 && !answer.bundle.is_empty()
+        let api: str = answer.body.clone()
+        assert under(api, ["openapi"]) == "\"3.1.0\"" && under(api, ["x-temper-bundle"]) == "\"${answer.bundle}\""
+        assert under(api, ["info", "title"]) == "\"inbox\"" && under(api, ["info", "version"]) == "\"1\""
+        assert under(api, ["x-temper-vault"]) == "[{\"handle\":\"probe_token\",\"route\":\"carrier\",\"path\":\"/carrier/v1\"},{\"handle\":\"spare\",\"route\":\"keyless\",\"path\":\"/keyless\"}]"
+
+        let schema = under(api, ["components", "schemas", "Parcel"])
+        assert under(schema, ["x-temper-status"]) == "\"place\"" && under(schema, ["properties", "place", "enum"]) == "[\"Waiting\",\"Held\",\"Gone\"]"
+        for name in ["id", "created", "updated", "label", "weight", "by", "secret"] { assert !under(schema, ["properties", "$name"]).is_empty() }
+        assert has(under(schema, ["properties", "tags"]), ["\"type\":\"array\"", "\"items\":{\"type\":\"string\"}", "\"uniqueItems\":true"])
+        assert under(schema, ["properties", "stops"]) == "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+        assert has(under(schema, ["properties", "counts"]), ["\"type\":\"object\"", "\"additionalProperties\":{\"type\":\"integer\""])
+        assert has(under(schema, ["properties", "due"]), ["\"anyOf\"", "{\"type\":\"null\"}"])
+
+        for at in ["/apps/inbox/Parcel", "/tdata/Parcel"] {
+            assert !under(api, ["paths", "$at", "get"]).is_empty() && !under(api, ["paths", "$at('{id}')", "get"]).is_empty()
+            let input = under(api, ["paths", "$at('{id}')/App.file", "post", "requestBody", "content", "application/json", "schema"])
+            assert under(input, ["required"]) == "[\"label\",\"weight\",\"tags\",\"secret\"]" && under(input, ["properties", "due", "type"]) == "\"integer\""
+        }
+        // UniKon reads a record's fields here, and follows no reference to them.
+        assert under(api, ["paths", "/tdata/Parcel('{id}')", "get", "responses", "200", "content", "application/json", "schema"]) == schema
+        assert web(mut a, Gate {}, sent("GET /apps/nope/openapi.json", "", "")).status == 404
+    }
+}
+
+test "the sheet has a state diagram, as text and as lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        let text = web(mut a, Gate {}, sent("GET /apps/inbox/sheet", "", ""))
+        assert text.plain && text == web(mut a, Gate {}, sent("GET /apps/inbox/$$sheet", "Accept: text/plain", ""))
+        assert has(text.body, ["\n## State diagram of Parcel, by place\n  [*] --> Waiting: file\n  Waiting --> Waiting: beat\n  Waiting --> Held: arrived\n  Held --> Gone: release\n"])
+        let lines = web(mut a, Gate {}, sent("GET /apps/inbox/$$sheet", "", ""))
+        assert !lines.plain && has(lines.body, ["{\"lines\":[", "\"## State diagram of Parcel, by place\",\"  [*] --> Waiting: file\""])
+    }
+}
+
+// ---- Lists
+
+test "a list is a page of the rows, in the order and with the fields that were asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        assert ids_of(mut a, STAFF, "").is_empty()
+        for (id, label, weight) in [("c", "tea", 3u64), ("a", "it's", 1), ("b", "tea", 2)] { file(mut a, id, label, weight) }
+        assert ids_of(mut a, STAFF, "") == ["c", "a", "b"] && ids_of(mut a, STAFF, "?$$orderby=created%20desc") == ["b", "a", "c"]
+        assert ids_of(mut a, STAFF, "?$$filter=label+eq+'tea'") == ["c", "b"] && ids_of(mut a, STAFF, "?$$filter=label%20eq%20'it''s'") == ["a"]
+        assert ids_of(mut a, STAFF, "?$$filter=label%20eq%20'tea'%20and%20weight%20eq%202%20and%20status%20eq%20'Waiting'") == ["b"]
+        assert ids_of(mut a, STAFF, "?$$filter=place%20eq%20'Held'").is_empty() && ids_of(mut a, STAFF, "?$$filter=weight%20eq%20'2'").is_empty()
+
+        // The next page starts after the last row of this one, whichever name its cursor is sent by.
+        let first = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel?$$top=2&$$orderby=created%20desc", STAFF, ""))
+        assert has(first.body, ["\"count\":3", "\"created\":", "\"updated\":", "\"tags\":[\"a\",\"b\"]"])
+        let next = member(first.body, "next")
+        assert next.starts_with("?$$skiptoken=")
+        file(mut a, "d", "new", 1)
+        assert ids_of(mut a, STAFF, "$next&$$orderby=created%20desc") == ["c"] && ids_of(mut a, STAFF, "?$$cursor=$next&$$orderby=created%20desc") == ["c"]
+        assert ids_of(mut a, STAFF, next) == ["400"]
+        assert member(web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", STAFF, "")).body, "next") == "null"
+        let chosen = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$$top=1&$$select=label,status&$$count=true", STAFF, ""))
+        assert has(chosen.body, ["{\"id\":\"c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"created\":"]) && !chosen.body.contains("weight")
+
+        for wrong in ["$$top=0", "$$top=201", "$$top=x", "$$filter=label%20ne%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or%20weight%20eq%201", "$$filter=", "$$orderby=label", "$$skip=1", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
+            assert ids_of(mut a, STAFF, "?$wrong") == ["400"]
+        }
+        assert web(mut a, Gate {}, sent("GET /apps/inbox/Nope", STAFF, "")).status == 404
+        assert ids_of(mut a, STAFF, "?$$top=200").len() == 4
+    }
+}
+
+test "a list shows what its caller may read, and a filter tells them no more" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "x", "one", 1)
+        file(mut a, "y", "two", 2)
+        let person = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", "X-Caller-Person: ada", ""))
+        assert has(person.body, ["\"label\":\"one\"", "\"count\":2"]) && !person.body.contains("secret") && !person.body.contains("s-x")
+        for guess in ["secret%20eq%20's-x'", "secret%20eq%20null", "by%20eq%20''"] {
+            let answer = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel?$$filter=$guess", "X-Caller-Person: ada", ""))
+            assert answer.status == 200 && has(answer.body, ["\"rows\":[]", "\"count\":0"])
+        }
+        assert ids_of(mut a, "", "") == ["403"]
+        // An agent may read a parcel only while it is held.
+        assert ids_of(mut a, "X-Caller-Agent: j", "").is_empty()
+        assert ask(mut a, parcel("y"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
+        let agent = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", "X-Caller-Agent: j", ""))
+        assert has(agent.body, ["{\"id\":\"y\",\"fields\":{\"label\":\"two\",\"created\":", "\"count\":1"])
+    }
+}
+
+test "a record whose node died before its move was in the index is put right by another node" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "x", "one", 1)
+        file(mut a, "z", "one", 1)
+        for id in ["x", "z"] { assert ask(mut a, parcel(id), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200 }
+        // As if `a` had died with the moves stored and not yet in the index. Neither has a timer to wake it.
+        let key = index_key("inbox", "Parcel")
+        let .Some(now) = a.bucket.get(key)? else { std.test.fail_msg("no index"); return }
+        let rows: Vec<IndexRow> = std.json.decode_bytes(now.body)?
+        assert rows.len() == 2 && rows[0].status == "Held"
+        rows[0].status = "Waiting"
+        rows[0].seq -= 1
+        rows.truncate(1)
+        assert a.bucket.put_if_match(key, now.etag, bytes(std.json.encode(rows)))? is .Stored { .. }
+        assert ids_of(mut b, STAFF, "?$$filter=status%20eq%20'Held'").is_empty()
+        for _ in 0..70 { pass(mut b, 1_000) }
+        assert ids_of(mut b, STAFF, "?$$filter=status%20eq%20'Held'") == ["x", "z"]
+        // It did not keep them, so their leases are given back and nobody looks at them again.
+        assert b.health().actors == 0
+    }
+}
+
+// ---- Records and moves
+
+test "a record and its moves by UniKon's paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        let body = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\",\"req_id\":\"in-body\"}"
+        let filed = web(mut a, Gate {}, sent("POST /apps/inbox/Parcel('a/b%20c')/App.file", STAFF, body))
+        assert filed.status == 404
+        let made = web(mut a, Gate {}, sent("POST /apps/inbox/Parcel('a%2Fb%20c')/App.file", "$STAFF\r\nIdempotency-Key: k1", body))
+        assert has(made.body, ["{\"id\":\"a/b c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\"", "\"created\":", "\"ok\":true", "\"move\":\"file\"", "\"duplicate\":false"]) && !made.body.contains("\"row\"")
+        // The header is the key, whatever the body says. Under the body's own key it is a new request.
+        assert has(web(mut a, Gate {}, sent("POST /apps/inbox/tdata/Parcel('a%2Fb%20c')/App.file", "$STAFF\r\nIdempotency-Key: k1", body)).body, ["\"duplicate\":true", "\"event_seq\":1"])
+        let again = web(mut a, Gate {}, sent("POST /apps/inbox/Parcel('a%2Fb%20c')/App.file", STAFF, body))
+        assert again.status == 400 && has(again.body, ["\"ok\":false", "\"code\":\"PlaceRefused\"", "\"names\":\"file\"", "exists already"])
+        // The other path takes its key from the body alone, as before.
+        assert web(mut a, Gate {}, sent("POST /apps/inbox/Parcel/a%2Fb%20c/file", "$STAFF\r\nIdempotency-Key: k1", body)).status == 400
+
+        let read = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('a%2Fb%20c')", "X-Caller-Person: ada", ""))
+        assert read.status == 200 && has(read.body, ["{\"id\":\"a/b c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1,\"created\":"]) && !read.body.contains("secret") && !read.body.contains("epoch")
+        assert web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('none')", STAFF, "")).status == 404
+
+        for (path, headers, given, status, parts) in [
+            ("Parcel('a%2Fb%20c')/App.release", STAFF, "{}", 400u64, texts(["\"code\":\"PlaceRefused\"", "\"would_pass\":{\"kind\":\"earlier_state\",\"statuses\":[\"Held\"]}", "\"names\":\"release\""]))
+            ("Parcel('n')/App.file", STAFF, "{\"label\":\"\",\"weight\":1,\"tags\":[],\"secret\":\"\"}", 400, texts(["\"code\":\"GuardRefused\"", "\"why\":\"A parcel needs a label.\"", "\"reason\":\"A parcel needs a label.\""]))
+            ("Parcel('n')/App.file", STAFF, "{\"label\":1}", 400, texts(["\"code\":\"InputRefused\"", "\"names\":\"label\""]))
+            ("Parcel('n')/App.file", "X-Caller-Person: ada", body, 403, texts(["\"code\":\"PolicyDenied\"", "\"ok\":false"]))
+            ("Parcel('n')/App.fly", STAFF, "{}", 404, texts(["\"code\":\"NotFound\""]))
+        ] {
+            let refused = web(mut a, Gate {}, sent("POST /apps/inbox/$path", headers, given))
+            assert refused.status == status && has(refused.body, parts)
+        }
+    }
+}
+
+test "UniKon's paths mean one thing each, and the others keep theirs" {
+    let place = Place { app: "w", record: "Probe", id: "it's" }
+    assert meaning("GET", "/apps/w/Probe('it's')", [], "") == .Ok(.Tell { place, command: .Read { caller: Caller {} }, unikon: true })
+    assert meaning("GET", "/apps/w/Probe", [], "") == .Ok(.List { app: "w", record: "Probe", ask: ListAsk {}, caller: Caller {} })
+    assert meaning("GET", "/apps/w/tdata/probe", [], "") == .Ok(.List { app: "w", record: "probe", ask: ListAsk {}, caller: Caller {} })
+    assert meaning("DELETE", "/tenants/t/apps/w", [], "") == .Ok(.Retire { app: "w", caller: Caller {} }) && meaning("DELETE", "/apps/w", [], "") == .Ok(.Retire { app: "w", caller: Caller {} })
+    assert meaning("GET", "/apps/w/stream", [], "") == .Ok(.Watch { app: "w", caller: Caller {} })
+    assert meaning("GET", "/apps/w/Probe('')", [], "") == .Err(400)
+    for path in ["/apps/w/x('p')/y", "/apps/w/Pr:obe('p')", "/tenants/t/apps", "/tenants/t/other/w", "/apps/w/tdata", "/apps/w/Probe(p)", "/hooks/w"] { assert meaning("GET", path, [], "") == .Err(404) }
+    for path in ["/apps/w/Probe('p')/App.go", "/tenants/t/apps/w", "/hooks/w/r"] { assert meaning("GET", path, [], "") == .Err(405) }
+    for path in ["/apps/w/Probe", "/apps/w/Probe('p')", "/apps/w/openapi.json", "/apps/w/stream", "/apps/w/$$sheet"] { assert meaning("POST", path, [], "") == .Err(405) }
+}
+
+// ---- Who is calling
+
+/// When the test's clock starts, in seconds.
+priv const START_S: u64 = 1_798_000_000
+
+priv fn token(head: str, claims: str, secret: str) -> str {
+    let signed = "${std.enc.base64_str(bytes(head).view_of(), .UrlNoPad)}.${std.enc.base64_str(bytes(claims).view_of(), .UrlNoPad)}"
+    "$signed.${std.enc.base64_str(std.crypto.hmac_sha256(bytes(secret), bytes(signed)), .UrlNoPad)}"
+}
+
+priv const HS256: str = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+
+/// Why a token with these claims is refused, or nothing if it is not.
+priv fn refused_for(head: str, claims: str, now_ms: u64) -> str {
+    let read = try read_token("k", .Some("inbox"), token(head, claims, "k"), now_ms)
+    if read is .Err(BadToken { why }) { why } else { "" }
+}
+
+test "a token is read as others write it, and holds up to its last second" {
+    // Made with Python's hmac module.
+    let other = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJraW0iLCJyb2xlcyI6WyJvd25lciJdLCJncm91cHMiOiJzdGFmZiwgb3BzIiwiYWdlbnQiOiJhMSIsImFnZW50X2tpbmQiOiJqdWRnZSIsImF1ZCI6WyJ4IiwiaW5ib3giXSwiZXhwIjoxMDB9.P4Neszv7qQepGxsgD4cidKDfNQ_DYYqp-9OTUI0O6U0"
+    let read = read_token("a shared secret", .Some("inbox"), other, 99_999)?
+    assert read == Admitted { caller: Caller { person: .Some("kim"), agent: .Some("a1"), agent_kind: .Some("judge"), roles: ["owner"], groups: ["staff", "ops"] }, until_ms: .Some(100_000) }
+    let late = try read_token("a shared secret", .Some("inbox"), other, 100_000)
+    assert late == .Err(BadToken { why: "the token has expired" })
+}
+
+test "a token that says or proves anything less is refused" {
+    let good = "\"aud\":\"inbox\",\"exp\":100"
+    assert refused_for(HS256, "{$good}", 0) == ""
+    assert refused_for("{\"alg\":\"none\"}", "{$good}", 0).contains("HS256") && refused_for("{\"alg\":\"HS256\",\"crit\":[\"b64\"]}", "{$good}", 0).contains("extension")
+    assert refused_for(HS256, "{\"aud\":\"other\",\"exp\":100}", 0).contains("audience") && refused_for(HS256, "{\"exp\":100}", 0).contains("audience")
+    assert refused_for(HS256, "{\"aud\":\"inbox\"}", 0).contains("no exp") && refused_for(HS256, "{\"aud\":\"inbox\",\"exp\":\"100\"}", 0).contains("number")
+    assert refused_for(HS256, "{$good,\"nbf\":50}", 49_999).contains("not valid yet") && refused_for(HS256, "{$good,\"nbf\":50}", 50_000) == ""
+    for odd in ["\"sub\":1", "\"roles\":[1]", "\"groups\":{}", "\"agent\":[]"] { assert !refused_for(HS256, "{$good,$odd}", 0).is_empty() }
+    let whole = token(HS256, "{$good}", "k")
+    let parts = whole.split(".")
+    let forged = "${parts[0]}.${std.enc.base64_str(bytes("{$good,\"roles\":[\"owner\"]}").view_of(), .UrlNoPad)}.${parts[2]}"
+    for wrong in [forged, "${parts[0]}.${parts[1]}.", "${parts[0]}.${parts[1]}", "$whole.x", "${whole}A", "a.b.c", ""] {
+        let read = try read_token("k", .Some("inbox"), wrong, 0)
+        assert read.is_err()
+    }
+    assert (try read_token("other", .Some("inbox"), whole, 0)).is_err()
+}
+
+test "with a token secret, the headers say nothing and the token says it all" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let gate = Gate { jwt_secret: .Some("k"), audience: .Some("inbox") }
+        let claims = "\"aud\":\"inbox\",\"exp\":${START_S + 60}"
+        let staff = "Authorization: Bearer ${token(HS256, "{\"sub\":\"kim\",\"groups\":[\"staff\"],$claims}", "k")}"
+        assert web(mut a, gate, sent("POST /apps", OWNER, INBOX)).status == 401
+        assert web(mut a, gate, sent("POST /apps", staff, INBOX)).status == 200
+        let body = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}"
+        assert web(mut a, gate, sent("POST /apps/inbox/Parcel('p')/App.file", "$OWNER\r\n$STAFF", body)).status == 403
+        assert web(mut a, gate, sent("POST /apps/inbox/Parcel('p')/App.file", staff, body)).status == 200
+        // A header adds nothing to a token.
+        let plain = "X-Caller-Group: staff\r\nAuthorization: Bearer ${token(HS256, "{\"sub\":\"ada\",$claims}", "k")}"
+        assert !web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", plain, "")).body.contains("secret")
+        assert web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", staff, "")).body.contains("\"secret\":\"s\"")
+        assert web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", STAFF, "")).status == 403
+        let bad = web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", "${staff}x", ""))
+        assert bad.status == 401 && has(bad.body, ["\"code\":\"Unauthorized\""])
+        pass(mut a, 61_000)
+        assert web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", staff, "")).status == 401
+    }
+}
+
+priv fn passes(gate: Gate, method: str, path: str, bearer: str) -> bool {
+    let headers: Vec<(str, str)> = if bearer.is_empty() { [] } else { [("authorization", "bearer $bearer")] }
+    gate.check(Request { method: method.clone(), path: path.clone(), headers, body: [], keep_alive: true }, 0) is .Ok(_)
+}
+
+test "a write needs the node's own token, or a caller's where there is a secret" {
+    let jwt = token(HS256, "{\"exp\":100}", "k")
+    let own = Gate { token: .Some("t") }
+    assert passes(own, "GET", "/apps/w/Probe/p", "") && passes(own, "POST", "/apps", "t") && passes(own, "DELETE", "/apps/w", "t")
+    assert !passes(own, "POST", "/apps/w/Probe/p/go", "") && !passes(own, "DELETE", "/apps/w", "") && !passes(own, "POST", "/apps", "T")
+    let both = Gate { token: .Some("t"), jwt_secret: .Some("k") }
+    assert passes(both, "POST", "/apps", "t") && passes(both, "POST", "/apps", jwt) && !passes(both, "POST", "/apps/w/Probe/p/go", "")
+    // A policy can let anyone make a move, so without a token of its own the node leaves it to that.
+    let secret = Gate { jwt_secret: .Some("k") }
+    assert passes(secret, "POST", "/apps/w/Probe/p/go", "") && !passes(secret, "POST", "/apps", "") && !passes(secret, "POST", "/%61pps", "") && passes(secret, "POST", "/apps", jwt)
+    // Whoever knocks at a door signs the body.
+    for gate in [Gate { token: .Some("t") }, Gate { jwt_secret: .Some("k") }] { assert passes(gate, "POST", "/hooks/w/r", "") }
+}
+
+test "a caller's groups come from their header" {
+    let caller = Caller { person: .Some("kim"), groups: ["staff", "ops"] }
+    assert meaning("GET", "/apps/w/Probe/p", [("x-caller-group", " staff ,,ops"), ("X-Caller-Person", "kim")], "") == .Ok(.Tell { place: Place { app: "w", record: "Probe", id: "p" }, command: .Read { caller: caller.clone() } })
+    assert caller.ctx(0, "p").groups == ["staff", "ops"]
+}
+
+// ---- The vault file
+
+test "a vault file is read if only its owner can, and nobody hears its keys" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-vault")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("vault")?
+        std.sys.Fs.write_atomic(path, bytes("# keys\n\nprobe_token=a=b c\r\nother=\n"))?
+        for (mode, fine) in [(0o600u32, true), (0o400, true), (0o640, false), (0o604, false), (0o620, false)] {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, mode)?
+            let read = try read_vault(path)
+            match read {
+                .Ok(keys) => { assert fine && keys == [("probe_token", "a=b c"), ("other", "")] },
+                .Err(BadArgs { why }) => { assert !fine && why.contains("600") },
+            }
+        }
+        assert (try read_vault(dir.join("none")?)).is_err() && (try read_vault(dir.path())).is_err()
+        assert read_flags(["--node", "n", "--port", "1", "--store", "s", "--data", "d", "--vault-file", path.clone()])?.vault_file == .Some(path.clone())
+    }
+    for wrong in ["hidden", "a=1\nb hidden", "a=hidden\na=x", "a=hidden\u{7}", "a b=hidden", "=hidden"] {
+        let read = try vault_lines(wrong)
+        match read {
+            .Ok(_) => std.test.fail_msg("taken: $wrong"),
+            .Err(BadArgs { why }) => { assert why.contains("line ") && !why.contains("hidden") },
+        }
+    }
+}
+
+// ---- Hooks
+
+/// The headers a carrier sends with this body.
+priv fn signed(key: str, body: str) -> str { "X-Signature-256: sha256=${std.enc.hex_str(std.crypto.hmac_sha256(bytes(key), bytes(body)))}" }
+
+test "a signed hook makes its door's move, and no other does" {
+    // The example GitHub gives for this header.
+    let github = Knock { app: "w", route: "r", signature: .Some("sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"), event: .None, body: bytes("Hello, World!") }
+    assert is_signed("It's a Secret to Everybody", github) && !is_signed("It's a secret to everybody", github)
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "x", "one", 1)
+        file(mut a, "y", "two", 2)
+        let body = "{\"id\":\"x\",\"by\":\"van\",\"weather\":{\"wet\":true}}"
+        let good = signed("s3cret", body)
+        // Neither the caller's headers nor a node that wants tokens changes who a hook is.
+        let gate = Gate { token: .Some("t"), jwt_secret: .Some("k") }
+        for (path, headers, given) in [
+            ("inbox/carrier", OWNER, body.clone())
+            ("inbox/carrier", signed("other", body), body.clone())
+            ("inbox/carrier", good.clone(), "$body ")
+            ("inbox/carrier", good.replace("sha256=", ""), body.clone())
+            ("inbox/carrier", "X-Signature-256: sha256=", body.clone())
+            ("inbox/carrier", "X-Signature-256: sha256=zz", body.clone())
+            ("inbox/keyless", good.clone(), body.clone())
+            ("inbox/keyless", signed("", body), body.clone())
+        ] {
+            let refused = web(mut a, gate, sent("POST /hooks/$path", headers, given))
+            assert refused.status == 401 && has(refused.body, ["\"ok\":false", "\"code\":\"Unauthorized\""])
+        }
+        let troubles = a.take_troubles()
+        assert troubles.len() == 2 && has(troubles[0], ["keyless", "spare"])
+        assert has(look_as_staff(mut a, "x"), ["\"place\":\"Waiting\""])
+        assert web(mut a, gate, sent("POST /hooks/inbox/none", good, body)).status == 404 && web(mut a, gate, sent("POST /hooks/nope/carrier", good, body)).status == 404
+
+        assert web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).status == 200
+        assert has(look_as_staff(mut a, "x"), ["\"place\":\"Held\"", "\"by\":\"van\""])
+        assert has(ask(mut a, parcel("x"), .Events { caller: Caller { groups: ["staff"] } }).body, ["\"principal\":\"hook:carrier\"", "\"chain_valid\":true"])
+
+        // By its door's path, with the record named by the event. The same event again changes nothing.
+        let bare = "{\"by\":\"bike\"}"
+        for duplicate in ["false", "true"] {
+            let answer = web(mut a, gate, sent("POST /hooks/inbox/carrier/v1", "${signed("s3cret", bare)}\r\nX-Event-Id: y", bare))
+            assert answer.status == 200 && has(answer.body, ["\"duplicate\":$duplicate"])
+        }
+        assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", bare), bare)).status == 400
+        for odd in ["[]", "{", "{\"id\":[]}"] { assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", odd), odd)).status == 400 }
+        // The sender is told why the app turned it down.
+        assert has(web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).body, ["\"code\":\"PlaceRefused\"", "\"statuses\":[\"Waiting\"]"])
+    }
+}
+
+priv fn look_as_staff(mut e: Engine, id: str) -> str needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } { ask(mut e, parcel(id), .Read { caller: Caller { groups: ["staff"] } }).body }
+
+// ---- Retiring an app
+
+test "a retired app is gone on every node, and its timers end" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert a.admit(INBOX).status == 200 && a.admit(NOTES).status == 200
+        file(mut a, "on-a", "one", 1)
+        file(mut b, "on-b", "two", 2)
+        for _ in 0..40 { pass(mut a, 50); pass(mut b, 50) }
+        assert !member(look_as_staff(mut a, "on-a"), "event_seq").is_empty() && member(look_as_staff(mut a, "on-a"), "event_seq") != "1"
+        assert member(look_as_staff(mut b, "on-b"), "event_seq") != "1"
+
+        for headers in ["", STAFF] { assert web(mut a, Gate {}, sent("DELETE /apps/inbox", headers, "")).status == 403 }
+        assert web(mut a, Gate {}, sent("DELETE /tenants/t/apps/nope", OWNER, "")).status == 404
+        let answer = web(mut a, Gate {}, sent("DELETE /tenants/t/apps/inbox", OWNER, ""))
+        assert answer.status == 200 && has(answer.body, ["\"ok\":true", "\"app\":\"inbox\"", "\"retired\":true"])
+        assert std.sys.Fs.read_text("/store/apps/inbox/current.json")?.contains("\"retired\":true") && a.bucket.get(index_key("inbox", "Parcel"))? is .None
+
+        for (line, status) in [("GET /apps/inbox/Parcel('on-a')", 410u64), ("GET /apps/inbox/Parcel", 410), ("GET /apps/inbox/sheet", 410), ("DELETE /apps/inbox", 410), ("POST /hooks/inbox/carrier", 410), ("GET /apps/inbox/openapi.json", 410)] {
+            assert web(mut a, Gate {}, sent(line, OWNER, "")).status == status && web(mut b, Gate {}, sent(line, OWNER, "")).status == status
+        }
+        let late = web(mut b, Gate {}, sent("POST /apps/inbox/Parcel('on-b')/App.release", OWNER, "{}"))
+        assert late.status == 410 && has(late.body, ["\"code\":\"Gone\"", "\"retryable\":false"])
+        // The name is not free again, and the app beside it goes on.
+        assert web(mut b, Gate {}, sent("POST /apps", OWNER, INBOX)).status == 410
+        assert make(mut a, note("n"), "open", "", "{\"secret\":\"s\"}").status == 200 && b.health().apps == ["notes"]
+
+        // `b` hears of it when its record's timer is due. After that neither record is written again.
+        for _ in 0..40 { pass(mut a, 50); pass(mut b, 50) }
+        let was = files_of(a, ["on-a", "on-b"])?
+        assert !was.is_empty()
+        for _ in 0..240 { pass(mut a, 50); pass(mut b, 50) }
+        assert files_of(a, ["on-a", "on-b"])? == was
+        assert a.exec.stage("inbox:Parcel:on-a") == .Unloaded && b.exec.stage("inbox:Parcel:on-b") == .Unloaded
+        // No timer waits in the store, so nothing is tried again.
+        let wakes = [k.clone() for k in a.bucket.list("wake/", .None, 100)?.keys if k.contains("inbox")]
+        assert wakes.is_empty()
+        assert a.take_troubles().is_empty() && b.take_troubles().is_empty()
+    }
+}
+
+/// The files the store has of these parcels. Every commit adds one.
+priv fn files_of(e: Engine, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keys: Vec<str> = []
+    for id in ids { for key in e.bucket.list(storage.list_prefix("inbox:Parcel:$id"), .None, std.u64.MAX)?.keys { keys.push(key.clone()) } }
+    keys
+}
+
+test "a retired app's calls are dropped, and those on the way out are not sent again" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let may_delete = "    { decide: Permit, who: HasRole(\"owner\"), what: ChangesOfApp(AppDelete), when: Always },\n"
+        let first = "    { decide: Permit, who: HasRole(\"owner\"), what: ChangesOfApp(AppPropose), when: Always },\n"
+        assert a.admit(edited(source, first, "$may_delete$first")).status == 200
+        assert make(mut a, probe("p"), "create", "", CREATE).status == 200
+        pass(mut a, 5_200)
+        assert a.take_calls().len() == 1
+        assert a.retire("watchloop", Caller {}).status == 403 && a.retire("watchloop", owner()).status == 200
+        // The door answers after all.
+        a.settle("watchloop:Probe:p", 1, .Applied, "{\"score\":98,\"cost\":2}")
+        pass(mut a, 60_000)
+        assert a.take_calls().is_empty() && a.take_troubles().is_empty() && a.health().actors == 0
+    }
+}
+
+// ---- The stream
+
+/// Bytes that a client has read, and everything the server did until it had them.
+priv fn open_stream(mut s: Server, headers: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.test.Asserts } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()?), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    send_text(client, sent("GET /apps/inbox/stream", headers, ""))?
+    assert has(hear(mut s, client, ": connected\n\n")?, ["HTTP/1.1 200 OK\r\n", "\r\nContent-Type: text/event-stream\r\n", "\r\nCache-Control: no-cache\r\n"])
+    client
+}
+
+test "a stream tells each watcher the moves they may hear of, from this node and others" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-stream")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", dir.join("store")?, dir.join("a")?, 2_000, Edges.none())?
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        let other = Engine.open("b", dir.join("store")?, dir.join("b")?, 2_000, Edges.none())?
+        defer Engine.close(move other)
+        assert server.engine.admit(INBOX).status == 200
+        let staff = open_stream(mut server, STAFF)?
+        defer std.sys.Net.close_quiet(move staff)
+        let agent = open_stream(mut server, "X-Caller-Agent: j")?
+        defer std.sys.Net.close_quiet(move agent)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        send_text(client, sent("GET /apps/inbox/stream", "", ""))?
+        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 403 "])
+
+        // Two streams are open, and requests are answered all the same.
+        let body = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}"
+        send_text(client, sent("POST /apps/inbox/Parcel('p')/App.file", STAFF, body))?
+        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 200 OK"])
+        let filed = "event: move\ndata: {\"app\":\"inbox\",\"record\":\"Parcel\",\"id\":\"p\",\"move\":\"file\",\"status\":\"Waiting\",\"seq\":1}\n\n"
+        assert hear(mut server, staff, "\n\n")? == filed
+        // The timer's own move comes as well.
+        assert has(hear(mut server, staff, "\n\n")?, ["\"move\":\"beat\"", "\"seq\":2"])
+
+        // A move made on another node, by the store.
+        let id = other.tell("inbox:Parcel:q", .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: body })
+        let answered = false
+        while !answered { other.tick(); for (at, answer) in other.take_answers() { answered = at == id && answer.status == 200 } }
+        assert has(hear(mut server, staff, "\"id\":\"q\"")?, ["\"move\":\"file\""])
+
+        // An agent hears of a parcel once it is held, and is not told a status they may not read.
+        send_text(client, sent("POST /apps/inbox/Parcel('p')/App.release", STAFF, "{}"))?
+        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 400 "])
+        let actor = "inbox:Parcel:p"
+        let _ = server.engine.tell(actor, .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" })
+        let heard = hear(mut server, agent, "\n\n")?
+        assert has(heard, ["\"id\":\"p\",\"move\":\"arrived\",\"status\":null"]) && heard.split("event: move").len() == 2
+
+        // Retiring the app ends its streams.
+        send_text(client, sent("DELETE /apps/inbox", OWNER, ""))?
+        assert has(hear(mut server, client, "}\n")?, ["\"retired\":true"])
+        let _ = hear(mut server, staff, "no such text")?
+        for _ in 0..5 { server.turn(1)? }
+        assert server.conns.len_linear() == 1
+    }
+}
+
+test "a stream ends with the token it came with, and one that nobody reads is cut off" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-stream-end")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", dir.join("store")?, dir.join("a")?, 2_000, Edges.none())?
+        let server = Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, 0, Gate { jwt_secret: .Some("k") })?
+        defer Server.close(move server)
+        assert server.engine.admit(INBOX).status == 200
+        let jwt = token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 2}}", "k")
+        let client = open_stream(mut server, "Authorization: Bearer $jwt")?
+        defer std.sys.Net.close_quiet(move client)
+        assert server.conns.len_linear() == 1
+        let start = elapsed_ms()
+        while server.conns.len_linear() > 0 && elapsed_ms() < start + 5_000 { server.turn(TICK_MS)? }
+        assert server.conns.is_empty_linear()
+
+        let long = token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 600}}", "k")
+        let deaf = open_stream(mut server, "Authorization: Bearer $long")?
+        defer std.sys.Net.close_quiet(move deaf)
+        for _ in 0..BACKLOG_MAX + 1 { server.conns[0].sending.push_str("x") }
+        server.turn(1)?
+        assert server.conns.is_empty_linear()
+    }
+}

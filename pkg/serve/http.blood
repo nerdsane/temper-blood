@@ -71,6 +71,16 @@ pub fn parse_request(sent: [u8]) -> Parsed {
     .Whole { request: Request { method: first[0].clone(), path: first[1].split("?")[0].clone(), headers, body, keep_alive }, used }
 }
 
+/// What the first request in `sent` has after its path's `?`, as the client wrote it.
+pub fn query_of(sent: [u8]) -> str {
+    let end = head_end(sent) ?? 0
+    let head = std.text.from_utf8_slice(sent[0..end]) catch { std.Malformed { .. } => return "" }
+    let target = head.split("\r\n")[0].split(" ")
+    if target.len() < 2 { return "" }
+    let at = std.text.find(target[1], "?") catch { std.NotFound => return "" }
+    target[1][at + 1..target[1].len()].clone()
+}
+
 /// Where the blank line that ends the headers starts.
 priv fn head_end(sent: [u8]) -> Option<u64> {
     let i: u64 = 0
@@ -95,8 +105,15 @@ pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool
         "application/json"
     }
     out.push_str("HTTP/1.1 ${answer.status} ${phrase(answer.status)}\r\nContent-Type: $kind\r\nContent-Length: ${answer.body.len() + 1}\r\n")
+    if !answer.bundle.is_empty() { out.push_str("x-temper-bundle: ${answer.bundle}\r\n") }
     if !keep_alive { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n${answer.body}\n")
+}
+
+/// The start of an answer that goes on until the connection ends, for events that a browser reads with
+/// `EventSource`.
+pub fn write_stream_head(mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: connected\n\n")
 }
 
 priv fn phrase(status: u64) -> str {
@@ -108,6 +125,7 @@ priv fn phrase(status: u64) -> str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        410 => "Gone",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",

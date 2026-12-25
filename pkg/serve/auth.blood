@@ -1,0 +1,211 @@
+/// Who a request is from, and whether it may ask at all.
+///
+/// With a token secret, a caller is what a signed token says and nothing else: the `X-Caller-*` headers
+/// are not read. Without one the headers are believed, so whatever sets them has to stand in front.
+namespace temper_serve
+
+/// What this node asks of requests. It holds secrets, so it has no `Show`.
+pub struct Gate {
+    /// A bearer token that every request but a GET has to bring.
+    pub token: Option<str> = .None,
+    /// The HS256 secret that callers' tokens are signed with.
+    pub jwt_secret: Option<str> = .None,
+    /// The audience those tokens have to be for.
+    pub audience: Option<str> = .None,
+}
+
+/// A caller the gate lets in, and when their token ends.
+@derive(Eq, Show)
+pub struct Admitted { pub caller: Caller, pub until_ms: Option<u64> = .None }
+
+/// Why a token is no good. It never says more than its holder can see.
+@derive(Eq, Show)
+pub struct BadToken { why: str }
+
+/// Let a request in, or say why not.
+pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> {
+    // A door's sender signs the body instead.
+    if r.path.starts_with("/hooks/") { return .Ok(Admitted { caller: Caller {} }) }
+    let bearer = bearer_of(r)
+    let has_token = g.token is .Some(token) && bearer is .Some(given) && std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token))
+    let writes = r.method != "GET"
+    let .Some(secret) = g.jwt_secret else {
+        if g.token.is_some() && writes && !has_token { return .Err(Answer.refuse(401, "missing or invalid Authorization Bearer token")) }
+        return .Ok(Admitted { caller: caller_of(r) })
+    }
+    if has_token { return .Ok(Admitted { caller: Caller {} }) }
+    let .Some(given) = bearer else {
+        // Nothing but the node's own rule guards a new app, because it has no policy to ask yet.
+        // The path is compared as `route` reads it, so that no spelling of it gets by.
+        let needs_token = writes && (g.token.is_some() || percent_decode(r.path) == .Some("/apps"))
+        return if needs_token { .Err(Answer.refuse(401, "this needs an Authorization Bearer token")) } else { .Ok(Admitted { caller: Caller {} }) }
+    }
+    .Ok(read_token(secret, g.audience, given, now_ms) catch { BadToken { why } => return .Err(Answer.refuse(401, why)) })
+}
+
+priv fn bearer_of(r: Request) -> Option<str> {
+    let said = r.header("Authorization")?
+    let scheme: str = "Bearer "
+    if said.len() <= scheme.len() || !std.text.eq_ignore_ascii_case(said[0..scheme.len()], scheme) { return .None }
+    .Some(said[scheme.len()..said.len()].trim().clone())
+}
+
+/// Who a token speaks for. Its signature is checked before anything in it is read.
+pub fn read_token(secret: str, audience: Option<str>, token: str, now_ms: u64) -> Admitted fails { BadToken } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail BadToken { why: "the token is not a JWT" } }
+    let tag = unwrapped(parts[2])?
+    let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), signed, tag) { fail BadToken { why: "the token's signature does not hold" } }
+
+    let head = text_in(parts[0])?
+    let header = object_in(head)?
+    if text_claim(header.root(), "alg")? != .Some("HS256") { fail BadToken { why: "the token should be signed with HS256" } }
+    if header.root().get("crit").is_some() { fail BadToken { why: "the token needs an extension this server does not know" } }
+
+    let body = text_in(parts[1])?
+    let doc = object_in(body)?
+    let claims = doc.root()
+    let now = now_ms.to_f64()
+    let .Some(exp) = time_claim(claims, "exp")? else { fail BadToken { why: "the token has no exp" } }
+    if now >= exp { fail BadToken { why: "the token has expired" } }
+    if time_claim(claims, "nbf")? is .Some(from) && now < from { fail BadToken { why: "the token is not valid yet" } }
+    if audience is .Some(wanted) && !is_for(claims, wanted) { fail BadToken { why: "the token is for another audience" } }
+    let caller = Caller {
+        person: text_claim(claims, "sub")?,
+        agent: text_claim(claims, "agent")?,
+        agent_kind: text_claim(claims, "agent_kind")?,
+        roles: names_claim(claims, "roles")?,
+        groups: names_claim(claims, "groups")?,
+    }
+    // A time past the year 9999 is no end at all.
+    Admitted { caller, until_ms: if exp < 253_402_300_800_000.0 { .Some(exp.to_u64()) } else { .None } }
+}
+
+priv fn unwrapped(part: str) -> Vec<u8> fails { BadToken } {
+    std.enc.base64_decode_vec(std.bytes.of_str(part).view_of(), .UrlNoPad) catch { std.Malformed { .. } => fail BadToken { why: "the token is not base64url" } }
+}
+
+priv fn text_in(part: str) -> str fails { BadToken } {
+    let bytes = unwrapped(part)?
+    std.Vec.to_str(bytes) catch { std.Malformed { .. } => fail BadToken { why: "the token is not UTF-8" } }
+}
+
+priv fn object_in(text: str) -> std.json.Doc from { text } fails { BadToken } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail BadToken { why: "the token does not hold JSON" } }
+    if !doc.root().is_object() { fail BadToken { why: "the token does not hold JSON objects" } }
+    doc
+}
+
+/// A claim that is a text. An empty one says no more than one that is not there.
+priv fn text_claim(claims: std.json.DocNode, name: str) -> Option<str> fails { BadToken } {
+    let .Some(n) = claims.get(name) else { return .None }
+    if n.is_null() { return .None }
+    let .Some(text) = n.as_str() else { fail BadToken { why: "the token's `$name` should be a text" } }
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// A claim in seconds since 1970, as milliseconds.
+priv fn time_claim(claims: std.json.DocNode, name: str) -> Option<f64> fails { BadToken } {
+    let .Some(n) = claims.get(name) else { return .None }
+    let .Some(seconds) = n.as_f64() else { fail BadToken { why: "the token's `$name` should be a number" } }
+    if seconds < 0.0 { fail BadToken { why: "the token's `$name` should be a time" } }
+    .Some(seconds * 1_000.0)
+}
+
+/// A claim that is a list of names, or a text with commas between them.
+priv fn names_claim(claims: std.json.DocNode, name: str) -> Vec<str> fails { BadToken } {
+    let .Some(n) = claims.get(name) else { return [] }
+    if n.is_null() { return [] }
+    if n.as_str() is .Some(text) { return names_in(text) }
+    if !n.is_array() { fail BadToken { why: "the token's `$name` should be a list of texts" } }
+    let names: Vec<str> = []
+    let each = n.elems()
+    while each.next(n) is .Some(item) {
+        let .Some(text) = item.as_str() else { fail BadToken { why: "the token's `$name` should be a list of texts" } }
+        names.push(text)
+    }
+    names
+}
+
+/// Whether `aud`, one text or a list of them, names this audience.
+priv fn is_for(claims: std.json.DocNode, wanted: str) -> bool {
+    let .Some(n) = claims.get("aud") else { return false }
+    if n.as_str() is .Some(one) { return one == wanted }
+    if !n.is_array() { return false }
+    let each = n.elems()
+    while each.next(n) is .Some(item) { if item.as_str() == .Some(wanted.clone()) { return true } }
+    false
+}
+
+/// Who the headers say is calling. `X-Caller-Role` and `X-Caller-Group` may name several with commas
+/// between them.
+priv fn caller_of(r: Request) -> Caller {
+    Caller {
+        person: r.header("X-Caller-Person"),
+        agent: r.header("X-Caller-Agent"),
+        agent_kind: r.header("X-Caller-Agent-Kind"),
+        roles: names_in(r.header("X-Caller-Role") ?? ""),
+        groups: names_in(r.header("X-Caller-Group") ?? ""),
+    }
+}
+
+priv fn names_in(text: str) -> Vec<str> { [name.trim().clone() for name in text.split(",") if !name.trim().is_empty()] }
+
+// ---- Requests through a RouteDoor
+
+/// A request that a door turns away. `trouble` is for whoever runs this node.
+@derive(Eq, Show)
+pub struct Unheard { pub answer: Answer, pub trouble: Option<str> = .None }
+
+/// A request to `POST /hooks/<app>/<route>`.
+@derive(Eq, Show)
+pub struct Knock {
+    pub app: str,
+    pub route: str,
+    /// `X-Signature-256`, and `X-Event-Id`, which is not signed.
+    pub signature: Option<str>,
+    pub event: Option<str>,
+    pub body: Vec<u8>,
+}
+
+/// The move a signed request leads to, and the record it is on. The signature is checked over the body
+/// as it came, before any of it is read.
+pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Result<(Place, Command), Unheard> {
+    for d in app.doors {
+        let .RouteDoor { name, path, keys, target_record, target_move, .. } = d else { continue }
+        if name != k.route && path != "/${k.route}" { continue }
+        if keys.is_empty() || vault.get_view(keys[0]).is_none() {
+            let lacks: str = if keys.is_empty() { "names no key" } else { "needs the key `${keys[0]}`, which this node does not have" }
+            return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` $lacks") })
+        }
+        if !is_signed(vault.lookup(keys[0]) ?? "", k) { return .Err(Unheard { answer: unsigned() }) }
+        let text = std.Vec.to_str(k.body) catch { std.Malformed { .. } => return .Err(Unheard { answer: Answer.refuse(400, "the body is not UTF-8") }) }
+        let doc = std.json.Doc.parse(if text.trim().is_empty() { "{}" } else { text }) catch { std.json.Bad { .. } => return .Err(Unheard { answer: Answer.refuse(400, "the body is not JSON") }) }
+        if !doc.root().is_object() { return .Err(Unheard { answer: Answer.refuse(400, "the body should be a JSON object") }) }
+        let .Some(id) = knock_id(doc.root(), k) else {
+            return .Err(Unheard { answer: Answer.refuse(400, "the body's `id` or an X-Event-Id header should say which record this is for") })
+        }
+        let req_id: Option<str> = if k.event is .Some(event) { .Some("hook:$name:$event") } else { .None }
+        let place = Place { app: app.name.clone(), record: target_record.clone(), id }
+        return .Ok((place, .Hook { route: name.clone(), move_name: target_move.clone(), req_id, inputs: doc.root().encode() }))
+    }
+    .Err(Unheard { answer: Answer.refuse(404, "${app.name} has no route `${k.route}`") })
+}
+
+priv fn unsigned() -> Answer { Answer.refuse(401, "the request's X-Signature-256 is missing or does not hold") }
+
+priv fn is_signed(key: str, k: Knock) -> bool {
+    let .Some(said) = k.signature else { return false }
+    let before: str = "sha256="
+    if key.is_empty() || !said.starts_with(before) { return false }
+    let hex: str = said[before.len()..said.len()].clone()
+    let tag = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return false }
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(key), k.body, tag)
+}
+
+priv fn knock_id(body: std.json.DocNode, k: Knock) -> Option<str> {
+    let .Some(n) = body.get("id") else { return k.event.clone() }
+    let id: str = if n.as_str() is .Some(text) { text } else { "${n.as_i64()?}" }
+    if id.is_empty() { .None } else { .Some(id) }
+}

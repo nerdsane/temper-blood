@@ -1,0 +1,361 @@
+/// Lists of records, and the index each list is read from.
+///
+/// `apps/<app>/index/<Record>.json` holds every record of one type as its last move left it, sorted by
+/// id, so a list is one read however many records there are. The node that commits a move writes it
+/// there before the move's answer leaves. A node that dies in between leaves an old row behind, which
+/// the sweep in `engine.blood` puts right. The rows hold every field, and what a caller sees of them is
+/// decided anew for each request.
+namespace temper_serve
+
+/// One record as its move number `seq` left it. `fields` is a JSON object of all its fields.
+@derive(Eq, Show, std.Json)
+pub struct IndexRow {
+    pub id: str,
+    pub status: str,
+    pub created: u64,
+    pub updated: u64,
+    pub seq: u64,
+    @std.Json(rename: "move")
+    pub move_name: str,
+    @std.Json(raw)
+    pub fields: str,
+}
+
+/// An index as this node last read or wrote it. `etag` is empty if the store has none.
+priv struct Index { app: str, record: str, etag: str, rows: Vec<IndexRow> }
+
+/// A move that was news to an index of this node.
+@derive(Eq, Show)
+pub struct News { pub app: str, pub record: str, pub row: IndexRow }
+
+pub struct Shelf { priv known: Vec<Index>, priv news: Vec<News> }
+
+pub fn Shelf.new() -> Shelf { Shelf { known: [], news: [] } }
+
+priv fn index_key(app: str, record: str) -> str { "apps/$app/index/$record.json" }
+
+/// Where the index of a record type is on the shelf, read again if the store has a newer one.
+pub fn Shelf.load(mut s: Shelf, bucket: FsBucket, app: str, record: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = bucket.get(index_key(app, record))?
+    let at = s.at(app, record)
+    let etag: str = if found is .Some(object) { object.etag.clone() } else { "" }
+    if at is .Some(i) && s.known[i].etag == etag { return i }
+    // One that does not read back is made again, row by row, as records move and are swept.
+    let rows: Vec<IndexRow> = if found is .Some(object) { (try std.json.decode_bytes<Vec<IndexRow>>(object.body)).ok() ?? [] } else { [] }
+    if at is .Some(i) { s.renew(i, etag, move rows); return i }
+    s.known.push(Index { app: app.clone(), record: record.clone(), etag, rows })
+    s.known.len() - 1
+}
+
+/// Where an index is on the shelf as it was last read, which may be a while ago.
+pub fn Shelf.at(s: Shelf, app: str, record: str) -> Option<u64> { s.known.find_index { x => x.app == app && x.record == record } }
+
+pub fn Shelf.rows(s: Shelf, i: u64) -> view Vec<IndexRow> { s.known[i].rows }
+
+/// Whether the index has this record as it was at move `seq` or later.
+pub fn Shelf.has(s: Shelf, i: u64, id: str, seq: u64) -> bool {
+    let at = place_of(s.known[i].rows, id)
+    at < s.known[i].rows.len() && s.known[i].rows[at].id == id && s.known[i].rows[at].seq >= seq
+}
+
+/// Put a record in its index, unless a later move of it is there.
+pub fn Shelf.put(mut s: Shelf, bucket: FsBucket, app: str, record: str, row: IndexRow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let i = s.load(bucket, app, record)?
+        if s.has(i, row.id, row.seq) { return }
+        let rows = s.known[i].rows.clone()
+        let at = place_of(rows, row.id)
+        if at < rows.len() && rows[at].id == row.id { rows[at] = row.clone() } else { rows.insert(at, row.clone()) ?? () }
+        let body = std.bytes.of_str(std.json.encode(rows))
+        let old: str = s.known[i].etag.clone()
+        let stored: Option<str> = if old.is_empty() {
+            bucket.put_if_absent(index_key(app, record), body)?
+        } else if bucket.put_if_match(index_key(app, record), old, body)? is .Stored { etag } {
+            .Some(etag.clone())
+        } else {
+            .None
+        }
+        if stored is .Some(etag) { s.renew(i, etag, move rows); return }
+    }
+}
+
+/// Take the newer rows, and note each record they have moved on.
+priv fn Shelf.renew(mut s: Shelf, i: u64, etag: str, move rows: Vec<IndexRow>) {
+    for row in rows {
+        if !s.has(i, row.id, row.seq) { s.news.push(News { app: s.known[i].app.clone(), record: s.known[i].record.clone(), row: row.clone() }) }
+    }
+    s.known[i].etag = etag.clone()
+    s.known[i].rows = rows
+}
+
+/// Forget an app that is retired, and remove its indexes from the store.
+pub fn Shelf.drop_app(mut s: Shelf, bucket: FsBucket, app: str, records: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.known.retain { x => x.app != app }
+    s.news.retain { x => x.app != app }
+    for record in records { bucket.delete(index_key(app, record))? }
+}
+
+/// The moves that indexes have learnt of since the last call.
+pub fn Shelf.take_news(mut s: Shelf) -> Vec<News> { std.mem.replace(mut s.news, []) }
+
+/// Where `id` is among rows sorted by id, or would go.
+priv fn place_of(rows: Vec<IndexRow>, id: str) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// ---- What a list asks for
+
+/// The most rows one answer holds, and how many it holds if nobody says.
+priv const TOP_MAX: u64 = 200
+priv const TOP_USUAL: u64 = 50
+
+/// `field eq value`. A text has no quotes here, and any other value is its JSON.
+@derive(Eq, Show)
+pub enum Wanted { Text { value: str }, Json { value: str } }
+
+@derive(Eq, Show)
+pub struct Term { pub field: str, pub wanted: Wanted }
+
+/// The last row of the page before: when it was made or moved, and its id.
+@derive(Eq, Show)
+pub struct Mark { pub stamp: u64, pub id: str }
+
+@derive(Eq, Show)
+pub struct ListAsk {
+    pub top: u64 = TOP_USUAL,
+    pub terms: Vec<Term> = [],
+    /// By when each record last moved, and else by when it was made.
+    pub by_updated: bool = false,
+    pub newest_first: bool = false,
+    pub after: Option<Mark> = .None,
+    /// Only these fields, if any are named.
+    pub select: Vec<str> = [],
+}
+
+/// Read the query of a list. A part this server does not know is refused, because an answer that left
+/// it out would look right and be wrong.
+pub fn ListAsk.parse(query: str) -> Result<ListAsk, Answer> {
+    let ask = ListAsk {}
+    let cursor: str = ""
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let at = std.text.find(part, "=") catch { std.NotFound => part.len() }
+        let (.Some(name), .Some(value)) = (query_text(part[0..at]), query_text(part[std.num.min(at + 1, part.len())..part.len()])) else {
+            return .Err(Answer.refuse(400, "the query has a broken % in it"))
+        }
+        match name {
+            "$$top" => {
+                let n = (try std.num.parse_u64(value)).ok() ?? 0
+                if n == 0 || n > TOP_MAX { return .Err(bad_option("$$top", "`$$top` should be a number from 1 to $TOP_MAX")) }
+                ask.top = n
+            },
+            "$$filter" => match terms_in(value) {
+                .Some(terms) => ask.terms = terms.clone(),
+                .None => return .Err(bad_option("$$filter", "`$$filter` should be `field eq 'value'`, with `and` between several")),
+            },
+            "$$orderby" => {
+                let words = [w.clone() for w in value.split(" ") if !w.is_empty()]
+                let known = (words.len() == 1 || (words.len() == 2 && words[1] is "asc" | "desc")) && words[0] is "created" | "updated"
+                if !known { return .Err(bad_option("$$orderby", "`$$orderby` should be `created` or `updated`, with `asc` or `desc`")) }
+                ask.by_updated = words[0] == "updated"
+                ask.newest_first = words.len() == 2 && words[1] == "desc"
+            },
+            "$$cursor" | "$$skiptoken" => { cursor = value },
+            "$$select" => { ask.select = [f.trim().clone() for f in value.split(",") if !f.trim().is_empty()] },
+            // Every answer has the count.
+            "$$count" => {},
+            _ => return .Err(bad_option(name, "a list takes no `$name`")),
+        }
+    }
+    if !cursor.is_empty() {
+        ask.after = ask.mark_in(cursor)
+        if ask.after.is_none() { return .Err(bad_option("$$cursor", "the cursor is not one this list gave in this order")) }
+    }
+    .Ok(ask)
+}
+
+/// One side of a query's `=`, where a plus is a space.
+priv fn query_text(sent: str) -> Option<str> {
+    let spaced: str = sent.replace("+", " ")
+    percent_decode(spaced)
+}
+
+priv fn bad_option(name: str, reason: str) -> Answer { bad_input(reason, name).answer() }
+
+/// `$filter` as its terms, or `.None` if it says more than equalities.
+priv fn terms_in(text: str) -> Option<Vec<Term>> {
+    let terms: Vec<Term> = []
+    let rest: str = text.trim().clone()
+    loop {
+        let field = word_of(rest)
+        if !is_name(field) { return .None }
+        rest = rest[field.len()..rest.len()].trim().clone()
+        if word_of(rest) != "eq" { return .None }
+        rest = rest[2..rest.len()].trim().clone()
+        let (wanted, used) = wanted_in(rest)?
+        terms.push(Term { field, wanted })
+        rest = rest[used..rest.len()].clone()
+        if rest.trim().is_empty() { return .Some(terms) }
+        if !rest.starts_with(" ") || word_of(rest.trim()) != "and" { return .None }
+        rest = rest.trim()[3..rest.trim().len()].trim().clone()
+    }
+}
+
+priv fn word_of(text: str) -> str { text.split(" ")[0].clone() }
+
+/// The value a term starts with, and its length. In a text, a quote is written twice.
+priv fn wanted_in(text: str) -> Option<(Wanted, u64)> {
+    if !text.starts_with("'") {
+        let word = word_of(text)
+        let whole = (try std.num.parse_i64(word)).ok() is .Some(n) && "$n" == word
+        if !(whole || word is "true" | "false" | "null") { return .None }
+        return .Some((.Json { value: word.clone() }, word.len()))
+    }
+    let value: str = ""
+    let from: u64 = 1
+    loop {
+        let end = std.text.find_from(text, "'", from) catch { std.NotFound => return .None }
+        value.push(text[from..end])
+        if !text[end + 1..text.len()].starts_with("'") { return .Some((.Text { value }, end + 1)) }
+        value.push("'")
+        from = end + 2
+    }
+}
+
+/// The order's letter goes in the cursor, because a mark means nothing in another order.
+priv fn ListAsk.order(a: ListAsk) -> str { "${if a.by_updated { "u" } else { "c" }}${if a.newest_first { "d" } else { "a" }}" }
+
+/// A page's `next`: a query that asks for the page after it.
+priv fn ListAsk.next(a: ListAsk, last: Mark) -> str {
+    "?$$skiptoken=${std.enc.base64_str(std.bytes.of_str("${a.order()}${last.stamp}:${last.id}").view_of(), .UrlNoPad)}"
+}
+
+/// The mark in a cursor, given as `next` or as the token in it.
+priv fn ListAsk.mark_in(a: ListAsk, cursor: str) -> Option<Mark> {
+    let before: str = "?$$skiptoken="
+    let token: str = if cursor.starts_with(before) { cursor[before.len()..cursor.len()].clone() } else { cursor.clone() }
+    let raw = (try std.enc.base64_decode_vec(std.bytes.of_str(token).view_of(), .UrlNoPad)).ok()?
+    let text = (try std.Vec.to_str(raw)).ok()?
+    if !text.starts_with(a.order()) { return .None }
+    let colon = (try std.text.find(text, ":")).ok()?
+    let stamp = (try std.num.parse_u64(text[2..colon])).ok()?
+    .Some(Mark { stamp, id: text[colon + 1..text.len()].clone() })
+}
+
+// ---- What a list says
+
+@derive(std.Json)
+priv struct ListPage { @std.Json(raw) rows: str, next: Option<str>, count: u64 }
+
+/// A record as one caller sees it, with the time it is sorted by.
+priv struct Listed { mark: Mark, fields: str }
+
+/// What a caller may see of an index row: the names of the fields, and the fields with the record's
+/// times. `.None` if that is nothing.
+pub fn row_seen(app: temper_ir.AppIr, rec: temper_ir.RecordIr, row: IndexRow, caller: Caller, now_ms: u64) -> Option<(Vec<str>, str)> {
+    let ctx = caller.ctx(now_ms, row.id)
+    let text = std.json.encode(SavedRow { status: row.status.clone(), fields: row.fields.clone() })
+    let r = (try row_from(rec, text, true)).ok()?
+    // A policy that can't be worked out shows nothing.
+    let holding = temper_step.holding_predicates(app, rec.name, r, ctx).ok()?
+    let allowed = temper_policy.allowed_read_fields(app, rec.name, ctx, holding)
+    if allowed.is_empty() { return .None }
+    let fields = with_times(shown_row(rec, r, allowed), row.created, row.updated)
+    .Some((allowed, fields))
+}
+
+/// The fields of a shown row with when it was made and last moved. A field the app gives either name
+/// is not shown here: these two mean the same for every record.
+priv fn with_times(row: str, created: u64, updated: u64) -> str {
+    let members: Vec<(str, str)> = []
+    let doc = std.json.Doc.parse(row) catch { std.json.Bad { .. } => return "{}" }
+    let root = doc.root()
+    let each = root.fields()
+    while each.next(root) is .Some(member) {
+        let name = member.key_str()
+        if !(name is "created" | "updated") { members.push((name, member.value.encode())) }
+    }
+    members.push(("created", "$created"))
+    members.push(("updated", "$updated"))
+    object(members)
+}
+
+/// One page of a record type's list, of what this caller may see. A filter compares only what the
+/// caller is shown, so it can't be used to guess at the rest.
+pub fn list_page(app: temper_ir.AppIr, rec: temper_ir.RecordIr, rows: Vec<IndexRow>, ask: ListAsk, caller: Caller, now_ms: u64) -> Answer {
+    if !may_read_some(app, rec, caller) { return Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.") }
+    let named = [t.field.clone() for t in ask.terms]
+    for name in ask.select { named.push(name.clone()) }
+    for name in named {
+        if !(name is "id" | "status" | "created" | "updated") && name != rec.status_field && rec.find_field(name).is_none() {
+            return bad_option(name, "${rec.name} has no field `$name`")
+        }
+    }
+    let found: Vec<Listed> = []
+    for row in rows {
+        let .Some((_, fields)) = row_seen(app, rec, row, caller, now_ms) else { continue }
+        if !matches(rec, row.id, fields, ask.terms) { continue }
+        found.push(Listed { mark: Mark { stamp: if ask.by_updated { row.updated } else { row.created }, id: row.id.clone() }, fields })
+    }
+    found.sort_by { a, b => ask.compare(a.mark, b.mark) }
+    let count = found.len()
+    if ask.after is .Some(last) { found.retain { x => ask.compare(x.mark, last) is .Greater } }
+    let more = found.len() > ask.top
+    found.truncate(ask.top)
+    let next: Option<str> = if more { .Some(ask.next(found[found.len() - 1].mark)) } else { .None }
+    let shown = [object([("id", std.json.encode(x.mark.id)), ("fields", chosen(rec, x.fields, ask.select))]) for x in found]
+    Answer { status: 200, body: std.json.encode(ListPage { rows: array(shown), next, count }) }
+}
+
+priv fn ListAsk.compare(a: ListAsk, x: Mark, y: Mark) -> std.Ordering {
+    let order: std.Ordering = std.Ord.cmp(x.stamp, y.stamp).then(std.Ord.cmp(x.id, y.id))
+    if a.newest_first { order.reverse() } else { order }
+}
+
+/// Whether some statement lets this caller read some record of the type. With none, the answer is a
+/// refusal and not a list with nothing in it.
+priv fn may_read_some(app: temper_ir.AppIr, rec: temper_ir.RecordIr, caller: Caller) -> bool {
+    let ctx = caller.ctx(0, "")
+    app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, .. } && record == rec.name && temper_policy.who_matches(s.who, ctx) }
+}
+
+priv fn matches(rec: temper_ir.RecordIr, id: str, fields: str, terms: Vec<Term>) -> bool {
+    if terms.is_empty() { return true }
+    let doc = std.json.Doc.parse(fields) catch { std.json.Bad { .. } => return false }
+    terms.all { t =>
+        if t.field == "id" { return t.wanted == .Text { value: id.clone() } }
+        match doc.root().get(field_named(rec, t.field)) {
+            .Some(n) => match t.wanted {
+                .Text { value } => n.as_str() == .Some(value.clone()),
+                .Json { value } => n.encode() == value,
+            },
+            .None => false,
+        }
+    }
+}
+
+/// `status` stands for the status field of every record type that has no field of that name.
+priv fn field_named(rec: temper_ir.RecordIr, name: str) -> str {
+    if name == "status" && rec.find_field(name).is_none() { rec.status_field.clone() } else { name.clone() }
+}
+
+/// The fields a `$select` names, and the record's times.
+priv fn chosen(rec: temper_ir.RecordIr, fields: str, select: Vec<str>) -> str {
+    if select.is_empty() { return fields.clone() }
+    let doc = std.json.Doc.parse(fields) catch { std.json.Bad { .. } => return "{}" }
+    let names = [field_named(rec, name) for name in select]
+    let members: Vec<(str, str)> = []
+    let root = doc.root()
+    let each = root.fields()
+    while each.next(root) is .Some(member) {
+        let name = member.key_str()
+        if name is "created" | "updated" || names.contains(name) { members.push((name, member.value.encode())) }
+    }
+    object(members)
+}

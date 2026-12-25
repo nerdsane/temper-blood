@@ -58,6 +58,8 @@ pub linear struct Engine {
     priv name: str,
     priv id: ownership.NodeId,
     priv bucket: FsBucket,
+    /// How far apart two nodes' clocks may be.
+    priv skew_ms: u64,
     /// The directory of this node's SQLite files.
     priv data: str,
     priv own: ownership.Ownership,
@@ -88,7 +90,28 @@ pub linear struct Engine {
     priv outcomes: Vec<(str, u64, Outcome)>,
     /// What went wrong, for whoever runs this node.
     priv troubles: Vec<str>,
+    priv shelf: Shelf,
+    /// Moves that the store could not take into their indexes. They are tried again at each tick.
+    priv late: Vec<(Place, IndexRow)>,
+    /// Actors that were loaded for one errand, or whose app is retired, to be unloaded.
+    priv leavers: Vec<str>,
+    priv sweep: Sweep,
 }
+
+/// The search for records whose last node died before it could put their last move in the index.
+priv struct Sweep {
+    /// The leases still to look at.
+    keys: Vec<str> = [],
+    next_ms: u64 = 0,
+    /// Until this node has looked at every lease once, it also looks for records in no index at all.
+    first: bool = true,
+}
+
+priv const LEASES: str = "leases/"
+
+/// How long after one search the next begins, and how many leases one tick looks at.
+priv const SWEEP_MS: u64 = 30_000
+priv const SWEEP_STEP: u64 = 4
 
 /// Message `id` is effect `n` of the record whose actor is `from`.
 priv struct Relay { id: u64, from: str, n: u64 }
@@ -129,6 +152,7 @@ pub fn Engine.open(name: str, root: str, data: str, lease_ms: u64, move edges: E
         name: name.clone(),
         id,
         bucket,
+        skew_ms: timing.skew_ms,
         data: data.clone(),
         own,
         store: storage.Storage.new(.{}),
@@ -160,6 +184,10 @@ pub fn Engine.open(name: str, root: str, data: str, lease_ms: u64, move edges: E
         relays: [],
         outcomes: [],
         troubles: [],
+        shelf: Shelf.new(),
+        late: [],
+        leavers: [],
+        sweep: Sweep {},
     }
     e.feed(.Core(.Exec(.LeaseReady)))
     e.feed(.Core(.Timer(.LeaseReady)))
@@ -240,20 +268,22 @@ pub fn Engine.actor_of(mut e: Engine, place: Place) -> Result<str, Answer> needs
 /// Where the registry has the current version of an app, or why there is none.
 priv fn Engine.app(mut e: Engine, name: str) -> Result<u64, Answer> needs { std.sys.Fs } {
     let found = e.registry.find(e.bucket, name) catch {
-        BadApp { app, why } => return .Err(bad_app(app, why)),
+        BadApp { app, why, retired } => return .Err(bad_app(app, why, retired)),
         std.sys.IoError { .. } => return .Err(unclear()),
     }
     match found { .Some(i) => .Ok(i), .None => .Err(Answer.refuse(404, "there is no automaton `$name`")) }
 }
 
-priv fn bad_app(app: str, why: str) -> Answer { Answer.retry("the automaton $app can't be loaded: $why") }
+priv fn bad_app(app: str, why: str, retired: bool) -> Answer {
+    if retired { Answer.refuse(410, "the automaton `$app` is retired") } else { Answer.retry("the automaton $app can't be loaded: $why") }
+}
 
 priv fn unclear() -> Answer { Answer.retry("the store gave no clear answer") }
 
 /// Deploy an app that is new to the store.
 pub fn Engine.admit(mut e: Engine, source: str) -> Answer needs { std.sys.Clock, std.sys.Fs } {
     e.registry.admit(e.bucket, source) catch {
-        BadApp { app: name, why } => bad_app(name, why),
+        BadApp { app: name, why, retired } => bad_app(name, why, retired),
         std.sys.IoError { .. } => unclear(),
     }
 }
@@ -261,15 +291,137 @@ pub fn Engine.admit(mut e: Engine, source: str) -> Answer needs { std.sys.Clock,
 /// Deploy the version of an app that comes after `base`.
 pub fn Engine.evolve(mut e: Engine, app: str, base: u64, source: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
     e.registry.evolve(e.bucket, app, base, source, caller) catch {
-        BadApp { app: name, why } => bad_app(name, why),
+        BadApp { app: name, why, retired } => bad_app(name, why, retired),
         std.sys.IoError { .. } => unclear(),
     }
 }
 
-/// What was proved of an app, for people to read.
-pub fn Engine.sheet(mut e: Engine, app: str) -> Answer needs { std.sys.Fs } {
+/// Retire an app. No node makes a move of it after this, whatever it has loaded: each asks the registry
+/// before every run. Here its records are also told at once, so that their timers and effects end now.
+pub fn Engine.retire(mut e: Engine, app: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+    let records: Vec<str> = match e.app(app) {
+        .Ok(i) => [r.name.clone() for r in e.registry.at(i).app.records],
+        .Err(answer) => return answer.clone(),
+    }
+    let answer = e.registry.retire(e.bucket, app, caller) catch {
+        BadApp { app: name, why, retired } => bad_app(name, why, retired),
+        std.sys.IoError { .. } => unclear(),
+    }
+    if answer.status != 200 { return answer }
+    e.outbox.retain { x => !is_of(app, x.0) }
+    e.outcomes.retain { x => !is_of(app, x.0) }
+    e.calls.retain { x => !is_of(app, x.actor) }
+    for actor in [d.actor.clone() for d in e.desks if is_of(app, d.actor) && e.exec.stage(d.actor) != .Unloaded] { e.wake(actor) }
+    // A list of a retired app is refused, so an index that stays does no harm.
+    e.shelf.drop_app(e.bucket, app, records) catch { std.sys.IoError { path, .. } => e.troubles.push("could not delete $path") }
+    answer
+}
+
+/// Whether an actor is a record of this app.
+pub fn is_of(app: str, actor: str) -> bool { actor.starts_with("$app:") }
+
+/// Load an actor for no more than loading does, and then unload it.
+priv fn Engine.wake(mut e: Engine, actor: str) needs { std.sys.Clock, std.sys.Fs } {
+    let id = e.take_id()
+    e.relays.push(Relay { id, from: "", n: 0 })
+    e.deliver(id, actor, .Wake)
+    e.leavers.push(actor.clone())
+}
+
+/// The records of one type that this caller may see.
+pub fn Engine.list(mut e: Engine, app: str, record: str, ask: ListAsk, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
     let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return answer.clone() }
-    Answer { status: 200, body: temper_admit.format_admit_sheet(e.registry.at(i)), plain: true }
+    if e.registry.at(i).app.find_record(record).is_none() { return Answer.refuse(404, "$app has no record type `$record`") }
+    let now = e.now()
+    let at = e.shelf.load(e.bucket, app, record) catch { std.sys.IoError { .. } => return unclear() }
+    let its = e.registry.at(i).app
+    let .Some(rec) = its.find_record(record) else { return unclear() }
+    list_page(its, rec, e.shelf.rows(at), ask, caller, now)
+}
+
+/// What was proved of an app, for people to read: as text, or with `lines` as JSON.
+pub fn Engine.sheet(mut e: Engine, app: str, lines: bool = false) -> Answer needs { std.sys.Fs } {
+    let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return answer.clone() }
+    let its = e.registry.at(i)
+    let text = temper_admit.format_admit_sheet(its)
+    let bundle: str = its.bundle_hash.clone()
+    if !lines { return Answer { status: 200, body: text, plain: true, bundle } }
+    Answer { status: 200, body: std.json.encode(SheetLines { lines: text.lines() }), bundle }
+}
+
+@derive(std.Json)
+priv struct SheetLines { lines: Vec<str> }
+
+/// The OpenAPI document of an app.
+pub fn Engine.open_api(mut e: Engine, app: str) -> Answer needs { std.sys.Fs } {
+    let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return answer.clone() }
+    let its = e.registry.at(i)
+    Answer { status: 200, body: api_document(its.app), bundle: its.bundle_hash.clone() }
+}
+
+/// The actor and the command that a signed request leads to, or the answer that turns it away.
+pub fn Engine.hear(mut e: Engine, k: Knock) -> Result<(str, Command), Answer> needs { std.sys.Fs } {
+    let i = match e.app(k.app) { .Ok(at) => at, .Err(answer) => return .Err(answer.clone()) }
+    match hear_knock(e.registry.at(i).app, e.edges.vault, k) {
+        .Ok((place, command)) => match e.actor_of(place) { .Ok(actor) => .Ok((actor.clone(), command.clone())), .Err(answer) => .Err(answer.clone()) },
+        .Err(Unheard { answer, trouble }) => {
+            if trouble is .Some(why) { e.troubles.push(why.clone()) }
+            .Err(answer.clone())
+        },
+    }
+}
+
+// ---- Watching an app
+
+/// Whether this caller may watch the app's moves, and the indexes read so that later moves are news.
+pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> needs { std.sys.Fs } {
+    let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return .Some(answer.clone()) }
+    let its = e.registry.at(i).app
+    if !its.records.any({ r => may_read_some(its, r, caller) }) { return .Some(Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.")) }
+    e.look_around(app)
+}
+
+/// Read an app's indexes again, for the moves that other nodes made. Gives the answer that says so if
+/// the app is gone.
+pub fn Engine.look_around(mut e: Engine, app: str) -> Option<Answer> needs { std.sys.Fs } {
+    let records: Vec<str> = match e.app(app) {
+        .Ok(i) => [r.name.clone() for r in e.registry.at(i).app.records],
+        .Err(answer) => return if answer.status == 503 { .None } else { .Some(answer.clone()) },
+    }
+    // What can't be read now is read the next time.
+    for record in records { let _ = (try e.shelf.load(e.bucket, app, record)).is_ok() }
+    .None
+}
+
+/// The moves this node has made or heard of since the last call.
+pub fn Engine.take_news(mut e: Engine) -> Vec<News> { e.shelf.take_news() }
+
+@derive(std.Json)
+priv struct ShownMove {
+    app: str,
+    record: str,
+    id: str,
+    @std.Json(rename: "move")
+    move_name: str,
+    status: Option<str>,
+    seq: u64,
+}
+
+/// A move as one watcher may hear of it, or `.None` if they may read nothing of the record.
+pub fn Engine.news_for(mut e: Engine, news: News, caller: Caller) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let now = e.now()
+    let .Ok(i) = e.app(news.app) else { return .None }
+    let its = e.registry.at(i).app
+    let rec = its.find_record(news.record)?
+    let (allowed, _) = row_seen(its, rec, news.row, caller, now)?
+    .Some(std.json.encode(ShownMove {
+        app: news.app.clone(),
+        record: news.record.clone(),
+        id: news.row.id.clone(),
+        move_name: news.row.move_name.clone(),
+        status: if allowed.contains(rec.status_field) { .Some(news.row.status.clone()) } else { .None },
+        seq: news.row.seq,
+    }))
 }
 
 /// Its answer may be there before this returns.
@@ -361,10 +513,11 @@ pub fn Engine.settle(mut e: Engine, actor: str, n: u64, outcome: Outcome, answer
     e.deliver(id, actor, .Settle { n, outcome, answer: answer.clone() })
 }
 
-/// Answer a message: to the client that waits, or to the record that sent it.
+/// Answer a message: to the client that waits, or to the record that sent it. Nobody hears the answer
+/// to an errand of this node's own.
 priv fn Engine.reply(mut e: Engine, message: u64, move answer: Answer) {
     if e.relays.find_index({ r => r.id == message }) is .Some(i) && e.relays.try_remove(i) is .Some(relay) {
-        e.relay_back(relay.from, relay.n, answer)
+        if !relay.from.is_empty() { e.relay_back(relay.from, relay.n, answer) }
     } else {
         e.answers.push((message, answer))
     }
@@ -395,6 +548,61 @@ pub fn Engine.tick(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
     e.feed(.Store(.Tick))
     e.feed(.Core(.Exec(.Tick)))
     e.feed(.Core(.Timer(.Tick)))
+    e.tend_index(now)
+    for actor in std.mem.replace(mut e.leavers, []) {
+        if e.exec.stage(actor) != .Unloaded && !e.send_away(actor) { e.leavers.push(actor.clone()) }
+    }
+}
+
+// ---- The index ----
+
+/// Put a move in the index of its record type.
+priv fn Engine.shelve(mut e: Engine, place: Place, row: IndexRow) needs { std.sys.Fs } {
+    match e.app(place.app) {
+        .Err(answer) => if answer.status == 503 { e.late.push((place.clone(), row.clone())) },
+        .Ok(_) => e.shelf.put(e.bucket, place.app, place.record, row) catch { std.sys.IoError { .. } => e.late.push((place.clone(), row.clone())) },
+    }
+}
+
+/// Put what this database holds in the index, if the node that had the record before did not.
+priv fn Engine.catch_up(mut e: Engine, actor: str) needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let .Some(place) = Place.of(actor) else { return }
+    let .Some(d) = e.db(actor) else { return }
+    let .Some(row) = last_row(mut e.dbs[d].db, place.id)? else { return }
+    e.shelve(place, row)
+}
+
+/// Try late moves again, and look at a few leases. One that ran out was never given back, so its node
+/// died with the record loaded and its last move may be in no index. Loading the record puts that right.
+priv fn Engine.tend_index(mut e: Engine, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    for (place, row) in std.mem.replace(mut e.late, []) { e.shelve(place, row) }
+    if e.sweep.keys.is_empty() {
+        if now < e.sweep.next_ms { return }
+        e.sweep.first = e.sweep.next_ms == 0
+        e.sweep.next_ms = now + SWEEP_MS
+        // If the store can't be read, the next search will do.
+        if (try e.bucket.list(LEASES, .None, std.u64.MAX)) is .Ok(page) { e.sweep.keys = page.keys }
+    }
+    for _ in 0..SWEEP_STEP {
+        let key = e.sweep.keys.pop() catch { std.NotFound => return }
+        if e.left_behind(key, now) is .Some(actor) { e.wake(actor); return }
+    }
+}
+
+/// The actor of a lease, if its record may be missing from the index.
+priv fn Engine.left_behind(mut e: Engine, key: str, now: u64) -> Option<str> needs { std.sys.Fs } {
+    let object = ((try e.bucket.get(key)).ok()?)?
+    let lease = (try ownership.Lease.decode(object.body)).ok()?
+    let actor: str = lease.actor.name().to_owned()
+    let place = Place.of(actor)?
+    if e.exec.stage(actor) != .Unloaded || !(e.app(place.app) is .Ok(_)) { return .None }
+    let live = lease.status is .Held && now <= lease.expires_ms + e.skew_ms
+    if live { return .None }
+    if lease.status is .Held { return .Some(actor) }
+    if !e.sweep.first { return .None }
+    // An index read some time ago will do: at worst a record is loaded for nothing.
+    let i = if e.shelf.at(place.app, place.record) is .Some(at) { at } else { (try e.shelf.load(e.bucket, place.app, place.record)).ok()? }
+    if e.shelf.has(i, place.id, 0) { .None } else { .Some(actor) }
 }
 
 pub fn Engine.health(mut e: Engine) -> Health needs { std.sys.Clock, std.sys.Fs } {
@@ -597,6 +805,7 @@ priv fn Engine.store_step(mut e: Engine, move event: storage.Event, mut todo: st
                 let .Some(work) = e.desks[i].loading else { continue }
                 try {
                     let timers = e.saved_timers(actor)?
+                    e.catch_up(actor)?
                     e.desks[i].loading = .None
                     todo.push_back(.Core(.Exec(.Loaded { actor: actor.clone(), work, epoch, seq: txid, timers })))
                 } catch {
@@ -683,6 +892,7 @@ priv fn Engine.start(mut e: Engine, actor: str, d: u64, now: u64, work: u64, run
             handle(mut e.dbs[d].db, here, work, run)?
         },
         .Err(answer) => {
+            if answer.status == 410 { return retire(work, load_held(mut e.dbs[d].db)?, now, run, answer) }
             if run is .Timer { not_now(work, load_held(mut e.dbs[d].db)?, now, "its automaton can't be loaded") } else { done(work, answer) }
         },
     }
@@ -757,8 +967,13 @@ priv fn Engine.exec_effect(mut e: Engine, move effect: execution.ExecEffect, mut
             if e.desks[i].run is .Some(run) && run.work == work { e.desks[i].run = .None }
             todo.push_back(.Core(.Exec(.Aborted { actor, work })))
         },
-        // What a record sends is always one of its own effects.
-        .Send { from, message } => if (try std.json.decode_bytes<Effect>(message.body)) is .Ok(its) { e.outbox.push((from, its)) },
+        // What a record sends is always a `Parting`.
+        .Send { from, message } => if (try std.json.decode_bytes<Parting>(message.body)) is .Ok(parting) {
+            match parting {
+                .Work { effect: its } => e.outbox.push((from, its.clone())),
+                .Moved { row } => if Place.of(from) is .Some(place) { e.shelve(place, row) },
+            }
+        },
         // `step_both` keeps these between the two cores.
         .PlanEntry { .. } | .TimersLoaded { .. } | .TimersCommitted { .. } | .TimersObserved { .. }
         | .EntryAbandoned { .. } | .TimersUnloaded { .. } | .RetireEntries { .. } | .WakeRefused { .. } => {},

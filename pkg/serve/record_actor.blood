@@ -26,13 +26,15 @@ pub fn Place.of(actor: str) -> Option<Place> {
 
 // ---- Callers
 
-/// Who a request says it is from. The server believes it: see the README's limits.
+/// Who a request is from: what its verified token says, or on a node without a token secret what its
+/// headers say, which the server then believes.
 @derive(Eq, Show, std.Json)
 pub struct Caller {
     pub person: Option<str> = .None,
     pub agent: Option<str> = .None,
     pub agent_kind: Option<str> = .None,
     pub roles: Vec<str> = [],
+    pub groups: Vec<str> = [],
 }
 
 pub fn Caller.principal(c: Caller) -> temper_ir.Principal {
@@ -45,7 +47,7 @@ pub fn Caller.principal(c: Caller) -> temper_ir.Principal {
 }
 
 pub fn Caller.ctx(c: Caller, now_ms: u64, id: str) -> temper_ir.Ctx {
-    temper_ir.Ctx { principal: c.principal(), roles: c.roles.clone(), groups: [], now_ms: now_ms.to_i64(), cause: .ByRequest, own_id: id.clone() }
+    temper_ir.Ctx { principal: c.principal(), roles: c.roles.clone(), groups: c.groups.clone(), now_ms: now_ms.to_i64(), cause: .ByRequest, own_id: id.clone() }
 }
 
 /// The roles an app's own work is done with: those that may deploy it. Whoever deploys an app can
@@ -72,10 +74,12 @@ priv fn principal_text(p: temper_ir.Principal) -> str {
 
 // ---- Messages and answers
 
-/// One message to a record's actor. Only `Move`, `Read` and `Events` come from outside.
+/// One message to a record's actor. Only `Move`, `Hook`, `Read` and `Events` come from outside.
 @derive(Eq, Show, std.Json)
 pub enum Command {
     Move { caller: Caller, move_name: str, req_id: Option<str>, @std.Json(raw) inputs: str },
+    /// Make the move that the `RouteDoor` `route` leads to, for a request whose signature held.
+    Hook { route: str, move_name: str, req_id: Option<str>, @std.Json(raw) inputs: str },
     Read { caller: Caller },
     Events { caller: Caller },
     /// Make the move that effect `n`, an `Intent` of this record, asks for.
@@ -84,23 +88,37 @@ pub enum Command {
     Settle { n: u64, outcome: Outcome, @std.Json(raw) answer: str },
     /// Effect `n` of the record whose actor is `from` moves this one.
     Arrive { from: str, n: u64, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str },
+    /// Be loaded, and nothing more. Loading puts the record's index right, and stops a retired app's record.
+    Wake,
 }
 
-/// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html` a text.
+/// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html` a text. `bundle` is the
+/// digest of the app it describes, if it describes one.
 @derive(Eq, Show, std.Json)
-pub struct Answer { pub status: u64, @std.Json(raw) pub body: str, pub plain: bool = false, pub html: bool = false }
+pub struct Answer { pub status: u64, @std.Json(raw) pub body: str, pub plain: bool = false, pub html: bool = false, pub bundle: str = "" }
+
+/// `reason` and `why` are the same sentence, `names` is the move, field or rule it is about, and
+/// `would_pass` says from where a move that was refused for the record's place can be made.
+@derive(std.Json)
+priv struct Problem {
+    ok: bool = false,
+    retryable: bool,
+    reason: str,
+    code: str,
+    names: str,
+    why: str,
+    would_pass: Option<WouldPass> = .None,
+}
 
 @derive(std.Json)
-priv struct Problem { ok: bool = false, retryable: bool, reason: str }
+priv struct WouldPass { kind: str, statuses: Vec<str> }
 
 /// The request was understood and cannot be done. Asking again will not help.
-pub fn Answer.refuse(status: u64, reason: str) -> Answer {
-    Answer { status, body: std.json.encode(Problem { retryable: false, reason: reason.clone() }) }
-}
+pub fn Answer.refuse(status: u64, reason: str) -> Answer { Refusal { status, reason: reason.clone() }.answer() }
 
 /// Not now, or not here. Asking again is safe if the request has a `req_id`.
 pub fn Answer.retry(reason: str) -> Answer {
-    Answer { status: 503, body: std.json.encode(Problem { retryable: true, reason: reason.clone() }) }
+    Answer { status: 503, body: std.json.encode(Problem { retryable: true, reason: reason.clone(), code: "Unavailable", names: "", why: reason.clone() }) }
 }
 
 pub fn Answer.encode(a: Answer) -> Vec<u8> { std.bytes.of_str(std.json.encode(a)) }
@@ -109,9 +127,37 @@ pub fn Answer.decode(bytes: Vec<u8>) -> Answer {
     std.json.decode_bytes<Answer>(bytes) catch { std.json.Bad { .. } => Answer.refuse(500, "the actor's answer does not read back") }
 }
 
-/// Why a move is not made. The record stays as it was.
+/// Why a request is not done. Whatever it was about stays as it was. Without a `code` it gets the one
+/// that its status stands for.
 @derive(Eq, Show)
-pub struct Refusal { status: u64, reason: str }
+pub struct Refusal {
+    status: u64,
+    reason: str,
+    code: str = "",
+    /// The move, field or rule this is about.
+    names: str = "",
+    /// The statuses the move can be made from, if this record's is the wrong one.
+    would_pass: Vec<str> = [],
+}
+
+pub fn Refusal.answer(r: Refusal) -> Answer {
+    let code: str = if r.code.is_empty() { status_code(r.status) } else { r.code.clone() }
+    let would_pass: Option<WouldPass> = if r.would_pass.is_empty() { .None } else { .Some(WouldPass { kind: "earlier_state", statuses: r.would_pass.clone() }) }
+    let problem = Problem { retryable: false, reason: r.reason.clone(), code, names: r.names.clone(), why: r.reason.clone(), would_pass }
+    Answer { status: r.status, body: std.json.encode(problem) }
+}
+
+priv fn status_code(status: u64) -> str {
+    match status {
+        401 => "Unauthorized",
+        403 => "PolicyDenied",
+        404 => "NotFound",
+        405 => "MethodNotAllowed",
+        409 => "Conflict",
+        410 => "Gone",
+        _ => "InputRefused",
+    }
+}
 
 /// What a move left. `row` and `status` show only what the caller may read.
 @derive(std.Json)
@@ -129,6 +175,8 @@ priv struct Receipt {
     status: Option<str>,
     @std.Json(raw)
     row: str,
+    created: u64,
+    updated: u64,
     event_seq: u64,
     event_hash: str,
     pending_timers: u64,
@@ -148,6 +196,8 @@ priv struct Shown {
     status: Option<str>,
     @std.Json(raw)
     row: str,
+    created: u64,
+    updated: u64,
     event_seq: u64,
     event_hash: str,
     pending_timers: u64,
@@ -198,6 +248,9 @@ priv struct SavedRecord {
     row: str,
     seq: u64,
     head: str,
+    /// When the first move and the last one were made.
+    created: u64 = 0,
+    updated: u64 = 0,
     next_effect: u64,
     /// The key of the actor's current wake entry.
     entry: Option<str>,
@@ -213,6 +266,8 @@ pub struct Held {
     row: Option<str> = .None,
     seq: u64 = 0,
     head: str = "",
+    created: u64 = 0,
+    updated: u64 = 0,
     next_effect: u64 = 1,
     table: execution.TimerTable = execution.TimerTable.new(),
     arms: Map<str, Arm> = Map.new(),
@@ -228,6 +283,8 @@ pub fn Held.encode(h: Held) -> Vec<u8> {
         row: (h.row ?? "null").clone(),
         seq: h.seq,
         head: h.head.clone(),
+        created: h.created,
+        updated: h.updated,
         next_effect: h.next_effect,
         entry: h.table.current.clone(),
         timers,
@@ -237,7 +294,7 @@ pub fn Held.encode(h: Held) -> Vec<u8> {
 
 pub fn Held.decode(bytes: Vec<u8>) -> Held fails { BadActor } {
     let saved: SavedRecord = std.json.decode_bytes(bytes) catch { std.json.Bad { .. } => fail BadActor { row: "record" } }
-    let h = Held { seq: saved.seq, head: saved.head.clone(), next_effect: saved.next_effect, effects: saved.effects.clone() }
+    let h = Held { seq: saved.seq, head: saved.head.clone(), created: saved.created, updated: saved.updated, next_effect: saved.next_effect, effects: saved.effects.clone() }
     if saved.row != "null" { h.row = .Some(saved.row.clone()) }
     h.table.current = saved.entry.clone()
     for t in saved.timers {
@@ -250,7 +307,18 @@ pub fn Held.decode(bytes: Vec<u8>) -> Held fails { BadActor } {
 /// The record as this database holds it. A new actor has none.
 pub fn load_held(mut db: storage.ActorDb) -> Held needs { std.sys.Fs } fails { storage.DbError, BadActor } {
     let .Some(bytes) = db.get("record")? else { return Held {} }
-    Held.decode(bytes)?
+    let h = Held.decode(bytes)?
+    // A record from before these times were kept beside the row has them in its log.
+    if h.seq > 0 && h.created == 0 {
+        h.created = saved_event(mut db, 1)?.now_ms.to_u64()
+        h.updated = saved_event(mut db, h.seq)?.now_ms.to_u64()
+    }
+    h
+}
+
+priv fn saved_event(mut db: storage.ActorDb, seq: u64) -> SavedEvent needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let .Some(bytes) = db.get(event_key(seq))? else { fail BadActor { row: event_key(seq) } }
+    std.json.decode_bytes(bytes) catch { std.json.Bad { .. } => fail BadActor { row: event_key(seq) } }
 }
 
 /// A row does not read back as what this file writes there.
@@ -393,11 +461,20 @@ pub fn handle(mut db: storage.ActorDb, here: Here, work: u64, run: execution.Run
             let command: Command = std.json.decode_bytes(message.body) catch { std.json.Bad { .. } => fail BadActor { row: "message" } }
             let answer = match command {
                 .Move { caller, move_name, req_id, inputs } => {
-                    let asked = std.json.encode(command)
-                    let answer = client_move(mut db, here, mut held, mut draft, caller, move_name, inputs, req_id, asked)?
+                    let ctx = caller.ctx(here.now_ms, here.place.id)
+                    let answer = client_move(mut db, here, mut held, mut draft, ctx, move_name, inputs, true, req_id, std.json.encode(command))?
                     if draft.writes.is_empty() { return done(work, answer) }
                     answer
                 },
+                .Hook { route, move_name, req_id, inputs } => {
+                    let ctx = Caller {}.ctx(here.now_ms, here.place.id)
+                    ctx.principal = .Hook(route.clone())
+                    // A sender decides what it posts, so what the move does not take is passed over.
+                    let answer = client_move(mut db, here, mut held, mut draft, ctx, move_name, inputs, false, req_id, std.json.encode(command))?
+                    if draft.writes.is_empty() { return done(work, answer) }
+                    answer
+                },
+                .Wake => return done(work, Answer { status: 200, body: "{}" }),
                 .Read { caller } => return done(work, read(db, here, held, caller)?),
                 .Events { caller } => return done(work, events(mut db, here, held, caller)?),
                 .Carry { n } => {
@@ -446,6 +523,17 @@ pub fn done(work: u64, answer: Answer) -> OpenRun {
     OpenRun { work, result: .Ok { reply: answer.encode(), sends: [], timers: .None, timer: .None } }
 }
 
+/// Any run of a record whose app is retired. It leaves the record with no timer and no effect, so nothing
+/// wakes it again.
+pub fn retire(work: u64, move held: Held, now_ms: u64, run: execution.Run, answer: Answer) -> OpenRun {
+    let due: Option<str> = if run is .Timer && held.table.due(now_ms) is .Some(row) { .Some(row.name.clone()) } else { .None }
+    if run is .Timer && due.is_none() { return nothing_due(work, held) }
+    if held.table.rows.is_empty() && held.effects.is_empty() { return done(work, answer) }
+    for name in [row.name.clone() for row in held.table.rows] { held.disarm(name) }
+    held.effects = []
+    changed(work, move held, Draft {}, answer.encode(), due)
+}
+
 /// A timer that can't fire now. It is tried again later.
 pub fn not_now(work: u64, held: Held, now_ms: u64, error: str) -> OpenRun {
     let .Some(row) = held.table.due(now_ms) else { return nothing_due(work, held) }
@@ -479,13 +567,13 @@ priv fn make_move(here: Here, mut held: Held, mut draft: Draft, move_name: str, 
     let app = here.app
     let rec = here.record()?
     let row: Option<temper_ir.Row> = if held.row is .Some(text) { .Some(row_from(rec, text, true)?) } else { .None }
-    let .Some(mv) = rec.find_move(move_name) else { fail Refusal { status: 404, reason: "${rec.name} has no move `$move_name`" } }
+    let .Some(mv) = rec.find_move(move_name) else { fail Refusal { status: 404, reason: "${rec.name} has no move `$move_name`", names: move_name.clone() } }
     let holding = predicates_of(app, rec.name, row, ctx)?
-    if temper_policy.decide_move(app, rec.name, move_name, ctx, holding) is .Deny { reason } { fail Refusal { status: 403, reason: reason.clone() } }
+    if temper_policy.decide_move(app, rec.name, move_name, ctx, holding) is .Deny { reason } { fail Refusal { status: 403, reason: reason.clone(), names: move_name.clone() } }
     let given = inputs_for(mv, inputs, strict)?
     let made = match move temper_step.step_move(app, rec.name, row, move_name, given, ctx) {
         .Ok(outcome) => outcome,
-        .Err(why) => fail Refusal { status: 400, reason: refusal_text(rec, move_name, why) },
+        .Err(why) => fail step_refusal(rec, move_name, why),
     }
     hold_rules(temper_step.check_invariants(app, rec.name, made.next_row))?
     if row is .Some(old) { hold_rules(temper_step.check_step_rules(app, rec.name, old, made.next_row, ctx))? }
@@ -509,6 +597,10 @@ priv fn make_move(here: Here, mut held: Held, mut draft: Draft, move_name: str, 
     held.seq = entry.seq
     held.head = entry.event_hash.clone()
     held.row = .Some(text)
+    if held.seq == 1 { held.created = here.now_ms }
+    held.updated = here.now_ms
+    // This leaves before the move's answer does, so a list asked for after the answer has the move.
+    draft.sends.push(execution.Outgoing { to: here.place.actor(), body: std.bytes.of_str(std.json.encode(Parting.Moved { row: index_row(here.place.id, held, move_name)? })) })
 
     for name in made.cancel_status_timers { held.disarm("status/$name") }
     for t in made.arm_status_timers {
@@ -533,7 +625,28 @@ priv fn make_move(here: Here, mut held: Held, mut draft: Draft, move_name: str, 
 /// Have effect `e` leave when this run's commit is stored, and again later unless it is answered.
 priv fn send(here: Here, mut held: Held, mut draft: Draft, e: Effect) {
     held.table.set("effect/${e.n}", std.u64.saturating_add(here.now_ms, resend_ms(here.app, e.work)), TIMER_RETRIES)
-    draft.sends.push(execution.Outgoing { to: here.place.actor(), body: std.bytes.of_str(std.json.encode(e)) })
+    draft.sends.push(execution.Outgoing { to: here.place.actor(), body: std.bytes.of_str(std.json.encode(Parting.Work { effect: e.clone() })) })
+}
+
+/// The record as its last move, `move_name`, left it.
+priv fn index_row(id: str, held: Held, move_name: str) -> IndexRow fails { BadActor } {
+    let saved: SavedRow = std.json.decode(held.row ?? "null") catch { std.json.Bad { .. } => fail BadActor { row: "record" } }
+    IndexRow {
+        id: id.clone(),
+        status: saved.status,
+        created: held.created,
+        updated: held.updated,
+        seq: held.seq,
+        move_name: move_name.clone(),
+        fields: saved.fields,
+    }
+}
+
+/// What the index should hold of the record in this database. `.None` before its first move.
+pub fn last_row(mut db: storage.ActorDb, id: str) -> Option<IndexRow> needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let held = load_held(mut db)?
+    if held.seq == 0 { return .None }
+    .Some(index_row(id, held, saved_event(mut db, held.seq)?.move_name)?)
 }
 
 /// The predicates that hold of the record, for its policy. There is none to ask before it exists.
@@ -549,9 +662,18 @@ priv fn predicates_of(app: temper_ir.AppIr, record: str, row: Option<temper_ir.R
 /// Admission walked samples, so a rule can still break here. Then the move is not made.
 priv fn hold_rules(checked: Result<Vec<temper_step.RuleViolation>, temper_step.EvalError>) fails { Refusal } {
     match checked {
-        .Ok(broken) => if !broken.is_empty() { fail Refusal { status: 400, reason: "${broken[0].rule_name}: ${broken[0].sentence}" } },
-        .Err(why) => fail Refusal { status: 400, reason: "a rule can't be worked out: ${std.text.show(why)}" },
+        .Ok(broken) => if !broken.is_empty() { fail Refusal { status: 400, reason: "${broken[0].rule_name}: ${broken[0].sentence}", code: "RuleRefused", names: broken[0].rule_name.clone() } },
+        .Err(why) => fail Refusal { status: 400, reason: "a rule can't be worked out: ${std.text.show(why)}", code: "RuleRefused" },
     }
+}
+
+priv fn step_refusal(rec: temper_ir.RecordIr, move_name: str, why: temper_step.StepRefusal) -> Refusal {
+    let refusal = Refusal { status: 400, reason: refusal_text(rec, move_name, why), code: "GuardRefused", names: move_name.clone() }
+    if why is .WrongPlace { expected, .. } {
+        refusal.code = "PlaceRefused"
+        if expected is .Statuses(allowed) { refusal.would_pass = allowed.clone() }
+    }
+    refusal
 }
 
 /// A guard's own sentence as the app wrote it, and the server's words for the rest.
@@ -572,10 +694,10 @@ priv fn refusal_text(rec: temper_ir.RecordIr, move_name: str, why: temper_step.S
 
 // ---- What each message does
 
-/// Make a client's move, once for each `req_id`. A refusal leaves no trace, so its `req_id` is free.
+/// Make a move someone outside asks for, once for each `req_id`. A refusal leaves no trace, so its `req_id` is free.
 priv fn client_move(
     mut db: storage.ActorDb, here: Here, mut held: Held, mut draft: Draft,
-    caller: Caller, move_name: str, inputs: str, req_id: Option<str>, asked: str,
+    ctx: temper_ir.Ctx, move_name: str, inputs: str, strict: bool, req_id: Option<str>, asked: str,
 ) -> Answer needs { std.sys.Fs } fails { storage.DbError, BadActor } {
     if req_id is .Some(req) && db.get("req/$req")? is .Some(bytes) {
         let before: Done = std.json.decode_bytes(bytes) catch { std.json.Bad { .. } => fail BadActor { row: "req/$req" } }
@@ -584,10 +706,9 @@ priv fn client_move(
         receipt.duplicate = true
         return Answer { status: 200, body: std.json.encode(receipt) }
     }
-    let ctx = caller.ctx(here.now_ms, here.place.id)
-    try { make_move(here, mut held, mut draft, move_name, inputs, true, ctx)? } catch {
-        Refusal { status, reason } => return Answer.refuse(status, reason),
+    try { make_move(here, mut held, mut draft, move_name, inputs, strict, ctx)? } catch {
         BadActor { row } => fail BadActor { row },
+        why => return why.answer(),
     }
     let sight = see(here, held, ctx)?
     let receipt = std.json.encode(Receipt {
@@ -601,6 +722,8 @@ priv fn client_move(
         txid: db.txid() + 1,
         status: sight.status,
         row: sight.row,
+        created: held.created,
+        updated: held.updated,
         event_seq: held.seq,
         event_hash: held.head.clone(),
         pending_timers: held.pending().len(),
@@ -622,8 +745,8 @@ priv fn arrive(
     // Another app comes as itself, with none of this one's roles.
     if from_app is .Some(name) { ctx.principal = .App(name.clone()); ctx.roles = [] }
     try { make_move(here, mut held, mut draft, move_name, inputs, true, ctx)? } catch {
-        Refusal { status, reason } => return Answer.refuse(status, reason),
         BadActor { row } => fail BadActor { row },
+        why => return why.answer(),
     }
     draft.writes.push(.Put { key: key.clone(), val: [] })
     Answer { status: 200, body: "{}" }
@@ -715,6 +838,8 @@ priv fn read(db: storage.ActorDb, here: Here, held: Held, caller: Caller) -> Ans
         txid: db.txid(),
         status: sight.status,
         row: sight.row,
+        created: held.created,
+        updated: held.updated,
         event_seq: held.seq,
         event_hash: held.head.clone(),
         pending_timers: timers.len(),

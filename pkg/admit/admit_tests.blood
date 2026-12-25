@@ -103,6 +103,11 @@ test "watchloop.qnt is admitted with its three invariants checked on every state
         assert has_line(sheet, "    ${p.states_explored} states, ${p.transitions_explored} transitions")
         assert has_line(sheet, "    Exhaustive: every state the samples lead to was checked")
         assert has_line(sheet, "    Proved on ${p.states_explored} states: within_budget. Spent budget never drops below zero or exceeds the hard ceiling.")
+        assert has_line(sheet, "## State diagram of Probe, by phase")
+        for arrow in [
+            "[*] --> Idle: create", "Idle --> Checking: tick_check", "Checking --> computed_by_the_move: check_failed"
+            "Idle --> Halted: halt", "Checking --> Halted: halt", "Escalated --> Halted: halt", "Halted --> Idle: resume"
+        ] { assert has_line(sheet, "  $arrow") }
         assert sheet.ends_with("\nAdvisories\n  None\n")
     }
 }

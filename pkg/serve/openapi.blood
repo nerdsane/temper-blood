@@ -1,0 +1,158 @@
+/// What an app looks like from outside, as OpenAPI 3.1: its records, its moves with their inputs, and
+/// the keys it reads. It is made from the types alone, so it says nothing of what one caller may do.
+///
+/// Each record type has its paths twice. `/apps/<app>/<Record>` is what this server answers in full.
+/// `/tdata/<Record>`, under a server address of its own, is where UniKon looks for a record's fields and
+/// a move's inputs, and it reads them only when they are written in place.
+namespace temper_serve
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// The OpenAPI document of an app at its current version.
+pub fn api_document(app: temper_ir.AppIr) -> str {
+    let schemas = [(r.name.clone(), record_schema(r)) for r in app.records]
+    let paths: Vec<(str, str)> = []
+    for r in app.records {
+        put_paths(mut paths, app, r, "/apps/${app.name}/${r.name}", "")
+        put_paths(mut paths, app, r, "/tdata/${r.name}", "/apps/${app.name}")
+    }
+    object([
+        ("openapi", quoted("3.1.0")),
+        ("info", object([("title", quoted(app.name)), ("version", quoted("${app.version}")), ("description", quoted(app.summary))])),
+        ("x-temper-bundle", quoted(temper_ir.bundle_hash(app))),
+        ("x-temper-vault", array(vault_entries(app))),
+        ("components", object([("schemas", object(schemas))])),
+        ("paths", object(paths)),
+    ])
+}
+
+/// Every key the app declares, once for each door that reads it.
+priv fn vault_entries(app: temper_ir.AppIr) -> Vec<str> {
+    let entries: Vec<str> = []
+    for d in app.doors {
+        let .KeyDoor { name: key } = d else { continue }
+        let before = entries.len()
+        for reader in app.doors {
+            match reader {
+                .RouteDoor { name, path, keys, .. } if keys.contains(key) => entries.push(object([("handle", quoted(key)), ("route", quoted(name)), ("path", quoted(path))])),
+                .DestinationDoor { name, keys, .. } if keys.contains(key) => entries.push(object([("handle", quoted(key)), ("destination", quoted(name))])),
+                _ => {},
+            }
+        }
+        if entries.len() == before { entries.push(object([("handle", quoted(key))])) }
+    }
+    entries
+}
+
+/// The list, the record and the moves of one record type, whose paths start with `at`. With `server`
+/// the paths are under that address, and the schemas stand in place.
+priv fn put_paths(mut paths: Vec<(str, str)>, app: temper_ir.AppIr, r: temper_ir.RecordIr, at: str, server: str) {
+    let in_place = !server.is_empty()
+    let record: str = if in_place { record_schema(r) } else { object([("$$ref", quoted("#/components/schemas/${r.name}"))]) }
+    let one = object([
+        ("type", quoted("object")),
+        ("properties", object([("id", typed("string")), ("fields", record.clone())])),
+        ("required", array([quoted("id"), quoted("fields")])),
+    ])
+    let page = object([
+        ("type", quoted("object")),
+        ("properties", object([
+            ("rows", object([("type", quoted("array")), ("items", one.clone())])),
+            ("next", object([("type", array([quoted("string"), quoted("null")]))])),
+            ("count", typed("integer")),
+        ])),
+    ])
+    let options = array([
+        parameter("$$top", "query", object([("type", quoted("integer")), ("minimum", "1"), ("maximum", "$TOP_MAX"), ("default", "$TOP_USUAL")])),
+        parameter("$$filter", "query", typed("string")),
+        parameter("$$orderby", "query", typed("string")),
+        parameter("$$cursor", "query", typed("string")),
+    ])
+    let list = object([("operationId", quoted("${app.name}.${r.name}.list")), ("parameters", options), ("responses", answers("The records this caller may read", page))])
+    paths.push((at.clone(), path_item(server, "get", false, list)))
+    let read = object([("operationId", quoted("${app.name}.${r.name}.read")), ("responses", answers("The fields of the record that this caller may read, under `fields`", if in_place { record } else { one.clone() }))])
+    paths.push(("$at('{id}')", path_item(server, "get", true, read)))
+    for mv in r.moves {
+        let input = object([("required", "${mv.inputs.any { d => !(d.ty is .TOpt(_)) }}"), ("content", json_content(input_schema(r, mv)))])
+        let make = object([
+            ("operationId", quoted("${app.name}.${r.name}.${mv.name}")),
+            ("parameters", array([parameter("Idempotency-Key", "header", typed("string"))])),
+            ("requestBody", input),
+            ("responses", answers("The record as the move left it", one)),
+        ])
+        paths.push(("$at('{id}')/App.${mv.name}", path_item(server, "post", true, make)))
+    }
+}
+
+/// One path with one operation. With `of_one` it is about one record, whose id is in the path.
+priv fn path_item(server: str, method: str, of_one: bool, operation: str) -> str {
+    let members: Vec<(str, str)> = []
+    if !server.is_empty() { members.push(("servers", array([object([("url", quoted(server))])]))) }
+    if of_one {
+        members.push(("parameters", array([object([("name", quoted("id")), ("in", quoted("path")), ("required", "true"), ("schema", typed("string"))])])))
+    }
+    members.push((method.clone(), operation.clone()))
+    object(members)
+}
+
+priv fn parameter(name: str, place: str, schema: str) -> str { object([("name", quoted(name)), ("in", quoted(place)), ("schema", schema.clone())]) }
+
+priv fn answers(what: str, schema: str) -> str {
+    let refused = object([("description", quoted("Refused: `code`, `names` and `why` say what for"))])
+    object([("200", object([("description", quoted(what)), ("content", json_content(schema))])), ("default", refused)])
+}
+
+priv fn json_content(schema: str) -> str { object([("application/json", object([("schema", schema.clone())]))]) }
+
+// ---- Schemas
+
+priv fn typed(name: str) -> str { object([("type", quoted(name))]) }
+
+/// A record as a caller who may read all of it sees it.
+priv fn record_schema(r: temper_ir.RecordIr) -> str {
+    let time = object([("type", quoted("integer")), ("format", quoted("int64")), ("description", quoted("Milliseconds since 1970"))])
+    let properties: Vec<(str, str)> = [("id", typed("string")), ("created", time.clone()), ("updated", time), (r.status_field.clone(), status_schema(r))]
+    // The record's own id and times win over fields of the same name.
+    for f in r.fields { if !properties.any({ p => p.0 == f.name }) { properties.push((f.name.clone(), schema_of(r, f.ty))) } }
+    object([
+        ("type", quoted("object")),
+        ("x-temper-status", quoted(r.status_field)),
+        ("properties", object(properties)),
+        ("required", array([quoted("id"), quoted("created"), quoted("updated")])),
+    ])
+}
+
+priv fn status_schema(r: temper_ir.RecordIr) -> str {
+    object([("type", quoted("string")), ("enum", array([quoted(s) for s in r.statuses]))])
+}
+
+/// A move's inputs. One that may be left out is not required, and its schema is that of its value.
+priv fn input_schema(r: temper_ir.RecordIr, mv: temper_ir.MoveIr) -> str {
+    let properties = [(d.name.clone(), match d.ty { .TOpt(inner) => schema_of(r, inner), ty => schema_of(r, ty) }) for d in mv.inputs]
+    object([
+        ("type", quoted("object")),
+        ("properties", object(properties)),
+        ("required", array([quoted(d.name) for d in mv.inputs if !(d.ty is .TOpt(_))])),
+        ("additionalProperties", "false"),
+    ])
+}
+
+/// How a value of type `ty` is written in JSON, as `value_json` writes it.
+priv fn schema_of(r: temper_ir.RecordIr, ty: temper_ir.FieldType) -> str {
+    match ty {
+        .TInt | .TMillis | .TTime => object([("type", quoted("integer")), ("format", quoted("int64")), ("description", quoted(type_words(ty)))]),
+        .TBool => typed("boolean"),
+        .TStr => typed("string"),
+        .TStatus => status_schema(r),
+        .TId(_) | .TUser => object([("type", quoted("string")), ("description", quoted(type_words(ty)))]),
+        .TOpt(inner) => object([("anyOf", array([schema_of(r, inner), typed("null")]))]),
+        .TList(item) => object([("type", quoted("array")), ("items", schema_of(r, item))]),
+        .TSet(item) => object([("type", quoted("array")), ("items", schema_of(r, item)), ("uniqueItems", "true")]),
+        .TMap(key, val) => if key is .TStr | .TStatus | .TId(_) | .TUser {
+            object([("type", quoted("object")), ("additionalProperties", schema_of(r, val))])
+        } else {
+            let pair = object([("type", quoted("array")), ("prefixItems", array([schema_of(r, key), schema_of(r, val)])), ("minItems", "2"), ("maxItems", "2")])
+            object([("type", quoted("array")), ("items", pair)])
+        },
+    }
+}

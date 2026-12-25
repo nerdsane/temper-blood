@@ -16,6 +16,7 @@ pub fn format_admit_sheet(admitted: AdmittedApp) -> str {
     if admitted.proofs.is_empty() { put_line(mut out, "  None") }
     for p in admitted.proofs { put_proof(mut out, p) }
     put_line(mut out, "")
+    for r in app.records { put_diagram(mut out, app, r) }
     put_line(mut out, "Advisories")
     if admitted.advisories.is_empty() { put_line(mut out, "  None") }
     for a in admitted.advisories { put_line(mut out, "  $a") }
@@ -43,6 +44,28 @@ priv fn put_proof(mut out: str, p: RecordProof) {
         put_line(mut out, "    $word on $where_checked: ${r.name}. ${r.sentence}")
     }
 }
+
+/// Every move of a record type as an arrow between its statuses, in the text Mermaid draws state
+/// diagrams from.
+priv fn put_diagram(mut out: str, app: temper_ir.AppIr, r: temper_ir.RecordIr) {
+    put_line(mut out, "## State diagram of ${r.name}, by ${r.status_field}")
+    for mv in r.moves {
+        match mv.from {
+            .FirstMove => put_line(mut out, "  [*] --> ${status_after(app, mv, "")}: ${mv.name}"),
+            .Statuses(from) => for s in from { put_line(mut out, "  $s --> ${status_after(app, mv, s)}: ${mv.name}") },
+        }
+    }
+    put_line(mut out, "")
+}
+
+/// The status `mv` leaves a record in that was at `was`. A move that picks it from the record or its
+/// inputs has no single one.
+priv fn status_after(app: temper_ir.AppIr, mv: temper_ir.MoveIr, was: str) -> str {
+    let .Some(id) = mv.next_status else { return if was.is_empty() { COMPUTED.clone() } else { was.clone() } }
+    if app.exprs.node(id) is .Lit(.VStatus(s)) { s.clone() } else { COMPUTED.clone() }
+}
+
+priv const COMPUTED: str = "computed_by_the_move"
 
 priv fn put_line(mut out: str, line: str) {
     out.push(line.replace("\n", " ").replace("\r", " "))

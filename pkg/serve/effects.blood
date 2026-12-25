@@ -53,6 +53,14 @@ pub fn Effect.path(e: Effect, outcome: Outcome) -> Option<str> {
     }
 }
 
+/// What a committed run hands its node. It leaves once the commit is stored.
+@derive(std.Json)
+priv enum Parting {
+    Work { effect: Effect },
+    /// The record as a move left it, for the index of its type.
+    Moved { row: IndexRow },
+}
+
 /// How long to wait for an effect's answer before sending it again.
 priv const RESEND_MS: u64 = 1_000
 

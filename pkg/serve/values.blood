@@ -139,24 +139,25 @@ pub fn inputs_for(mv: temper_ir.MoveIr, text: str, strict: bool) -> Vec<temper_i
     while members.next(root) is .Some(member) {
         let name = member.key_str()
         let .Some(at) = mv.inputs.find_index({ d => d.name == name }) else {
-            if strict { fail bad_input("`${mv.name}` takes no `$name`") }
+            if strict { fail bad_input("`${mv.name}` takes no `$name`", name) }
             continue
         }
         let .Some(value) = value_from(member.value, mv.inputs[at].ty) else {
-            fail bad_input("`$name` should be ${type_words(mv.inputs[at].ty)}")
+            fail bad_input("`$name` should be ${type_words(mv.inputs[at].ty)}", name)
         }
-        if inputs.any({ v => v.name == name }) { fail bad_input("`$name` is given twice") }
+        if inputs.any({ v => v.name == name }) { fail bad_input("`$name` is given twice", name) }
         inputs.push(temper_ir.FieldVal { name, value })
     }
     for d in mv.inputs {
         if inputs.any({ v => v.name == d.name }) { continue }
-        if !(d.ty is .TOpt(_)) { fail bad_input("`${mv.name}` needs `${d.name}`, ${type_words(d.ty)}") }
+        if !(d.ty is .TOpt(_)) { fail bad_input("`${mv.name}` needs `${d.name}`, ${type_words(d.ty)}", d.name) }
         inputs.push(temper_ir.FieldVal { name: d.name.clone(), value: .VNone })
     }
     inputs
 }
 
-priv fn bad_input(reason: str) -> Refusal { Refusal { status: 400, reason: reason.clone() } }
+/// `names` is the input that is wrong, if it is one.
+priv fn bad_input(reason: str, names: str = "") -> Refusal { Refusal { status: 400, reason: reason.clone(), names: names.clone() } }
 
 // ---- Rows
 
