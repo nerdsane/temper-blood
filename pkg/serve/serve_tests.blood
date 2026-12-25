@@ -483,7 +483,8 @@ test "each path means one thing" {
     for body in ["{", "[]", "{\"req_id\":1}", "{\"req_id\":\"\"}", "{} x"] { assert meaning("POST", "/apps/w/Probe/p/create", [], body) == .Err(400) }
     assert meaning("POST", "/apps/w/evolve", [], "{\"source\":\"s\"}") == .Err(400) && meaning("POST", "/apps", [], "{\"src\":\"s\"}") == .Err(400)
     assert meaning("GET", "/apps/w/Probe/%zz", [], "") == .Err(400) && meaning("GET", "/apps/w/Probe/", [], "") == .Err(400)
-    for path in ["/", "/health/x", "/apps/w", "/apps/w/x", "/apps/%2E%2E/sheet", "/apps/a%2Fb/sheet", "/apps/w/Pr:obe/p", "/apps/w/Probe/p/x/y"] { assert meaning("GET", path, [], "") == .Err(404) }
+    assert meaning("GET", "/", [], "") == .Ok(.Index) && meaning("POST", "/", [], "") == .Err(405)
+    for path in ["/health/x", "/apps/w", "/apps/w/x", "/apps/%2E%2E/sheet", "/apps/a%2Fb/sheet", "/apps/w/Pr:obe/p", "/apps/w/Probe/p/x/y"] { assert meaning("GET", path, [], "") == .Err(404) }
     assert meaning("GET", "/apps", [], "") == .Err(405) && meaning("GET", "/apps/w/Probe/p/create", [], "") == .Err(405) && meaning("DELETE", "/apps/w/Probe/p", [], "") == .Err(405)
 }
 

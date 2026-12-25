@@ -15,10 +15,107 @@ priv const QUIET_MS: u64 = 30_000
 /// The token of the listener. Connections count up from 1.
 priv const LISTENER: u64 = 0
 
+priv const INDEX_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>temper-blood · Live Automaton Node</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#09090b;color:#f4f4f6;font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;padding:28px 20px}
+.wrap{max-width:920px;margin:0 auto}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #242429;padding-bottom:14px;margin-bottom:20px}
+.brand{font-size:18px;font-weight:700;letter-spacing:-.02em}.brand span{color:#c81933}
+.pill{font-size:12px;padding:3px 9px;border-radius:6px;background:#16161b;border:1px solid #2a2a32;color:#d4d4dc}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:18px}
+.card{background:#111114;border:1px solid #242429;border-radius:6px;padding:12px 14px}
+.lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#8e8e98}
+.val{font-size:18px;font-weight:600;margin-top:4px}
+.panel{background:#111114;border:1px solid #242429;border-radius:6px;margin-bottom:16px;overflow:hidden}
+.head{display:flex;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #242429;font-size:12px;color:#a1a1aa}
+pre{margin:0;padding:14px;overflow:auto;font-size:12px;line-height:1.5;color:#e4e4e7;max-height:360px}
+a{color:#f87171;text-decoration:none}a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">temper<span>-blood</span></div>
+    <div class="pill" id="meta">loading...</div>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Node &amp; Epoch</div><div class="val" id="node">-</div></div>
+    <div class="card"><div class="lbl">Probe Phase</div><div class="val" id="phase">-</div></div>
+    <div class="card"><div class="lbl">Checks / Spent</div><div class="val" id="spent">-</div></div>
+    <div class="card"><div class="lbl">Hash Chain</div><div class="val" id="chain">-</div></div>
+  </div>
+  <div class="panel">
+    <div class="head"><span>Live Automaton State (watchloop / Probe / bloody-temper)</span><a href="/health">/health</a></div>
+    <pre id="state">loading...</pre>
+  </div>
+  <div class="panel">
+    <div class="head"><span>Latest Verified Events (BLAKE3 chain)</span><a href="/apps/watchloop/sheet">/apps/watchloop/sheet</a></div>
+    <pre id="events">loading...</pre>
+  </div>
+  <div class="panel">
+    <div class="head"><span>Policy &amp; Proof Sheet</span><span id="apps"></span></div>
+    <pre id="sheet">loading...</pre>
+  </div>
+</div>
+<script>
+var hdr = {'X-Caller-Person': 'visitor'};
+function refresh() {
+  fetch('/health').then(function(r){return r.json()}).then(function(h){
+    document.getElementById('meta').textContent = 'node ' + h.node + ' · boot ' + h.boot + (h.is_scanner ? ' · scanner' : ' · standby') + ' · actors ' + h.actors;
+    document.getElementById('apps').textContent = 'apps: ' + (h.apps || []).join(', ');
+    if (h.apps && h.apps.indexOf('watchloop') >= 0) {
+      fetch('/apps/watchloop/sheet').then(function(r){return r.text()}).then(function(t){
+        document.getElementById('sheet').textContent = t;
+      });
+      fetch('/apps/watchloop/Probe/bloody-temper', {headers: hdr}).then(function(r){return r.json()}).then(function(p){
+        document.getElementById('state').textContent = JSON.stringify(p, null, 2);
+        if (p.ok) {
+          document.getElementById('node').textContent = p.node + ' · e' + p.epoch + ' · tx' + p.txid;
+          document.getElementById('phase').textContent = p.status + ' (score ' + p.row.last_score + ')';
+          document.getElementById('spent').textContent = p.row.spent + ' / ' + p.row.budget;
+        } else {
+          document.getElementById('node').textContent = h.node + ' (standby)';
+          document.getElementById('phase').textContent = p.reason || 'standby';
+        }
+      });
+      fetch('/apps/watchloop/Probe/bloody-temper/events', {headers: hdr}).then(function(r){return r.json()}).then(function(e){
+        if (e.ok) {
+          var list = e.events || [];
+          document.getElementById('chain').textContent = (e.chain_valid ? 'VALID' : 'BROKEN') + ' (' + list.length + ' events)';
+          var tail = list.slice(-12).reverse().map(function(ev){
+            return '#' + ev.seq + ' [' + ev.cause + '] ' + ev.move + ' -> ' + ev.to_status + '  hash=' + ev.event_hash;
+          });
+          document.getElementById('events').textContent = tail.join('\n');
+        } else {
+          document.getElementById('chain').textContent = 'on peer node';
+          document.getElementById('events').textContent = JSON.stringify(e, null, 2);
+        }
+      });
+    } else {
+      document.getElementById('sheet').textContent = 'No apps admitted yet.';
+    }
+  }).catch(function(err){
+    document.getElementById('meta').textContent = 'error: ' + err;
+  });
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+"""
+
 // ---- What a request means ----
 
 @derive(Eq, Show)
 pub enum Call {
+    Index,
     Health,
     /// Deploy this Quint source as a new app.
     Admit { source: str },
@@ -36,6 +133,7 @@ priv struct EvolveBody { base_version: u64, source: str }
 
 /// What this request asks for, or the answer that turns it away.
 pub fn route(r: Request) -> Result<Call, Answer> {
+    if r.path == "/" { return if r.method == "GET" { .Ok(.Index) } else { .Err(wrong_method("GET")) } }
     let parts: Vec<str> = []
     for part in r.path.split("/") {
         let .Some(text) = percent_decode(part) else { return .Err(Answer.refuse(400, "the path has a broken % in it")) }
@@ -165,18 +263,29 @@ pub linear struct Server {
     priv conns: Vec<Conn>,
     priv reaches: Vec<Reach>,
     priv next_token: u64,
+    priv auth_token: Option<str>,
 }
 
 /// Serve this engine on 127.0.0.1. Port 0 takes any free one; `Server.port` says which.
 pub fn Server.open(move engine: Engine, port: u16) -> Server needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, port, .None)?
+}
+
+/// Serve this engine on `bind`:`port`, optionally requiring `Authorization: Bearer <token>` on writes.
+pub fn Server.open_bound(
+    move engine: Engine,
+    bind: std.sys.Ipv4Addr,
+    port: u16,
+    auth_token: Option<str>,
+) -> Server needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     errdefer Engine.close(move engine)
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: bind, port }, .{})?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let poller = std.sys.Poll.open()?
     errdefer close_poller(mut poller)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), reaches: Vec.new_linear<Reach>(), next_token: LISTENER + 1 }
+    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), reaches: Vec.new_linear<Reach>(), next_token: LISTENER + 1, auth_token: auth_token.clone() }
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
@@ -282,8 +391,16 @@ priv fn Server.answer_requests(mut s: Server, i: u64) needs { std.sys.Clock, std
             .Bad { answer } => s.conns[i].answer(answer, false),
             .Whole { request, used } => {
                 s.conns[i].received.consume(used)
+                if s.auth_token is .Some(tok) && request.method != "GET" && request.header("authorization") != .Some("Bearer $tok") {
+                    s.conns[i].answer(Answer.refuse(401, "missing or invalid Authorization Bearer token"), request.keep_alive)
+                    s.hand_out()
+                    continue
+                }
                 match route(request) {
                     .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
+                    .Ok(.Index) => {
+                        s.conns[i].answer(Answer { status: 200, body: INDEX_HTML.clone(), html: true }, request.keep_alive)
+                    },
                     .Ok(.Health) => {
                         let body = std.json.encode(s.engine.health())
                         s.conns[i].answer(Answer { status: 200, body }, request.keep_alive)

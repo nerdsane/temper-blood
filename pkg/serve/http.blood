@@ -87,7 +87,13 @@ priv fn bad(status: u64, reason: str) -> Parsed { .Bad { answer: Answer.refuse(s
 
 /// The answer as bytes to send. Every body ends in a newline, which is kind to a terminal.
 pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool) {
-    let kind = if answer.plain { "text/plain; charset=utf-8" } else { "application/json" }
+    let kind = if answer.html {
+        "text/html; charset=utf-8"
+    } else if answer.plain {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/json"
+    }
     out.push_str("HTTP/1.1 ${answer.status} ${phrase(answer.status)}\r\nContent-Type: $kind\r\nContent-Length: ${answer.body.len() + 1}\r\n")
     if !keep_alive { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n${answer.body}\n")
@@ -97,6 +103,7 @@ priv fn phrase(status: u64) -> str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",

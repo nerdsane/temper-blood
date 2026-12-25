@@ -18,7 +18,15 @@ temper-blood: runs apps written in Quint
 """
 
 /// What `serve` was asked to do.
-priv struct Serve { node: str = "", port: u16 = 0, store: str = "", data: str = "", lease_ms: u64 = 2_000, edges: Edges = Edges.none() }
+priv struct Serve {
+    node: str = "",
+    bind: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
+    port: u16 = 0,
+    store: str = "",
+    data: str = "",
+    lease_ms: u64 = 2_000,
+    edges: Edges = Edges.none(),
+}
 
 @derive(Eq, Show)
 priv struct BadArgs { why: str }
@@ -35,6 +43,9 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
         let number = (try std.num.parse_u64(value)).ok()
         match flag {
             "--node" => { s.node = value },
+            "--bind" => {
+                s.bind = std.sys.Ipv4Addr.parse(value) catch { std.Malformed { .. } => fail BadArgs { why: "--bind should be an IPv4 address like 127.0.0.1 or 0.0.0.0" } }
+            },
             "--store" => { s.store = value },
             "--data" => { s.data = value },
             "--port" => {
@@ -98,17 +109,18 @@ priv fn admit(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
 
 /// Run a node until the process is killed. There is nothing to do on the way out: what was
 /// acknowledged is stored, and the next owner needs nothing from this one.
-priv fn serve(move s: Serve) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let Serve { node, port, store, data, lease_ms, edges } = move s
+priv fn serve(move s: Serve) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let Serve { node, bind, port, store, data, lease_ms, edges } = move s
+    let auth_token = std.sys.Env.var_non_empty("TEMPER_AUTH_TOKEN")
     let engine = Engine.open(node, store, data, lease_ms, move edges) catch {
         StartError.LeaseTooShort => return complain("--lease-ms $lease_ms is too short to renew a lease in"),
         StartError.BadRegistry => return complain("$store/$NODES_KEY does not read back"),
         std.sys.IoError { path, .. } => return complain("cannot use $path"),
     }
-    let server = Server.open(move engine, port) catch { std.sys.IoError { .. } => return complain("cannot listen on 127.0.0.1:$port") }
+    let server = Server.open_bound(move engine, bind, port, auth_token) catch { std.sys.IoError { .. } => return complain("cannot listen on ${bind.text()}:$port") }
     defer Server.close(move server)
     let bound = server.port() ?? port
-    std.sys.Stdio.eprintln("temper-blood: node $node serves http://127.0.0.1:$bound from $store")
+    std.sys.Stdio.eprintln("temper-blood: node $node serves http://${bind.text()}:$bound from $store")
     loop {
         server.turn(TICK_MS) catch { std.sys.IoError { .. } => return complain("cannot wait for the network") }
         for trouble in server.take_troubles() { std.sys.Stdio.eprintln("temper-blood: $trouble") }

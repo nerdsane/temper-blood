@@ -86,9 +86,9 @@ pub enum Command {
     Arrive { from: str, n: u64, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str },
 }
 
-/// An answer to a client: an HTTP status and a JSON body, or with `plain` a text.
+/// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html` a text.
 @derive(Eq, Show, std.Json)
-pub struct Answer { pub status: u64, @std.Json(raw) pub body: str, pub plain: bool = false }
+pub struct Answer { pub status: u64, @std.Json(raw) pub body: str, pub plain: bool = false, pub html: bool = false }
 
 @derive(std.Json)
 priv struct Problem { ok: bool = false, retryable: bool, reason: str }
