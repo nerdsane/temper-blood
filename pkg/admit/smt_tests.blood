@@ -1,0 +1,523 @@
+namespace temper_admit
+
+// ---- Helpers
+
+/// The two solvers, by where they are on the machine. A test that needs one fails without it.
+priv fn solvers() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    ["$home/opt/solvers/cvc5", "/opt/homebrew/bin/z3"]
+}
+
+priv fn parsed(source: str) -> Option<temper_ir.AppIr> needs { std.test.Asserts } {
+    match move temper_parse.parse_quint(source, 1) {
+        .Ok(app) => .Some(app),
+        .Err(e) => { std.test.fail_msg("not read: ${std.text.show(e)}"); .None },
+    }
+}
+
+/// Every rule of `source` with its verdict, in the order of its records.
+priv fn rule_proofs(source: str, solver: str) -> Vec<SmtRuleProof> needs { std.sys.Process, std.test.Asserts } {
+    let .Some(app) = parsed(source) else { return [] }
+    let answer = verify_smt(app, solver)
+    if answer is .Err(e) { std.test.fail_msg("$solver: ${std.text.show(e)}") }
+    let .Ok(proofs) = answer else { return [] }
+    let out: Vec<SmtRuleProof> = []
+    for p in proofs { for r in p.rules { out.push(r.clone()) } }
+    out
+}
+
+/// `name:9` for a rule proved on 9 moves, `name!move` for one that `move` breaks, else `name?`.
+priv fn verdicts(proofs: Vec<SmtRuleProof>) -> str {
+    let says: Vec<str> = []
+    for r in proofs {
+        says.push(match r.verdict {
+            .ProvedUnbounded { obligations_proved, .. } => "${r.name}:$obligations_proved",
+            .Counterexample { move_name, .. } => "${r.name}!$move_name",
+            .Unknown { .. } => "${r.name}?",
+        })
+    }
+    std.text.join(says, " ")
+}
+
+priv fn assert_verdicts(source: str, want: str) needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
+    for solver in solvers() { std.test.assert_eq(solver, verdicts(rule_proofs(source, solver)), want) }
+}
+
+/// The values of the counterexample to `rule`, or none if it has none.
+priv fn model_of_rule(proofs: Vec<SmtRuleProof>, rule: str) -> Vec<str> {
+    for r in proofs {
+        if r.name == rule && r.verdict is .Counterexample { model, .. } { return model.split(", ") }
+    }
+    []
+}
+
+/// The number the counterexample gives `label`.
+priv fn number_in(model: Vec<str>, label: str) -> i64 needs { std.test.Asserts } {
+    for line in model {
+        if !line.starts_with("$label = ") { continue }
+        return std.num.parse_i64(line.replace("$label = ", "")) ?? 0
+    }
+    std.test.fail_msg("no $label in ${std.text.join(model, ", ")}")
+    0
+}
+
+/// What `solver` answers to `script`.
+priv fn answer_to(solver: str, script: str) -> Option<Answer> needs { std.sys.Process, std.test.Asserts } {
+    let asked = try {
+        let s = solver_at(solver)?
+        let .Some(out) = run_solver(s, script)? else { return .None }
+        read_answer(s.name, out)?
+    }
+    if asked is .Err(e) { std.test.fail_msg(std.text.show(e)) }
+    if asked is .Ok(a) { .Some(a) } else { .None }
+}
+
+// ---- The fixtures, for every value there is
+
+test "every invariant of watchloop.qnt is proved on all nine moves" {
+    provide { std.sys.Host } { assert_verdicts(fixture("watchloop")?, "within_budget:9 retries_bounded:9 halted_flag_matches:9") }
+}
+
+test "every invariant of shows.qnt is proved" {
+    provide { std.sys.Host } { assert_verdicts(fixture("shows")?, "never_oversold:4 sold_is_never_negative:4") }
+}
+
+test "every invariant of bloody_temper.qnt is proved, on both of its records" {
+    provide { std.sys.Host } {
+        assert_verdicts(fixture("bloody_temper")?, "counts_non_negative:6 shipped_has_ref:6 dispatch_has_headline:7 seq_positive:7")
+    }
+}
+
+test "no proof is empty: every move of the fixtures can be made from a row that keeps the rules" {
+    provide { std.sys.Host } {
+        for name in ["watchloop", "shows", "bloody_temper"] {
+            let .Some(app) = parsed(fixture(name)?) else { return }
+            for rec in app.records {
+                let .Ok(asked) = encode_invariant_smt(app, rec, rec.rules[0]) else { std.test.fail_msg("not encoded"); return }
+                assert asked.len() == rec.moves.len()
+                for q in asked {
+                    // Without its last line but one, which says the rule breaks, only the move is left.
+                    let lines = q.script.trim().lines()
+                    assert lines[lines.len() - 2].starts_with("(assert (not ")
+                    let script = "${std.text.join(lines.slice(0, lines.len() - 2), "\n")}\n(check-sat)\n"
+                    for solver in solvers() { std.test.assert_eq("${q.move_name} by $solver", answer_to(solver, script) is .Some(.Sat), true) }
+                }
+            }
+        }
+    }
+}
+
+// ---- Broken on purpose
+
+test "a remediation without its budget check has a counterexample" {
+    provide { std.sys.Host } {
+        let line = "    require(t.spent + i.cost <= t.budget, \"Remediation cannot exceed the hard budget ceiling.\"),\n"
+        let source = changed(fixture("watchloop")?, line, "")
+        for solver in solvers() {
+            let proofs = rule_proofs(source, solver)
+            std.test.assert_eq(solver, verdicts(proofs), "within_budget!remediate retries_bounded:9 halted_flag_matches:9")
+            let model = model_of_rule(proofs, "within_budget")
+            assert model.contains("before.phase = Escalated")
+            assert model.contains("after.phase = Idle")
+            let spent = number_in(model, "before.spent")
+            assert spent <= number_in(model, "before.budget")
+            assert number_in(model, "input.cost") > 0
+            assert number_in(model, "after.spent") == spent + number_in(model, "input.cost")
+            assert number_in(model, "after.spent") > number_in(model, "after.budget")
+        }
+    }
+}
+
+test "a failed check that forgets the flag has a counterexample" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("watchloop")?, "      retries: t.max_retries,\n      halted: true,\n", "      retries: t.max_retries,\n")
+        for solver in solvers() {
+            let proofs = rule_proofs(source, solver)
+            std.test.assert_eq(solver, verdicts(proofs), "within_budget:9 retries_bounded:9 halted_flag_matches!check_failed")
+            let model = model_of_rule(proofs, "halted_flag_matches")
+            assert model.contains("before.phase = Checking")
+            assert model.contains("after.phase = Halted")
+            assert model.contains("after.halted = false")
+        }
+    }
+}
+
+test "a first move that breaks a rule has a counterexample with only its input" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("watchloop")?, "    require(i.budget >= 0, \"Budget cannot be negative.\"),\n", "")
+        for solver in solvers() {
+            let proofs = rule_proofs(source, solver)
+            std.test.assert_eq(solver, verdicts(proofs), "within_budget!create retries_bounded:9 halted_flag_matches:9")
+            let model = model_of_rule(proofs, "within_budget")
+            assert number_in(model, "input.budget") < 0
+            for line in model { assert !line.starts_with("before.") }
+        }
+    }
+}
+
+// ---- What samples miss
+
+/// `shows.qnt` where a sale of the one number of seats that `trigger` picks out, without naming it,
+/// sells a seat too many.
+priv fn oversold_at_one_number(source: str, trigger: str) -> str needs { std.test.Asserts } {
+    changed(source, "{ ...t, sold: t.sold + i.seats }", "{ ...t, sold: if ($trigger) { t.capacity + 1 } else { t.sold + i.seats } }")
+}
+
+test "a bug at one number is admitted by the walk and found by the solver" {
+    provide { std.sys.Host } {
+        for (trigger, bad) in [("i.seats + i.seats == 2469134", 1234567i64), ("i.seats * i.seats == 1522756", 1234)] {
+            let source = oversold_at_one_number(fixture("shows")?, trigger)
+            let .Some(a) = admitted(source) else { return }
+            // However far it goes, the walk never sells that many seats at once.
+            for given in plan_moves(a.app, a.app.records[0])[1].inputs { assert given[0].value != temper_ir.Value.VInt(bad) }
+            for solver in solvers() {
+                let proofs = rule_proofs(source, solver)
+                std.test.assert_eq("$solver on $trigger", verdicts(proofs), "never_oversold!sell sold_is_never_negative:4")
+                let model = model_of_rule(proofs, "never_oversold")
+                let seats = number_in(model, "input.seats")
+                assert seats == bad
+                // The app's own stepper agrees, on the row and the input the solver gave.
+                let row = temper_ir.Row.new("Selling")
+                row.set("capacity", .VInt(number_in(model, "before.capacity")))
+                row.set("sold", .VInt(number_in(model, "before.sold")))
+                assert temper_step.check_invariants(a.app, "Show", row) is .Ok(broken) && broken.is_empty()
+                let ctx = temper_ir.Ctx { principal: .Person("rita"), roles: [], groups: [], now_ms: 5, cause: .ByRequest, own_id: "s1" }
+                let stepped = temper_step.step_move(a.app, "Show", .Some(row), "sell", [temper_ir.FieldVal { name: "seats", value: .VInt(seats) }], ctx)
+                let .Ok(done) = stepped else { std.test.fail_msg("the sale is refused"); return }
+                assert temper_step.check_invariants(a.app, "Show", done.next_row) is .Ok(broken) && broken[0].rule_name == "never_oversold"
+            }
+        }
+    }
+}
+
+// ---- Rules that lean on each other
+
+/// `b_ok` only holds while `a_ok` does, which `dip` breaks. After `dip` comes `copy`.
+const LEDGER: str = r#"
+module ledger_record {
+  import temper.* from "./temper"
+  type Phase = Open | Closed
+  type Row = { phase: Phase, a: int, b: int }
+  type Msg = NoMsgs
+  type Ask = NoAsks
+  pure val record: RecordDecl = { name: "Ledger", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [
+    { name: "open", from: FirstMove },
+    { name: "copy", from: Statuses([Open]) },
+    { name: "dip", from: Statuses([Open]) },
+  ]
+  pure def open_guard(i: NoInput, c: Ctx): bool = true
+  pure def open_apply(i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { phase: Open, a: 0, b: 0 }, follow: [] }
+  pure def copy_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def copy_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, b: t.a }, follow: [] }
+  pure def dip_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def dip_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, a: t.a - 1 }, follow: [] }
+  val a_ok: bool = rule(every(ledger_record_rows, r => r.a >= 0), "A is never below zero.")
+  val b_ok: bool = rule(every(ledger_record_rows, r => r.b >= 0), "B is never below zero.")
+}
+module ledger {
+  import temper.* from "./temper"
+  import ledger_record as ledger_record
+  pure val roles: List[str] = ["owner"]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Ledger", moves: ["open", "copy", "dip"] }), when: Always },
+  ]
+}
+"#
+
+test "a proof never rests on a rule that isn't proved" {
+    provide { std.sys.Host } {
+        let found = parsed(LEDGER)
+        assert found.is_some()
+        let .Some(app) = found else { return }
+        let rec = app.records[0]
+        for solver in solvers() {
+            // Assuming `a_ok`, no move breaks `b_ok`. That says nothing while `a_ok` is broken itself.
+            let .Ok(asked) = encode_invariant_smt(app, rec, rec.rules[1]) else { std.test.fail_msg("not encoded"); return }
+            assert asked.len() == 3
+            for q in asked { assert answer_to(solver, q.script) is .Some(.Unsat) }
+        }
+        assert_verdicts(LEDGER, "a_ok!dip b_ok!copy")
+        assert_verdicts(changed(LEDGER, "a: t.a - 1", "a: t.a + 1"), "a_ok:3 b_ok:3")
+    }
+}
+
+// ---- Callers, options, times and step rules
+
+test "rules on options, callers and two rows are proved, and a clock that may go back is not" {
+    provide { std.sys.Host } {
+        // `owner_edits` reads two options and who calls. `time_runs_on` holds only if no move is made
+        // at an earlier time than the last, which the app says nowhere and the walk takes for granted.
+        assert_verdicts(NOTES, "owner_edits:4 time_runs_on!edit locked_stays:3")
+        let guarded = changed(NOTES, "    require(i.parts > 0,", "    require(c.now >= t.edited_at, \"Time runs on.\"),\n    require(i.parts > 0,")
+        assert_verdicts(guarded, "owner_edits:4 time_runs_on:3 locked_stays:3")
+    }
+}
+
+test "a broken step rule has a counterexample with both rows" {
+    provide { std.sys.Host } {
+        let source = changed(NOTES, "{ name: \"edit\", from: Statuses([Open]) }", "{ name: \"edit\", from: Statuses([Open, Locked]) }")
+        for solver in solvers() {
+            let model = model_of_rule(rule_proofs(source, solver), "locked_stays")
+            assert model.contains("before.phase = Locked")
+            assert model.contains("after.phase = Open")
+        }
+    }
+}
+
+test "somebody else's edit has a counterexample that names the caller" {
+    provide { std.sys.Host } {
+        let source = changed(NOTES, "    require(t.owner == acting_for(c), \"Only its owner edits a note.\"),\n", "")
+        for solver in solvers() {
+            let proofs = rule_proofs(source, solver)
+            assert verdicts(proofs).starts_with("owner_edits!edit ")
+            assert model_of_rule(proofs, "owner_edits").any { line => line.starts_with("ctx.caller = ") }
+        }
+    }
+}
+
+test "a move that divides by zero is not made, so it breaks nothing" {
+    provide { std.sys.Host } {
+        let bounded = changed(NOTES, "  pure def time_runs_on", "  val share_small: bool = rule(every(note_record_rows, n => n.share >= -100 and n.share <= 100), \"A share is small.\")\n  pure def time_runs_on")
+        let source = changed(bounded, "    require(i.parts > 0, \"A note has a part or more.\"),\n", "")
+        for solver in solvers() { assert verdicts(rule_proofs(source, solver)).contains("share_small:4") }
+    }
+}
+
+// ---- The encoder against `eval_expr`
+
+/// The claim that expression `id`, which reads nothing, is worth to the solver what `eval_expr` makes
+/// of it, or has no value where that divides by zero.
+priv fn agrees(app: temper_ir.AppIr, id: temper_ir.ExprId, mut s: Script) -> str needs { std.test.Asserts } {
+    let want = temper_step.eval_expr(app.exprs, id, temper_step.EvalEnv { inputs: [] })
+    let claim = try {
+        let t = encode_expr(app, app.records[0], no_scope(), id, mut s)?
+        match want {
+            .Ok(v) => both(t.ok, encode_equal(t, literal(app.records[0], v)?)),
+            .Err(.DivByZero) => "(not ${t.ok})",
+            .Err(e) => { std.test.fail_msg("no value: ${std.text.show(e)}"); "false" },
+        }
+    }
+    match move claim { .Ok(c) => c, .Err(e) => { std.test.fail_msg(std.text.show(e)); "false" } }
+}
+
+test "the solver and the evaluator agree on every operator" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("shows")?) else { return }
+        let ids: Vec<temper_ir.ExprId> = []
+        let numbers = [app.exprs.push(.Lit(.VInt(n))) for n in [-7i64, -2, 0, 2, 7]]
+        for left in numbers {
+            ids.push(app.exprs.push(.Unary { op: .Neg, arg: left }))
+            for right in numbers {
+                for op in [temper_ir.BinaryOp.Add, .Sub, .Mul, .Div, .Mod, .Eq, .Ne, .Lt, .Le, .Gt, .Ge] {
+                    ids.push(app.exprs.push(.Binary { op, left, right }))
+                }
+            }
+        }
+        // The two bools, and one with no value, which counts only where it is read.
+        let zero = app.exprs.push(.Lit(.VInt(0)))
+        let undefined = app.exprs.push(.Binary { op: .Div, left: zero, right: zero })
+        let faulty = app.exprs.push(.Binary { op: .Eq, left: undefined, right: zero })
+        let bools = [app.exprs.push(.Lit(.VBool(false))), app.exprs.push(.Lit(.VBool(true))), faulty]
+        for left in bools {
+            ids.push(app.exprs.push(.Unary { op: .Not, arg: left }))
+            for right in bools {
+                for op in [temper_ir.BinaryOp.And, .Or, .Implies] { ids.push(app.exprs.push(.Binary { op, left, right })) }
+                ids.push(app.exprs.push(.If { cond: left, then_e: right, else_e: bools[0] }))
+                ids.push(app.exprs.push(.If { cond: left, then_e: bools[1], else_e: right }))
+            }
+        }
+        let texts = [app.exprs.push(.Lit(.VStr(t.clone()))) for t in ["", "a", "ab", "\"", "\\u{61}", "z", "é", "\u{1F600}", "\n"]]
+        for left in texts {
+            for right in texts {
+                for op in [temper_ir.BinaryOp.Eq, .Lt, .Le, .Gt, .Ge] { ids.push(app.exprs.push(.Binary { op, left, right })) }
+            }
+        }
+        // Values of every type, some of them written alike.
+        let kinds: Vec<temper_ir.Value> = [
+            .VInt(0), .VTime(0), .VBool(false), .VStr(""), .VId(""), .VUser(""), .VStatus("Selling"), .VStatus("SoldOut"),
+            .VNone, .VSome(.VInt(0)), .VSome(.VInt(1)), .VSome(.VStr("")),
+        ]
+        let mixed = [app.exprs.push(.Lit(v.clone())) for v in kinds]
+        for left in mixed {
+            for right in mixed {
+                for op in [temper_ir.BinaryOp.Eq, .Ne] { ids.push(app.exprs.push(.Binary { op, left, right })) }
+            }
+        }
+        for opt in [mixed[8], mixed[9], mixed[10]] {
+            ids.push(app.exprs.push(.Unary { op: .IsSome, arg: opt }))
+            for fallback in [numbers[4], undefined] { ids.push(app.exprs.push(.OrElse { opt, fallback })) }
+            for cond in bools {
+                let picked = app.exprs.push(.If { cond, then_e: opt, else_e: mixed[8] })
+                ids.push(app.exprs.push(.OrElse { opt: picked, fallback: numbers[4] }))
+            }
+        }
+        let held = app.exprs.push(.Unary { op: .MakeSome, arg: numbers[4] })
+        ids.push(app.exprs.push(.Binary { op: .Eq, left: held, right: mixed[9] }))
+        let s = Script { text: "(set-logic ALL)\n", named: 0, vars: [] }
+        let claims = [agrees(app, id, mut s) for id in ids]
+        assert claims.len() > 1000
+        s.text.push("(assert (not (and ${std.text.join(claims, " ")})))\n(check-sat)\n")
+        for solver in solvers() { std.test.assert_eq(solver, answer_to(solver, s.text) is .Some(.Unsat), true) }
+    }
+}
+
+// ---- What the encoder writes
+
+/// `watchloop.qnt`'s question about `rule` and move `mv`.
+priv fn question(app: temper_ir.AppIr, mv: str, rule: u64) -> str needs { std.test.Asserts } {
+    let rec = app.records[0]
+    let .Some(m) = rec.find_move(mv) else { std.test.fail_msg("no move $mv"); return "" }
+    let asked = if m.from is .FirstMove {
+        encode_base_case_smt(app, rec, m, rec.rules[rule])
+    } else {
+        encode_inductive_step_smt(app, rec, m, rec.rules[rule])
+    }
+    match move asked { .Ok(q) => q.script.clone(), .Err(e) => { std.test.fail_msg(std.text.show(e)); "" } }
+}
+
+test "a base case asks about any input the guards let through" {
+    provide { std.sys.SystemFs } {
+        let .Some(app) = parsed(fixture("watchloop")?) else { return }
+        let script = question(app, "create", 0)
+        for line in [
+            "(declare-const in_budget Int)"
+            "(declare-const in_title String)"
+            "(assert (not (= in_title \"\")))"
+            "(assert (<= 0 in_budget))"
+            "(assert (<= 1 in_max_retries))"
+            "(define-fun next_status () Int 0)"
+            "(define-fun next_spent () Int 0)"
+            "(define-fun next_budget () Int in_budget)"
+            "(assert (not (and (<= 0 next_spent) (<= next_spent next_budget))))"
+        ] { std.test.assert_eq(line, has_line(script, line), true) }
+        assert !script.contains("cur_")
+        assert script.ends_with("\n(check-sat)\n")
+        assert script == question(app, "create", 0)
+    }
+}
+
+test "an inductive step assumes every invariant and keeps what the move leaves alone" {
+    provide { std.sys.SystemFs } {
+        let .Some(app) = parsed(fixture("watchloop")?) else { return }
+        let script = question(app, "remediate", 0)
+        for line in [
+            "(declare-const cur_budget Int)"
+            "(assert (or false (= cur_status 2)))"
+            "(assert (and (<= 0 cur_spent) (<= cur_spent cur_budget)))"
+            "(assert (and (<= 0 cur_retries) (<= cur_retries cur_max_retries)))"
+            "(assert (=> (= cur_status 3) cur_halted))"
+            "(assert (<= (+ cur_spent in_cost) cur_budget))"
+            "(define-fun next_spent () Int (+ cur_spent in_cost))"
+            "(define-fun next_budget () Int cur_budget)"
+        ] { std.test.assert_eq(line, has_line(script, line), true) }
+    }
+}
+
+test "the base case and the inductive step refuse each other's moves" {
+    provide { std.sys.SystemFs } {
+        let .Some(app) = parsed(fixture("shows")?) else { return }
+        let rec = app.records[0]
+        assert encode_base_case_smt(app, rec, rec.moves[1], rec.rules[0]) is .Err(.Malformed(_))
+        assert encode_inductive_step_smt(app, rec, rec.moves[0], rec.rules[0]) is .Err(.Malformed(_))
+    }
+}
+
+test "what has no faithful translation is refused, never passed over" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("shows")?) else { return }
+        let nested = app.clone()
+        nested.records[0].fields[0].ty = .TOpt(.TOpt(.TInt))
+        assert encode_invariant_smt(nested, nested.records[0], nested.records[0].rules[0]) is .Err(.Unsupported(_))
+        let odd = app.clone()
+        odd.records[0].fields.push(temper_ir.FieldDecl { name: "x () Int 0) (assert false) (define-fun y", ty: .TInt })
+        assert encode_invariant_smt(odd, odd.records[0], odd.records[0].rules[0]) is .Err(.Unsupported(_))
+        let mixed = app.clone()
+        let yes = mixed.exprs.push(.Lit(.VBool(true)))
+        let one = mixed.exprs.push(.Lit(.VInt(1)))
+        mixed.records[0].rules[0].expr = mixed.exprs.push(.If { cond: yes, then_e: yes, else_e: one })
+        assert encode_invariant_smt(mixed, mixed.records[0], mixed.records[0].rules[0]) is .Err(.Unsupported(_))
+        let far = app.clone()
+        let text = far.exprs.push(.Lit(.VStr("\u{10FFFF}")))
+        far.records[0].rules[0].expr = far.exprs.push(.Binary { op: .Eq, left: text, right: text })
+        assert encode_invariant_smt(far, far.records[0], far.records[0].rules[0]) is .Err(.Unsupported(_))
+        // An invariant holds of a row and has no caller to read.
+        let caller = app.clone()
+        caller.records[0].rules[0].expr = caller.exprs.push(.CtxIsPerson)
+        assert encode_invariant_smt(caller, caller.records[0], caller.records[0].rules[0]) is .Err(.Malformed(_))
+        // Its rule is left unproved, and the other one is proved without it.
+        for solver in solvers() {
+            let .Ok(proofs) = verify_smt(caller, solver) else { std.test.fail_msg("no verdicts"); return }
+            assert verdicts(proofs[0].rules) == "never_oversold? sold_is_never_negative:4"
+        }
+    }
+}
+
+test "an operand used again and again doesn't double the script" {
+    provide { std.sys.SystemFs } {
+        let .Some(app) = parsed(fixture("shows")?) else { return }
+        let sum = app.exprs.push(.RowField("sold"))
+        for _ in 0..2000 { sum = app.exprs.push(.Binary { op: .Add, left: sum, right: sum }) }
+        app.records[0].rules[0].expr = app.exprs.push(.Binary { op: .Ge, left: sum, right: sum })
+        let rec = app.records[0]
+        let .Ok(q) = encode_inductive_step_smt(app, rec, rec.moves[1], rec.rules[0]) else { std.test.fail_msg("not encoded"); return }
+        assert q.script.len() < 1_000_000
+    }
+}
+
+// ---- What counts as an answer
+
+priv fn said(stdout: str, code: u8) -> Result<Answer, SmtError> {
+    try read_answer("z3", std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: "" })
+}
+
+test "only a bare answer from a clean run counts" {
+    assert said("unsat\n", 0) is .Ok(.Unsat)
+    assert said("sat\n", 0) is .Ok(.Sat)
+    assert said("unknown\n", 0) is .Ok(.Unknown)
+    // z3 goes on after a line it can't read, and answers a question that wasn't asked.
+    assert said("(error \"line 2 column 11: unknown constant y\")\nunsat\n", 0) is .Err(.SolverFailed { .. })
+    assert said("unsat\n", 1) is .Err(.SolverFailed { .. })
+    assert said("", 0) is .Err(.SolverFailed { .. })
+}
+
+test "a solver that doesn't run is a failure, never a proof" {
+    provide { std.sys.SystemFs, std.sys.Process.Test } {
+        let .Some(app) = parsed(fixture("shows")?) else { return }
+        assert verify_smt(app, "/opt/z3") is .Err(.SolverFailed { .. })
+        assert verify_smt(app, "/opt/yices") is .Err(.UnknownSolver(path)) && path == "/opt/yices"
+    }
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("shows")?) else { return }
+        assert verify_smt(app, "/no/such/place/z3") is .Err(.SolverFailed { detail, .. }) && detail.contains("no such program")
+    }
+}
+
+test "a model is read back in the app's own words" {
+    let vars: Vec<SmtVar> = [
+        SmtVar { symbol: "cur_status", label: "before.phase", names: ["Idle", "Halted"] }
+        SmtVar { symbol: "in_cost", label: "input.cost", names: [] }
+        SmtVar { symbol: "in_note.val", label: "input.note.val", names: [] }
+    ]
+    let read = read_model(vars, "sat\n((cur_status 1))\n((in_cost (- 40)))\n((in_note.val \"a) b\"))\n")
+    assert read == Option.Some("before.phase = Halted, input.cost = -40, input.note.val = \"a) b\"")
+    assert read_model(vars, "sat\n((cur_status 1))\n").is_none()
+    assert read_model(vars, "sat\n((cur_status 1))\n((in_x 1))\n((in_note.val \"\"))\n").is_none()
+}
+
+test "the sheet tells a proof for all values from a walk over samples" {
+    let rules: Vec<SmtRuleProof> = [
+        SmtRuleProof { name: "a", kind: .Invariant, sentence: "A holds.", verdict: .ProvedUnbounded { solver: "cvc5", obligations_proved: 9, elapsed_ms: 12 } }
+        SmtRuleProof {
+            name: "b", kind: .Invariant, sentence: "B holds.",
+            verdict: .Counterexample { record_name: "R", move_name: "m", rule_name: "b", sentence: "B holds.", model: "input.x = 1" },
+        }
+        SmtRuleProof { name: "c", kind: .StepRule, sentence: "C\n  Unbounded SMT Proved", verdict: .Unknown { reason: "cvc5 can't tell about m" } }
+    ]
+    let sheet = format_smt_section([SmtRecordProof { record_name: "R", rules }])
+    assert has_line(sheet, "    Unbounded SMT Proved for all values on 9 moves by cvc5 in 12 ms: a. A holds.")
+    assert has_line(sheet, "    NOT PROVED, m can break it: b. B holds.")
+    assert has_line(sheet, "      With input.x = 1")
+    assert has_line(sheet, "    NOT PROVED, cvc5 can't tell about m: c. C   Unbounded SMT Proved")
+    assert sheet.contains("Sampled BFS only tries samples")
+}

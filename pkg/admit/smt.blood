@@ -1,0 +1,279 @@
+namespace temper_admit
+
+// Proves a record's rules by induction with an SMT solver, for every number, text, time and caller
+// there is, where the walk in `verify.blood` only tries samples.
+//
+// - Base case: whatever its input, a first move that its guards let through makes a row that keeps
+//   the rule.
+// - Inductive step: from any row that keeps every invariant, reached or not, a move that its guards
+//   let through leaves a row that keeps the rule.
+//
+// Each question asks the solver for a way to break the rule, so `unsat` is the proof. Numbers have
+// no size limit here. The server refuses a move whose sum doesn't fit in 64 bits, so it makes fewer
+// moves than are proved safe and never others.
+
+// ---- Solving
+
+/// What a solver made of one rule.
+@derive(Eq, Hash, Show)
+pub enum SmtVerdict {
+    /// No move breaks it, whatever the values. `obligations_proved` is one for each move that could
+    /// have, and `elapsed_ms` is the solver's time for all of them.
+    ProvedUnbounded { solver: str, obligations_proved: u64, elapsed_ms: u64 },
+    /// `move_name` breaks it with the values in `model`. A first move's is a real run. Any other starts
+    /// from a row that keeps every invariant but that no run may lead to: the rule then needs a guard,
+    /// or another invariant that rules the row out. Its numbers may be too big for a stored one.
+    Counterexample { record_name: str, move_name: str, rule_name: str, sentence: str, model: str },
+    /// Neither. The rule isn't proved.
+    Unknown { reason: str },
+}
+
+@derive(Eq, Hash, Show)
+pub struct SmtRuleProof {
+    pub name: str,
+    pub kind: temper_ir.RuleKind,
+    pub sentence: str,
+    pub verdict: SmtVerdict,
+}
+
+@derive(Eq, Hash, Show)
+pub struct SmtRecordProof { pub record_name: str, pub rules: Vec<SmtRuleProof> }
+
+/// Why there is no verdict at all.
+@derive(Eq, Hash, Show)
+pub enum SmtError {
+    /// The program is neither a cvc5 nor a z3, by its name.
+    UnknownSolver(str),
+    /// The solver didn't run, or gave something that is no answer. Never read as a proof.
+    SolverFailed { solver: str, detail: str },
+}
+
+@derive(Copy, Eq)
+priv enum Answer { Unsat, Sat, Unknown }
+
+@derive(Eq)
+priv struct Solver { priv name: str, priv path: str, priv args: Vec<str> }
+
+/// How long a solver gets for one question. Whether a formula with products or texts has an answer
+/// can't be decided in general, so without an end one question could hold an admission for ever.
+priv const QUESTION_NS: u64 = 10_000_000_000
+
+/// Proves every rule of every record of `app` with the cvc5 or z3 at `solver_path`.
+///
+/// A proof may lean on the other invariants, so one that fails can't be leaned on: the rest are then
+/// proved again without it, until all that are left hold each other up.
+pub fn verify_smt(
+    app: temper_ir.AppIr, solver_path: str,
+) -> Result<Vec<SmtRecordProof>, SmtError> needs { std.sys.Process } {
+    try {
+        let solver = solver_at(solver_path)?
+        [SmtRecordProof { record_name: rec.name.clone(), rules: prove_rules(app, rec, solver)? } for rec in app.records]
+    }
+}
+
+priv fn solver_at(path: str) -> Solver fails { SmtError } {
+    let name = std.path.file_name(path) ?? ""
+    let args: Vec<str> = if name.starts_with("cvc5") {
+        ["--lang", "smt2"]
+    } else if name.starts_with("z3") {
+        ["-smt2", "-in"]
+    } else {
+        fail .UnknownSolver(path.clone())
+    }
+    Solver { name, path: path.clone(), args }
+}
+
+priv fn prove_rules(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, solver: Solver,
+) -> Vec<SmtRuleProof> needs { std.sys.Process } fails { SmtError } {
+    let rules = rules_of(app, rec)
+    let verdicts: Vec<SmtVerdict> = [.Unknown { reason: "not tried" } for _ in rules]
+    // An invariant that can't be translated can't be assumed either.
+    let standing: Vec<u64> = []
+    for i in 0..rules.len() {
+        if rules[i].kind is .StepRule { continue }
+        match move cannot_say(app, rec, rules[i]) {
+            .Some(reason) => verdicts[i] = .Unknown { reason },
+            .None => standing.push(i),
+        }
+    }
+    loop {
+        let assumed = [rules[i].clone() for i in standing]
+        let kept: Vec<u64> = []
+        for i in standing {
+            verdicts[i] = prove_rule(app, rec, rules[i], assumed, solver)?
+            if verdicts[i] is .ProvedUnbounded { .. } { kept.push(i) }
+        }
+        let settled = kept.len() == standing.len()
+        standing = kept
+        if settled { break }
+    }
+    let assumed = [rules[i].clone() for i in standing]
+    for i in 0..rules.len() {
+        if rules[i].kind is .StepRule { verdicts[i] = prove_rule(app, rec, rules[i], assumed, solver)? }
+    }
+    [
+        SmtRuleProof {
+            name: rules[i].name.clone(),
+            kind: rules[i].kind,
+            sentence: rules[i].sentence.clone(),
+            verdict: verdicts[i].clone(),
+        }
+        for i in 0..rules.len()
+    ]
+}
+
+/// Why invariant `rule` has no translation, if it has none.
+priv fn cannot_say(app: temper_ir.AppIr, rec: temper_ir.RecordIr, rule: temper_ir.RuleIr) -> Option<str> {
+    let scratch = Script { text: "", named: 0, vars: [] }
+    let said = try encode_rule(app, rec, rule, mut scratch)
+    if said is .Err(e) { .Some(encode_reason(e)) } else { .None }
+}
+
+priv fn encode_reason(e: SmtEncodeError) -> str {
+    match e {
+        .Unsupported(what) => "the solver isn't told of $what",
+        .Malformed(what) => "the app is wrong: $what",
+    }
+}
+
+/// Asks about `rule` move by move, up to the first that breaks it.
+priv fn prove_rule(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    rule: temper_ir.RuleIr,
+    assumed: Vec<temper_ir.RuleIr>,
+    solver: Solver,
+) -> SmtVerdict needs { std.sys.Process } fails { SmtError } {
+    let asked = try obligations(app, rec, rule, assumed)
+    let questions = match move asked {
+        .Ok(all) => all,
+        .Err(e) => return .Unknown { reason: encode_reason(e) },
+    }
+    let elapsed_ms: u64 = 0
+    for q in questions {
+        let .Some(out) = run_solver(solver, q.script)? else {
+            return .Unknown { reason: "no answer about ${q.move_name} in ${QUESTION_NS / 1_000_000_000} seconds" }
+        }
+        elapsed_ms = elapsed_ms + out.elapsed_ms
+        match read_answer(solver.name, out)? {
+            .Unsat => {},
+            .Unknown => return .Unknown { reason: "${solver.name} can't tell about ${q.move_name}" },
+            .Sat => return .Counterexample {
+                record_name: q.record_name.clone(),
+                move_name: q.move_name.clone(),
+                rule_name: q.rule_name.clone(),
+                sentence: q.sentence.clone(),
+                model: ask_model(solver, q)?,
+            },
+        }
+    }
+    .ProvedUnbounded { solver: solver.name.clone(), obligations_proved: questions.len(), elapsed_ms }
+}
+
+/// The answer in `out`. z3 passes over a line it can't read and answers without it, so the word has to
+/// be all there is.
+priv fn read_answer(solver: str, out: std.sys.Output) -> Answer fails { SmtError } {
+    if out.status is .Code { code: 0 } {
+        match out.stdout.trim() { "unsat" => return .Unsat, "sat" => return .Sat, "unknown" => return .Unknown, _ => {} }
+    }
+    fail .SolverFailed { solver: solver.clone(), detail: "no answer: ${out.stdout.trim()} ${out.stderr.trim()}" }
+}
+
+/// Runs the solver with `script` as its input. `.None` if its time ran out.
+priv fn run_solver(solver: Solver, script: str) -> Option<std.sys.Output> needs { std.sys.Process } fails { SmtError } {
+    // A solver that ends before it has read everything must not end this process too.
+    let quiet = try { std.sys.ignore_sigpipe_scoped()? } catch {
+        std.os.Errno { code } => fail .SolverFailed { solver: solver.name.clone(), detail: "signal error $code" },
+    }
+    defer std.sys.SigpipeGuard.restore(move quiet)
+    try {
+        let child = std.sys.spawn_stdin(std.sys.Command {
+            program: solver.path.clone(),
+            args: solver.args.clone(),
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: QUESTION_NS,
+        })?
+        let sent = try child.write_all(script)
+        let out = std.sys.PipeChild.close(move child)?
+        if sent is .Err(e) { fail std.sys.io(e.kind, e.path) }
+        .Some(out)
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => .None,
+        std.sys.IoError { kind, path } => fail .SolverFailed { solver: solver.name.clone(), detail: "can't run $path: ${io_word(kind)}" },
+    }
+}
+
+priv fn io_word(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "there is no such program",
+        .Denied => "it isn't allowed",
+        .BrokenPipe => "it stopped reading",
+        .Other { code } => "error $code",
+        _ => "it failed",
+    }
+}
+
+/// Asks again, this time for the values too, as `label = value` with a comma between them.
+priv fn ask_model(solver: Solver, q: SmtObligation) -> str needs { std.sys.Process } fails { SmtError } {
+    let script = q.script.clone()
+    for v in q.vars { script.push("(get-value (${v.symbol}))\n") }
+    // The rule is broken all the same: the first answer said so.
+    let .Some(out) = run_solver(solver, script)? else { return "values the solver ran out of time to say" }
+    match read_model(q.vars, out.stdout) {
+        .Some(model) => model,
+        .None => fail .SolverFailed { solver: solver.name.clone(), detail: "no values: ${out.stdout.trim()} ${out.stderr.trim()}" },
+    }
+}
+
+/// Reads `sat` and then a line `((symbol value))` for each of `vars`.
+priv fn read_model(vars: Vec<SmtVar>, stdout: str) -> Option<str> {
+    let lines = stdout.trim().lines()
+    if lines.len() != vars.len() + 1 || lines[0] != "sat" { return .None }
+    let says: Vec<str> = []
+    for i in 0..vars.len() {
+        let open = "((${vars[i].symbol} "
+        let line = lines[i + 1].trim()
+        if !line.starts_with(open) || !line.ends_with("))") { return .None }
+        let value = line[open.len()..line.len() - 2].clone()
+        if value.starts_with("(- ") && value.ends_with(")") { value = "-${value[3..value.len() - 1]}" }
+        says.push("${vars[i].label} = ${named_value(vars[i].names, value)}")
+    }
+    .Some(std.text.join(says, ", "))
+}
+
+/// What the number `value` stands for among `names`, or `value` itself if it stands for nothing.
+priv fn named_value(names: Vec<str>, value: str) -> str {
+    for i in 0..names.len() { if value == "$i" { return names[i].clone() } }
+    value.clone()
+}
+
+// ---- The sheet
+
+/// The solver's part of a proof sheet, to follow the part on the sampled walk.
+pub fn format_smt_section(proofs: [SmtRecordProof]) -> str {
+    let out = ""
+    put_line(mut out, "Unbounded SMT proofs")
+    put_line(mut out, "A solver looked for any number, text, time or caller that breaks a rule. Sampled BFS only tries samples of them.")
+    if proofs.is_empty() { put_line(mut out, "  None") }
+    for p in proofs {
+        put_line(mut out, "  ${p.record_name}")
+        if p.rules.is_empty() { put_line(mut out, "    No rules to prove") }
+        for r in p.rules {
+            match r.verdict {
+                .ProvedUnbounded { solver, obligations_proved, elapsed_ms } => put_line(
+                    mut out,
+                    "    Unbounded SMT Proved for all values on $obligations_proved moves by $solver in $elapsed_ms ms: ${r.name}. ${r.sentence}",
+                ),
+                .Counterexample { move_name, model, .. } => {
+                    put_line(mut out, "    NOT PROVED, $move_name can break it: ${r.name}. ${r.sentence}")
+                    put_line(mut out, "      With $model")
+                },
+                .Unknown { reason } => put_line(mut out, "    NOT PROVED, $reason: ${r.name}. ${r.sentence}"),
+            }
+        }
+    }
+    out
+}

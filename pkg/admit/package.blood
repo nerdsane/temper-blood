@@ -10,5 +10,5 @@ Package {
         Dep { name: "temper_step", caps: [] }
     ]
     caps: []
-    test_caps: [.Fs]
+    test_caps: [.Env, .Fs, .Process]
 }

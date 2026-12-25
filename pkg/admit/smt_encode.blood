@@ -1,0 +1,605 @@
+namespace temper_admit
+
+// Writes a rule and a move as SMT-LIB 2, for the solver `smt.blood` runs. All of it is pure.
+
+// ---- What can go wrong
+
+/// Why an expression has no translation. Nothing is ever left out or guessed.
+@derive(Eq, Hash, Show)
+pub enum SmtEncodeError {
+    /// Fine in an app, but this encoder has no faithful way to say it.
+    Unsupported(str),
+    /// The app is wrong: making the move or checking the rule would fail too.
+    Malformed(str),
+}
+
+/// A constant the solver picks a value for. `names` are what its numbers stand for, if they stand
+/// for something, as a status's do.
+@derive(Eq, Hash, Show)
+pub struct SmtVar { pub symbol: str, pub label: str, pub names: Vec<str> }
+
+/// One question about one rule and one move. `script` ends in `(check-sat)`: `unsat` proves it, and
+/// after `sat` the values of `vars` are the counterexample.
+@derive(Eq, Hash, Show)
+pub struct SmtObligation {
+    pub record_name: str,
+    pub move_name: str,
+    pub rule_name: str,
+    pub sentence: str,
+    pub script: str,
+    pub vars: Vec<SmtVar>,
+}
+
+// ---- The questions
+
+/// Every question that together proves `rule`: one for each move that could break it. A step rule
+/// says nothing of a first move, which has no row before it.
+pub fn encode_invariant_smt(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    rule: temper_ir.RuleIr,
+) -> Result<Vec<SmtObligation>, SmtEncodeError> {
+    try obligations(app, rec, rule, invariants_of(app, rec))
+}
+
+/// Whether first move `mv` can make a row that breaks the invariant `rule`.
+pub fn encode_base_case_smt(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    mv: temper_ir.MoveIr,
+    rule: temper_ir.RuleIr,
+) -> Result<SmtObligation, SmtEncodeError> {
+    try {
+        if !(mv.from is .FirstMove) { fail SmtEncodeError.Malformed("${mv.name} is not a first move") }
+        if rule.kind is .StepRule { fail SmtEncodeError.Malformed("a first move has no row before it for ${rule.name} to read") }
+        obligation(app, rec, mv, rule, [])?
+    }
+}
+
+/// Whether `mv` can break `rule` from a row that keeps every invariant of the record.
+pub fn encode_inductive_step_smt(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    mv: temper_ir.MoveIr,
+    rule: temper_ir.RuleIr,
+) -> Result<SmtObligation, SmtEncodeError> {
+    try {
+        if mv.from is .FirstMove { fail SmtEncodeError.Malformed("${mv.name} is a first move, with no row before it") }
+        obligation(app, rec, mv, rule, invariants_of(app, rec))?
+    }
+}
+
+priv fn invariants_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<temper_ir.RuleIr> {
+    [r.clone() for r in rules_of(app, rec) if r.kind is .Invariant]
+}
+
+priv fn obligations(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    rule: temper_ir.RuleIr,
+    assumed: Vec<temper_ir.RuleIr>,
+) -> Vec<SmtObligation> fails { SmtEncodeError } {
+    let out: Vec<SmtObligation> = []
+    for mv in rec.moves {
+        if mv.from is .FirstMove && rule.kind is .StepRule { continue }
+        out.push(obligation(app, rec, mv, rule, assumed)?)
+    }
+    out
+}
+
+/// Whether `mv` can break `rule`. A first move starts from no row, so it assumes nothing.
+priv fn obligation(
+    app: temper_ir.AppIr,
+    rec: temper_ir.RecordIr,
+    mv: temper_ir.MoveIr,
+    rule: temper_ir.RuleIr,
+    assumed: Vec<temper_ir.RuleIr>,
+) -> SmtObligation fails { SmtEncodeError } {
+    let s = Script { text: "(set-option :produce-models true)\n(set-logic ALL)\n", named: 0, vars: [] }
+    for d in mv.inputs { declare_field(mut s, "in", "input", rec, d)? }
+    declare_ctx(mut s)
+    let before = match mv.from {
+        .FirstMove => "",
+        .Statuses(allowed) => {
+            declare_row(mut s, rec, allowed)?
+            for r in assumed { let held = encode_rule(app, rec, r, mut s)?; s.assert(held) }
+            "cur"
+        },
+    }
+    let scope = Scope { row: before, inputs: mv.inputs.clone(), ctx: true, ..no_scope() }
+    for g in mv.guards { let open = encode_condition(app, rec, scope, g.expr, mut s)?; s.assert(open) }
+    define_next_row(app, rec, mv, scope, mut s)?
+    let goal = if rule.kind is .Invariant {
+        encode_condition(app, rec, Scope { row: "next", ..no_scope() }, rule.expr, mut s)?
+    } else {
+        encode_condition(app, rec, Scope { old_row: "cur", new_row: "next", ctx: true, ..no_scope() }, rule.expr, mut s)?
+    }
+    s.assert("(not $goal)")
+    s.text.push("(check-sat)\n")
+    let Script { text, vars, .. } = move s
+    SmtObligation {
+        record_name: rec.name.clone(),
+        move_name: mv.name.clone(),
+        rule_name: rule.name.clone(),
+        sentence: rule.sentence.clone(),
+        vars: [v.clone() for v in vars if !v.symbol.starts_with("ctx_") || is_read(text, v.symbol)],
+        script: text,
+    }
+}
+
+/// Whether a caller's value is read by more than its own declaration and its range.
+priv fn is_read(script: str, symbol: str) -> bool {
+    match symbol {
+        "ctx_cause" | "ctx_who" => script.contains("(= $symbol "),
+        _ => script.split(symbol).len() > 2,
+    }
+}
+
+/// That invariant `rule` holds of the row before the move.
+priv fn encode_rule(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, rule: temper_ir.RuleIr, mut s: Script,
+) -> str fails { SmtEncodeError } {
+    encode_condition(app, rec, Scope { row: "cur", ..no_scope() }, rule.expr, mut s)?
+}
+
+/// Any row at all whose status is one of `allowed`.
+priv fn declare_row(mut s: Script, rec: temper_ir.RecordIr, allowed: Vec<str>) fails { SmtEncodeError } {
+    s.declare("cur_status", "before.${rec.status_field}", .Status, rec.statuses)
+    let places = [status_tag(rec, name)? for name in allowed]
+    let any = "false"
+    for tag in places { any = "(or $any (= cur_status $tag))" }
+    s.assert(any)
+    for f in rec.fields { declare_field(mut s, "cur", "before", rec, f)? }
+}
+
+/// Defines the row `mv` leaves as `next_..`, every value of it read on the row before.
+///
+/// The move's follow-ons are not looked at. All they can do to the row is refuse the move by dividing
+/// by zero, so a proof here stands with or without them.
+priv fn define_next_row(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, mv: temper_ir.MoveIr, scope: Scope, mut s: Script,
+) fails { SmtEncodeError } {
+    let first = mv.from is .FirstMove
+    let status = "cur_status"
+    if mv.next_status is .Some(id) {
+        let t = encode_expr(app, rec, scope, id, mut s)?
+        if !(t.kind is .Plain(.Status)) { fail .Malformed("${mv.name} sets the status to ${t.kind.word()}") }
+        s.assert(t.ok)
+        status = t.val.clone()
+    } else if first {
+        fail .Malformed("${mv.name} makes a row with no status")
+    }
+    s.define("next_status", "after.${rec.status_field}", .Status, status, rec.statuses)
+    // The server refuses a status the record doesn't have, which an input could name.
+    s.assert("(and (<= 0 next_status) (< next_status ${rec.statuses.len()}))")
+    let written = Map.new<str, Term>()
+    for u in mv.updates {
+        let .Some(f) = rec.find_field(u.field) else { fail .Malformed("${mv.name} writes ${u.field}, which is no field of ${rec.name}") }
+        let t = encode_expr(app, rec, scope, u.expr, mut s)?
+        s.assert(t.ok)
+        written.insert(u.field.clone(), t.as_kind(kind_of(f.ty)?, u.field)?)
+    }
+    for f in rec.fields {
+        let sym = field_symbol("next", f.name)?
+        let label = "after.${f.name}"
+        let t = match written.get_cloned(f.name) {
+            .Some(t) => t,
+            .None => {
+                if first { fail .Malformed("${mv.name} makes a row with no ${f.name}") }
+                field_term(rec.fields, "cur", f.name)?
+            },
+        }
+        let names = names_for(rec, t.kind)
+        match t.kind {
+            .Plain(sort) => s.define(sym, label, sort, t.val, names),
+            .Opt(held) => {
+                s.define("$sym.some", "$label.some", .Bool, t.some, [])
+                if held is .Some(sort) { s.define("$sym.val", "$label.val", sort, t.val, names) }
+            },
+        }
+    }
+}
+
+// ---- The script
+
+/// A script as it is written: `named` counts the parts it gave a name to.
+priv struct Script { priv text: str, priv named: u64, priv vars: Vec<SmtVar> }
+
+priv fn Script.assert(mut s: Script, cond: str) { if cond != "true" { s.text.push("(assert $cond)\n") } }
+
+/// A constant that can be anything of its sort.
+priv fn Script.declare(mut s: Script, symbol: str, label: str, sort: Sort, names: Vec<str>) {
+    s.text.push("(declare-const $symbol ${sort.smt()})\n")
+    s.vars.push(SmtVar { symbol: symbol.clone(), label: label.clone(), names: names.clone() })
+}
+
+/// A constant that is `value`.
+priv fn Script.define(mut s: Script, symbol: str, label: str, sort: Sort, value: str, names: Vec<str>) {
+    s.text.push("(define-fun $symbol () ${sort.smt()} $value)\n")
+    s.vars.push(SmtVar { symbol: symbol.clone(), label: label.clone(), names: names.clone() })
+}
+
+/// The longest text that is written out where it is used. An operand can appear several times in what
+/// uses it, so without names a script could double in size with each step of an expression.
+priv const INLINE_LEN: u64 = 160
+
+/// `value`, or a name for it if it is long.
+priv fn Script.short(mut s: Script, sort: Sort, move value: str) -> str {
+    if value.len() <= INLINE_LEN { return value }
+    let name = "part.${s.named}"
+    s.named = s.named + 1
+    s.text.push("(define-fun $name () ${sort.smt()} $value)\n")
+    name
+}
+
+const CAUSES: [str; 5] = ["ByRequest", "ByTimer", "ByIntent", "ByMessage", "ByEffectAnswer"]
+const CALLERS: [str; 6] = ["Person", "Agent", "App", "Platform", "Hook", "Anonymous"]
+
+/// Any caller, cause and time. Only a person and an agent have somebody behind them.
+priv fn declare_ctx(mut s: Script) {
+    s.declare("ctx_now", "ctx.now", .Time, [])
+    s.declare("ctx_own_id", "ctx.own_id", .Id, [])
+    s.declare("ctx_cause", "ctx.cause", .Int, [c.clone() for c in CAUSES])
+    s.assert("(<= 0 ctx_cause 4)")
+    s.declare("ctx_who", "ctx.caller", .Int, [c.clone() for c in CALLERS])
+    s.assert("(<= 0 ctx_who 5)")
+    s.declare("ctx_agent_kind", "ctx.agent_kind", .Str, [])
+    s.declare("ctx_acting_for", "ctx.acting_for", .User, [])
+}
+
+priv fn cause_tag(cause: temper_ir.Cause) -> u64 {
+    match cause { .ByRequest => 0, .ByTimer => 1, .ByIntent => 2, .ByMessage => 3, .ByEffectAnswer => 4 }
+}
+
+priv fn declare_field(
+    mut s: Script, prefix: str, says: str, rec: temper_ir.RecordIr, f: temper_ir.FieldDecl,
+) fails { SmtEncodeError } {
+    let sym = field_symbol(prefix, f.name)?
+    let label = "$says.${f.name}"
+    let kind = kind_of(f.ty)?
+    let names = names_for(rec, kind)
+    match kind {
+        .Plain(sort) => s.declare(sym, label, sort, names),
+        .Opt(held) => {
+            s.declare("$sym.some", "$label.some", .Bool, [])
+            if held is .Some(sort) { s.declare("$sym.val", "$label.val", sort, names) }
+        },
+    }
+}
+
+priv fn names_for(rec: temper_ir.RecordIr, kind: Kind) -> Vec<str> {
+    if kind.sort() is .Some(.Status) { rec.statuses.clone() } else { [] }
+}
+
+/// The symbol of field `name`. Only a letter, a digit or `_` can be in one, so a name can't write
+/// script of its own, and a `.` in a symbol always comes from here.
+priv fn field_symbol(prefix: str, name: str) -> str fails { SmtEncodeError } {
+    if name.is_empty() { fail .Unsupported("a field with no name") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { fail .Unsupported("the field name `$name`") }
+    }
+    // `cur_status` is the record's status, whatever the app calls it, and this is another field.
+    if name == "status" { "${prefix}_status.field" } else { "${prefix}_$name" }
+}
+
+// ---- Values
+
+@derive(Copy, Eq)
+priv enum Sort { Int, Time, Bool, Str, Status, Id, User }
+
+/// A value's type. `.Opt(.None)` is that of a bare `None`, which could be any option.
+@derive(Copy, Eq)
+priv enum Kind { Plain(Sort), Opt(Option<Sort>) }
+
+/// An expression in the solver's words. An option is a pair: `some`, whether it holds a value, and
+/// `val`, that value, which means nothing while `some` is false. `ok` is whether the expression has
+/// a value at all, which a division by zero doesn't.
+priv struct Term { priv kind: Kind, priv val: str, priv some: str, priv ok: str }
+
+priv fn Sort.smt(s: Sort) -> str {
+    match s { .Int | .Time | .Status => "Int", .Bool => "Bool", .Str | .Id | .User => "String" }
+}
+
+priv fn Sort.word(s: Sort) -> str {
+    match s {
+        .Int => "a number", .Time => "a time", .Bool => "a bool", .Str => "a text", .Status => "a status", .Id => "an id", .User => "a user",
+    }
+}
+
+/// What a value of the type is or holds.
+priv fn Kind.sort(k: Kind) -> Option<Sort> { match k { .Plain(s) => .Some(s), .Opt(held) => held } }
+
+priv fn Kind.word(k: Kind) -> str { match k { .Plain(s) => s.word(), .Opt(_) => "an option" } }
+
+priv fn plain(sort: Sort, val: str) -> Term { Term { kind: .Plain(sort), val: val.clone(), some: "true", ok: "true" } }
+
+priv fn bare_none() -> Term { Term { kind: .Opt(.None), val: "", some: "false", ok: "true" } }
+
+priv fn sort_of(ty: temper_ir.FieldType) -> Sort fails { SmtEncodeError } {
+    match ty {
+        .TInt | .TMillis => .Int,
+        .TBool => .Bool,
+        .TStr => .Str,
+        .TStatus => .Status,
+        .TId(_) => .Id,
+        .TUser => .User,
+        .TTime => .Time,
+        .TOpt(_) => fail .Unsupported("an option of an option"),
+    }
+}
+
+priv fn kind_of(ty: temper_ir.FieldType) -> Kind fails { SmtEncodeError } {
+    match ty { .TOpt(held) => .Opt(.Some(sort_of(held)?)), _ => .Plain(sort_of(ty)?) }
+}
+
+/// `t` as a value of field `field`, whose type is `want`.
+priv fn Term.as_kind(move t: Term, want: Kind, field: str) -> Term fails { SmtEncodeError } {
+    if t.kind == want { return t }
+    if t.kind is .Opt(.None) && want is .Opt(.Some(sort)) {
+        let any = match sort { .Bool => "false", .Str | .Id | .User => "\"\"", .Int | .Time | .Status => "0" }
+        return Term { kind: want, val: any, some: "false", ok: t.ok.clone() }
+    }
+    fail .Malformed("$field is ${want.word()} and is given ${t.kind.word()}")
+}
+
+/// The value of field `name` in the row or input whose symbols start with `prefix`.
+priv fn field_term(fields: [temper_ir.FieldDecl], prefix: str, name: str) -> Term fails { SmtEncodeError } {
+    for f in fields {
+        if f.name != name { continue }
+        let sym = field_symbol(prefix, name)?
+        return match kind_of(f.ty)? {
+            .Plain(sort) => plain(sort, sym),
+            .Opt(held) => Term { kind: .Opt(held), val: "$sym.val", some: "$sym.some", ok: "true" },
+        }
+    }
+    fail .Malformed("nothing here has a field `$name`")
+}
+
+priv fn status_tag(rec: temper_ir.RecordIr, name: str) -> u64 fails { SmtEncodeError } {
+    for i in 0..rec.statuses.len() { if rec.statuses[i] == name { return i } }
+    fail .Malformed("${rec.name} has no status `$name`")
+}
+
+priv fn literal(rec: temper_ir.RecordIr, v: temper_ir.Value) -> Term fails { SmtEncodeError } {
+    match v {
+        .VInt(n) => plain(.Int, int_text(n)),
+        .VTime(n) => plain(.Time, int_text(n)),
+        .VBool(b) => plain(.Bool, "$b"),
+        .VStr(t) => plain(.Str, str_text(t)?),
+        .VId(t) => plain(.Id, str_text(t)?),
+        .VUser(t) => plain(.User, str_text(t)?),
+        .VStatus(name) => plain(.Status, "${status_tag(rec, name)?}"),
+        .VNone => bare_none(),
+        .VSome(held) => some_of(literal(rec, held)?)?,
+    }
+}
+
+priv fn some_of(move t: Term) -> Term fails { SmtEncodeError } {
+    let .Plain(sort) = t.kind else { fail .Unsupported("an option of an option") }
+    t.kind = .Opt(.Some(sort))
+    t
+}
+
+/// SMT-LIB has no negative literals.
+priv fn int_text(n: i64) -> str {
+    let digits = "$n"
+    if n < 0 { "(- ${digits[1..digits.len()]})" } else { digits }
+}
+
+/// The largest character an SMT-LIB text can hold.
+priv const MAX_CHAR: u32 = 0x2FFFF
+
+priv fn str_text(text: str) -> str fails { SmtEncodeError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for c in text.chars() {
+        if c > MAX_CHAR { fail .Unsupported("a character past U+2FFFF in a text") }
+        if c == 34 {
+            out.push_str("\"\"")
+        } else if c < 32 || c > 126 || c == 92 {
+            out.push_str("\\u{")
+            out.push_hex(c.to_u64(), 5, .Lower)
+            out.push_str("}")
+        } else {
+            out.push_byte(c.to_u8())
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+// ---- Expressions
+
+/// What an expression may read. `row`, `old_row` and `new_row` are what the symbols of that row start
+/// with, or empty where there is no such row.
+priv struct Scope {
+    priv row: str,
+    priv old_row: str,
+    priv new_row: str,
+    priv inputs: Vec<temper_ir.FieldDecl>,
+    priv ctx: bool,
+}
+
+priv fn no_scope() -> Scope { Scope { row: "", old_row: "", new_row: "", inputs: [], ctx: false } }
+
+/// That the condition `id` has a value, and it is true.
+priv fn encode_condition(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, scope: Scope, id: temper_ir.ExprId, mut s: Script,
+) -> str fails { SmtEncodeError } {
+    let t = encode_expr(app, rec, scope, id, mut s)?
+    both(t.ok, bool_val(t)?)
+}
+
+/// Translates the parts of `id` from the smallest up. A part comes after its operands in the pool, so
+/// it never has to call itself, however deep an app's expression goes.
+priv fn encode_expr(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, scope: Scope, id: temper_ir.ExprId, mut s: Script,
+) -> Term fails { SmtEncodeError } {
+    let reads = no_reads()
+    add_reads(app.exprs, id, mut reads)
+    let parts = [at for at in reads.seen.items_view()]
+    parts.sort_by { a, b => a.index().cmp(b.index()) }
+    let done = Map.new<temper_ir.ExprId, Term>()
+    for at in parts {
+        let t = encode_node(rec, scope, app.exprs.node(at), done)?
+        t.some = s.short(.Bool, t.some.clone())
+        t.ok = s.short(.Bool, t.ok.clone())
+        if t.kind.sort() is .Some(sort) { t.val = s.short(sort, t.val.clone()) }
+        done.insert(at, t)
+    }
+    term_of(done, id)?.to_owned()
+}
+
+priv fn term_of(done: Map<temper_ir.ExprId, Term>, id: temper_ir.ExprId) -> view Term fails { SmtEncodeError } {
+    match done.get_view(id) { .Some(t) => t, .None => fail .Malformed("an expression reads what comes after it") }
+}
+
+priv fn encode_node(
+    rec: temper_ir.RecordIr, scope: Scope, node: temper_ir.ExprNode, done: Map<temper_ir.ExprId, Term>,
+) -> Term fails { SmtEncodeError } {
+    match node {
+        .Lit(v) => literal(rec, v)?,
+        .RowField(name) => field_term(rec.fields, known_row(scope.row, "a row")?, name)?,
+        .OldField(name) => field_term(rec.fields, known_row(scope.old_row, "an old row")?, name)?,
+        .NewField(name) => field_term(rec.fields, known_row(scope.new_row, "a new row")?, name)?,
+        .InputField(name) => field_term(scope.inputs, "in", name)?,
+        .RowStatus => plain(.Status, "${known_row(scope.row, "a row")?}_status"),
+        .OldStatus => plain(.Status, "${known_row(scope.old_row, "an old row")?}_status"),
+        .NewStatus => plain(.Status, "${known_row(scope.new_row, "a new row")?}_status"),
+        .CtxActingFor => {
+            known_ctx(scope)?
+            Term { kind: .Opt(.Some(.User)), val: "ctx_acting_for", some: "(or (= ctx_who 0) (= ctx_who 1))", ok: "true" }
+        },
+        .CtxNow => { known_ctx(scope)?; plain(.Time, "ctx_now") },
+        .CtxOwnId => { known_ctx(scope)?; plain(.Id, "ctx_own_id") },
+        .CtxCauseIs(cause) => { known_ctx(scope)?; plain(.Bool, "(= ctx_cause ${cause_tag(cause)})") },
+        .CtxIsPerson => { known_ctx(scope)?; plain(.Bool, "(= ctx_who 0)") },
+        .CtxIsAgent => { known_ctx(scope)?; plain(.Bool, "(= ctx_who 1)") },
+        .CtxAgentKindIs(kind) => {
+            known_ctx(scope)?
+            plain(.Bool, "(and (= ctx_who 1) (= ctx_agent_kind ${str_text(kind)?}))")
+        },
+        .Unary { op, arg } => encode_unary(op, term_of(done, arg)?)?,
+        .Binary { op, left, right } => encode_binary(op, term_of(done, left)?, term_of(done, right)?)?,
+        .If { cond, then_e, else_e } => encode_if(term_of(done, cond)?, term_of(done, then_e)?, term_of(done, else_e)?)?,
+        .OrElse { opt, fallback } => encode_or_else(term_of(done, opt)?, term_of(done, fallback)?)?,
+    }
+}
+
+priv fn known_row(prefix: str, what: str) -> str fails { SmtEncodeError } {
+    if prefix.is_empty() { fail .Malformed("something reads $what where there is none") }
+    prefix.clone()
+}
+
+priv fn known_ctx(scope: Scope) fails { SmtEncodeError } {
+    if !scope.ctx { fail .Malformed("something reads the caller where there is none") }
+}
+
+priv fn bool_val(t: Term) -> str fails { SmtEncodeError } {
+    if !(t.kind is .Plain(.Bool)) { fail .Malformed("expected a bool and got ${t.kind.word()}") }
+    t.val.clone()
+}
+
+priv fn int_val(t: Term) -> str fails { SmtEncodeError } {
+    if !(t.kind is .Plain(.Int)) { fail .Malformed("expected a number and got ${t.kind.word()}") }
+    t.val.clone()
+}
+
+priv fn both(a: str, b: str) -> str {
+    if a == "true" { b.clone() } else if b == "true" { a.clone() } else { "(and $a $b)" }
+}
+
+/// `then_s` where `cond` holds and `else_s` where it doesn't.
+priv fn choose(cond: str, then_s: str, else_s: str) -> str {
+    if then_s == else_s { then_s.clone() } else { "(ite $cond $then_s $else_s)" }
+}
+
+priv fn encode_unary(op: temper_ir.UnaryOp, t: Term) -> Term fails { SmtEncodeError } {
+    match op {
+        .Not => Term { ok: t.ok.clone(), ..plain(.Bool, "(not ${bool_val(t)?})") },
+        .Neg => Term { ok: t.ok.clone(), ..plain(.Int, "(- ${int_val(t)?})") },
+        .IsSome => {
+            if !(t.kind is .Opt(_)) { fail .Malformed("expected an option and got ${t.kind.word()}") }
+            Term { ok: t.ok.clone(), ..plain(.Bool, t.some) }
+        },
+        .MakeSome => some_of(t.clone())?,
+    }
+}
+
+priv fn encode_binary(op: temper_ir.BinaryOp, a: Term, b: Term) -> Term fails { SmtEncodeError } {
+    let ok = both(a.ok, b.ok)
+    let made = match op {
+        // The right side is only read where the left doesn't decide, so only there must it have a value.
+        .And => { ok = both(a.ok, only_if(bool_val(a)?, b.ok)); plain(.Bool, "(and ${bool_val(a)?} ${bool_val(b)?})") },
+        .Or => { ok = both(a.ok, only_if("(not ${bool_val(a)?})", b.ok)); plain(.Bool, "(or ${bool_val(a)?} ${bool_val(b)?})") },
+        .Implies => { ok = both(a.ok, only_if(bool_val(a)?, b.ok)); plain(.Bool, "(=> ${bool_val(a)?} ${bool_val(b)?})") },
+        .Eq => plain(.Bool, encode_equal(a, b)),
+        .Ne => plain(.Bool, "(not ${encode_equal(a, b)})"),
+        .Lt => plain(.Bool, encode_order(a, b, "<")?),
+        .Le => plain(.Bool, encode_order(a, b, "<=")?),
+        .Gt => plain(.Bool, encode_order(b, a, "<")?),
+        .Ge => plain(.Bool, encode_order(b, a, "<=")?),
+        .Add => plain(.Int, "(+ ${int_val(a)?} ${int_val(b)?})"),
+        .Sub => plain(.Int, "(- ${int_val(a)?} ${int_val(b)?})"),
+        .Mul => plain(.Int, "(* ${int_val(a)?} ${int_val(b)?})"),
+        .Div | .Mod => {
+            let x = int_val(a)?
+            let y = int_val(b)?
+            ok = both(ok, "(not (= $y 0))")
+            // The server cuts a quotient off towards zero. The solver's own keeps the remainder from
+            // going below zero, which is the same thing only while `x` isn't negative.
+            let word = if op is .Div { "div" } else { "mod" }
+            plain(.Int, "(ite (<= 0 $x) ($word $x $y) (- ($word (- $x) $y)))")
+        },
+    }
+    made.ok = ok
+    made
+}
+
+/// `ok` wherever `cond` holds.
+priv fn only_if(cond: str, ok: str) -> str { if ok == "true" { ok.clone() } else { "(=> $cond $ok)" } }
+
+/// Values of two types are never equal, which is what the server answers too.
+priv fn encode_equal(a: Term, b: Term) -> str {
+    match a.kind {
+        .Plain(_) => if a.kind == b.kind { "(= ${a.val} ${b.val})" } else { "false" },
+        .Opt(held) => {
+            let .Opt(other) = b.kind else { return "false" }
+            if held.is_some() && held == other {
+                "(and (= ${a.some} ${b.some}) (=> ${a.some} (= ${a.val} ${b.val})))"
+            } else {
+                "(not (or ${a.some} ${b.some}))"
+            }
+        },
+    }
+}
+
+priv fn encode_order(a: Term, b: Term, op: str) -> str fails { SmtEncodeError } {
+    if a.kind == b.kind {
+        if a.kind is .Plain(.Int) | .Plain(.Time) { return "($op ${a.val} ${b.val})" }
+        if a.kind is .Plain(.Str) { return "(str.$op ${a.val} ${b.val})" }
+    }
+    fail .Malformed("${a.kind.word()} and ${b.kind.word()} have no order")
+}
+
+priv fn encode_if(cond: Term, yes: Term, no: Term) -> Term fails { SmtEncodeError } {
+    let c = bool_val(cond)?
+    let ok = both(cond.ok, choose(c, yes.ok, no.ok))
+    let some = choose(c, yes.some, no.some)
+    if yes.kind == no.kind { return Term { kind: yes.kind, val: choose(c, yes.val, no.val), some, ok } }
+    // Where one side is a bare `None`, the value only counts when the other side is picked.
+    if yes.kind is .Opt(.None) && no.kind is .Opt(_) { return Term { kind: no.kind, val: no.val.clone(), some, ok } }
+    if no.kind is .Opt(.None) && yes.kind is .Opt(_) { return Term { kind: yes.kind, val: yes.val.clone(), some, ok } }
+    fail .Unsupported("an `if` that gives ${yes.kind.word()} or ${no.kind.word()}")
+}
+
+priv fn encode_or_else(opt: Term, fallback: Term) -> Term fails { SmtEncodeError } {
+    let .Opt(held) = opt.kind else { fail .Malformed("expected an option and got ${opt.kind.word()}") }
+    let .Some(sort) = held else { return Term { ok: both(opt.ok, fallback.ok), ..fallback.clone() } }
+    if fallback.kind != Kind.Plain(sort) { fail .Unsupported("an `or_else` that gives ${sort.word()} or ${fallback.kind.word()}") }
+    Term {
+        ok: both(opt.ok, only_if("(not ${opt.some})", fallback.ok)),
+        ..plain(sort, choose(opt.some, opt.val, fallback.val))
+    }
+}
