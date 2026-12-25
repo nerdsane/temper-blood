@@ -1,0 +1,268 @@
+/// Reading records and their events, as one caller may see them.
+namespace temper_sqldb
+
+/// A record as one caller sees it. `fields` has only what they may read, without the status.
+@derive(Eq, Show)
+pub struct RecordView {
+    pub id: str,
+    pub status: Option<str>,
+    pub fields: Vec<temper_ir.FieldVal>,
+    pub created: i64,
+    pub updated: i64,
+    pub event_seq: u64,
+    pub event_hash: str,
+}
+
+/// The value of a field, if the caller may read it.
+pub fn RecordView.get(v: RecordView, name: str) -> Option<temper_ir.Value> {
+    for f in v.fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+/// The fields as a JSON object.
+pub fn RecordView.json(v: RecordView) -> str { fields_json(v.fields) }
+
+/// A page of a list. `count` is of every record the filter takes that the caller may see, and `next` is
+/// the cursor of the page after, if there is one.
+@derive(Eq, Show)
+pub struct ListPage { pub rows: Vec<RecordView>, pub next: Option<str>, pub count: u64 }
+
+/// One move of a record's past, with the record as it left it.
+@derive(Eq, Show)
+pub struct PastMove {
+    pub seq: u64,
+    pub prev_hash: str,
+    pub event_hash: str,
+    pub move_name: str,
+    pub from_status: Option<str>,
+    pub to_status: Option<str>,
+    pub principal: str,
+    pub cause: str,
+    pub now_ms: i64,
+    pub fields: Vec<temper_ir.FieldVal>,
+}
+
+/// The last moves of a record, newest first. `chain_valid` is about its whole log: whether each event has
+/// the hash it should and names the one before it, up to the one the record itself names.
+@derive(Eq, Show)
+pub struct History { pub chain_valid: bool, pub moves: Vec<PastMove> }
+
+// ---- What a caller may see
+
+/// The fields of the record the caller may read. A policy that can't be worked out shows nothing.
+priv fn readable(app: temper_ir.AppIr, rec: temper_ir.RecordIr, row: temper_ir.Row, ctx: temper_ir.Ctx) -> Vec<str> {
+    let .Some(names) = holding(app, rec.name, .Some(row.clone()), ctx) else { return [] }
+    temper_policy.allowed_read_fields(app, rec.name, ctx, names)
+}
+
+priv fn shown(rec: temper_ir.RecordIr, row: temper_ir.Row, allowed: Vec<str>) -> Vec<temper_ir.FieldVal> {
+    let out: Vec<temper_ir.FieldVal> = []
+    for f in rec.fields {
+        if !allowed.contains(f.name) { continue }
+        if row.get(f.name) is .Some(value) { out.push(temper_ir.FieldVal { name: f.name.clone(), value: value.to_owned() }) }
+    }
+    out
+}
+
+priv fn view_of(rec: temper_ir.RecordIr, s: Stored, allowed: Vec<str>) -> RecordView {
+    RecordView {
+        id: s.id.clone(),
+        status: if allowed.contains(rec.status_field) { .Some(s.row.status.clone()) } else { .None },
+        fields: shown(rec, s.row, allowed),
+        created: s.created,
+        updated: s.updated,
+        event_seq: s.seq,
+        event_hash: s.head.clone(),
+    }
+}
+
+priv fn no_reading() -> StoreError { .Refused(refusal(.PolicyDenied, "NoMatchingPermit: nothing lets this caller read this.", "")) }
+
+/// The record and what of it the caller may read. Someone who may read nothing isn't told whether it is there.
+priv fn seen(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, ctx: temper_ir.Ctx) -> Vec<str> fails { StoreError } {
+    let allowed = if stored is .Some(s) { readable(app, rec, s.row, ctx) } else { temper_policy.allowed_read_fields(app, rec.name, ctx, []) }
+    if allowed.is_empty() { fail no_reading() }
+    if stored.is_none() { fail .Refused(refusal(.NotFound, "there is no ${rec.name} `$id`", id)) }
+    allowed
+}
+
+priv fn run_read<E>(here: Here, record: str, id: str, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> RecordView fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let rec = here.record(record)?
+    let stored = read_first(rec, ask(here.load(rec, id, false))?)?
+    let allowed = seen(here.app, rec, id, stored, temper_ir.Ctx { own_id: id.clone(), ..ctx.clone() })?
+    let .Some(s) = stored else { fail no_reading() }
+    view_of(rec, s, allowed)
+}
+
+// ---- Lists
+
+/// How many rows are read at once where the policy has to be asked about each one.
+priv const SCAN_ROWS: u64 = 256
+
+/// One page of a record type's list. All of its statements should see the database at one moment.
+///
+/// If the policy says the same of every record, the database picks and counts the page by itself. If a
+/// statement of it rests on a condition of the record, every record that the filter takes is asked about.
+priv fn run_list<E>(
+    here: Here, record: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
+    ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E,
+) -> ListPage fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let rec = here.record(record)?
+    if !may_read_some(here.app, rec, ctx) { fail no_reading() }
+    let wanted = read_ask(rec, filter, orderby, cursor) catch { QueryError { reason, names } => fail StoreError.Refused(refusal(.InputRefused, reason, names)) }
+    let named = wanted.names()
+    let rows: Vec<RecordView> = []
+    let last: Vec<SqlParam> = []
+    let more = false
+    let count: u64 = 0
+
+    if temper_policy.needed_predicates(here.app, rec.name).is_empty() {
+        let allowed = temper_policy.allowed_read_fields(here.app, rec.name, ctx, [])
+        if !named.all({ n => allowed.contains(n) }) { return ListPage { rows: [], next: .None, count: 0 } }
+        let page = page_query(here.app.name, rec, here.dialect, wanted, std.u64.saturating_add(top, 1))
+        let counted = ask(count_query(here.app.name, rec, here.dialect, wanted))?
+        count = cell_int(counted[0], 0)?.to_u64()
+        let found = ask(page)?
+        more = found.len() > top
+        for cells in found {
+            if rows.len() == top { break }
+            rows.push(view_of(rec, read_stored(rec, cells)?, allowed))
+            last = cells.clone()
+        }
+    } else {
+        // Twice over the same rows if there is a cursor: the count starts from the first of them.
+        let turns: Vec<bool> = if wanted.after.is_some() { [true, false] } else { [true] }
+        for counting in turns {
+            let taking = !counting || turns.len() == 1
+            let scan = wanted.clone()
+            if counting { scan.after = .None }
+            loop {
+                let found = ask(page_query(here.app.name, rec, here.dialect, scan, SCAN_ROWS))?
+                for cells in found {
+                    let s = read_stored(rec, cells)?
+                    let allowed = readable(here.app, rec, s.row, temper_ir.Ctx { own_id: s.id.clone(), ..ctx.clone() })
+                    if allowed.is_empty() || !named.all({ n => allowed.contains(n) }) { continue }
+                    if counting { count += 1 }
+                    if !taking || more { continue }
+                    if rows.len() == top { more = true; continue }
+                    rows.push(view_of(rec, s, allowed))
+                    last = cells.clone()
+                }
+                if found.len() < SCAN_ROWS || (more && !counting) { break }
+                scan.after = .Some(place_of(rec, scan.order, found[found.len() - 1]))
+            }
+        }
+    }
+    let next: Option<str> = if more && !rows.is_empty() { .Some(cursor_text(wanted.order, place_of(rec, wanted.order, last))) } else { .None }
+    ListPage { rows, next, count }
+}
+
+/// What a row of `stored_columns` holds in the columns it is sorted by.
+priv fn place_of(rec: temper_ir.RecordIr, order: Vec<Order>, cells: Vec<SqlParam>) -> Vec<SqlParam> {
+    let columns = stored_columns(rec)
+    let at: Vec<SqlParam> = []
+    for o in order {
+        for i in 0..columns.len() { if columns[i] == o.by.column { at.push(cells[i].clone()) } }
+    }
+    at
+}
+
+/// Whether some statement lets this caller read some record of the type. With none, the answer is a
+/// refusal and not a list with nothing in it.
+priv fn may_read_some(app: temper_ir.AppIr, rec: temper_ir.RecordIr, ctx: temper_ir.Ctx) -> bool {
+    app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, .. } && record == rec.name && temper_policy.who_matches(s.who, ctx) }
+}
+
+// ---- History
+
+priv const EVENT_COLUMNS: str = "\"seq\", \"prev_hash\", \"event_hash\", \"move_name\", \"from_status\", \"to_status\", \"cause\", \"now_ms\""
+
+priv fn cause_of(text: str) -> Option<temper_ir.Cause> {
+    match text {
+        "request" => .Some(.ByRequest),
+        "timer" => .Some(.ByTimer),
+        "intent" => .Some(.ByIntent),
+        "message" => .Some(.ByMessage),
+        "effect_answer" => .Some(.ByEffectAnswer),
+        _ => .None,
+    }
+}
+
+/// The event in a row of `EVENT_COLUMNS`.
+priv fn read_event(here: Here, record: str, id: str, cells: Vec<SqlParam>) -> temper_ir.EventEntry fails { StoreError } {
+    let .Some(cause) = cause_of(cell_text(cells, 6)?) else { fail .Corrupt { what: "an event's cause" } }
+    temper_ir.EventEntry {
+        seq: cell_int(cells, 0)?.to_u64(),
+        prev_hash: cell_text(cells, 1)?,
+        event_hash: cell_text(cells, 2)?,
+        app: here.app.name.clone(),
+        record: record.clone(),
+        record_id: id.clone(),
+        move_name: cell_text(cells, 3)?,
+        from_status: if cells[4] is .Null { .None } else { .Some(cell_text(cells, 4)?) },
+        to_status: cell_text(cells, 5)?,
+        cause,
+        now_ms: cell_int(cells, 7)?,
+    }
+}
+
+/// Whether the events, oldest first, are the whole log of a record whose last event is `head`.
+priv fn chain_holds(events: Vec<temper_ir.EventEntry>, seq: u64, head: str) -> bool {
+    if events.len() != seq || events.is_empty() { return false }
+    for i in 0..events.len() {
+        if !(if i == 0 { events[i].follows(.None) } else { events[i].follows(.Some(events[i - 1])) }) { return false }
+    }
+    events[events.len() - 1].event_hash == head
+}
+
+/// The last `top` moves. A past row shows the fields the caller may read both now and as the record was then.
+priv fn run_history<E>(here: Here, record: str, id: str, top: u64, asked_by: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> History fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let rec = here.record(record)?
+    let ctx = temper_ir.Ctx { own_id: id.clone(), ..asked_by.clone() }
+    let stored = read_first(rec, ask(here.load(rec, id, false))?)?
+    let allowed = seen(here.app, rec, id, stored, ctx)?
+    let .Some(s) = stored else { fail no_reading() }
+
+    let log = here.about("SELECT $EVENT_COLUMNS FROM ${here.table("__events")}", record, id)
+    log.push(" ORDER BY \"seq\" ASC")
+    let events: Vec<temper_ir.EventEntry> = []
+    for cells in ask(log.done())? { events.push(read_event(here, record, id, cells)?) }
+
+    let latest = here.about("SELECT $EVENT_COLUMNS, \"principal\", \"row\" FROM ${here.table("__events")}", record, id)
+    latest.push(" ORDER BY \"seq\" DESC LIMIT ")
+    latest.bind(.Int(std.num.min(top, std.i64.MAX.to_u64()).to_i64()))
+    let moves: Vec<PastMove> = []
+    for cells in ask(latest.done())? {
+        let e = read_event(here, record, id, cells)?
+        let old = past_row(rec, e.to_status, cell_text(cells, 9)?)?
+        let both = [name.clone() for name in readable(here.app, rec, old, ctx) if allowed.contains(name)]
+        let status_shows = both.contains(rec.status_field)
+        moves.push(PastMove {
+            seq: e.seq,
+            prev_hash: e.prev_hash.clone(),
+            event_hash: e.event_hash.clone(),
+            move_name: e.move_name.clone(),
+            from_status: if status_shows { e.from_status.clone() } else { .None },
+            to_status: if status_shows { .Some(e.to_status.clone()) } else { .None },
+            principal: cell_text(cells, 8)?,
+            cause: cause_text(e.cause),
+            now_ms: e.now_ms,
+            fields: shown(rec, old, both),
+        })
+    }
+    History { chain_valid: chain_holds(events, s.seq, s.head), moves }
+}
+
+/// A row as an event kept it. A field the record didn't have then, or had with another type, is left out.
+priv fn past_row(rec: temper_ir.RecordIr, status: str, text: str) -> temper_ir.Row fails { StoreError } {
+    let row = temper_ir.Row.new(status)
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail .Corrupt { what: "an event's row" } }
+    let root = doc.root()
+    for f in rec.fields {
+        if root.get(f.name) is .Some(n) && json_value(n, f.ty) is .Some(value) { row.set(f.name, value) }
+    }
+    row
+}

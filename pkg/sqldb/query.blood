@@ -1,0 +1,332 @@
+/// `$filter` and `$orderby` as one parameterized `SELECT`. A name in either has to be a column of the
+/// record type, and every value is bound.
+///
+///     filter   phase eq 'Idle' and (spent gt 10 or budget le 5)
+///     orderby  updated asc,id asc
+///     cursor   what the page before gave as its `next`
+namespace temper_sqldb
+
+/// Why a list can't be asked for like this, in words for whoever asked.
+@derive(Eq, Show)
+pub struct QueryError { pub reason: str, pub names: str }
+
+@derive(Copy, Eq, Show)
+priv enum Compare { Same, Differs, Over, AtLeast, Under, AtMost }
+
+/// A column that a query may name, and the type of what it holds.
+@derive(Eq, Show)
+priv struct Named { priv name: str, priv column: str, priv ty: temper_ir.FieldType }
+
+@derive(Eq, Show)
+priv enum Filter { Test { on: Named, op: Compare, value: SqlParam }, And(Vec<Filter>), Or(Vec<Filter>) }
+
+@derive(Eq, Show)
+priv struct Order { priv by: Named, priv down: bool }
+
+/// A list as asked for, with every name and value checked. The order always ends in `id`, so no two
+/// records are ever in the same place.
+@derive(Eq, Show)
+struct Ask { priv filter: Option<Filter>, priv order: Vec<Order>, priv after: Option<Vec<SqlParam>> }
+
+/// The page of `top` records of `record_name` after `cursor`. An empty `filter` takes every record, and
+/// an empty `orderby` is `updated asc,id asc`.
+pub fn compile_list(
+    app: temper_ir.AppIr, record_name: str, dialect: Dialect, filter: str, orderby: str, top: u64, cursor: Option<str>,
+) -> SqlQuery fails { QueryError } {
+    let .Some(rec) = app.find_record(record_name) else { fail wrong("there is no record type `$record_name`", record_name) }
+    page_query(app.name, rec, dialect, read_ask(rec, filter, orderby, cursor)?, top)
+}
+
+priv fn wrong(reason: str, names: str = "") -> QueryError { QueryError { reason: reason.clone(), names: names.clone() } }
+
+// ---- Reading what was asked for
+
+priv fn read_ask(rec: temper_ir.RecordIr, filter: str, orderby: str, cursor: Option<str>) -> Ask fails { QueryError } {
+    let words = Words { text: filter.clone(), at: 0 }
+    let wanted: Option<Filter> = .None
+    if !words.at_end() {
+        wanted = .Some(read_or(rec, mut words, 0)?)
+        if !words.at_end() { fail wrong("`$$filter` goes on after its end, at `${words.rest()}`", "$$filter") }
+    }
+    let order = read_order(rec, if orderby.trim().is_empty() { "updated asc" } else { orderby })?
+    let after: Option<Vec<SqlParam>> = .None
+    if cursor is .Some(text) {
+        after = read_cursor(order, text)
+        if after.is_none() { fail wrong("the cursor is not one this list gave in this order", "$$cursor") }
+    }
+    Ask { filter: wanted, order, after }
+}
+
+/// The column `name` means. `id`, `created` and `updated` are every record's own, and `status` stands
+/// for the status field of a record type with no field of that name.
+priv fn named(rec: temper_ir.RecordIr, name: str) -> Named fails { QueryError } {
+    if name == "id" { return Named { name: "id", column: "id", ty: .TId(rec.name.clone()) } }
+    if name is "created" | "updated" { return Named { name: name.clone(), column: name.clone(), ty: .TTime } }
+    if rec.find_field(name) is .Some(f) { return Named { name: name.clone(), column: column_name(name), ty: f.ty.clone() } }
+    if name == rec.status_field || name == "status" {
+        return Named { name: rec.status_field.clone(), column: column_name(rec.status_field), ty: .TStatus }
+    }
+    fail wrong("${rec.name} has no field `$name`", name)
+}
+
+priv fn read_order(rec: temper_ir.RecordIr, text: str) -> Vec<Order> fails { QueryError } {
+    let order: Vec<Order> = []
+    for term in text.split(",") {
+        let words = [w.clone() for w in term.split(" ") if !w.is_empty()]
+        if words.is_empty() || words.len() > 2 || (words.len() == 2 && !(words[1] is "asc" | "desc")) {
+            fail wrong("`$$orderby` should be fields with commas between them, each with `asc` or `desc`", "$$orderby")
+        }
+        let by = named(rec, words[0])?
+        // JSON sorts by its text in one database and by its parts in the other, and 10 comes before 9.
+        if held(by.ty) is .Json { fail wrong("a list can't be sorted by `${by.name}`, which holds more than one plain value", by.name) }
+        if order.any({ o => o.by.column == by.column }) { fail wrong("`$$orderby` names `${by.name}` twice", by.name) }
+        order.push(Order { by, down: words.len() == 2 && words[1] == "desc" })
+    }
+    if !order.any({ o => o.by.column == "id" }) { order.push(Order { by: named(rec, "id")?, down: order[order.len() - 1].down }) }
+    order
+}
+
+/// A filter being read, from byte `at` on.
+priv struct Words { priv text: str, priv at: u64 }
+
+priv fn Words.skip(mut w: Words) { while w.at < w.text.len() && w.text.byte(w.at) == ' ' { w.at += 1 } }
+
+priv fn Words.at_end(mut w: Words) -> bool { w.skip(); w.at == w.text.len() }
+
+priv fn Words.rest(w: Words) -> str { w.text[w.at..w.text.len()].clone() }
+
+/// The word that comes next, up to a space or a parenthesis.
+priv fn Words.peek(mut w: Words) -> str {
+    w.skip()
+    let end = w.at
+    while end < w.text.len() && !(w.text.byte(end) is ' ' | '(' | ')') { end += 1 }
+    w.text[w.at..end].clone()
+}
+
+priv fn Words.next(mut w: Words) -> str { let word = w.peek(); w.at += word.len(); word }
+
+/// Whether `mark` comes next, which it then goes past.
+priv fn Words.pass(mut w: Words, mark: u8) -> bool {
+    if w.at_end() || w.text.byte(w.at) != mark { return false }
+    w.at += 1
+    true
+}
+
+/// Each parenthesis in another takes a turn of the reader's own stack, and whoever asks picks how many.
+priv const FILTER_DEPTH: u64 = 64
+
+priv fn read_or(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fails { QueryError } {
+    let sides: Vec<Filter> = [read_and(rec, mut w, depth)?]
+    while w.peek() == "or" { let _ = w.next(); sides.push(read_and(rec, mut w, depth)?) }
+    if sides.len() == 1 { sides[0].clone() } else { .Or(sides) }
+}
+
+priv fn read_and(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fails { QueryError } {
+    let sides: Vec<Filter> = [read_test(rec, mut w, depth)?]
+    while w.peek() == "and" { let _ = w.next(); sides.push(read_test(rec, mut w, depth)?) }
+    if sides.len() == 1 { sides[0].clone() } else { .And(sides) }
+}
+
+priv fn read_test(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fails { QueryError } {
+    if w.pass('(') {
+        if depth == FILTER_DEPTH { fail wrong("`$$filter` has too many parentheses inside each other", "$$filter") }
+        let inner = read_or(rec, mut w, depth + 1)?
+        if !w.pass(')') { fail wrong("`$$filter` has a parenthesis that isn't closed", "$$filter") }
+        return inner
+    }
+    let field = w.next()
+    if field.is_empty() { fail wrong("`$$filter` ends where a field should be", "$$filter") }
+    let on = named(rec, field)?
+    let word = w.next()
+    let op: Compare = match word {
+        "eq" => .Same,
+        "ne" => .Differs,
+        "gt" => .Over,
+        "ge" => .AtLeast,
+        "lt" => .Under,
+        "le" => .AtMost,
+        _ => fail wrong("`$$filter` compares with eq, ne, gt, ge, lt or le, and not `$word`", "$$filter"),
+    }
+    if !(op is .Same | .Differs) && held(on.ty) is .Json | .Truth { fail wrong("`${on.name}` can only be compared with eq and ne", on.name) }
+    let value = read_value(mut w, on)?
+    .Test { on, op, value }
+}
+
+/// A text in quotes, with a quote in it written twice, or a whole number, `true`, `false` or `null`.
+priv fn read_value(mut w: Words, on: Named) -> SqlParam fails { QueryError } {
+    if w.pass('\'') {
+        let text: str = ""
+        loop {
+            let end = std.text.find_from(w.text, "'", w.at) catch { std.NotFound => fail wrong("`$$filter` has a text without its closing quote", "$$filter") }
+            text.push(w.text[w.at..end])
+            w.at = end + 1
+            if w.at == w.text.len() || w.text.byte(w.at) != '\'' { break }
+            text.push("'")
+            w.at += 1
+        }
+        let .Some(value) = text_as(text, on.ty) else { fail misfit(on) }
+        return to_param(value, on.ty)
+    }
+    let word = w.next()
+    if word == "null" { if on.ty is .TOpt(_) { return .Null } else { fail misfit(on) } }
+    let .Some(value) = word_as(word, on.ty) else { fail misfit(on) }
+    to_param(value, on.ty)
+}
+
+priv fn misfit(on: Named) -> QueryError { wrong("`${on.name}` is compared with something it can't be", on.name) }
+
+/// The value of type `ty` that a quoted text stands for: the text itself, or the case of a sum type.
+priv fn text_as(text: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match ty {
+        .TStr => .Some(.VStr(text.clone())),
+        .TStatus => .Some(.VStatus(text.clone())),
+        .TId(_) => .Some(.VId(text.clone())),
+        .TUser => .Some(.VUser(text.clone())),
+        .TOpt(inner) => .Some(.VSome(text_as(text, inner)?)),
+        .TSum { cases, .. } => {
+            if !cases.any({ c => c.tag == text && c.payload.is_none() }) { return .None }
+            .Some(.VSum { tag: text.clone(), payload: .None })
+        },
+        _ => .None,
+    }
+}
+
+priv fn word_as(word: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match ty {
+        .TInt | .TMillis => .Some(.VInt((try std.num.parse_i64(word)).ok()?)),
+        .TTime => .Some(.VTime((try std.num.parse_i64(word)).ok()?)),
+        .TBool => if word is "true" | "false" { .Some(.VBool(word == "true")) } else { .None },
+        .TOpt(inner) => .Some(.VSome(word_as(word, inner)?)),
+        _ => .None,
+    }
+}
+
+/// The names a query reads. Someone who may not read one of them on a record is not told of the record.
+fn Ask.names(a: Ask) -> Vec<str> {
+    let names = [o.by.name.clone() for o in a.order]
+    if a.filter is .Some(f) { filter_names(f, mut names) }
+    names.retain { n => !(n is "id" | "created" | "updated") }
+    names
+}
+
+priv fn filter_names(f: Filter, mut names: Vec<str>) {
+    match f {
+        .Test { on, .. } => names.push(on.name.clone()),
+        .And(sides) | .Or(sides) => for side in sides { filter_names(side, mut names) },
+    }
+}
+
+// ---- Cursors
+
+priv fn order_text(order: Vec<Order>) -> str { std.text.join(["${o.by.name} ${if o.down { "desc" } else { "asc" }}" for o in order], ",") }
+
+/// Where a record is in this order: the order itself, and what the record holds in each of its columns.
+priv fn cursor_text(order: Vec<Order>, at: Vec<SqlParam>) -> str {
+    let parts: Vec<str> = [std.json.encode(order_text(order))]
+    for value in at {
+        parts.push(match value {
+            .Null => "null",
+            .Int(n) => "$n",
+            .Bool(b) => "$b",
+            .Text(s) | .Json(s) => std.json.encode(s),
+        })
+    }
+    std.enc.base64_str(std.bytes.of_str(array(parts)).view_of(), .UrlNoPad)
+}
+
+priv fn read_cursor(order: Vec<Order>, text: str) -> Option<Vec<SqlParam>> {
+    let raw = (try std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), .UrlNoPad)).ok()?
+    let json = (try std.Vec.to_str(raw)).ok()?
+    let doc = parse_json(json)?
+    let root = doc.root()
+    if root.at(0)?.as_str() != .Some(order_text(order)) || root.len() != order.len() + 1 { return .None }
+    let at: Vec<SqlParam> = []
+    for i in 0..order.len() {
+        let n = root.at(i + 1)?
+        at.push(to_param(json_value(n, order[i].by.ty)?, order[i].by.ty))
+    }
+    .Some(at)
+}
+
+// ---- Writing SQL
+
+/// The columns of a stored record: `id`, its status, the four every table has, and its fields.
+priv fn stored_columns(rec: temper_ir.RecordIr) -> Vec<str> {
+    let names: Vec<str> = ["id", column_name(rec.status_field), "created", "updated", "event_seq", "event_hash"]
+    for f in rec.fields { names.push(column_name(f.name)) }
+    names
+}
+
+priv fn column_list(names: Vec<str>, dialect: Dialect) -> str { std.text.join([quoted(n, dialect) for n in names], ", ") }
+
+priv fn page_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, list: Ask, top: u64) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT ${column_list(stored_columns(rec), dialect)} FROM ${table_name(app_name, rec.name, dialect)}")
+    if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, f) }
+    if list.after is .Some(at) {
+        w.push(if list.filter.is_some() { " AND " } else { " WHERE " })
+        write_after(mut w, list.order, at)
+    }
+    w.push(" ORDER BY ")
+    w.push(std.text.join(["${quoted(o.by.column, dialect)} ${if o.down { "DESC" } else { "ASC" }}" for o in list.order], ", "))
+    w.push(" LIMIT ")
+    w.bind(.Int(std.num.min(top, std.i64.MAX.to_u64()).to_i64()))
+    w.done()
+}
+
+/// How many records the filter takes, wherever the cursor is.
+priv fn count_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, list: Ask) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT COUNT(*) FROM ${table_name(app_name, rec.name, dialect)}")
+    if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, f) }
+    w.done()
+}
+
+priv fn write_filter(mut w: Writer, f: Filter) {
+    match f {
+        .And(sides) => write_sides(mut w, sides, " AND "),
+        .Or(sides) => write_sides(mut w, sides, " OR "),
+        .Test { on, op, value } => {
+            w.push(quoted(on.column, w.dialect))
+            if value is .Null {
+                w.push(if op is .Same { " IS NULL" } else { " IS NOT NULL" })
+                return
+            }
+            // An option that is none differs from every value, but NULL `<>` anything is not true.
+            let differs = if !(on.ty is .TOpt(_)) { " <> " } else if w.dialect is .Sqlite { " IS NOT " } else { " IS DISTINCT FROM " }
+            w.push(match op { .Same => " = ", .Differs => differs, .Over => " > ", .AtLeast => " >= ", .Under => " < ", .AtMost => " <= " })
+            w.bind(value.clone())
+        },
+    }
+}
+
+priv fn write_sides(mut w: Writer, sides: Vec<Filter>, between: str) {
+    w.push("(")
+    for i in 0..sides.len() {
+        if i > 0 { w.push(between) }
+        write_filter(mut w, sides[i])
+    }
+    w.push(")")
+}
+
+/// Whether a record comes after `at`: past it in one column, and level with it in all before that one.
+/// The first column's own bound says nothing new, but an index can start from it.
+priv fn write_after(mut w: Writer, order: Vec<Order>, at: Vec<SqlParam>) {
+    w.push("(")
+    w.push(quoted(order[0].by.column, w.dialect))
+    w.push(if order[0].down { " <= " } else { " >= " })
+    w.bind(at[0].clone())
+    w.push(" AND (")
+    for i in 0..order.len() {
+        if i > 0 { w.push(" OR ") }
+        w.push("(")
+        for j in 0..i + 1 {
+            if j > 0 { w.push(" AND ") }
+            w.push(quoted(order[j].by.column, w.dialect))
+            w.push(if j < i { " = " } else if order[j].down { " < " } else { " > " })
+            w.bind(at[j].clone())
+        }
+        w.push(")")
+    }
+    w.push("))")
+}

@@ -1,0 +1,639 @@
+/// What a move does to an app's tables, for either database.
+///
+/// Nothing here knows a connection. A store opens a transaction and hands `run_move` a way to run one
+/// statement in it, `ask`. If `run_move` fails, the store rolls back, and nothing of the move is left.
+namespace temper_sqldb
+
+@derive(Copy, Eq, Show)
+pub enum RefusalCode {
+    NotFound,
+    /// The record isn't in a status the move can be made from.
+    PlaceRefused,
+    GuardRefused,
+    RuleRefused,
+    InputRefused,
+    PolicyDenied,
+    /// The idempotency key was used for another request.
+    Conflict,
+}
+
+/// Why a request is not done. `names` is the move, field or rule it is about, and `would_pass` the
+/// statuses the move can be made from.
+@derive(Eq, Show)
+pub struct Refusal { pub code: RefusalCode, pub reason: str, pub names: str, pub would_pass: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Refused(Refusal),
+    Schema(SchemaError),
+    /// The database has another version of the app than this store. Open it again with that one.
+    Stale { opened: u64, stored: u64 },
+    /// The database is of another app, or holds what this package never writes.
+    Corrupt { what: str },
+    Sqlite(bsqlite.Error),
+    Postgres(pg.Error),
+}
+
+priv fn refusal(code: RefusalCode, reason: str, names: str) -> Refusal { Refusal { code, reason: reason.clone(), names: names.clone() } }
+
+/// What a move left. `status` and `fields`, a JSON object, show only what its caller may read.
+@derive(Eq, Show, std.Json)
+pub struct MoveReceipt {
+    pub record: str,
+    pub id: str,
+    pub move_name: str,
+    pub app_version: u64,
+    pub status: Option<str>,
+    @std.Json(raw)
+    pub fields: str,
+    pub created: i64,
+    pub updated: i64,
+    pub event_seq: u64,
+    pub event_hash: str,
+    /// What went wrong with the moves this one set off in other records.
+    pub notes: Vec<str>,
+    /// Whether the key was used before, and this is what was answered then.
+    pub duplicate: bool = false,
+}
+
+/// The app a store is open for. `bundle` is the app's digest.
+@derive(Copy)
+struct Here { priv app: view temper_ir.AppIr, priv bundle: view str, priv dialect: Dialect }
+
+/// A record as its table holds it. `head` is the hash of its last event.
+priv struct Stored { priv id: str, priv row: temper_ir.Row, priv created: i64, priv updated: i64, priv seq: u64, priv head: str }
+
+/// What `apply_move` is asked for.
+priv struct Call {
+    priv record: str,
+    priv id: str,
+    priv move_name: str,
+    priv inputs: Vec<temper_ir.FieldVal>,
+    priv ctx: temper_ir.Ctx,
+    priv key: Option<str>,
+}
+
+// ---- Callers
+
+/// Who a timer or an effect goes on as.
+@derive(std.Json)
+priv struct Caller { person: Option<str> = .None, agent: Option<str> = .None, agent_kind: Option<str> = .None, roles: Vec<str>, groups: Vec<str> }
+
+/// The caller as JSON, or NULL if it was an app, a hook or nobody.
+priv fn caller_json(ctx: temper_ir.Ctx) -> SqlParam {
+    let c = Caller { roles: ctx.roles.clone(), groups: ctx.groups.clone() }
+    match ctx.principal {
+        .Person(name) => { c.person = .Some(name.clone()) },
+        .Agent { actor, acting_for, kind } => {
+            c.person = .Some(acting_for.clone())
+            c.agent = .Some(actor.clone())
+            c.agent_kind = .Some(kind.clone())
+        },
+        .App(_) | .Platform | .Hook(_) | .Anonymous => return .Null,
+    }
+    .Json(std.json.encode(c))
+}
+
+priv fn principal_text(p: temper_ir.Principal) -> str {
+    match p {
+        .Person(name) => "person:$name",
+        .Agent { actor, acting_for, kind } => "agent:$actor kind:$kind for:$acting_for",
+        .App(name) => "app:$name",
+        .Platform => "platform",
+        .Hook(name) => "hook:$name",
+        .Anonymous => "anonymous",
+    }
+}
+
+/// The roles an app's own work is done with: those that may deploy it.
+priv fn owner_roles(app: temper_ir.AppIr) -> Vec<str> {
+    let roles: Vec<str> = []
+    for s in app.statements {
+        if s.decide is .Permit && s.what is .ChangesOfApp(.AppDeploy) && s.who is .HasRole(role) && !roles.contains(role) { roles.push(role.clone()) }
+    }
+    roles
+}
+
+priv fn app_ctx(app: temper_ir.AppIr, now_ms: i64, cause: temper_ir.Cause, id: str) -> temper_ir.Ctx {
+    temper_policy.internal_ctx(app.name, owner_roles(app), now_ms, cause, id)
+}
+
+/// The caller of a move that `by`'s move set off on record `id`: the same person or agent, or else the app.
+priv fn set_off(app: temper_ir.AppIr, by: temper_ir.Ctx, cause: temper_ir.Cause, id: str) -> temper_ir.Ctx {
+    if !(by.principal is .Person(_) | .Agent { .. }) { return app_ctx(app, by.now_ms, cause, id) }
+    temper_ir.Ctx { cause, own_id: id.clone(), sender: "", ..by.clone() }
+}
+
+// ---- Policy, step and rules
+
+/// The predicates that hold of the record, for its policy. There is none to ask before it exists.
+priv fn holding(app: temper_ir.AppIr, record: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) -> Option<Vec<str>> {
+    let .Some(r) = row else { return .Some([]) }
+    match temper_step.holding_predicates(app, record, temper_policy.needed_predicates(app, record), r, ctx) {
+        .Ok(names) => .Some(names.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// Refuse a move the policy does not let `ctx` make. What an app does by itself may also be done on the
+/// app's account, and a `Forbid` on either stops it.
+priv fn allow(app: temper_ir.AppIr, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) fails { Refusal } {
+    let decided = decide_as(app, record, move_name, row, ctx)?
+    if !(ctx.cause is .ByRequest) && !(ctx.principal is .App(_)) {
+        decided = decided.or(decide_as(app, record, move_name, row, app_ctx(app, ctx.now_ms, ctx.cause, ctx.own_id))?)
+    }
+    if decided is .Deny { reason } { fail refusal(.PolicyDenied, reason, move_name) }
+}
+
+priv fn decide_as(app: temper_ir.AppIr, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) -> temper_policy.Decision fails { Refusal } {
+    // One that has no value may be the one a `Forbid` rests on.
+    let .Some(names) = holding(app, record, row, ctx) else { fail refusal(.PolicyDenied, "a condition of the app's policy has no value here", move_name) }
+    temper_policy.decide_move(app, record, move_name, ctx, names)
+}
+
+/// A move that may be made, and has not been.
+priv struct Made { priv move_name: str, priv outcome: temper_step.StepOutcome, priv entry: temper_ir.EventEntry, priv created: i64, priv updated: i64 }
+
+/// Ask the policy, the move's guards and the app's rules, and work out what the move leaves.
+priv fn make(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx) -> Made fails { Refusal } {
+    let .Some(mv) = rec.find_wire_move(called) else { fail refusal(.NotFound, "${rec.name} has no move `$called`", called) }
+    let row: Option<temper_ir.Row> = if stored is .Some(s) { .Some(s.row.clone()) } else { .None }
+    // An `Opening` move finds a record that isn't there as its type's `initial`.
+    let before: Option<temper_ir.Row> = if row.is_none() && mv.from is .Opening(_) { rec.initial_row.clone() } else { row.clone() }
+    allow(app, rec.name, mv.name, before, ctx)?
+    let outcome = match move temper_step.step_move(app, rec.name, row, mv.name, inputs, ctx) {
+        .Ok(made) => made,
+        .Err(why) => fail step_refusal(rec, mv.name, why),
+    }
+    hold(temper_step.check_invariants(app, rec.name, outcome.next_row))?
+    if before is .Some(old) { hold(temper_step.check_step_rules(app, rec.name, old, outcome.next_row, ctx))? }
+
+    let seq: u64 = 1
+    let head: str = ""
+    let was: Option<str> = .None
+    let created = ctx.now_ms
+    let updated = ctx.now_ms
+    if stored is .Some(s) {
+        seq = s.seq + 1
+        head = s.head.clone()
+        was = .Some(s.row.status.clone())
+        created = s.created
+    }
+    if mv.from is .Imported {
+        // A record from elsewhere keeps the times it had there.
+        for v in inputs {
+            if v.name == "first_at" && v.value is .VTime(at) { created = at }
+            if v.name == "last_at" && v.value is .VTime(at) { updated = at }
+        }
+    }
+    let entry = temper_step.event_entry(app.name, seq, head, rec.name, id, was, mv.name, ctx, outcome.next_row)
+    Made { move_name: mv.name.clone(), outcome, entry, created, updated }
+}
+
+/// Admission walks samples, so a rule can still break here.
+priv fn hold(checked: Result<Vec<temper_step.RuleViolation>, temper_step.EvalError>) fails { Refusal } {
+    match checked {
+        .Ok(broken) => if !broken.is_empty() { fail refusal(.RuleRefused, "${broken[0].rule_name}: ${broken[0].sentence}", broken[0].rule_name) },
+        .Err(why) => fail refusal(.RuleRefused, "a rule can't be worked out: ${std.text.show(why)}", ""),
+    }
+}
+
+/// A guard's own sentence as the app wrote it, and this package's words for the rest.
+priv fn step_refusal(rec: temper_ir.RecordIr, move_name: str, why: temper_step.StepRefusal) -> Refusal {
+    match why {
+        .GuardFailed { message, .. } => refusal(.GuardRefused, message, move_name),
+        .WrongPlace { expected, actual } => {
+            let allowed = expected.statuses()
+            let reason = if allowed.is_empty() {
+                "this ${rec.name} exists already, and `$move_name` makes a new one"
+            } else if actual is .Some(status) {
+                "`$move_name` starts from ${std.text.join(allowed, " or ")}, and this ${rec.name} is $status"
+            } else {
+                "there is no such ${rec.name} yet"
+            }
+            Refusal { would_pass: allowed, ..refusal(if actual.is_none() { .NotFound } else { .PlaceRefused }, reason, move_name) }
+        },
+        .MissingInput(name) => refusal(.InputRefused, "`$move_name` needs `$name`", name),
+        .UnknownInput(name) => refusal(.InputRefused, "`$move_name` takes no `$name`, or was given it twice", name),
+        .BadInputType { field, .. } => refusal(.InputRefused, "`$field` is not of the type `$move_name` takes", field),
+        .Eval(.NoCallerUser) => refusal(.GuardRefused, "`$move_name` needs a person behind the call", move_name),
+        .Eval(.NoSender) => refusal(.GuardRefused, "`$move_name` needs a record that sends it", move_name),
+        .Eval(.NoValue) => refusal(.GuardRefused, "`$move_name` reads something that isn't there", move_name),
+        other => refusal(.GuardRefused, "`$move_name` can't be made: ${std.text.show(other)}", move_name),
+    }
+}
+
+// ---- Reading a stored record
+
+/// The app that the database is for now.
+fn Here.version(here: Here) -> SqlQuery { bare("SELECT \"key\", \"value\" FROM ${here.table("__meta")} WHERE \"key\" IN ('bundle', 'version')") }
+
+/// Refuse to go on if another version was deployed since the store was opened: its policy may say
+/// something else, and its columns may have other names.
+fn Here.check_version(here: Here, rows: Vec<Vec<SqlParam>>) fails { StoreError } {
+    let bundle: str = ""
+    let version: u64 = 0
+    for row in rows {
+        if cell_text(row, 0)? == "bundle" { bundle = cell_text(row, 1)? } else { version = std.num.parse_u64(cell_text(row, 1)?) ?? 0 }
+    }
+    if bundle != here.bundle { fail .Stale { opened: here.app.version, stored: version } }
+}
+
+fn Here.table(here: Here, name: str) -> str { table_name(here.app.name, name, here.dialect) }
+
+/// `lock` keeps the row from any other transaction until this one ends. SQLite has one writer anyway.
+fn Here.load(here: Here, rec: temper_ir.RecordIr, id: str, lock: bool) -> SqlQuery {
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT ${column_list(stored_columns(rec), here.dialect)} FROM ${here.table(rec.name)} WHERE \"id\" = ")
+    w.bind(.Text(id.clone()))
+    if lock && here.dialect is .Postgres { w.push(" FOR UPDATE") }
+    w.done()
+}
+
+/// The record in a row of `stored_columns`.
+priv fn read_stored(rec: temper_ir.RecordIr, cells: Vec<SqlParam>) -> Stored fails { StoreError } {
+    if cells.len() != rec.fields.len() + 6 { fail .Corrupt { what: "a row of ${rec.name}" } }
+    let row = temper_ir.Row.new(cell_text(cells, 1)?)
+    for i in 0..rec.fields.len() {
+        let .Some(value) = from_param(cells[i + 6], rec.fields[i].ty) else { fail .Corrupt { what: "${rec.name}.${rec.fields[i].name}" } }
+        row.set(rec.fields[i].name, value)
+    }
+    Stored { id: cell_text(cells, 0)?, row, created: cell_int(cells, 2)?, updated: cell_int(cells, 3)?, seq: cell_int(cells, 4)?.to_u64(), head: cell_text(cells, 5)? }
+}
+
+priv fn read_first(rec: temper_ir.RecordIr, rows: Vec<Vec<SqlParam>>) -> Option<Stored> fails { StoreError } {
+    if rows.is_empty() { .None } else { .Some(read_stored(rec, rows[0])?) }
+}
+
+fn Here.record(here: Here, name: str) -> view temper_ir.RecordIr from { here } fails { StoreError } {
+    here.app.find_record(name) ?? fail StoreError.Refused(refusal(.NotFound, "there is no record type `$name`", name))
+}
+
+// ---- Writing what a move left
+
+/// The start of a statement about one record's events, timers, effects or requests.
+fn Here.insert(here: Here, name: str, columns: str, values: Vec<SqlParam>) -> Writer {
+    let w = Writer { dialect: here.dialect }
+    w.push("INSERT INTO ${here.table(name)} (${column_list(columns.split(" "), here.dialect)}) VALUES (")
+    for i in 0..values.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(values[i].clone())
+    }
+    w.push(")")
+    w
+}
+
+fn Here.write_row(here: Here, rec: temper_ir.RecordIr, id: str, made: Made, is_new: bool) -> SqlQuery {
+    let names = stored_columns(rec)
+    let e = made.entry
+    let values: Vec<SqlParam> = [.Text(id.clone()), .Text(e.to_status.clone()), .Int(made.created), .Int(made.updated), .Int(e.seq.to_i64()), .Text(e.event_hash.clone())]
+    for f in rec.fields { values.push(if made.outcome.next_row.get(f.name) is .Some(v) { to_param(v, f.ty) } else { .Null }) }
+    let w = Writer { dialect: here.dialect }
+    if is_new {
+        w.push("INSERT INTO ${here.table(rec.name)} (${column_list(names, here.dialect)}) VALUES (")
+        for i in 0..values.len() {
+            if i > 0 { w.push(", ") }
+            w.bind(values[i].clone())
+        }
+        w.push(")")
+        return w.done()
+    }
+    w.push("UPDATE ${here.table(rec.name)} SET ")
+    for i in 1..values.len() {
+        if i > 1 { w.push(", ") }
+        w.push("${quoted(names[i], here.dialect)} = ")
+        w.bind(values[i].clone())
+    }
+    w.push(" WHERE \"id\" = ")
+    w.bind(.Text(id.clone()))
+    w.done()
+}
+
+priv fn cause_text(c: temper_ir.Cause) -> str {
+    match c {
+        .ByRequest => "request",
+        .ByTimer => "timer",
+        .ByIntent => "intent",
+        .ByMessage => "message",
+        .ByEffectAnswer => "effect_answer",
+    }
+}
+
+fn Here.write_event(here: Here, e: temper_ir.EventEntry, row: temper_ir.Row, by: temper_ir.Ctx) -> SqlQuery {
+    let from: SqlParam = if e.from_status is .Some(s) { .Text(s.clone()) } else { .Null }
+    here.insert("__events", "record record_id seq prev_hash event_hash move_name from_status to_status principal cause now_ms row", [
+        .Text(e.record.clone()), .Text(e.record_id.clone()), .Int(e.seq.to_i64()), .Text(e.prev_hash.clone()), .Text(e.event_hash.clone()),
+        .Text(e.move_name.clone()), from, .Text(e.to_status.clone()), .Text(principal_text(by.principal)), .Text(cause_text(e.cause)),
+        .Int(e.now_ms), .Json(fields_json(row.fields_view())),
+    ]).done()
+}
+
+/// Cancel the record's timer of this name, if it is armed.
+fn Here.drop_timer(here: Here, record: str, id: str, name: str) -> SqlQuery {
+    let w = here.about("DELETE FROM ${here.table("__timers")}", record, id)
+    w.push(" AND \"name\" = ")
+    w.bind(.Text(name.clone()))
+    w.done()
+}
+
+/// A statement about one record's rows in one of the package's own tables, from its `WHERE` on.
+fn Here.about(here: Here, start: str, record: str, id: str) -> Writer {
+    let w = Writer { dialect: here.dialect }
+    w.push("$start WHERE \"record\" = ")
+    w.bind(.Text(record.clone()))
+    w.push(" AND \"record_id\" = ")
+    w.bind(.Text(id.clone()))
+    w
+}
+
+/// A move a timer makes takes that timer with it: the first one due that fires this move.
+fn Here.take_fired(here: Here, record: str, id: str, fires: str, now_ms: i64) -> SqlQuery {
+    let w = here.about("DELETE FROM ${here.table("__timers")}", record, id)
+    w.push(" AND \"name\" = (SELECT \"name\" FROM ${here.table("__timers")} WHERE \"record\" = ")
+    w.bind(.Text(record.clone()))
+    w.push(" AND \"record_id\" = ")
+    w.bind(.Text(id.clone()))
+    w.push(" AND \"fires\" = ")
+    w.bind(.Text(fires.clone()))
+    w.push(" AND \"due_ms\" <= ")
+    w.bind(.Int(now_ms))
+    w.push(" ORDER BY \"due_ms\" ASC, \"name\" ASC LIMIT 1)")
+    w.done()
+}
+
+/// Arm a timer, or arm it again from now.
+fn Here.arm(here: Here, rec: temper_ir.RecordIr, id: str, name: str, fires: str, delay_ms: u64, inputs: str, by: temper_ir.Ctx) -> SqlQuery {
+    let due = std.i64.saturating_add(by.now_ms, std.num.min(delay_ms, std.i64.MAX.to_u64()).to_i64())
+    let w = here.insert("__timers", "record record_id name fires due_ms inputs caller", [
+        .Text(rec.name.clone()), .Text(id.clone()), .Text(name.clone()), .Text(fires.clone()), .Int(due), .Json(inputs.clone()), caller_json(by),
+    ])
+    w.push(" ON CONFLICT (\"record\", \"record_id\", \"name\") DO UPDATE SET \"fires\" = excluded.\"fires\", \"due_ms\" = excluded.\"due_ms\", \"inputs\" = excluded.\"inputs\", \"caller\" = excluded.\"caller\"")
+    w.done()
+}
+
+/// An effect as the outbox holds it. `state` is `pending` until someone carries it out, or `refused` for a
+/// message that its record turned away.
+priv struct Parcel {
+    priv kind: str,
+    /// The door, the module or the app it goes to.
+    priv target: str = "",
+    priv record: str = "",
+    priv id: str = "",
+    priv move_name: str = "",
+    priv inputs: str,
+    priv paths: temper_ir.EffectPaths,
+    priv state: str = "pending",
+    priv reason: str = "",
+}
+
+fn Here.post(here: Here, e: temper_ir.EventEntry, n: u64, p: Parcel, by: temper_ir.Ctx) -> SqlQuery {
+    let paths = object([
+        ("applied", std.json.encode(p.paths.applied)), ("failed", std.json.encode(p.paths.failed)),
+        ("unknown", std.json.encode(p.paths.unknown)), ("refused", std.json.encode(p.paths.refused)),
+    ])
+    here.insert("__outbox", "record record_id seq n kind target target_record target_id move_name inputs paths caller created_ms state reason", [
+        .Text(e.record.clone()), .Text(e.record_id.clone()), .Int(e.seq.to_i64()), .Int(n.to_i64()), .Text(p.kind.clone()), .Text(p.target.clone()),
+        .Text(p.record.clone()), .Text(p.id.clone()), .Text(p.move_name.clone()), .Json(p.inputs.clone()), .Json(paths), caller_json(by), .Int(e.now_ms),
+        .Text(p.state.clone()), .Text(p.reason.clone()),
+    ]).done()
+}
+
+/// The statements that leave the tables as `made` leaves the record: its row, its event, its timers and
+/// the effects that something outside the database has to carry out. Messages to records of the same app
+/// are not among them, and go into `mail` with their place among the effects.
+fn Here.write(here: Here, rec: temper_ir.RecordIr, id: str, made: Made, is_new: bool, by: temper_ir.Ctx, mut mail: Vec<Letter>) -> Vec<SqlQuery> {
+    let out: Vec<SqlQuery> = [here.write_row(rec, id, made, is_new), here.write_event(made.entry, made.outcome.next_row, by)]
+    if by.cause is .ByTimer { out.push(here.take_fired(rec.name, id, made.move_name, by.now_ms)) }
+    for name in made.outcome.cancel_status_timers { out.push(here.drop_timer(rec.name, id, "status/$name")) }
+    for t in made.outcome.arm_status_timers { out.push(here.arm(rec, id, "status/${t.name}", t.fires, t.after_ms, "{}", by)) }
+    for i in 0..made.outcome.follow.len() {
+        let none = temper_ir.EffectPaths.none()
+        let parcel = match made.outcome.follow[i] {
+            .ArmTimer { timer_name, delay_ms, fires, inputs } => { out.push(here.arm(rec, id, "timer/$timer_name", fires, delay_ms, fields_json(inputs), by)); continue },
+            .CancelTimer { timer_name } => { out.push(here.drop_timer(rec.name, id, "timer/$timer_name")); continue },
+            .SendToRecord { target_record, target_id, move_name, inputs, paths } => {
+                mail.push(Letter {
+                    record: target_record.clone(), id: target_id.clone(), move_name: move_name.clone(), inputs: inputs.clone(), paths: paths.clone(),
+                    from: made.entry.clone(), n: i, by: by.clone(),
+                })
+                continue
+            },
+            .Intent { move_name, inputs } => Parcel { kind: "intent", record: rec.name.clone(), id: id.clone(), move_name: move_name.clone(), inputs: fields_json(inputs), paths: none },
+            .SendToApp { alias, target_record, target_id, move_name, inputs, paths } => {
+                let other: str = alias.clone()
+                for each in here.app.imports { if each.alias == alias { other = each.app.clone() } }
+                Parcel { kind: "send_to_app", target: other, record: target_record.clone(), id: target_id.clone(), move_name: move_name.clone(), inputs: fields_json(inputs), paths: paths.clone() }
+            },
+            .CallOutside { destination, inputs, paths } => Parcel { kind: "call_outside", target: destination.clone(), inputs: fields_json(inputs), paths: paths.clone() },
+            .RunModule { mod_name, inputs, paths } => Parcel { kind: "run_module", target: mod_name.clone(), inputs: fields_json(inputs), paths: paths.clone() },
+        }
+        out.push(here.post(made.entry, i, parcel, by))
+    }
+    out
+}
+
+// ---- One move and all it sets off in this app
+
+/// A message from one record to another of the same app. `from` is the move that sent it, and `n` its place
+/// among that move's effects.
+struct Letter {
+    priv record: str,
+    priv id: str,
+    priv move_name: str,
+    priv inputs: Vec<temper_ir.FieldVal>,
+    priv paths: temper_ir.EffectPaths,
+    priv from: temper_ir.EventEntry,
+    priv n: u64,
+    priv by: temper_ir.Ctx,
+}
+
+fn Letter.parcel(l: Letter, state: str, reason: str) -> Parcel {
+    Parcel {
+        kind: "send_to_record", record: l.record.clone(), id: l.id.clone(), move_name: l.move_name.clone(), inputs: fields_json(l.inputs),
+        paths: l.paths.clone(), state: state.clone(), reason: reason.clone(),
+    }
+}
+
+/// A move still to be made in this transaction: the first of `moves` that can be.
+priv struct Work {
+    priv record: str,
+    priv id: str,
+    priv moves: Vec<(str, Vec<temper_ir.FieldVal>)>,
+    priv ctx: temper_ir.Ctx,
+    /// The message this is, if it is one.
+    priv letter: Option<Letter> = .None,
+}
+
+/// How many moves one request may set off in its transaction. Two records that answer each other's
+/// messages for ever would hold it open for ever. Past this, a message waits in the outbox instead.
+priv const MAX_SET_OFF: u64 = 256
+
+/// The next moves on the sender once its message had its answer, each with the inputs it takes. An answer
+/// says nothing, so a move that needs an input can't follow from one.
+priv fn next_moves(rec: temper_ir.RecordIr, names: Vec<str>) -> Vec<(str, Vec<temper_ir.FieldVal>)> {
+    let out: Vec<(str, Vec<temper_ir.FieldVal>)> = []
+    for name in names {
+        let .Some(mv) = rec.find_move(name) else { continue }
+        if mv.inputs.all({ d => d.ty is .TOpt(_) }) {
+            out.push((name.clone(), [temper_ir.FieldVal { name: d.name.clone(), value: .VNone } for d in mv.inputs]))
+        }
+    }
+    out
+}
+
+/// What `apply_move` was asked, so its key can't stand for another request.
+priv fn asked_hash(call: Call) -> str {
+    let text = array([
+        std.json.encode(call.move_name), fields_json(call.inputs), std.json.encode(principal_text(call.ctx.principal)),
+        std.json.encode(call.ctx.roles), std.json.encode(call.ctx.groups),
+    ])
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text).view_of()))
+}
+
+/// The app that the database is for now, as `Here.version` gives it, and what was answered to this key before.
+fn Here.standing(here: Here, call: Call) -> SqlQuery {
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT m.\"key\", m.\"value\", i.\"asked\", i.\"receipt\" FROM ${here.table("__meta")} m LEFT JOIN ${here.table("__idempotency")} i ON i.\"record\" = ")
+    w.bind(.Text(call.record.clone()))
+    w.push(" AND i.\"record_id\" = ")
+    w.bind(.Text(call.id.clone()))
+    w.push(" AND i.\"key\" = ")
+    w.bind(if call.key is .Some(key) { .Text(key.clone()) } else { .Null })
+    w.push(" WHERE m.\"key\" IN ('bundle', 'version')")
+    w.done()
+}
+
+/// What the key was answered before, if it was, from the rows `Here.standing` asked for.
+fn Here.check_standing(here: Here, call: Call, rows: Vec<Vec<SqlParam>>) -> Option<MoveReceipt> fails { StoreError } {
+    here.check_version(rows)?
+    if rows[0][2] is .Null { return .None }
+    if cell_text(rows[0], 2)? != asked_hash(call) {
+        fail .Refused(refusal(.Conflict, "the idempotency key was already used for a different request", call.key ?? ""))
+    }
+    let text = cell_text(rows[0], 3)?
+    let before: MoveReceipt = std.json.decode(text) catch { std.json.Bad { .. } => fail .Corrupt { what: "a receipt" } }
+    before.duplicate = true
+    .Some(before)
+}
+
+/// Make a move, and every move that its messages to records of this app set off, by running statements
+/// through `ask`. A refusal of the move itself fails, and then none of it may stay.
+///
+/// A record that turns a message away stays as it was, and the message is kept in the outbox with the
+/// reason. As with an effect that fails, the sender then goes on to what it named for that. If it named
+/// nothing, nothing moves.
+priv fn run_move<E>(here: Here, call: Call, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> MoveReceipt fails { StoreError, E } {
+    let first = here.record(call.record)?
+    let queue: Vec<Work> = [Work { record: call.record.clone(), id: call.id.clone(), moves: [(call.move_name.clone(), call.inputs.clone())], ctx: temper_ir.Ctx { own_id: call.id.clone(), ..call.ctx.clone() } }]
+    let receipt: Option<MoveReceipt> = .None
+    let notes: Vec<str> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let work = queue[at].clone()
+        at += 1
+        let rec = here.record(work.record)?
+        // The lock comes first, so whoever waited for it sees what the one before it left.
+        let stored = read_first(rec, ask(here.load(rec, work.id, true))?)?
+        if at == 1 {
+            if here.check_standing(call, ask(here.standing(call))?)? is .Some(before) { return before }
+        }
+        let made: Option<Made> = .None
+        let refused: Option<Refusal> = .None
+        for (name, inputs) in work.moves {
+            match move (try make(here.app, rec, work.id, stored, name, inputs, work.ctx)) {
+                .Ok(m) => { made = .Some(m); break },
+                .Err(why) => { refused = .Some(why) },
+            }
+        }
+        let mail: Vec<Letter> = []
+        if made is .Some(m) {
+            for q in here.write(rec, work.id, m, stored.is_none(), work.ctx, mut mail) { let _ = ask(q)? }
+            if at == 1 { receipt = .Some(receipt_of(here.app, first, call, m)) }
+        } else if refused is .Some(why) {
+            if at == 1 { fail StoreError.Refused(why.clone()) }
+            notes.push("${work.record} ${work.id}: `${work.moves[0].0}` by ${cause_text(work.ctx.cause)} was refused: ${why.reason}")
+        }
+        for letter in mail {
+            if queue.len() > MAX_SET_OFF {
+                let _ = ask(here.post(letter.from, letter.n, letter.parcel("pending", ""), letter.by))?
+                continue
+            }
+            let ctx = temper_ir.Ctx { sender: letter.from.record_id.clone(), ..set_off(here.app, letter.by, .ByMessage, letter.id) }
+            queue.push(Work { record: letter.record.clone(), id: letter.id.clone(), moves: [(letter.move_name.clone(), letter.inputs.clone())], ctx, letter: .Some(letter.clone()) })
+        }
+        if work.letter is .Some(letter) {
+            let paths = letter.paths
+            let sender = here.record(letter.from.record)?
+            let names: Vec<str> = if made.is_some() { paths.applied.clone() } else if paths.refused.is_empty() { paths.failed.clone() } else { paths.refused.clone() }
+            let moves = next_moves(sender, names)
+            // An answer without what any next move needs is as good as none.
+            if made.is_some() && moves.is_empty() && !names.is_empty() { moves = next_moves(sender, paths.failed) }
+            if refused is .Some(why) && made.is_none() { let _ = ask(here.post(letter.from, letter.n, letter.parcel("refused", why.reason), letter.by))? }
+            if !moves.is_empty() {
+                queue.push(Work { record: letter.from.record.clone(), id: letter.from.record_id.clone(), moves, ctx: set_off(here.app, letter.by, .ByEffectAnswer, letter.from.record_id) })
+            }
+        }
+    }
+    let .Some(done) = receipt else { fail StoreError.Corrupt { what: "a move that left nothing" } }
+    done.notes = notes
+    if call.key is .Some(key) {
+        let _ = ask(here.insert("__idempotency", "record record_id key asked receipt now_ms", [
+            .Text(call.record.clone()), .Text(call.id.clone()), .Text(key.clone()), .Text(asked_hash(call)), .Text(std.json.encode(done)), .Int(call.ctx.now_ms),
+        ]).done())?
+    }
+    done
+}
+
+priv fn receipt_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr, call: Call, m: Made) -> MoveReceipt {
+    let row = m.outcome.next_row
+    let allowed = readable(app, rec, row, temper_ir.Ctx { own_id: call.id.clone(), ..call.ctx.clone() })
+    MoveReceipt {
+        record: rec.name.clone(),
+        id: call.id.clone(),
+        move_name: m.move_name.clone(),
+        app_version: app.version,
+        status: if allowed.contains(rec.status_field) { .Some(row.status.clone()) } else { .None },
+        fields: fields_json(shown(rec, row, allowed)),
+        created: m.created,
+        updated: m.updated,
+        event_seq: m.entry.seq,
+        event_hash: m.entry.event_hash.clone(),
+        notes: [],
+    }
+}
+
+// ---- Tables for an app
+
+/// Bring the database to this app's version: make its tables, or change the ones of an earlier version.
+/// Every statement goes through `ask` in one transaction.
+priv fn run_open<E>(here: Here, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    let app = here.app
+    let wanted = schema_ddl(app, here.dialect) catch { why => fail StoreError.Schema(why) }
+    if here.dialect is .Postgres { let _ = ask(bare("CREATE SCHEMA IF NOT EXISTS ${schema_name(app.name)}"))? }
+    let _ = ask(bare(create_meta(app.name, here.dialect)))?
+    let rows = ask(bare("SELECT \"key\", \"value\" FROM ${here.table("__meta")}${if here.dialect is .Postgres { " FOR UPDATE" } else { "" }}"))?
+    let known = Map.new<str, str>()
+    for row in rows { known.insert(cell_text(row, 0)?, cell_text(row, 1)?) }
+    if known.len() == 0 {
+        for sql in wanted { let _ = ask(bare(sql))? }
+    } else {
+        let name = known.get("app") ?? ""
+        // On a disk that takes `Foo.db` and `foo.db` for one file, two apps could meet here.
+        if name != app.name { fail StoreError.Corrupt { what: "the database is of the app `$name`" } }
+        let stored = std.num.parse_u64(known.get("version") ?? "") ?? 0
+        let same = (known.get("bundle") ?? "") == here.bundle
+        if same && stored >= app.version { return }
+        if !same {
+            if stored >= app.version { fail StoreError.Stale { opened: app.version, stored } }
+            let .Some(before) = shape_app(app.name, known.get("shape") ?? "") else { fail StoreError.Corrupt { what: "the shape of the tables" } }
+            let changes = evolve_ddl(before, app, here.dialect) catch { why => fail StoreError.Schema(why) }
+            for sql in changes { let _ = ask(bare(sql))? }
+        }
+    }
+    let facts: Vec<(str, str)> = [("app", app.name.clone()), ("version", "${app.version}"), ("bundle", here.bundle.to_owned()), ("shape", shape_json(app))]
+    for (key, value) in facts {
+        let w = here.insert("__meta", "key value", [.Text(key.clone()), .Text(value.clone())])
+        w.push(" ON CONFLICT (\"key\") DO UPDATE SET \"value\" = excluded.\"value\"")
+        let _ = ask(w.done())?
+    }
+}

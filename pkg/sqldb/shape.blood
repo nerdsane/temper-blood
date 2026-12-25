@@ -1,0 +1,115 @@
+/// What an app's tables were made for, kept in the database beside them. The next version's tables are
+/// worked out from this, so a program that only has the new version can still upgrade the database.
+namespace temper_sqldb
+
+/// The parts of an app that `check_evolution` and `evolve_ddl` read, as JSON.
+priv fn shape_json(app: temper_ir.AppIr) -> str {
+    object([("version", "${app.version}"), ("records", array([record_shape(r) for r in app.records]))])
+}
+
+priv fn record_shape(r: temper_ir.RecordIr) -> str {
+    object([
+        ("name", std.json.encode(r.name)),
+        ("status_field", std.json.encode(r.status_field)),
+        ("statuses", std.json.encode(r.statuses)),
+        ("fields", array([array([std.json.encode(f.name), type_json(f.ty)]) for f in r.fields])),
+        ("indexed", std.json.encode(indexed(r))),
+    ])
+}
+
+/// An app with those parts and nothing else, or nothing if `text` isn't one `shape_json` wrote.
+priv fn shape_app(name: str, text: str) -> Option<temper_ir.AppIr> {
+    let doc = parse_json(text)?
+    let root = doc.root()
+    let app = temper_ir.AppIr.new(name, "", root.get("version")?.as_u64()?)
+    let records = root.get("records")?
+    let each = records.elems()
+    while each.next(records) is .Some(n) {
+        let fields: Vec<temper_ir.FieldDecl> = []
+        let pairs = n.get("fields")?
+        let each_field = pairs.elems()
+        while each_field.next(pairs) is .Some(pair) {
+            fields.push(temper_ir.FieldDecl { name: pair.at(0)?.as_str()?, ty: type_of(pair.at(1)?)? })
+        }
+        app.records.push(temper_ir.RecordIr {
+            module_name: "",
+            name: n.get("name")?.as_str()?,
+            status_field: n.get("status_field")?.as_str()?,
+            statuses: texts_of(n.get("statuses")?)?,
+            fields,
+            initial_row: .None,
+            moves: [],
+            predicates: [],
+            rules: [],
+            marks: [temper_ir.MarkIr.Indexed(field.clone()) for field in texts_of(n.get("indexed")?)?],
+            timers: [],
+            status_timers: [],
+        })
+    }
+    .Some(app)
+}
+
+priv fn texts_of(n: std.json.DocNode) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let elems = n.elems()
+    while elems.next(n) is .Some(e) { out.push(e.as_str()?) }
+    .Some(out)
+}
+
+/// A type as a word, or as an object with one member for a type that is made of others.
+priv fn type_json(ty: temper_ir.FieldType) -> str {
+    match ty {
+        .TInt => "\"int\"",
+        .TBool => "\"bool\"",
+        .TStr => "\"str\"",
+        .TStatus => "\"status\"",
+        .TUser => "\"user\"",
+        .TTime => "\"time\"",
+        .TMillis => "\"millis\"",
+        .TId(record) => object([("id", std.json.encode(record))]),
+        .TOpt(inner) => object([("opt", type_json(inner))]),
+        .TList(item) => object([("list", type_json(item))]),
+        .TSet(item) => object([("set", type_json(item))]),
+        .TMap(key, val) => object([("map", array([type_json(key), type_json(val)]))]),
+        .TSum { name, cases } => {
+            let parts: Vec<str> = [std.json.encode(name)]
+            for c in cases { parts.push(array([std.json.encode(c.tag), if c.payload is .Some(inner) { type_json(inner) } else { "null" }])) }
+            object([("sum", array(parts))])
+        },
+    }
+}
+
+priv fn type_of(n: std.json.DocNode) -> Option<temper_ir.FieldType> {
+    if n.as_str() is .Some(word) {
+        return match word {
+            "int" => .Some(.TInt),
+            "bool" => .Some(.TBool),
+            "str" => .Some(.TStr),
+            "status" => .Some(.TStatus),
+            "user" => .Some(.TUser),
+            "time" => .Some(.TTime),
+            "millis" => .Some(.TMillis),
+            _ => .None,
+        }
+    }
+    let members = n.fields()
+    let made_of = members.next(n)?
+    let of = made_of.value
+    match made_of.key_str() {
+        "id" => .Some(.TId(of.as_str()?)),
+        "opt" => .Some(.TOpt(type_of(of)?)),
+        "list" => .Some(.TList(type_of(of)?)),
+        "set" => .Some(.TSet(type_of(of)?)),
+        "map" => .Some(.TMap(type_of(of.at(0)?)?, type_of(of.at(1)?)?)),
+        "sum" => {
+            let cases: Vec<temper_ir.SumCase> = []
+            for i in 1..of.len() {
+                let c = of.at(i)?
+                let carried = c.at(1)?
+                cases.push(temper_ir.SumCase { tag: c.at(0)?.as_str()?, payload: if carried.is_null() { .None } else { .Some(type_of(carried)?) } })
+            }
+            .Some(.TSum { name: of.at(0)?.as_str()?, cases })
+        },
+        _ => .None,
+    }
+}

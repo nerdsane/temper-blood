@@ -1,0 +1,9 @@
+Package {
+    name: "pg"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+}

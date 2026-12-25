@@ -1,0 +1,175 @@
+/// An app in a Postgres schema of its own, `app_<name>`.
+namespace temper_sqldb
+
+/// One app's schema, over one connection. Every call is one transaction, and one that fails leaves the
+/// schema as it was. Any number of servers may have stores for one app: a move locks the records it is on,
+/// so moves on different records don't wait for each other.
+pub linear struct PgAppStore { priv conn: pg.Conn, priv app: temper_ir.AppIr, priv bundle: str }
+
+/// How often a transaction that lost to another one is done over before its failure is given back.
+priv const TURNS: u64 = 8
+
+/// Use `conn` for the app, and make its tables or bring them to this version of the app.
+pub fn PgAppStore.open_app(move conn: pg.Conn, app: temper_ir.AppIr) -> PgAppStore needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let bundle = temper_ir.bundle_hash(app)
+    if (try open_schema(mut conn, app, bundle)) is .Err(why) {
+        conn.close()
+        fail why
+    }
+    PgAppStore { conn: move conn, app: app.clone(), bundle }
+}
+
+pub fn PgAppStore.close(move s: PgAppStore) needs { std.sys.Net, std.sys.Poll } {
+    let PgAppStore { conn, .. } = move s
+    conn.close()
+}
+
+/// The app this store is open for.
+pub fn PgAppStore.app(s: PgAppStore) -> view temper_ir.AppIr { s.app }
+
+/// Whether the connection is of no more use. A move that was being kept then may or may not have been: ask
+/// again on a new store with the same `idempotency_key`.
+pub fn PgAppStore.is_closed(s: PgAppStore) -> bool { s.conn.is_closed() }
+
+/// Make a move on record `id`, with everything it sets off in this app. The same `idempotency_key` again
+/// gives the same receipt, and does nothing.
+pub fn PgAppStore.apply_move(
+    mut s: PgAppStore, record_name: str, id: str, move_name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx, idempotency_key: Option<str>,
+) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let call = Call { record: record_name.clone(), id: id.clone(), move_name: move_name.clone(), inputs: inputs.clone(), ctx: ctx.clone(), key: idempotency_key.clone() }
+    server_move(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, call)?
+}
+
+/// The record as `ctx` may see it.
+pub fn PgAppStore.read_record(mut s: PgAppStore, record_name: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_read(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, record_name, id, ctx)?
+}
+
+/// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`.
+pub fn PgAppStore.list_records(
+    mut s: PgAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
+) -> ListPage needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_list(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, record_name, filter, orderby, top, cursor, ctx)?
+}
+
+/// The record's last `top` moves, and whether its whole log is as it was written.
+pub fn PgAppStore.read_history(mut s: PgAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_history(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, record_name, id, top, ctx)?
+}
+
+/// Go on with a later version of the app. Every record, event and timer stays.
+pub fn PgAppStore.evolve(mut s: PgAppStore, new_app: temper_ir.AppIr) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let bundle = temper_ir.bundle_hash(new_app)
+    open_schema(mut s.conn, new_app, bundle)?
+    s.app = new_app.clone()
+    s.bundle = bundle
+}
+
+priv fn server_move(mut c: pg.Conn, here: Here, call: Call) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let turn: u64 = 1
+    loop {
+        run_plain(mut c, "BEGIN")?
+        let made = try run_move<StoreError>(here, call, { q => ask_server(mut c, q)? })
+        if end_there(mut c, move made, turn < TURNS)? is .Some(receipt) { return receipt }
+        turn += 1
+    }
+}
+
+priv fn server_read(mut c: pg.Conn, here: Here, record: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    run_plain(mut c, BEGIN_READING)?
+    let made = try run_read<StoreError>(here, record, id, ctx, { q => ask_server(mut c, q)? })
+    end_there(mut c, move made, false)? ?? fail StoreError.Postgres(.Closed)
+}
+
+priv fn server_list(mut c: pg.Conn, here: Here, record: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx) -> ListPage needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    run_plain(mut c, BEGIN_READING)?
+    let made = try run_list<StoreError>(here, record, filter, orderby, top, cursor, ctx, { q => ask_server(mut c, q)? })
+    end_there(mut c, move made, false)? ?? fail StoreError.Postgres(.Closed)
+}
+
+priv fn server_history(mut c: pg.Conn, here: Here, record: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    run_plain(mut c, BEGIN_READING)?
+    let made = try run_history<StoreError>(here, record, id, top, ctx, { q => ask_server(mut c, q)? })
+    end_there(mut c, move made, false)? ?? fail StoreError.Postgres(.Closed)
+}
+
+/// The statements of one read all see the database as it was at the first of them.
+priv const BEGIN_READING: str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+
+priv fn open_schema(mut c: pg.Conn, app: temper_ir.AppIr, bundle: str) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let turn: u64 = 1
+    loop {
+        run_plain(mut c, "BEGIN")?
+        let made = try run_open<StoreError>(Here { app, bundle, dialect: .Postgres }, { q => ask_server(mut c, q)? })
+        if end_there(mut c, move made, turn < TURNS)?.is_some() { return }
+        turn += 1
+    }
+}
+
+/// Whether the transaction only lost to another one, and may do better if it is done over. Two that make
+/// one record or one table at once each find nothing there, and then the later one can't.
+priv fn lost_a_race(why: StoreError) -> bool {
+    if why is .Postgres(.Server(e)) { e.is_unique() || e.is_serialization_failure() || e.is_deadlock() || e.code == "42P07" || e.code == "42P06" } else { false }
+}
+
+/// `COMMIT` what was made, or `ROLLBACK` what failed. It gives nothing if the transaction should be done
+/// over, which it only may if `again`.
+priv fn end_there<T>(mut c: pg.Conn, move made: Result<T, StoreError>, again: bool) -> Option<T> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    match move made {
+        .Ok(value) => {
+            let done = try run_plain(mut c, "COMMIT")
+            if done is .Err(why) {
+                if again && lost_a_race(why) { return .None }
+                fail why
+            }
+            .Some(value)
+        },
+        .Err(why) => {
+            // What went wrong first says more than a `ROLLBACK` on a connection that is gone.
+            if !c.is_closed() { run_plain(mut c, "ROLLBACK") ?? () }
+            if again && lost_a_race(why) { return .None }
+            fail why
+        },
+    }
+}
+
+/// Run a statement that has no values and gives no rows.
+priv fn run_plain(mut c: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let done = c.simple_query(sql) catch { why => fail StoreError.Postgres(why) }
+    // A server answers the `COMMIT` of a transaction that had failed with `ROLLBACK`, and no error.
+    if sql == "COMMIT" && (done.is_empty() || done[0].command_tag != "COMMIT") { fail .Postgres(.Protocol("the transaction was not kept")) }
+}
+
+/// Run one statement, and give its rows if it has any.
+priv fn ask_server(mut c: pg.Conn, q: SqlQuery) -> Vec<Vec<SqlParam>> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    if q.params.is_empty() && !q.sql.starts_with("SELECT") { run_plain(mut c, q.sql)?; return [] }
+    let params = [server_value(p) for p in q.params]
+    let found = c.query(q.sql, params.view_of(), std.hash.xxh64(std.bytes.of_str(q.sql).view_of(), 0), .Auto) catch { why => fail StoreError.Postgres(why) }
+    let rows: Vec<Vec<SqlParam>> = []
+    for row in found.rows {
+        let cells: Vec<SqlParam> = []
+        for i in 0..row.len() { cells.push(server_cell(found.fields[i].type_oid, row[i])?) }
+        rows.push(cells)
+    }
+    rows
+}
+
+/// A value as text, whose type the server takes from where it is used.
+priv fn server_value(p: SqlParam) -> pg.Param {
+    match p {
+        .Null => pg.Param.null(),
+        .Int(n) => server_text("$n"),
+        .Bool(b) => server_text("$b"),
+        .Text(s) | .Json(s) => server_text(s),
+    }
+}
+
+priv fn server_text(s: str) -> pg.Param { pg.Param.ext(pg.UNSPECIFIED, false, .Some(std.slice.to_vec(std.bytes.of_str(s).view_of()))) }
+
+priv fn server_cell(oid: u32, cell: Option<Vec<u8>>) -> SqlParam fails { StoreError } {
+    let .Some(bytes) = cell else { return .Null }
+    let text = std.Vec.to_str(bytes) catch { _ => fail .Corrupt { what: "a cell that isn't text" } }
+    if oid == pg.INT8 { return .Int(std.num.parse_i64(text) catch { _ => fail .Corrupt { what: "a number that isn't one" } }) }
+    if oid == pg.BOOL { return .Bool(text == "t") }
+    .Text(text)
+}

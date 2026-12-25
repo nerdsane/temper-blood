@@ -4,6 +4,7 @@ Workspace {
         "vendor/bsqlite"
         "vendor/tls"
         "vendor/tls_io"
+        "vendor/pg"
         "vendor/temperd/ownership"
         "vendor/temperd/storage"
         "vendor/temperd/execution"
@@ -14,6 +15,7 @@ Workspace {
         "pkg/admit"
         "pkg/remote"
         "pkg/modules"
+        "pkg/sqldb"
         "pkg/serve"
     ]
 }

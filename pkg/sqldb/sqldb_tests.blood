@@ -1,0 +1,876 @@
+/// Real Quint apps in real SQLite files: their tables, what a move leaves in them, what a refusal doesn't,
+/// lists, history and new versions. `pg_tests.blood` does the same against Postgres.
+namespace temper_sqldb
+
+// ---- Apps
+
+priv fn source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+priv fn parsed(text: str, version: u64 = 1) -> temper_ir.AppIr needs { std.test.Asserts } {
+    match move temper_parse.parse_quint(text, version) {
+        .Ok(app) => app,
+        .Err(why) => { assert "it parses" == std.text.show(why); temper_ir.AppIr.new("none", "", 0) },
+    }
+}
+
+/// Two apps that belong to others are read from where they are, and are in no commit. `TEMPER_APPS` is a
+/// directory with both, `steerflow.qnt` and `castle_siege.qnt`.
+priv fn others_app(name: str, usual: str) -> Option<temper_ir.AppIr> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } {
+    let path = if std.sys.Env.var("TEMPER_APPS") is .Some(dir) { "$dir/$name.qnt" } else { usual.clone() }
+    let text: Option<str> = try source(path)
+    if text is .Some(it) { return .Some(parsed(it)) }
+    std.sys.Stdio.eprintln("not run on $name: there is no $path")
+    .None
+}
+
+priv fn steerflow() -> Option<temper_ir.AppIr> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } { others_app("steerflow", "/tmp/blood-eval/real-unikon-apps/steerflow.qnt") }
+
+priv fn castle_siege() -> Option<temper_ir.AppIr> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } {
+    others_app("castle_siege", "/tmp/blood-eval/castle-siege-temper/apps/castle-siege-temper/spec.qnt")
+}
+
+/// `text` with the one place that says `from` saying `to`.
+priv fn edited(text: str, from: str, to: str) -> str needs { std.test.Asserts } {
+    std.test.assert_eq("places with `$from`", text.split(from).len(), 2)
+    text.replace(from, to)
+}
+
+/// `bloody_temper` with two more fields on a wave, one of them indexed.
+priv fn with_risk(text: str) -> str needs { std.test.Asserts } {
+    let typed = edited(text, "    lines_of_blood: int,\n  }\n  type Msg", "    lines_of_blood: int,\n    risk: str,\n    checked: Opt[bool],\n  }\n  type Msg")
+    let made = edited(typed, "      lines_of_blood: 0,\n", "      lines_of_blood: 0,\n      risk: \"low\",\n      checked: Some(false),\n")
+    let marked = edited(made, "    Indexed(\"wave_order\"),\n", "    Indexed(\"wave_order\"),\n    Indexed(\"risk\"),\n")
+    edited(marked, "  pure def plan_guard", "  pure val initial: Row = {
+    phase: Queued, title: \"\", wave_order: 1, owner_label: \"\", headline: \"\", summary: \"\", repo_ref: \"\",
+    tests_passed: 0, states_proved: 0, lines_of_blood: 0, risk: \"it's \\unknown\", checked: None,
+  }
+
+  pure def plan_guard")
+}
+
+// ---- Calls
+
+priv fn input(name: str, value: temper_ir.Value) -> temper_ir.FieldVal { temper_ir.FieldVal { name: name.clone(), value: value.clone() } }
+
+priv fn words_in(name: str, value: str) -> temper_ir.FieldVal { input(name, .VStr(value.clone())) }
+
+priv fn person(name: str, now_ms: i64, roles: Vec<str>) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: .Person(name.clone()), roles: roles.clone(), groups: [], now_ms, cause: .ByRequest, own_id: "" }
+}
+
+priv fn owner(now_ms: i64) -> temper_ir.Ctx { person("mira", now_ms, ["owner"]) }
+
+priv fn agent(kind: str, now_ms: i64) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: .Agent { actor: "bot-1", acting_for: "mira", kind: kind.clone() }, ..person("mira", now_ms, []) }
+}
+
+/// What a call came to, in a word or two.
+priv fn outcome<T>(got: Result<T, StoreError>) -> str {
+    match got {
+        .Ok(_) => "ok",
+        .Err(.Refused(why)) => "${std.text.show(why.code).replace("RefusalCode.", "")} ${why.names}",
+        .Err(why) => std.text.show(why),
+    }
+}
+
+priv fn plan(title: str, order: i64) -> Vec<temper_ir.FieldVal> {
+    [words_in("title", title), input("wave_order", .VInt(order)), words_in("owner_label", "a runner"), words_in("headline", "h of $title"), words_in("summary", "")]
+}
+
+priv fn progress(headline: str, repo_ref: str, tests: i64) -> Vec<temper_ir.FieldVal> {
+    [words_in("headline", headline), words_in("summary", "s"), words_in("repo_ref", repo_ref), input("tests_passed", .VInt(tests)), input("states_proved", .VInt(0)), input("lines_of_blood", .VInt(0))]
+}
+
+// ---- Looking into a file
+
+/// The rows of a query, each as its cells with a `|` between them.
+priv fn look(mut s: SqliteAppStore, sql: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    for row in s.db.query(sql)?.rows {
+        out.push(std.text.join([if v.as_i64() is .Some(n) { "$n" } else { v.as_str() ?? "NULL" } for v in row.vals], "|"))
+    }
+    out
+}
+
+/// Everything the app's tables hold, to see that a refused move changed none of it.
+priv fn contents(mut s: SqliteAppStore) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let names = [r.name.clone() for r in s.app.records]
+    for own in ["__meta", "__events", "__timers", "__outbox", "__idempotency"] { names.push(own.clone()) }
+    for name in names { for row in look(mut s, "SELECT * FROM \"$name\"")? { out.push("$name: $row") } }
+    out
+}
+
+/// A table's columns, each as `name TYPE`.
+priv fn columns_there(mut s: SqliteAppStore, name: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ["${c.split("|")[1]} ${c.split("|")[2]}" for c in look(mut s, "PRAGMA table_info(\"$name\")")?]
+}
+
+priv fn ids(page: ListPage) -> str { std.text.join([r.id.clone() for r in page.rows], " ") }
+
+// ---- Tables
+
+test "a record type is a table with a typed column for each field" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let lite = schema_ddl(app, .Sqlite)?
+        assert lite[0] == "CREATE TABLE IF NOT EXISTS \"Wave\" (
+  \"id\" TEXT PRIMARY KEY,
+  \"phase\" TEXT NOT NULL,
+  \"created\" BIGINT NOT NULL,
+  \"updated\" BIGINT NOT NULL,
+  \"event_seq\" BIGINT NOT NULL,
+  \"event_hash\" TEXT NOT NULL,
+  \"title\" TEXT,
+  \"wave_order\" INTEGER,
+  \"owner_label\" TEXT,
+  \"headline\" TEXT,
+  \"summary\" TEXT,
+  \"repo_ref\" TEXT,
+  \"tests_passed\" INTEGER,
+  \"states_proved\" INTEGER,
+  \"lines_of_blood\" INTEGER
+)"
+        assert lite[1] == "CREATE INDEX IF NOT EXISTS \"Wave.wave_order\" ON \"Wave\" (\"wave_order\")"
+        assert lite[4] == "CREATE INDEX IF NOT EXISTS \"Wave.updated.id\" ON \"Wave\" (\"updated\", \"id\")"
+
+        let pg = schema_ddl(app, .Postgres)?
+        assert pg[0] == "CREATE SCHEMA IF NOT EXISTS \"app_blood_temper\""
+        assert pg[1].contains("CREATE TABLE IF NOT EXISTS \"app_blood_temper\".\"Wave\" (\n  \"id\" TEXT PRIMARY KEY COLLATE \"C\",\n  \"phase\" TEXT NOT NULL COLLATE \"C\",\n")
+        assert pg[1].contains("  \"wave_order\" BIGINT,\n")
+        assert pg[2] == "CREATE INDEX IF NOT EXISTS \"Wave.wave_order\" ON \"app_blood_temper\".\"Wave\" (\"wave_order\")"
+        // Free text of any length can't go into a B-tree of Postgres.
+        assert pg[3] == "CREATE INDEX IF NOT EXISTS \"Wave.title\" ON \"app_blood_temper\".\"Wave\" USING hash (\"title\")"
+    }
+}
+
+test "every real app gets its tables, and each column is there with its type" {
+    provide { std.sys.Host } {
+        let apps: Vec<temper_ir.AppIr> = []
+        for path in ["fixtures/bloody_temper.qnt", "fixtures/watchloop.qnt", "fixtures/dispatch_queue.qnt", "fixtures/shows.qnt", "pkg/parse/testdata/arena.qnt"] { apps.push(parsed(source(path)?)) }
+        if steerflow() is .Some(app) { apps.push(app.clone()) }
+        if castle_siege() is .Some(app) { apps.push(app.clone()) }
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        for app in apps {
+            let s = SqliteAppStore.open(dir.path(), app)?
+            defer s.close()
+            for r in app.records {
+                let want = ["id TEXT", "${r.status_field} TEXT", "created BIGINT", "updated BIGINT", "event_seq BIGINT", "event_hash TEXT"].to_vec()
+                for f in r.fields {
+                    want.push("${f.name} ${match f.ty { .TInt | .TTime | .TMillis | .TBool => "INTEGER", _ => "TEXT" }}")
+                }
+                assert columns_there(mut s, r.name)? == want
+                let indexes = look(mut s, "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = '${r.name}' AND sql IS NOT NULL")?
+                for m in r.marks { if m is .Indexed(name) { assert indexes.contains("${r.name}.$name") } }
+                assert indexes.contains("${r.name}.updated.id")
+            }
+            // All of it can run again, and changes nothing.
+            let before = contents(mut s)?
+            for sql in schema_ddl(app, .Sqlite)? { let _ = s.db.exec(sql)? }
+            assert contents(mut s)? == before
+        }
+    }
+}
+
+test "a name that isn't a plain identifier never gets into SQL or a path" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        for name in ["", "../up", "a b", "1st", "a\"b", "é"] {
+            let bad = app.clone()
+            bad.name = name.clone()
+            assert (try schema_ddl(bad, .Sqlite)) is .Err(.BadName { .. })
+            let opened = try SqliteAppStore.open("/nowhere/at/all", bad)
+            assert opened is .Err(.Schema(.BadName { .. }))
+            if move opened is .Ok(s) { s.close() }
+            let table = app.clone()
+            table.records[0].name = name.clone()
+            assert (try schema_ddl(table, .Postgres)) is .Err(.BadName { .. })
+            let field = app.clone()
+            field.records[0].fields[0].name = name.clone()
+            assert (try schema_ddl(field, .Postgres)) is .Err(.BadName { .. })
+        }
+        for name in ["__events", "sqlite_master", "SQLite_x"] {
+            let own = app.clone()
+            own.records[0].name = name.clone()
+            assert (try schema_ddl(own, .Sqlite)) is .Err(.BadName { .. })
+        }
+        // SQLite takes these for one column, and Postgres doesn't.
+        let twice = app.clone()
+        twice.records[0].fields[0].name = "Headline"
+        twice.records[0].marks = []
+        assert (try schema_ddl(twice, .Sqlite)) is .Err(.BadName { .. })
+        assert (try schema_ddl(twice, .Postgres)).is_ok()
+    }
+}
+
+test "a long name keeps apart from others that start like it" {
+    let long: str = "a"
+    for _ in 0..80 { long.push("b") }
+    let one = quoted("${long}1", .Postgres)
+    assert one.len() == 65
+    assert one != quoted("${long}2", .Postgres)
+    assert quoted("${long}1", .Sqlite).len() == 84
+}
+
+// ---- Moves
+
+test "a move is one transaction over the row, its event, and the answer to its key" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+
+        let first = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k1"))?
+        assert (first.event_seq, first.created, first.updated, first.duplicate) == (1, 1_000, 1_000, false)
+        assert first.status == .Some("Queued")
+        assert first.fields.contains("\"wave_order\":1")
+        let begun = s.apply_move("Wave", "w1", "begin", [], owner(2_000), .None)?
+        assert (begun.event_seq, begun.created, begun.updated) == (2, 1_000, 2_000)
+        assert look(mut s, "SELECT id, phase, created, updated, event_seq, event_hash, title, wave_order FROM \"Wave\"")? == ["w1|Running|1000|2000|2|${begun.event_hash}|One|1"]
+        assert look(mut s, "SELECT seq, prev_hash, event_hash, move_name, from_status, to_status, principal, cause FROM __events ORDER BY seq")? == [
+            "1||${first.event_hash}|plan|NULL|Queued|person:mira|request",
+            "2|${first.event_hash}|${begun.event_hash}|begin|Queued|Running|person:mira|request",
+        ]
+
+        // The key again: the same answer, though the record has gone on. Another request with it: no.
+        let again = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(9_000), .Some("k1"))?
+        assert again == MoveReceipt { duplicate: true, ..first.clone() }
+        assert outcome(try s.apply_move("Wave", "w1", "plan", plan("Two", 1), owner(9_000), .Some("k1"))) == "Conflict k1"
+        assert outcome(try s.apply_move("Wave", "w1", "plan", plan("One", 1), person("joel", 9_000, ["owner"]), .Some("k1"))) == "Conflict k1"
+        assert look(mut s, "SELECT COUNT(*) FROM __events")? == ["2"]
+    }
+}
+
+test "a refused move leaves every table as it was" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
+        let before = contents(mut s)?
+
+        let place = try s.apply_move("Wave", "w1", "ship", progress("h", "abc", 1), owner(2_000), .Some("k"))
+        assert outcome(place) == "PlaceRefused ship"
+        if place is .Err(.Refused(why)) { assert why.would_pass == ["Running"] }
+        assert outcome(try s.apply_move("Wave", "w1", "update_progress", progress("", "", 1), owner(2_000), .Some("k"))) == "GuardRefused update_progress"
+        assert outcome(try s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(2_000), .Some("k"))) == "PlaceRefused plan"
+        assert outcome(try s.apply_move("Wave", "w1", "begin", [words_in("why", "x")], owner(2_000), .Some("k"))) == "InputRefused why"
+        assert outcome(try s.apply_move("Wave", "w2", "plan", [words_in("title", "x")], owner(2_000), .Some("k"))) == "InputRefused wave_order"
+        assert outcome(try s.apply_move("Wave", "w2", "begin", [], owner(2_000), .Some("k"))) == "NotFound begin"
+        assert outcome(try s.apply_move("Wave", "w1", "fly", [], owner(2_000), .Some("k"))) == "NotFound fly"
+        assert outcome(try s.apply_move("Ship", "w1", "begin", [], owner(2_000), .Some("k"))) == "NotFound Ship"
+        // Neither someone without the role nor nobody may, and the reason isn't about the record.
+        assert outcome(try s.apply_move("Wave", "w1", "begin", [], person("joel", 2_000, []), .Some("k"))) == "PolicyDenied begin"
+        assert outcome(try s.apply_move("Wave", "w1", "begin", [], temper_ir.Ctx { principal: .Anonymous, ..person("", 2_000, []) }, .Some("k"))) == "PolicyDenied begin"
+        assert contents(mut s)? == before
+        // A refusal is no answer to keep, so the key is still free.
+        assert s.apply_move("Wave", "w1", "begin", [], owner(3_000), .Some("k"))?.event_seq == 2
+    }
+}
+
+test "the watchdog spends within its budget, and its timers and calls are kept with the move" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/watchloop.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let _ = s.apply_move("Probe", "p1", "create", [words_in("title", "disk"), input("budget", .VInt(10)), input("max_retries", .VInt(2))], owner(1_000), .None)?
+        let timers = "SELECT name, fires, due_ms, inputs FROM __timers ORDER BY name"
+        assert look(mut s, timers)? == ["timer/poll_cycle|tick_check|6000|{}"]
+
+        // The poll timer's move takes the timer with it, and the status it enters has one of its own.
+        let fired = temper_ir.Ctx { cause: .ByTimer, ..owner(6_000) }
+        let _ = s.apply_move("Probe", "p1", "tick_check", [], fired, .None)?
+        assert look(mut s, timers)? == ["status/check_timeout|check_failed|21000|{}"]
+        let sent = look(mut s, "SELECT seq, n, kind, target, state, inputs, paths, caller FROM __outbox")?
+        assert sent.len() == 1
+        assert sent[0].starts_with("2|0|call_outside|target_health|pending|{")
+        assert sent[0].contains("\"path\":\"/health\"")
+        assert sent[0].contains("{\"applied\":[\"check_ok\"],\"failed\":[\"check_failed\"],\"unknown\":[\"check_failed\"],\"refused\":[\"check_failed\"]}")
+        assert sent[0].contains("\"person\":\"mira\"")
+
+        let _ = s.apply_move("Probe", "p1", "check_alert", [input("score", .VInt(40)), input("cost", .VInt(4))], owner(7_000), .None)?
+        assert look(mut s, timers)?.is_empty()
+        let before = contents(mut s)?
+        // 4 are spent of 10.
+        assert outcome(try s.apply_move("Probe", "p1", "remediate", [input("cost", .VInt(7))], owner(8_000), .None)) == "GuardRefused remediate"
+        assert contents(mut s)? == before
+        let _ = s.apply_move("Probe", "p1", "remediate", [input("cost", .VInt(6))], owner(8_000), .None)?
+        assert look(mut s, "SELECT phase, spent, halted, last_score FROM \"Probe\"")? == ["Idle|10|0|40"]
+        assert look(mut s, timers)? == ["timer/poll_cycle|tick_check|13000|{}"]
+        let _ = s.apply_move("Probe", "p1", "halt", [], owner(9_000), .None)?
+        assert look(mut s, timers)?.is_empty()
+
+        for (filter, want) in [("spent ge 10", "p1"), ("spent gt 10", ""), ("halted eq true and phase eq 'Halted'", "p1"), ("halted eq false", ""), ("halted ne false", "p1")] {
+            assert ids(s.list_records("Probe", filter, "", 10, .None, owner(9_000))?) == want
+        }
+    }
+}
+
+test "a rule that a move would break stops it" {
+    provide { std.sys.Host } {
+        // The guard that kept the budget is gone, and the app's rule still holds.
+        let text = edited(source("fixtures/watchloop.qnt")?, "    require(t.spent + i.cost <= t.budget, \"Remediation cannot exceed the hard budget ceiling.\"),\n", "")
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(text))?
+        defer s.close()
+        let _ = s.apply_move("Probe", "p1", "create", [words_in("title", "disk"), input("budget", .VInt(10)), input("max_retries", .VInt(2))], owner(1_000), .None)?
+        let _ = s.apply_move("Probe", "p1", "tick_check", [], temper_ir.Ctx { cause: .ByTimer, ..owner(6_000) }, .None)?
+        let _ = s.apply_move("Probe", "p1", "check_alert", [input("score", .VInt(1)), input("cost", .VInt(0))], owner(7_000), .None)?
+        let before = contents(mut s)?
+        assert outcome(try s.apply_move("Probe", "p1", "remediate", [input("cost", .VInt(11))], owner(8_000), .None)) == "RuleRefused within_budget"
+        assert contents(mut s)? == before
+    }
+}
+
+// ---- Messages between records of one app
+
+test "a room and the lobby that lists it open in one transaction" {
+    provide { std.sys.Host } {
+        let .Some(app) = castle_siege() else { return }
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let mira = person("mira", 1_000, [])
+        let opened = s.apply_move("GameRoom", "r1", "open_room", [words_in("name", "Mira"), input("lobby", .VId("global")), input("board", .VId("global"))], mira, .Some("open-1"))?
+        assert opened.notes.is_empty()
+        assert look(mut s, "SELECT id, status, lobby, castle_max_hp, p_name, created, event_seq FROM \"GameRoom\"")? == ["r1|Lobby|global|300|{\"mira\":\"Mira\"}|1000|1"]
+        assert look(mut s, "SELECT id, status, event_seq FROM \"Lobby\"")? == ["global|Listing|1"]
+        assert look(mut s, "SELECT record, record_id, move_name, cause, principal FROM __events ORDER BY record")? == ["GameRoom|r1|open_room|request|person:mira", "Lobby|global|upsert_room|message|person:mira"]
+        assert look(mut s, "SELECT record, name, due_ms FROM __timers ORDER BY record")? == ["GameRoom|timer/idle|301000", "Lobby|timer/pruning|1801000"]
+        assert look(mut s, "SELECT COUNT(*) FROM __outbox")? == ["0"]
+
+        let _ = s.apply_move("GameRoom", "r1", "join", [words_in("name", "Joel")], person("joel", 2_000, []), .None)?
+        assert look(mut s, "SELECT event_seq, updated FROM \"Lobby\"")? == ["2|2000"]
+        let lobby = s.read_record("Lobby", "global", mira)?
+        assert lobby.json().contains("\"r1\":2")
+        assert ids(s.list_records("GameRoom", "status eq 'Lobby' and castle_max_hp ge 300", "castle_max_hp desc", 10, .None, mira)?) == "r1"
+
+        // If the lobby can't be written, there is no room either.
+        let before = contents(mut s)?
+        let _ = s.db.exec("ALTER TABLE \"Lobby\" RENAME TO \"Elsewhere\"")?
+        let failed = try s.apply_move("GameRoom", "r2", "open_room", [words_in("name", "Mira"), input("lobby", .VId("global")), input("board", .VId("global"))], mira, .Some("open-2"))
+        assert failed is .Err(.Sqlite(_))
+        let _ = s.db.exec("ALTER TABLE \"Elsewhere\" RENAME TO \"Lobby\"")?
+        assert contents(mut s)? == before
+    }
+}
+
+test "an answer to a message goes on with the sender's next move, in the same transaction" {
+    provide { std.sys.Host } {
+        let app = parsed(source("pkg/parse/testdata/arena.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let mira = person("mira", 1_000, [])
+        let _ = s.apply_move("Match", "m1", "open", [words_in("name", "Final"), input("hall", .VId("h"))], mira, .None)?
+        let _ = s.apply_move("Match", "m1", "start", [], person("mira", 2_000, []), .None)?
+        assert look(mut s, "SELECT stages, told FROM \"Hall\"")? == ["{\"m1\":\"Playing\"}|2"]
+        // The hall takes the message, no shot hit, so the match passes the turn on.
+        let shot = s.apply_move("Match", "m1", "Fire", [input("power", .VInt(5))], person("mira", 3_000, []), .None)?
+        assert (shot.move_name, shot.event_seq) == ("shoot", 3)
+        assert look(mut s, "SELECT status, shots, turn FROM \"Match\"")? == ["Live|[5]|\"Bot\""]
+        assert look(mut s, "SELECT record, move_name, cause FROM __events ORDER BY rowid")? == [
+            "Match|open|request", "Hall|report|message", "Match|start|request", "Hall|report|message", "Match|shoot|request", "Hall|tidy|message", "Match|pass_turn|effect_answer",
+        ]
+        assert s.read_history("Match", "m1", 10, mira)?.chain_valid
+        assert s.read_history("Hall", "h", 10, mira)?.chain_valid
+    }
+}
+
+test "a message that is turned away is kept with the reason, and the sender goes on" {
+    provide { std.sys.Host } {
+        let app = parsed(source("pkg/parse/testdata/arena.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        // A match from elsewhere keeps its times. Its hall was never opened, so there is nothing to tidy.
+        let turn: temper_ir.Value = .VSum { tag: "Human", payload: .Some(.VUser("mira")) }
+        let copied = s.apply_move("Match", "old", "Import", [
+            input("first_at", .VTime(10)), input("last_at", .VTime(20)), input("entered_at", .VTime(15)), words_in("place", "Live"), words_in("name", "Old"), input("hall", .VId("gone")), input("turn", turn),
+        ], person("mira", 1_000, []), .None)?
+        assert (copied.created, copied.updated) == (10, 20)
+        assert look(mut s, "SELECT turn, opened_by, turn_ms FROM \"Match\"")? == ["{\"Human\":\"mira\"}|NULL|0"]
+        let shot = s.apply_move("Match", "old", "Fire", [input("power", .VInt(9))], person("mira", 2_000, []), .Some("k"))?
+        assert shot.notes.len() == 1
+        assert look(mut s, "SELECT kind, target_record, target_id, move_name, state FROM __outbox")? == ["send_to_record|Hall|gone|tidy|refused"]
+        assert look(mut s, "SELECT move_name FROM __events ORDER BY seq")? == ["copy_in", "shoot", "time_out"]
+        assert look(mut s, "SELECT COUNT(*) FROM \"Hall\"")? == ["0"]
+        assert s.apply_move("Match", "old", "Fire", [input("power", .VInt(9))], person("mira", 3_000, []), .Some("k"))? == MoveReceipt { duplicate: true, ..shot.clone() }
+    }
+}
+
+/// Open `turns` matches of one's own, and try for as many that everyone wants. It gives what went wrong.
+priv fn open_many(dir: str, app: temper_ir.AppIr, who: str, turns: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let wrong: Vec<str> = []
+    let opened = try SqliteAppStore.open(dir, app)
+    match move opened {
+        .Err(why) => wrong.push("open: ${std.text.show(why)}"),
+        .Ok(s) => {
+            defer s.close()
+            for i in 0..turns {
+                let inputs = [words_in("name", "m"), input("hall", .VId("h"))]
+                let made = outcome(try s.apply_move("Match", "$who-$i", "open", inputs.to_vec(), person(who, 1_000 + i.to_i64(), []), .None))
+                if made != "ok" { wrong.push(made) }
+                let shared = outcome(try s.apply_move("Match", "shared-$i", "open", inputs.to_vec(), person(who, 1_000, []), .None))
+                if shared != "ok" && shared != "PlaceRefused open" { wrong.push(shared) }
+            }
+        },
+    }
+    wrong
+}
+
+test "stores on one file wait for each other, and lose no move" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("pkg/parse/testdata/arena.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let place = dir.path()
+        // They race to make the file too.
+        let wrong = scope {
+            let a = fork { open_many(place, app, "mira", 12) }
+            let b = fork { open_many(place, app, "joel", 12) }
+            let c = fork { open_many(place, app, "ines", 12) }
+            let all = std.tasks.Task.join_ok(move a)
+            all.append_move(std.tasks.Task.join_ok(move b))
+            all.append_move(std.tasks.Task.join_ok(move c))
+            all
+        }
+        assert std.text.join(wrong, ", ") == ""
+        let s = SqliteAppStore.open(place, app)?
+        defer s.close()
+        let me = person("mira", 5_000, [])
+        assert s.list_records("Match", "", "", 1, .None, me)?.count == 48
+        let hall = s.read_record("Hall", "h", me)?
+        assert "${hall.event_seq} ${std.text.show(hall.get("told"))}" == "48 Option.Some { value: Value.VInt { 0: 48 } }"
+        assert s.read_history("Hall", "h", 1, me)?.chain_valid
+    }
+}
+
+// ---- Lists
+
+test "a list is filtered, sorted, paged and counted by the database" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        // Two were made at one time, and their ids say which comes first.
+        let waves: Vec<(str, str, i64, i64)> = [("d", "It's four", 4, 1_000), ("b", "two", 2, 3_000), ("a", "one", 2, 3_000), ("c", "three", 3, 2_000)]
+        for (id, title, order, at) in waves {
+            let _ = s.apply_move("Wave", id, "plan", plan(title, order), owner(at), .None)?
+        }
+        let _ = s.apply_move("Wave", "c", "begin", [], owner(4_000), .None)?
+        let me = owner(5_000)
+        assert ids(s.list_records("Wave", "", "", 10, .None, me)?) == "d a b c"
+        for (filter, orderby, want) in [
+            ("phase eq 'Queued'", "updated asc,id asc", "d a b"),
+            ("phase ne 'Queued'", "", "c"),
+            ("status eq 'Running'", "", "c"),
+            ("title eq 'It''s four'", "", "d"),
+            ("wave_order gt 2 or title eq 'one'", "wave_order desc,title asc", "d c a"),
+            ("wave_order ge 2 and (id lt 'b' or id ge 'd')", "id desc", "d a"),
+            ("wave_order le 2", "wave_order asc,id desc", "b a"),
+            ("wave_order lt -5", "", ""),
+            ("updated ge 3000 and created le 3000", "title", "a c b"),
+            ("title eq '\"; DROP TABLE Wave; --'", "", ""),
+        ] {
+            let page = s.list_records("Wave", filter, orderby, 10, .None, me)?
+            assert "$filter: ${ids(page)}" == "$filter: $want"
+            assert page.next.is_none()
+            assert page.count == page.rows.len()
+        }
+
+        // Page by page is the same list, in both directions and with a column that ties.
+        for (orderby, want) in [("", "d a b c"), ("wave_order asc", "a b c d"), ("wave_order desc,id asc", "d c a b")] {
+            let seen: Vec<str> = []
+            let cursor: Option<str> = .None
+            loop {
+                let page = s.list_records("Wave", "wave_order gt 0", orderby, 1, cursor, me)?
+                assert page.count == 4
+                seen.push(ids(page))
+                cursor = page.next.clone()
+                if cursor.is_none() { break }
+            }
+            assert std.text.join(seen, " ") == want
+        }
+        let page = s.list_records("Wave", "", "wave_order asc", 1, .None, me)?
+        assert outcome(try s.list_records("Wave", "", "wave_order desc", 1, page.next, me)) == "InputRefused $$cursor"
+        assert outcome(try s.list_records("Wave", "", "", 1, .Some("not a cursor"), me)) == "InputRefused $$cursor"
+        // Nobody signed in may read, whatever is there.
+        assert outcome(try s.list_records("Wave", "", "", 1, .None, temper_ir.Ctx { principal: .Anonymous, ..owner(1) })) == "PolicyDenied "
+        assert outcome(try s.read_record("Wave", "nowhere", temper_ir.Ctx { principal: .Anonymous, ..owner(1) })) == "PolicyDenied "
+        assert outcome(try s.read_record("Wave", "nowhere", me)) == "NotFound nowhere"
+    }
+}
+
+test "a query names only columns, and says what is wrong with it" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/dispatch_queue.qnt")?)
+        for (filter, orderby, names) in [
+            ("nope eq 1", "", "nope"), ("event_hash eq 'x'", "", "event_hash"), ("title\" eq 'x'", "", "title\""), ("title eq 1", "", "title"), ("capacity eq 'x'", "", "capacity"),
+            ("capacity eq 1.5", "", "capacity"), ("capacity eq null", "", "capacity"), ("title like 'x'", "", "$$filter"), ("title eq 'x", "", "$$filter"), ("(title eq 'x'", "", "$$filter"),
+            ("title eq 'x' title", "", "$$filter"), ("title eq 'x' and", "", "$$filter"), ("pending gt 'x'", "", "pending"), ("pending eq 'x'", "", "pending"), ("last_job gt 'x'", "", "last_job"),
+            ("", "nope", "nope"), ("", "title up", "$$orderby"), ("", "title,,capacity", "$$orderby"), ("", "title,title desc", "title"), ("", "pending", "pending"), ("", "id; DROP TABLE Queue", "$$orderby"),
+        ] {
+            match (try compile_list(app, "Queue", .Sqlite, filter, orderby, 5, .None)) {
+                .Ok(q) => { assert "refused" == q.sql },
+                .Err(why) => { assert "$filter, $orderby: ${why.names}" == "$filter, $orderby: $names" },
+            }
+        }
+        let deep: str = ""
+        for _ in 0..200 { deep.push("(") }
+        assert (try compile_list(app, "Queue", .Sqlite, deep, "", 5, .None)).is_err()
+
+        let start = "SELECT ${column_list(stored_columns(app.records[0]), .Postgres)} FROM \"app_dispatch_queue\".\"Queue\""
+        let q = compile_list(app, "Queue", .Postgres, "title eq 'a' and last_job ne 'b' and opened_by eq null", "capacity desc,id asc", 5, .None)?
+        assert q.sql == "$start WHERE (\"title\" = $$1 AND \"last_job\" IS DISTINCT FROM $$2 AND \"opened_by\" IS NULL) ORDER BY \"capacity\" DESC, \"id\" ASC LIMIT $$3"
+        assert q.params == [.Text("a"), .Json("\"b\""), .Int(5)]
+        let after = cursor_text(read_order(app.records[0], "capacity desc,id asc")?, [.Int(7), .Text("x")])
+        let next = compile_list(app, "Queue", .Postgres, "", "capacity desc,id asc", 5, .Some(after))?
+        assert next.sql == "$start WHERE (\"capacity\" <= $$1 AND ((\"capacity\" < $$2) OR (\"capacity\" = $$3 AND \"id\" > $$4))) ORDER BY \"capacity\" DESC, \"id\" ASC LIMIT $$5"
+        assert next.params == [.Int(7), .Int(7), .Int(7), .Text("x"), .Int(5)]
+    }
+}
+
+test "someone who may read a few fields sees and asks about those alone" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/dispatch_queue.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let worker = agent("worker", 2_000)
+        let _ = s.apply_move("Queue", "q", "open", [words_in("title", "Secret"), input("capacity", .VInt(3))], owner(1_000), .None)?
+        let _ = s.apply_move("Queue", "q", "enqueue", [words_in("job", "j1")], owner(1_000), .None)?
+        let joined = s.apply_move("Queue", "q", "join", [words_in("worker", "w")], worker, .None)?
+        assert joined.fields == "{\"pending\":[\"j1\"],\"workers\":[\"w\"],\"load\":{\"w\":0},\"expires_at\":31000}"
+        let got = s.read_record("Queue", "q", worker)?
+        assert got.json() == joined.fields
+        assert got.status == .Some("Open")
+        assert got.get("title").is_none()
+        assert s.read_record("Queue", "q", owner(1))?.get("title") == .Some(.VStr("Secret"))
+        assert s.list_records("Queue", "expires_at gt 0", "", 5, .None, worker)?.count == 1
+        // To say that one matches would tell them the title.
+        for (filter, orderby) in [("title eq 'Secret'", ""), ("title ne 'Secret'", ""), ("", "title asc")] {
+            assert s.list_records("Queue", filter, orderby, 5, .None, worker)? == ListPage { rows: [], next: .None, count: 0 }
+        }
+        assert outcome(try s.read_record("Queue", "q", agent("judge", 1))) == "PolicyDenied "
+        let past = s.read_history("Queue", "q", 1, worker)?
+        assert past.chain_valid
+        assert past.moves.len() == 1
+        assert [f.name.clone() for f in past.moves[0].fields] == ["pending", "workers", "load", "expires_at"]
+    }
+}
+
+test "a policy with a condition is asked about each record, over any number of them" {
+    provide { std.sys.Host } {
+        let text = edited(source("fixtures/dispatch_queue.qnt")?, "what: ReadsOf({ record: \"Queue\", fields: AllFields }), when: Always", "what: ReadsOf({ record: \"Queue\", fields: AllFields }), when: WhenHolds(\"is_owner\")")
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(text))?
+        defer s.close()
+        // More than are read at once, and every third is Joel's.
+        for i in 0..SCAN_ROWS + 14 {
+            let who = if i % 3 == 0 { "joel" } else { "mira" }
+            let _ = s.apply_move("Queue", "q${1_000 + i}", "open", [words_in("title", "t"), input("capacity", .VInt(1))], person(who, i.to_i64(), ["owner"]), .None)?
+        }
+        let joel = person("joel", 1, ["owner"])
+        let seen: u64 = 0
+        let cursor: Option<str> = .None
+        loop {
+            let page = s.list_records("Queue", "", "", 40, cursor, joel)?
+            assert page.count == 90
+            assert page.rows.all({ r => r.get("owner") == .Some(.VUser("joel")) })
+            seen += page.rows.len()
+            cursor = page.next.clone()
+            if cursor.is_none() { break }
+        }
+        assert seen == 90
+        assert outcome(try s.read_record("Queue", "q1001", joel)) == "PolicyDenied "
+        assert outcome(try s.read_record("Queue", "none", joel)) == "PolicyDenied "
+    }
+}
+
+test "steerflow's posts come in with their own times, and sort by two fields" {
+    provide { std.sys.Host } {
+        let .Some(app) = steerflow() else { return }
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let posts: Vec<(str, str, i64, i64)> = [("p1", "first", 2, 100), ("p2", "second", 5, 300), ("p3", "third", 5, 200)]
+        for (id, title, up, at) in posts {
+            let inputs = [input("first_at", .VTime(at)), input("last_at", .VTime(at + 1)), input("entered_at", .VTime(at)), input("created_by", .VSome(.VUser("joel"))), input("up", .VInt(up)), input("down", .VInt(0))].to_vec()
+            for (name, value) in [("place", "posted"), ("kind", "find"), ("body", "b"), ("area", "x"), ("source", ""), ("evidence", ""), ("said_at", ""), ("x_draft", ""), ("x_link", ""), ("retired_why", ""), ("thread", "")] {
+                inputs.push(words_in(name, value))
+            }
+            inputs.push(words_in("title", title))
+            for name in ["picked", "suggested", "shared"] { inputs.push(input(name, .VBool(false))) }
+            let _ = s.apply_move("Post", id, "Import", inputs, owner(9_000), .None)?
+        }
+        assert look(mut s, "SELECT id, place, created, updated, up, picked, created_by FROM \"Post\" ORDER BY id")? == ["p1|Posted|100|101|2|0|\"joel\"", "p2|Posted|300|301|5|0|\"joel\"", "p3|Posted|200|201|5|0|\"joel\""]
+        let member = person("joel", 9_500, ["member"])
+        assert ids(s.list_records("Post", "kind eq 'find' and up gt 1", "up desc,created asc", 10, .None, member)?) == "p3 p2 p1"
+        assert ids(s.list_records("Post", "created_by eq 'joel' and picked eq false", "", 10, .None, member)?) == "p1 p3 p2"
+        let _ = s.apply_move("Post", "p1", "Up", [], member, .None)?
+        assert ids(s.list_records("Post", "", "updated desc", 1, .None, member)?) == "p1"
+        let before = contents(mut s)?
+        assert outcome(try s.apply_move("Post", "p1", "Pick", [input("x_draft", .VNone)], member, .None)) == "PolicyDenied pick"
+        assert contents(mut s)? == before
+        let _ = s.apply_move("Reply", "r1", "Add", [words_in("post", "p1"), words_in("text", "yes"), input("source", .VNone)], member, .None)?
+        assert s.list_records("Reply", "post eq 'p1'", "", 10, .None, member)?.count == 1
+    }
+}
+
+// ---- History
+
+test "history shows each move, and an event that was changed breaks its chain" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let _ = s.apply_move("Wave", "w", "plan", plan("One", 1), owner(1_000), .None)?
+        let _ = s.apply_move("Wave", "w", "begin", [], owner(2_000), .None)?
+        let _ = s.apply_move("Wave", "w", "ship", progress("done", "abc", 7), owner(3_000), .None)?
+        let all = s.read_history("Wave", "w", 2, owner(4_000))?
+        assert all.chain_valid
+        assert [m.move_name.clone() for m in all.moves] == ["ship", "begin"]
+        assert all.moves[0].from_status == .Some("Running")
+        assert all.moves[0].fields.any({ f => f.name == "tests_passed" && f.value == .VInt(7) })
+        assert all.moves[1].fields.any({ f => f.name == "headline" && f.value == .VStr("h of One") })
+        assert outcome(try s.read_history("Wave", "x", 2, owner(4_000))) == "NotFound x"
+
+        for (change, back) in [
+            ("UPDATE __events SET move_name = 'pause' WHERE seq = 2", "UPDATE __events SET move_name = 'begin' WHERE seq = 2"),
+            ("UPDATE __events SET now_ms = 5 WHERE seq = 1", "UPDATE __events SET now_ms = 1000 WHERE seq = 1"),
+            ("UPDATE __events SET prev_hash = 'x' WHERE seq = 3", "UPDATE __events SET prev_hash = '${all.moves[1].event_hash}' WHERE seq = 3"),
+            ("UPDATE \"Wave\" SET event_hash = 'x'", "UPDATE \"Wave\" SET event_hash = '${all.moves[0].event_hash}'"),
+        ] {
+            let _ = s.db.exec(change)?
+            assert "$change: ${s.read_history("Wave", "w", 1, owner(4_000))?.chain_valid}" == "$change: false"
+            let _ = s.db.exec(back)?
+            assert s.read_history("Wave", "w", 1, owner(4_000))?.chain_valid
+        }
+        // The last event gone is as bad as one changed.
+        let _ = s.db.exec("DELETE FROM __events WHERE seq = 3")?
+        assert !s.read_history("Wave", "w", 1, owner(4_000))?.chain_valid
+    }
+}
+
+// ---- New versions
+
+test "a new version adds columns, and every row, event and timer is still there" {
+    provide { std.sys.Host } {
+        let text = source("fixtures/bloody_temper.qnt")?
+        let v1 = parsed(text)
+        let v2 = parsed(with_risk(text), 2)
+        assert evolve_ddl(v1, v2, .Sqlite)? == [
+            "ALTER TABLE \"Wave\" ADD COLUMN \"risk\" TEXT DEFAULT 'it''s \\unknown'",
+            "ALTER TABLE \"Wave\" ADD COLUMN \"checked\" TEXT",
+            "CREATE INDEX IF NOT EXISTS \"Wave.risk\" ON \"Wave\" (\"risk\")",
+        ]
+        assert evolve_ddl(v1, v2, .Postgres)? == [
+            "ALTER TABLE \"app_blood_temper\".\"Wave\" ADD COLUMN \"risk\" TEXT COLLATE \"C\" DEFAULT E'it''s \\\\unknown'",
+            "ALTER TABLE \"app_blood_temper\".\"Wave\" ADD COLUMN \"checked\" JSONB",
+            "CREATE INDEX IF NOT EXISTS \"Wave.risk\" ON \"app_blood_temper\".\"Wave\" USING hash (\"risk\")",
+        ]
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), v1)?
+        defer s.close()
+        let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k"))?
+        let _ = s.apply_move("Wave", "w1", "begin", [], owner(2_000), .None)?
+        let _ = s.apply_move("Wave", "w2", "plan", plan("Two", 2), owner(3_000), .None)?
+        let rows = "SELECT id, phase, created, updated, event_seq, event_hash, title, wave_order, headline FROM \"Wave\" ORDER BY id"
+        let had = look(mut s, rows)?
+        let events = look(mut s, "SELECT * FROM __events ORDER BY record_id, seq")?
+
+        // Another process has the file open as it was.
+        let old = SqliteAppStore.open(dir.path(), v1)?
+        defer old.close()
+        s.evolve(v2)?
+        assert columns_there(mut s, "Wave")?[15..].to_vec() == ["risk TEXT", "checked TEXT"]
+        assert look(mut s, rows)? == had
+        assert look(mut s, "SELECT * FROM __events ORDER BY record_id, seq")? == events
+        assert look(mut s, "SELECT risk, checked FROM \"Wave\"")? == ["it's \\unknown|NULL", "it's \\unknown|NULL"]
+        assert ids(s.list_records("Wave", "risk eq 'it''s \\unknown' and checked eq null", "", 10, .None, owner(4_000))?) == "w1 w2"
+        // The chain goes on over the change, and a key from before it still has its answer.
+        let shipped = s.apply_move("Wave", "w1", "ship", progress("done", "abc", 7), owner(4_000), .None)?
+        assert (shipped.event_seq, shipped.app_version) == (3, 2)
+        assert s.read_history("Wave", "w1", 9, owner(5_000))?.chain_valid
+        assert s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(5_000), .Some("k"))?.duplicate
+        let _ = s.apply_move("Wave", "w3", "plan", plan("Three", 3), owner(5_000), .None)?
+        assert look(mut s, "SELECT risk, checked FROM \"Wave\" WHERE id = 'w3'")? == ["low|false"]
+
+        assert (try old.read_record("Wave", "w1", owner(5_000))) is .Err(.Stale { opened: 1, stored: 2 })
+        assert (try old.apply_move("Wave", "w2", "begin", [], owner(5_000), .None)) is .Err(.Stale { opened: 1, stored: 2 })
+        assert (try s.evolve(v1)) is .Err(.Stale { .. })
+        assert s.app().version == 2
+    }
+}
+
+test "opening a file with a later version of its app is an upgrade too" {
+    provide { std.sys.Host } {
+        let text = source("fixtures/bloody_temper.qnt")?
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let s = SqliteAppStore.open(dir.path(), parsed(text))?
+            defer s.close()
+            let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
+        }
+        let later = SqliteAppStore.open(dir.path(), parsed(with_risk(text), 2))?
+        defer later.close()
+        assert later.read_record("Wave", "w1", owner(2_000))?.get("risk") == .Some(.VStr("it's \\unknown"))
+        // The one before it can't come back over it.
+        let back = try SqliteAppStore.open(dir.path(), parsed(text))
+        assert back is .Err(.Stale { opened: 1, stored: 2 })
+        if move back is .Ok(s) { s.close() }
+    }
+}
+
+test "a field that goes and comes back as another type loses nothing" {
+    provide { std.sys.Host } {
+        let v1 = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), v1)?
+        defer s.close()
+        let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
+        // `headline` has an index, and is left out by hand: every move of the app writes it.
+        let v2 = v1.clone()
+        v2.version = 2
+        v2.records[0].fields = [f.clone() for f in v1.records[0].fields if f.name != "headline"]
+        v2.records[0].marks = [m.clone() for m in v1.records[0].marks if !(m is .Indexed("headline"))]
+        let changes = evolve_ddl(v1, v2, .Sqlite)?
+        assert changes == ["DROP INDEX IF EXISTS \"Wave.headline\"", "ALTER TABLE \"Wave\" RENAME COLUMN \"headline\" TO \"headline~2\""]
+        s.evolve(v2)?
+        assert look(mut s, "SELECT \"headline~2\" FROM \"Wave\"")? == ["h of One"]
+        let v3 = v2.clone()
+        v3.version = 3
+        v3.records[0].fields.push(temper_ir.FieldDecl { name: "headline", ty: .TInt })
+        let initial = temper_ir.Row.new("Queued")
+        for f in v3.records[0].fields { initial.set(f.name, if f.ty is .TInt { .VInt(42) } else { .VStr("") }) }
+        v3.records[0].initial_row = .Some(initial)
+        s.evolve(v3)?
+        assert look(mut s, "SELECT \"headline~2\", headline, title FROM \"Wave\"")? == ["h of One|42|One"]
+        assert s.read_history("Wave", "w1", 1, owner(2_000))?.chain_valid
+    }
+}
+
+test "a version that would lose records is refused, and the store goes on as it was" {
+    provide { std.sys.Host } {
+        let v1 = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), v1)?
+        defer s.close()
+        let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
+        let before = contents(mut s)?
+        let gone = v1.clone()
+        gone.version = 2
+        let _ = gone.records.pop()?
+        assert (try s.evolve(gone)) is .Err(.Schema(.NotAdditive { .. }))
+        let retyped = v1.clone()
+        retyped.version = 2
+        for i in 0..retyped.records[0].fields.len() { if retyped.records[0].fields[i].name == "wave_order" { retyped.records[0].fields[i].ty = .TStr } }
+        assert (try s.evolve(retyped)) is .Err(.Schema(.NotAdditive { .. }))
+        assert contents(mut s)? == before
+        assert s.apply_move("Wave", "w1", "begin", [], owner(2_000), .None)?.app_version == 1
+    }
+}
+
+test "every real app takes a version with one more field on each record type" {
+    provide { std.sys.Host } {
+        let apps = [parsed(source("fixtures/bloody_temper.qnt")?), parsed(source("fixtures/watchloop.qnt")?)].to_vec()
+        if steerflow() is .Some(app) { apps.push(app.clone()) }
+        if castle_siege() is .Some(app) { apps.push(app.clone()) }
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        for v1 in apps {
+            let v2 = with_flag(v1)
+            let s = SqliteAppStore.open(dir.path(), v1)?
+            defer s.close()
+            // Its own shape, read back from the database, is what the change starts from.
+            let .Some(kept) = shape_app(v1.name, shape_json(v1)) else { assert false; return }
+            assert evolve_ddl(kept, v2, .Postgres)? == ["ALTER TABLE \"app_${v1.name}\".\"${r.name}\" ADD COLUMN \"added\" BOOLEAN DEFAULT false" for r in v1.records]
+            s.evolve(v2)?
+            for r in v1.records { assert columns_there(mut s, r.name)?.contains("added INTEGER") }
+        }
+    }
+}
+
+/// The next version of an app, with a flag on every record type.
+priv fn with_flag(app: temper_ir.AppIr) -> temper_ir.AppIr {
+    let next = app.clone()
+    next.version = app.version + 1
+    for i in 0..next.records.len() {
+        next.records[i].fields.push(temper_ir.FieldDecl { name: "added", ty: .TBool })
+        let initial = next.records[i].initial_row.clone() ?? temper_ir.Row.new(next.records[i].statuses[0])
+        for f in next.records[i].fields { if initial.get(f.name).is_none() { initial.set(f.name, plain_value(f.ty)) } }
+        next.records[i].initial_row = .Some(initial)
+    }
+    next
+}
+
+/// Some value of the type.
+priv fn plain_value(ty: temper_ir.FieldType) -> temper_ir.Value {
+    match ty {
+        .TInt | .TMillis => .VInt(0),
+        .TTime => .VTime(0),
+        .TBool => .VBool(false),
+        .TStr => .VStr(""),
+        .TStatus => .VStatus(""),
+        .TId(_) => .VId(""),
+        .TUser => .VUser(""),
+        .TOpt(_) => .VNone,
+        .TList(_) => .VList([]),
+        .TSet(_) => .VSet([]),
+        .TMap(_, _) => .VMap([]),
+        .TSum { cases, .. } => .VSum { tag: cases[0].tag.clone(), payload: if cases[0].payload is .Some(inner) { .Some(plain_value(inner)) } else { .None } },
+    }
+}
+
+// ---- Cells
+
+test "a value of any type is read back from its cell as it was" {
+    let shooter: temper_ir.FieldType = .TSum { name: "Shooter", cases: [temper_ir.SumCase { tag: "Human", payload: .Some(.TUser) }, temper_ir.SumCase { tag: "Bot", payload: .None }] }
+    let cases: Vec<(temper_ir.Value, temper_ir.FieldType, SqlParam)> = [
+        (.VInt(-9_007_199_254_740_993), .TInt, .Int(-9_007_199_254_740_993)),
+        (.VBool(true), .TBool, .Bool(true)),
+        (.VStr("it's \"é\""), .TStr, .Text("it's \"é\"")),
+        (.VNone, .TOpt(.TInt), .Null),
+        (.VSome(.VInt(5)), .TOpt(.TInt), .Json("5")),
+        (.VSome(.VNone), .TOpt(.TOpt(.TInt)), .Json("[null]")),
+        (.VSome(.VSome(.VInt(5))), .TOpt(.TOpt(.TInt)), .Json("[5]")),
+        (.VList([.VStr("a"), .VStr("b")]), .TList(.TStr), .Json("[\"a\",\"b\"]")),
+        (.VMap([(.VUser("mira"), .VInt(1))]), .TMap(.TUser, .TInt), .Json("{\"mira\":1}")),
+        (.VMap([(.VInt(3), .VBool(true))]), .TMap(.TInt, .TBool), .Json("[[3,true]]")),
+        (.VSum { tag: "Bot", payload: .None }, shooter.clone(), .Json("\"Bot\"")),
+        (.VSum { tag: "Human", payload: .Some(.VUser("mira")) }, shooter.clone(), .Json("{\"Human\":\"mira\"}")),
+    ]
+    for (value, ty, cell) in cases {
+        assert to_param(value, ty) == cell
+        assert from_param(cell, ty) == .Some(value.clone())
+        assert type_of(std.json.Doc.parse(type_json(ty))?.root()) == .Some(ty.clone())
+    }
+    // SQLite has no truth values.
+    assert from_param(.Int(1), .TBool) == .Some(.VBool(true))
+    assert from_param(.Int(2), .TBool).is_none()
+    assert from_param(.Null, .TInt).is_none()
+    assert from_param(.Text("{\"Ghost\":1}"), shooter).is_none()
+}
