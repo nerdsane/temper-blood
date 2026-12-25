@@ -1,0 +1,180 @@
+namespace temper_policy
+
+/// What one kind of caller may and may not do, a line for each thing. A `cannot` beats any `can`,
+/// whoever's it is.
+@derive(Eq, Hash, Show)
+pub struct CallerRights { pub who: str, pub can: Vec<str>, pub cannot: Vec<str> }
+
+/// An app's policy and edges in plain words, for whoever approves it. Every list keeps the order
+/// the app declares things in. `sealed_keys` holds names only: an app never holds a key's value.
+@derive(Eq, Hash, Show)
+pub struct PolicySummary {
+    pub app: str,
+    pub version: u64,
+    pub callers: Vec<CallerRights>,
+    pub sealed_keys: Vec<str>,
+    pub destinations: Vec<str>,
+    pub routes: Vec<str>,
+    pub imports: Vec<str>,
+    pub modules: Vec<str>,
+}
+
+pub fn summarize_policy(app: temper_ir.AppIr) -> PolicySummary {
+    let sum = PolicySummary {
+        app: app.name.clone(),
+        version: app.version,
+        callers: callers_of(app),
+        sealed_keys: [],
+        destinations: [],
+        routes: [],
+        imports: [import_line(i) for i in app.imports],
+        modules: [module_line(m) for m in app.modules],
+    }
+    for d in app.doors {
+        match d {
+            .KeyDoor { name } => sum.sealed_keys.push(name.clone()),
+            .DestinationDoor {
+                name, scheme, host, port, path_prefix, deadline_ms,
+                honours_keys, may_carry_personal_data, at_most_once, middleware, keys,
+            } => {
+                let through = if middleware is .Some(m) { "through $m" } else { "through no middleware" }
+                let once = yes_no(at_most_once)
+                let personal = yes_no(may_carry_personal_data)
+                let honours = yes_no(honours_keys)
+                sum.destinations.push("$name: $scheme://$host:$port$path_prefix, $through, ${key_list(keys)}, deadline $deadline_ms ms, at_most_once: $once, may_carry_personal_data: $personal, honours_keys: $honours")
+            },
+            .RouteDoor { name, path, middleware, keys, target_record, target_move } => {
+                sum.routes.push("$name: $path makes $target_record.$target_move, checked by $middleware, ${key_list(keys)}")
+            },
+        }
+    }
+    sum
+}
+
+/// `summarize_policy` as text, a line for each thing. A line break inside a name or a path is
+/// written as a space, so nothing an app says can pass for a line of the sheet.
+pub fn format_policy_sheet(app: temper_ir.AppIr) -> str {
+    let sum = summarize_policy(app)
+    let out = ""
+    put_line(mut out, "Policy of ${sum.app}, version ${sum.version}")
+    put_line(mut out, "Whatever is not permitted here is refused, and a \"cannot\" beats every \"can\".")
+    put_line(mut out, "")
+    put_line(mut out, "Who can do what")
+    if sum.callers.is_empty() { put_line(mut out, "  Nobody can do anything.") }
+    for c in sum.callers {
+        put_line(mut out, "  ${c.who}")
+        for line in c.can { put_line(mut out, "    can $line") }
+        for line in c.cannot { put_line(mut out, "    cannot $line") }
+    }
+    put_section(mut out, "Sealed keys (names only)", sum.sealed_keys)
+    put_section(mut out, "Calls out to", sum.destinations)
+    put_section(mut out, "Lets in", sum.routes)
+    put_section(mut out, "Sends to other apps", sum.imports)
+    put_section(mut out, "Modules", sum.modules)
+    out
+}
+
+priv fn put_line(mut out: str, line: str) {
+    out.push(line.replace("\n", " ").replace("\r", " "))
+    out.push("\n")
+}
+
+priv fn put_section(mut out: str, title: str, lines: Vec<str>) {
+    put_line(mut out, "")
+    put_line(mut out, title)
+    if lines.is_empty() { put_line(mut out, "  None") }
+    for line in lines { put_line(mut out, "  $line") }
+}
+
+// ---- Who can do what
+
+/// One entry for each `Who` a statement names, in the order they first come up.
+priv fn callers_of(app: temper_ir.AppIr) -> Vec<CallerRights> {
+    let out: Vec<CallerRights> = []
+    let seen: Vec<temper_ir.Who> = []
+    for s in app.statements {
+        if seen.contains(s.who) { continue }
+        seen.push(s.who.clone())
+        out.push(CallerRights {
+            who: who_words(s.who),
+            can: rights(app, s.who, .Permit),
+            cannot: rights(app, s.who, .Forbid),
+        })
+    }
+    out
+}
+
+priv fn rights(app: temper_ir.AppIr, who: temper_ir.Who, decide: temper_ir.Decide) -> Vec<str> {
+    [right_words(s) for s in app.statements if s.who == who && s.decide == decide]
+}
+
+priv fn right_words(s: temper_ir.PolicyStmt) -> str {
+    let what = match s.what {
+        .MovesOf { record, moves } => "make moves of $record: ${listed(moves)}",
+        .ReadsOf { record, all_fields, fields } =>
+            if all_fields { "read every field of $record" } else { "read these fields of $record: ${listed(fields)}" },
+        .ChangesOfApp(kind) => change_words(kind),
+    }
+    match s.when {
+        .Always => what,
+        .WhenHolds(name) => "$what (only while $name holds)",
+    }
+}
+
+priv fn who_words(who: temper_ir.Who) -> str {
+    match who {
+        .HasRole(role) => "Anyone with the role $role",
+        .InGroup(group) => "Anyone in the group $group",
+        .CallerPerson => "Any person",
+        .CallerAgent => "Any agent",
+        .CallerAgentOfKind(kind) => "Any agent of kind $kind",
+        .CallerApp => "Any app",
+        .CallerPlatform => "The platform",
+        .CallerHook => "Any hook",
+        .CallerAnonymous => "Anyone not signed in",
+    }
+}
+
+priv fn change_words(kind: temper_ir.AppChangeKind) -> str {
+    match kind {
+        .AppPropose => "propose a change to the app",
+        .AppDeploy => "deploy the app",
+        .AppGiveGrant => "give a grant",
+        .AppTakeGrant => "take a grant away",
+        .AppReadProposals => "read proposed changes",
+        .AppSetApprover => "choose who approves changes",
+        .AppSetEnvelope => "set the app's envelope",
+        .AppSetStandingPolicy => "set the app's standing policy",
+        .AppHold => "put the app on hold",
+        .AppRename => "rename the app",
+        .AppDelete => "delete the app",
+        .AppWriteVaultKey => "write a sealed key (never read one)",
+    }
+}
+
+// ---- Edges
+
+priv fn import_line(i: temper_ir.ImportDecl) -> str {
+    let moves = ["${m.record}.${m.move_name}" for m in i.moves]
+    "${i.alias}: app ${i.app}, moves ${listed(moves)}"
+}
+
+priv fn module_line(m: temper_ir.ModuleDecl) -> str {
+    let does = match m.form {
+        .Pure => "computes only, reaches nothing",
+        .Calling(dests) => "may call ${listed(dests)}",
+        .Signing => "signs calls going out",
+        .Verifying => "verifies calls coming in",
+    }
+    "${m.name}: $does (source ${m.source_hash})"
+}
+
+priv fn key_list(keys: Vec<str>) -> str {
+    if keys.is_empty() { "no sealed keys" } else { "sealed keys ${listed(keys)}" }
+}
+
+priv fn listed(names: Vec<str>) -> str {
+    if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+}
+
+priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }

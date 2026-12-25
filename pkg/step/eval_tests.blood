@@ -1,0 +1,245 @@
+namespace temper_step
+
+/// The value of `op` on two literals.
+priv fn on_two(
+    op: temper_ir.BinaryOp,
+    move a: temper_ir.Value,
+    move b: temper_ir.Value,
+) -> Result<temper_ir.Value, EvalError> {
+    let p = temper_ir.ExprPool.new()
+    let left = p.push(.Lit(a))
+    let right = p.push(.Lit(b))
+    let e = binary_of(mut p, op, left, right)
+    eval_expr(p, e, EvalEnv { inputs: [] })
+}
+
+priv fn on_ints(op: temper_ir.BinaryOp, a: i64, b: i64) -> Result<temper_ir.Value, EvalError> {
+    on_two(op, .VInt(a), .VInt(b))
+}
+
+priv fn on_one(op: temper_ir.UnaryOp, move v: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    let p = temper_ir.ExprPool.new()
+    let arg = p.push(.Lit(v))
+    let e = unary_of(mut p, op, arg)
+    eval_expr(p, e, EvalEnv { inputs: [] })
+}
+
+priv fn int(n: i64) -> Result<temper_ir.Value, EvalError> { .Ok(.VInt(n)) }
+
+priv fn truth(b: bool) -> Result<temper_ir.Value, EvalError> { .Ok(.VBool(b)) }
+
+priv fn wrong(expected: str, got: str) -> Result<temper_ir.Value, EvalError> {
+    .Err(.TypeMismatch { expected: expected.clone(), got: got.clone() })
+}
+
+priv fn failing(move e: EvalError) -> Result<temper_ir.Value, EvalError> { .Err(e) }
+
+/// The value of one node with no operands.
+priv fn leaf(move n: temper_ir.ExprNode, env: EvalEnv) -> Result<temper_ir.Value, EvalError> {
+    let p = temper_ir.ExprPool.new()
+    let e = p.push(n)
+    eval_expr(p, e, env)
+}
+
+priv fn row_of_three(status: str, n: i64) -> temper_ir.Row {
+    let r = temper_ir.Row.new(status)
+    r.set("n", .VInt(n))
+    r
+}
+
+test "literals, inputs and each of the three rows are read from their own place" {
+    let row = row_of_three("Now", 1)
+    let old_row = row_of_three("Old", 2)
+    let new_row = row_of_three("New", 3)
+    let inputs = [given("n", .VInt(4))]
+    let env = EvalEnv { row: .Some(row), old_row: .Some(old_row), new_row: .Some(new_row), inputs }
+    assert leaf(.Lit(.VStr("a")), env) == Result.Ok(temper_ir.Value.VStr("a"))
+    assert leaf(.RowField("n"), env) == int(1)
+    assert leaf(.OldField("n"), env) == int(2)
+    assert leaf(.NewField("n"), env) == int(3)
+    assert leaf(.InputField("n"), env) == int(4)
+    assert leaf(.RowStatus, env) == Result.Ok(temper_ir.Value.VStatus("Now"))
+    assert leaf(.OldStatus, env) == Result.Ok(temper_ir.Value.VStatus("Old"))
+    assert leaf(.NewStatus, env) == Result.Ok(temper_ir.Value.VStatus("New"))
+    assert leaf(.RowField("m"), env) == failing(.MissingField("m"))
+    assert leaf(.OldField("m"), env) == failing(.MissingField("m"))
+    assert leaf(.NewField("m"), env) == failing(.MissingField("m"))
+    assert leaf(.InputField("m"), env) == failing(.MissingInput("m"))
+}
+
+test "what the env doesn't hold is an error that names it" {
+    let env = EvalEnv { inputs: [] }
+    assert leaf(.RowField("n"), env) == failing(.MissingRow)
+    assert leaf(.RowStatus, env) == failing(.MissingRow)
+    assert leaf(.OldField("n"), env) == failing(.MissingOldRow)
+    assert leaf(.OldStatus, env) == failing(.MissingOldRow)
+    assert leaf(.NewField("n"), env) == failing(.MissingNewRow)
+    assert leaf(.NewStatus, env) == failing(.MissingNewRow)
+    let from_ctx: Vec<temper_ir.ExprNode> = [
+        .CtxActingFor, .CtxNow, .CtxOwnId, .CtxCauseIs(.ByTimer), .CtxIsPerson, .CtxIsAgent, .CtxAgentKindIs("judge")
+    ]
+    for n in from_ctx { assert leaf(n.clone(), env) == failing(.MissingCtx) }
+}
+
+test "an id from a longer pool is an error and not a trap" {
+    let long = temper_ir.ExprPool.new()
+    let _ = lit_int(mut long, 1)
+    let far = lit_int(mut long, 2)
+    let short = temper_ir.ExprPool.new()
+    assert eval_expr(short, far, EvalEnv { inputs: [] }) == failing(.BadExprId)
+    let _ = lit_int(mut short, 1)
+    assert eval_expr(short, far, EvalEnv { inputs: [] }) == failing(.BadExprId)
+}
+
+test "the caller, the time, the record's id and the cause come from the ctx" {
+    let person = ctx_with(.ByTimer)
+    let env = EvalEnv { inputs: [], ctx: .Some(person) }
+    assert leaf(.CtxActingFor, env) == Result.Ok(temper_ir.Value.VSome(.VUser("rita")))
+    assert leaf(.CtxNow, env) == Result.Ok(temper_ir.Value.VTime(1000))
+    assert leaf(.CtxOwnId, env) == Result.Ok(temper_ir.Value.VId("r1"))
+    assert leaf(.CtxCauseIs(.ByTimer), env) == truth(true)
+    assert leaf(.CtxCauseIs(.ByRequest), env) == truth(false)
+    assert leaf(.CtxIsPerson, env) == truth(true)
+    assert leaf(.CtxIsAgent, env) == truth(false)
+    assert leaf(.CtxAgentKindIs("judge"), env) == truth(false)
+
+    let agent = temper_ir.Ctx {
+        principal: .Agent { actor: "a1", acting_for: "sesh", kind: "judge" },
+        ..by_request()
+    }
+    let agent_env = EvalEnv { inputs: [], ctx: .Some(agent) }
+    assert leaf(.CtxActingFor, agent_env) == Result.Ok(temper_ir.Value.VSome(.VUser("sesh")))
+    assert leaf(.CtxIsPerson, agent_env) == truth(false)
+    assert leaf(.CtxIsAgent, agent_env) == truth(true)
+    assert leaf(.CtxAgentKindIs("judge"), agent_env) == truth(true)
+    assert leaf(.CtxAgentKindIs("writer"), agent_env) == truth(false)
+
+    let platform = temper_ir.Ctx { principal: .Platform, ..by_request() }
+    assert leaf(.CtxActingFor, EvalEnv { inputs: [], ctx: .Some(platform) }) == Result.Ok(temper_ir.Value.VNone)
+}
+
+test "each unary operator, on what it takes and on what it doesn't" {
+    assert on_one(.Not, .VBool(true)) == truth(false)
+    assert on_one(.Not, .VInt(1)) == wrong("bool", "int")
+    assert on_one(.Neg, .VInt(5)) == int(-5)
+    assert on_one(.Neg, .VInt(std.i64.MAX)) == int(-std.i64.MAX)
+    assert on_one(.Neg, .VInt(std.i64.MIN)) == failing(.IntOverflow)
+    assert on_one(.Neg, .VBool(true)) == wrong("int", "bool")
+    assert on_one(.IsSome, .VSome(.VInt(1))) == truth(true)
+    assert on_one(.IsSome, .VNone) == truth(false)
+    assert on_one(.IsSome, .VStr("a")) == wrong("option", "str")
+    assert on_one(.MakeSome, .VInt(1)) == Result.Ok(temper_ir.Value.VSome(.VInt(1)))
+    assert on_one(.MakeSome, .VNone) == Result.Ok(temper_ir.Value.VSome(.VNone))
+}
+
+test "arithmetic, and every way it can go out of range" {
+    assert on_ints(.Add, 2, 3) == int(5)
+    assert on_ints(.Sub, 2, 3) == int(-1)
+    assert on_ints(.Mul, -4, 3) == int(-12)
+    assert on_ints(.Div, 7, 2) == int(3)
+    assert on_ints(.Div, -7, 2) == int(-3)
+    assert on_ints(.Mod, 7, 2) == int(1)
+    assert on_ints(.Mod, -7, 2) == int(-1)
+    assert on_ints(.Div, 1, 0) == failing(.DivByZero)
+    assert on_ints(.Mod, 1, 0) == failing(.DivByZero)
+    assert on_ints(.Add, std.i64.MAX, 1) == failing(.IntOverflow)
+    assert on_ints(.Sub, std.i64.MIN, 1) == failing(.IntOverflow)
+    assert on_ints(.Mul, std.i64.MAX, 2) == failing(.IntOverflow)
+    assert on_ints(.Mul, std.i64.MIN, -1) == failing(.IntOverflow)
+    assert on_ints(.Div, std.i64.MIN, -1) == failing(.IntOverflow)
+    assert on_ints(.Mod, std.i64.MIN, -1) == failing(.IntOverflow)
+    assert on_two(.Add, .VInt(1), .VStr("1")) == wrong("int", "str")
+    assert on_two(.Mul, .VTime(1), .VInt(1)) == wrong("int", "time")
+}
+
+test "numbers, times and texts are ordered, and only with their own kind" {
+    let ops: Vec<temper_ir.BinaryOp> = [.Lt, .Le, .Gt, .Ge]
+    let when_less = [true, true, false, false]
+    let when_same = [false, true, false, true]
+    let when_more = [false, false, true, true]
+    for i in 0..ops.len() {
+        assert on_ints(ops[i], 1, 2) == truth(when_less[i])
+        assert on_ints(ops[i], 2, 2) == truth(when_same[i])
+        assert on_ints(ops[i], 3, 2) == truth(when_more[i])
+        assert on_two(ops[i], .VTime(1), .VTime(2)) == truth(when_less[i])
+        assert on_two(ops[i], .VTime(2), .VTime(2)) == truth(when_same[i])
+        assert on_two(ops[i], .VStr("b"), .VStr("a")) == truth(when_more[i])
+        assert on_two(ops[i], .VStr("a"), .VStr("ab")) == truth(when_less[i])
+        assert on_two(ops[i], .VInt(1), .VTime(1)) == wrong("int", "time")
+        assert on_two(ops[i], .VBool(true), .VBool(true)) == wrong("int, time or str", "bool")
+    }
+}
+
+test "any two values can be asked if they are the same" {
+    let values: Vec<temper_ir.Value> = [
+        .VInt(1), .VBool(true), .VStr("a"), .VStatus("a"), .VId("a"), .VUser("a"), .VTime(1), .VNone, .VSome(.VInt(1))
+    ]
+    for i in 0..values.len() {
+        for j in 0..values.len() {
+            assert on_two(.Eq, values[i].clone(), values[j].clone()) == truth(i == j)
+            assert on_two(.Ne, values[i].clone(), values[j].clone()) == truth(i != j)
+        }
+    }
+}
+
+test "and, or and implies follow their tables and leave the right side alone once decided" {
+    let ops: Vec<temper_ir.BinaryOp> = [.And, .Or, .Implies]
+    for a in [false, true] {
+        for b in [false, true] {
+            assert on_two(.And, .VBool(a), .VBool(b)) == truth(a && b)
+            assert on_two(.Or, .VBool(a), .VBool(b)) == truth(a || b)
+            assert on_two(.Implies, .VBool(a), .VBool(b)) == truth(!a || b)
+        }
+    }
+    // The left side that decides each, with a right side that has no value.
+    let decides = [false, true, false]
+    for i in 0..ops.len() {
+        let p = temper_ir.ExprPool.new()
+        let bad = p.push(.RowField("n"))
+        let decided = lit_bool(mut p, decides[i])
+        let open = lit_bool(mut p, !decides[i])
+        let skips = binary_of(mut p, ops[i], decided, bad)
+        let reads = binary_of(mut p, ops[i], open, bad)
+        assert eval_expr(p, skips, EvalEnv { inputs: [] }) == truth(!(ops[i] is .And))
+        assert eval_expr(p, reads, EvalEnv { inputs: [] }) == failing(.MissingRow)
+        assert on_two(ops[i], .VInt(1), .VBool(true)) == wrong("bool", "int")
+        assert on_two(ops[i], .VBool(!decides[i]), .VInt(1)) == wrong("bool", "int")
+    }
+}
+
+test "an if reads one side, and a fallback only when there is nothing" {
+    let p = temper_ir.ExprPool.new()
+    let bad = p.push(.RowField("n"))
+    let one = lit_int(mut p, 1)
+    let yes = lit_bool(mut p, true)
+    let no = lit_bool(mut p, false)
+    let some = unary_of(mut p, .MakeSome, one)
+    let none = p.push(.Lit(.VNone))
+    let first = p.push(.If { cond: yes, then_e: one, else_e: bad })
+    let second = p.push(.If { cond: no, then_e: bad, else_e: one })
+    let on_int = p.push(.If { cond: one, then_e: one, else_e: one })
+    let held = p.push(.OrElse { opt: some, fallback: bad })
+    let fell = p.push(.OrElse { opt: none, fallback: one })
+    let fell_bad = p.push(.OrElse { opt: none, fallback: bad })
+    let not_opt = p.push(.OrElse { opt: one, fallback: one })
+    assert eval_expr(p, first, EvalEnv { inputs: [] }) == int(1)
+    assert eval_expr(p, second, EvalEnv { inputs: [] }) == int(1)
+    assert eval_expr(p, on_int, EvalEnv { inputs: [] }) == wrong("bool", "int")
+    assert eval_expr(p, held, EvalEnv { inputs: [] }) == int(1)
+    assert eval_expr(p, fell, EvalEnv { inputs: [] }) == int(1)
+    assert eval_expr(p, fell_bad, EvalEnv { inputs: [] }) == failing(.MissingRow)
+    assert eval_expr(p, not_opt, EvalEnv { inputs: [] }) == wrong("option", "int")
+}
+
+test "an expression nested a hundred thousand deep has its value" {
+    let p = temper_ir.ExprPool.new()
+    let one = lit_int(mut p, 1)
+    let left = one
+    let right = one
+    for i in 0..100000 {
+        left = binary_of(mut p, .Add, left, one)
+        right = binary_of(mut p, .Add, one, right)
+    }
+    assert eval_expr(p, left, EvalEnv { inputs: [] }) == int(100001)
+    assert eval_expr(p, right, EvalEnv { inputs: [] }) == int(100001)
+}

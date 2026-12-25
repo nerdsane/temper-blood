@@ -1,0 +1,308 @@
+namespace temper_step
+
+// The two fixture apps as IR, written by hand, and what the tests build them and their calls from.
+
+priv fn lit_int(mut p: temper_ir.ExprPool, n: i64) -> temper_ir.ExprId { p.push(.Lit(.VInt(n))) }
+
+priv fn lit_bool(mut p: temper_ir.ExprPool, b: bool) -> temper_ir.ExprId { p.push(.Lit(.VBool(b))) }
+
+priv fn lit_str(mut p: temper_ir.ExprPool, s: str) -> temper_ir.ExprId { p.push(.Lit(.VStr(s.clone()))) }
+
+priv fn lit_status(mut p: temper_ir.ExprPool, s: str) -> temper_ir.ExprId { p.push(.Lit(.VStatus(s.clone()))) }
+
+priv fn row_field(mut p: temper_ir.ExprPool, name: str) -> temper_ir.ExprId { p.push(.RowField(name.clone())) }
+
+priv fn input_field(mut p: temper_ir.ExprPool, name: str) -> temper_ir.ExprId { p.push(.InputField(name.clone())) }
+
+priv fn unary_of(mut p: temper_ir.ExprPool, op: temper_ir.UnaryOp, arg: temper_ir.ExprId) -> temper_ir.ExprId {
+    p.push(.Unary { op, arg })
+}
+
+priv fn binary_of(
+    mut p: temper_ir.ExprPool,
+    op: temper_ir.BinaryOp,
+    left: temper_ir.ExprId,
+    right: temper_ir.ExprId,
+) -> temper_ir.ExprId {
+    p.push(.Binary { op, left, right })
+}
+
+priv fn guard(expr: temper_ir.ExprId, message: str) -> temper_ir.GuardCheck {
+    temper_ir.GuardCheck { expr, message: message.clone() }
+}
+
+priv fn assign(field: str, expr: temper_ir.ExprId) -> temper_ir.FieldAssign {
+    temper_ir.FieldAssign { field: field.clone(), expr }
+}
+
+priv fn field(name: str, move ty: temper_ir.FieldType) -> temper_ir.FieldDecl {
+    temper_ir.FieldDecl { name: name.clone(), ty }
+}
+
+priv fn given(name: str, move value: temper_ir.Value) -> temper_ir.FieldVal {
+    temper_ir.FieldVal { name: name.clone(), value }
+}
+
+priv fn invariant(record: str, name: str, sentence: str, expr: temper_ir.ExprId) -> temper_ir.RuleIr {
+    temper_ir.RuleIr {
+        name: name.clone(),
+        sentence: sentence.clone(),
+        record_name: record.clone(),
+        kind: .Invariant,
+        expr,
+    }
+}
+
+/// A move with no inputs, guards, updates or follow-ons.
+priv fn plain_move(name: str, move from: temper_ir.MoveFrom, next: Option<temper_ir.ExprId>) -> temper_ir.MoveIr {
+    temper_ir.MoveIr {
+        name: name.clone(),
+        from,
+        inputs: [],
+        guards: [],
+        next_status: next,
+        updates: [],
+        follow: [],
+    }
+}
+
+/// A record type with nothing but its status and fields.
+priv fn plain_record(
+    name: str,
+    move statuses: Vec<str>,
+    move fields: Vec<temper_ir.FieldDecl>,
+) -> temper_ir.RecordIr {
+    temper_ir.RecordIr {
+        module_name: "$name module",
+        name: name.clone(),
+        status_field: "phase",
+        statuses,
+        fields,
+        initial_row: .None,
+        moves: [],
+        predicates: [],
+        rules: [],
+        marks: [],
+        timers: [],
+        status_timers: [],
+    }
+}
+
+priv fn ctx_with(cause: temper_ir.Cause) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: .Person("rita"), roles: ["owner"], groups: [], now_ms: 1000, cause, own_id: "r1" }
+}
+
+priv fn by_request() -> temper_ir.Ctx { ctx_with(.ByRequest) }
+
+/// `fixtures/shows.qnt`: its record, moves and rules, and a predicate and a step rule besides.
+priv fn shows_app() -> temper_ir.AppIr {
+    let app = temper_ir.AppIr.new("shows", "Seats for shows.", 1)
+    let p = temper_ir.ExprPool.new()
+    let zero = lit_int(mut p, 0)
+    let capacity = row_field(mut p, "capacity")
+    let sold = row_field(mut p, "sold")
+    let in_capacity = input_field(mut p, "capacity")
+    let seats = input_field(mut p, "seats")
+    let sum = binary_of(mut p, .Add, sold, seats)
+    let r = plain_record("Show", ["Selling", "SoldOut", "Cancelled"], [field("capacity", .TInt), field("sold", .TInt)])
+
+    let open = plain_move("open", .FirstMove, .Some(lit_status(mut p, "Selling")))
+    open.inputs = [field("capacity", .TInt)]
+    open.guards = [guard(binary_of(mut p, .Gt, in_capacity, zero), "A show has at least one seat.")]
+    open.updates = [assign("capacity", in_capacity), assign("sold", zero)]
+    let sell = plain_move("sell", .Statuses(["Selling"]), .None)
+    sell.inputs = [field("seats", .TInt)]
+    sell.guards = [
+        guard(binary_of(mut p, .Gt, seats, zero), "A sale is of one seat or more.")
+        guard(binary_of(mut p, .Le, sum, capacity), "A sale fits in the seats left.")
+    ]
+    sell.updates = [assign("sold", sum)]
+    let close_sales = plain_move("close_sales", .Statuses(["Selling"]), .Some(lit_status(mut p, "SoldOut")))
+    let cancel = plain_move("cancel", .Statuses(["Selling", "SoldOut"]), .Some(lit_status(mut p, "Cancelled")))
+    r.moves = [open, sell, close_sales, cancel]
+
+    let old_sold = p.push(.OldField("sold"))
+    let new_sold = p.push(.NewField("sold"))
+    r.rules = [
+        invariant("Show", "never_oversold", "A show never sells more seats than it has.",
+            binary_of(mut p, .Le, sold, capacity))
+        invariant("Show", "sold_is_never_negative", "A show's seats sold are never below zero.",
+            binary_of(mut p, .Ge, sold, zero))
+        temper_ir.RuleIr {
+            name: "sold_never_falls",
+            sentence: "Seats sold are never taken back.",
+            record_name: "Show",
+            kind: .StepRule,
+            expr: binary_of(mut p, .Ge, new_sold, old_sold),
+        }
+    ]
+    r.predicates = [
+        temper_ir.PredicateIr { name: "is_full", expr: binary_of(mut p, .Eq, sold, capacity) }
+        temper_ir.PredicateIr { name: "asked_by_person", expr: p.push(.CtxIsPerson) }
+    ]
+    app.records = [r]
+    app.exprs = move p
+    app
+}
+
+priv fn probe_paths() -> temper_ir.EffectPaths {
+    temper_ir.EffectPaths {
+        applied: .Some("check_ok"),
+        failed: .Some("check_failed"),
+        unknown: .Some("check_failed"),
+        refused: .Some("check_failed"),
+    }
+}
+
+priv fn arm_poll() -> temper_ir.FollowOn { .ArmTimer { timer_name: "poll_cycle", delay_ms: 5000, inputs: [] } }
+
+priv fn cancel_poll() -> temper_ir.FollowOn { .CancelTimer { timer_name: "poll_cycle" } }
+
+/// `fixtures/watchloop.qnt`: its record, moves, timers and rules.
+priv fn watchloop_app() -> temper_ir.AppIr {
+    let app = temper_ir.AppIr.new("watchloop", "A watchdog with a budget.", 1)
+    let p = temper_ir.ExprPool.new()
+    let zero = lit_int(mut p, 0)
+    let one = lit_int(mut p, 1)
+    let yes = lit_bool(mut p, true)
+    let no = lit_bool(mut p, false)
+    let idle = lit_status(mut p, "Idle")
+    let halted_status = lit_status(mut p, "Halted")
+    let budget = row_field(mut p, "budget")
+    let spent = row_field(mut p, "spent")
+    let retries = row_field(mut p, "retries")
+    let max_retries = row_field(mut p, "max_retries")
+    let halted = row_field(mut p, "halted")
+    let not_halted = unary_of(mut p, .Not, halted)
+    let in_title = input_field(mut p, "title")
+    let in_budget = input_field(mut p, "budget")
+    let in_max = input_field(mut p, "max_retries")
+    let cost = input_field(mut p, "cost")
+    let score = input_field(mut p, "score")
+    let by_timer = p.push(.CtxCauseIs(.ByTimer))
+    let by_answer = p.push(.CtxCauseIs(.ByEffectAnswer))
+    let new_spent = binary_of(mut p, .Add, spent, cost)
+    let fits = binary_of(mut p, .Le, new_spent, budget)
+    let cost_ok = binary_of(mut p, .Ge, cost, zero)
+    let r = plain_record("Probe", ["Idle", "Checking", "Escalated", "Halted", "Resolved"], [
+        field("title", .TStr)
+        field("budget", .TInt)
+        field("spent", .TInt)
+        field("retries", .TInt)
+        field("max_retries", .TInt)
+        field("halted", .TBool)
+        field("last_score", .TInt)
+    ])
+    r.timers = [temper_ir.TimerDecl { name: "poll_cycle", fires: "tick_check" }]
+    r.status_timers = [temper_ir.StatusTimer {
+        name: "check_timeout",
+        while_in: "Checking",
+        after_ms: 15000,
+        fires: "check_failed",
+    }]
+
+    let create = plain_move("create", .FirstMove, .Some(idle))
+    create.inputs = [field("title", .TStr), field("budget", .TInt), field("max_retries", .TInt)]
+    let no_text = lit_str(mut p, "")
+    create.guards = [
+        guard(binary_of(mut p, .Ne, in_title, no_text), "A watchdog needs a title.")
+        guard(binary_of(mut p, .Ge, in_budget, zero), "Budget cannot be negative.")
+        guard(binary_of(mut p, .Ge, in_max, one), "At least one retry is required.")
+    ]
+    create.updates = [
+        assign("title", in_title)
+        assign("budget", in_budget)
+        assign("spent", zero)
+        assign("retries", zero)
+        assign("max_retries", in_max)
+        assign("halted", no)
+        assign("last_score", lit_int(mut p, 100))
+    ]
+    create.follow = [arm_poll()]
+
+    let tick = plain_move("tick_check", .Statuses(["Idle"]), .Some(lit_status(mut p, "Checking")))
+    tick.guards = [
+        guard(by_timer, "Only the durable poll timer starts a check.")
+        guard(not_halted, "Halted watchdogs never run checks.")
+    ]
+    tick.follow = [.CallOutside {
+        destination: "target_health",
+        inputs: [
+            assign("method", lit_str(mut p, "GET"))
+            assign("path", lit_str(mut p, "/health"))
+            assign("body", no_text)
+        ],
+        paths: probe_paths(),
+    }]
+
+    let ok = plain_move("check_ok", .Statuses(["Checking"]), .Some(idle))
+    ok.inputs = [field("score", .TInt), field("cost", .TInt)]
+    ok.guards = [
+        guard(by_answer, "Only a probe answer completes a check.")
+        guard(cost_ok, "Cost cannot be negative.")
+        guard(fits, "Check cost fits inside the hard budget.")
+    ]
+    ok.updates = [assign("spent", new_spent), assign("retries", zero), assign("last_score", score)]
+    ok.follow = [arm_poll()]
+
+    let alert = plain_move("check_alert", .Statuses(["Checking"]), .Some(lit_status(mut p, "Escalated")))
+    alert.inputs = [field("score", .TInt), field("cost", .TInt)]
+    alert.guards = [
+        guard(by_answer, "Only a probe answer triggers an alert.")
+        guard(cost_ok, "Cost cannot be negative.")
+        guard(fits, "Alert cost fits inside the hard budget.")
+    ]
+    alert.updates = [assign("spent", new_spent), assign("last_score", score)]
+
+    let more = binary_of(mut p, .Add, retries, one)
+    let out_of_tries = binary_of(mut p, .Ge, more, max_retries)
+    let next = p.push(.If { cond: out_of_tries, then_e: halted_status, else_e: idle })
+    let failed = plain_move("check_failed", .Statuses(["Checking"]), .Some(next))
+    failed.guards = [guard(
+        binary_of(mut p, .Or, by_timer, by_answer),
+        "Only a timeout or failed call marks a check failed.",
+    )]
+    failed.updates = [
+        assign("retries", p.push(.If { cond: out_of_tries, then_e: max_retries, else_e: more }))
+        assign("halted", p.push(.If { cond: out_of_tries, then_e: yes, else_e: halted }))
+    ]
+    failed.follow = [.If { cond: out_of_tries, then_f: [cancel_poll()], else_f: [arm_poll()] }]
+
+    let remediate = plain_move("remediate", .Statuses(["Escalated"]), .Some(idle))
+    remediate.inputs = [field("cost", .TInt)]
+    remediate.guards = [
+        guard(not_halted, "Halted watchdogs never spend budget.")
+        guard(binary_of(mut p, .Gt, cost, zero), "Remediation cost must be positive.")
+        guard(fits, "Remediation cannot exceed the hard budget ceiling.")
+    ]
+    remediate.updates = [assign("spent", new_spent), assign("retries", zero)]
+    remediate.follow = [arm_poll()]
+
+    let halt = plain_move("halt", .Statuses(["Idle", "Checking", "Escalated"]), .Some(halted_status))
+    halt.updates = [assign("halted", yes)]
+    halt.follow = [cancel_poll()]
+    let resume = plain_move("resume", .Statuses(["Halted"]), .Some(idle))
+    resume.updates = [assign("halted", no), assign("retries", zero)]
+    resume.follow = [arm_poll()]
+    let resolve = plain_move("resolve", .Statuses(["Idle", "Escalated", "Halted"]), .Some(lit_status(mut p, "Resolved")))
+    resolve.follow = [cancel_poll()]
+    r.moves = [create, tick, ok, alert, failed, remediate, halt, resume, resolve]
+
+    let spent_low = binary_of(mut p, .Ge, spent, zero)
+    let spent_high = binary_of(mut p, .Le, spent, budget)
+    let tries_low = binary_of(mut p, .Ge, retries, zero)
+    let tries_high = binary_of(mut p, .Le, retries, max_retries)
+    let status = p.push(.RowStatus)
+    let is_halted = binary_of(mut p, .Eq, status, halted_status)
+    r.rules = [
+        invariant("Probe", "within_budget", "Spent budget never drops below zero or exceeds the hard ceiling.",
+            binary_of(mut p, .And, spent_low, spent_high))
+        invariant("Probe", "retries_bounded", "Retry count never exceeds the configured retry limit.",
+            binary_of(mut p, .And, tries_low, tries_high))
+        invariant("Probe", "halted_flag_matches", "A halted watchdog always carries its circuit-breaker flag.",
+            binary_of(mut p, .Implies, is_halted, halted))
+    ]
+    app.records = [r]
+    app.exprs = move p
+    app
+}

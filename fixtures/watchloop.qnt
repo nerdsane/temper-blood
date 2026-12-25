@@ -103,7 +103,7 @@ module probe_record {
   }
 
   pure def check_alert_guard(t: Row, i: CheckDoneIn, c: Ctx): bool = and {
-    require(by_effect_answer(c), "Only a probe answer triggers an alert."),
+    require(by_effect_answer(c) or by_request(c), "Only a probe answer or operator triggers an alert."),
     require(i.cost >= 0, "Cost cannot be negative."),
     require(t.spent + i.cost <= t.budget, "Alert cost fits inside the hard budget."),
   }
@@ -178,6 +178,9 @@ module watchloop {
   import temper.* from "./temper"
   import probe_record as probe_record
 
+  pure val modules: List[ModuleDecl] = [
+    { name: "door_auth", source_hash: "a7c91e04b51288f0", form: SigningModule },
+  ]
   pure val doors: List[DoorDecl] = [
     KeyDoor({ name: "probe_token" }),
     DestinationDoor({

@@ -1,0 +1,107 @@
+namespace temper_step
+
+test "a predicate holds or doesn't, for this row and this caller" {
+    let app = shows_app()
+    let full = show_row("Selling", 10, 10)
+    let half = show_row("Selling", 10, 5)
+    let ctx = by_request()
+    let hook = temper_ir.Ctx { principal: .Hook("mail"), ..by_request() }
+    assert eval_predicate(app, "Show", "is_full", full, ctx) == Result.Ok(true)
+    assert eval_predicate(app, "Show", "is_full", half, ctx) == Result.Ok(false)
+    assert holding_predicates(app, "Show", full, ctx) == Result.Ok(["is_full", "asked_by_person"])
+    assert holding_predicates(app, "Show", half, ctx) == Result.Ok(["asked_by_person"])
+    assert holding_predicates(app, "Show", half, hook) == Result.Ok(Vec.new<str>())
+}
+
+test "a name the app doesn't have is an error, and never a pass" {
+    let app = shows_app()
+    let row = show_row("Selling", 10, 5)
+    let ctx = by_request()
+    assert eval_predicate(app, "Show", "is_new", row, ctx) == Result.Err(EvalError.UnknownPredicate("is_new"))
+    assert eval_predicate(app, "Play", "is_full", row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
+    assert holding_predicates(app, "Play", row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
+    assert check_invariants(app, "Play", row) == Result.Err(EvalError.UnknownRecord("Play"))
+    assert check_step_rules(app, "Play", row, row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
+}
+
+test "a predicate or a rule with no value is an error" {
+    let app = shows_app()
+    let bare = temper_ir.Row.new("Selling")
+    assert holding_predicates(app, "Show", bare, by_request()) == Result.Err(EvalError.MissingField("sold"))
+    assert check_invariants(app, "Show", bare) == Result.Err(EvalError.MissingField("sold"))
+}
+
+priv fn broken(name: str, sentence: str) -> RuleViolation {
+    RuleViolation { rule_name: name.clone(), sentence: sentence.clone() }
+}
+
+priv fn nothing_broken() -> Result<Vec<RuleViolation>, EvalError> { .Ok([]) }
+
+test "invariants name each rule a row breaks, and its sentence" {
+    let app = shows_app()
+    assert check_invariants(app, "Show", show_row("Selling", 10, 10)) == nothing_broken()
+    assert check_invariants(app, "Show", show_row("Selling", 10, 11))
+        == Result.Ok([broken("never_oversold", "A show never sells more seats than it has.")])
+    assert check_invariants(app, "Show", show_row("Selling", -5, -1)) == Result.Ok([
+        broken("never_oversold", "A show never sells more seats than it has.")
+        broken("sold_is_never_negative", "A show's seats sold are never below zero.")
+    ])
+}
+
+test "the app's own rules are asked of the record type they name" {
+    let app = shows_app()
+    let capacity = row_field(mut app.exprs, "capacity")
+    let twenty = lit_int(mut app.exprs, 20)
+    let small = binary_of(mut app.exprs, .Le, capacity, twenty)
+    app.rules = [invariant("Show", "small_halls", "No hall is over twenty seats.", small)]
+    app.rules.push(invariant("Hall", "other", "Not of a show.", small))
+    assert check_invariants(app, "Show", show_row("Selling", 30, 0))
+        == Result.Ok([broken("small_halls", "No hall is over twenty seats.")])
+}
+
+test "a step rule compares the row before with the row after" {
+    let app = shows_app()
+    let four = show_row("Selling", 10, 4)
+    let five = show_row("Selling", 10, 5)
+    assert check_step_rules(app, "Show", four, five, by_request()) == nothing_broken()
+    assert check_step_rules(app, "Show", five, five, by_request()) == nothing_broken()
+    assert check_step_rules(app, "Show", five, four, by_request())
+        == Result.Ok([broken("sold_never_falls", "Seats sold are never taken back.")])
+}
+
+test "a halted watchdog without its flag breaks its rule" {
+    let app = watchloop_app()
+    let row = new_probe(app, 2)?
+    assert check_invariants(app, "Probe", row) == nothing_broken()
+    row.status = "Halted"
+    assert check_invariants(app, "Probe", row)
+        == Result.Ok([broken("halted_flag_matches", "A halted watchdog always carries its circuit-breaker flag.")])
+    row.set("halted", .VBool(true))
+    assert check_invariants(app, "Probe", row) == nothing_broken()
+}
+
+test "a record's entries are chained, and changing any breaks the chain" {
+    let app = shows_app()
+    let opened = done(app, "Show", .None, "open", [given("capacity", .VInt(10))], .ByRequest)?
+    let sold = done(app, "Show", .Some(opened.next_row.clone()), "sell", seats(4), .ByRequest)?
+    let closed = done(app, "Show", .Some(sold.next_row.clone()), "close_sales", [], .ByRequest)?
+    let ctx = by_request()
+    let one = event_entry("shows", 1, "", "Show", "r1", .None, "open", ctx, opened.next_row)
+    let two = event_entry("shows", 2, one.event_hash, "Show", "r1", .Some("Selling"), "sell", ctx, sold.next_row)
+    let three = event_entry("shows", 3, two.event_hash, "Show", "r1", .Some("Selling"), "close_sales", ctx, closed.next_row)
+    assert one.follows(.None)
+    assert two.follows(.Some(one))
+    assert three.follows(.Some(two))
+    assert !three.follows(.Some(one))
+    assert !two.follows(.None)
+    assert three.app == "shows" && three.record == "Show" && three.record_id == "r1"
+    assert three.from_status == Option.Some("Selling") && three.to_status == "SoldOut"
+    assert three.cause == temper_ir.Cause.ByRequest && three.now_ms == 1000
+
+    let changed = two.clone()
+    changed.to_status = "Cancelled"
+    assert !changed.follows(.Some(one))
+    let resealed = changed.clone().sealed()
+    assert resealed.follows(.Some(one))
+    assert !three.follows(.Some(resealed))
+}

@@ -1,0 +1,104 @@
+namespace temper_parse
+
+/// The values an app's module declares by name, all read by `lower_app`.
+priv fn is_app_value(name: str) -> bool {
+    name is "roles" | "groups" | "agent_kinds" | "imports" | "modules" | "doors" | "statements"
+}
+
+/// The values a record's module declares by name, all read by `declare_record`.
+priv fn is_record_value(name: str) -> bool {
+    name is "record" | "moves" | "timers" | "status_timers" | "marks" | "initial"
+}
+
+priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseError } {
+    let module = app_module(file)?
+    let app = temper_ir.AppIr.new(module.name, "", version)
+    app.roles = texts_of(file, module, "roles")?
+    app.groups = texts_of(file, module, "groups")?
+    app.agent_kinds = texts_of(file, module, "agent_kinds")?
+    app.imports = lower_imports(file, module)?
+    app.modules = lower_modules(file, module)?
+    let extras: Vec<Extra> = []
+    let taken: Vec<str> = []
+    for m in file.modules {
+        let .Some(record_decl) = val_of(m, "record") else { continue }
+        let Declared { record, extra } = declare_record(file, m, record_decl)?
+        claim(mut taken, record.name, m.pos, "record")?
+        app.records.push(record)
+        extras.push(extra)
+    }
+    app.doors = lower_doors(file, module, app)?
+    // Every expression is read against the app as declared, and goes into a pool of its own until
+    // the end.
+    let pool = temper_ir.ExprPool.new()
+    for r in 0..app.records.len() {
+        let .Some(home) = module_of(file, app.records[r].module_name) else { continue }
+        for d in home.decls { lower_record_decl(file, d, mut app, r, mut pool)? }
+        for m in 0..app.records[r].moves.len() {
+            let record = app.records[r]
+            let lowered = lower_move(file, home, app, record, extras[r], record.moves[m], mut pool)?
+            app.records[r].moves[m] = lowered
+        }
+    }
+    for id in listed(file, module, "statements")? { app.statements.push(lower_statement(file, app, id)?) }
+    for d in module.decls {
+        if d.kind is .Type || is_app_value(d.name) { continue }
+        let .Some(rule) = lower_rule(file, app, d, mut pool)? else { fail unplaced(d, "the app's module") }
+        app.rules.push(rule)
+    }
+    app.exprs = move pool
+    app
+}
+
+/// The one module that declares no record. It imports every module that does.
+priv fn app_module(file: File) -> view Module fails { ParseError } {
+    let at: Option<u64> = .None
+    for i in 0..file.modules.len() {
+        let m = file.modules[i]
+        for import in m.imports {
+            if module_of(file, import.name).is_none() { fail wrong(import.pos, "no module is named `${import.name}`") }
+        }
+        if val_of(m, "record").is_some() { continue }
+        if at.is_some() { fail wrong(m.pos, "a record's module needs `pure val record`, and only the app's module has none") }
+        at = .Some(i)
+    }
+    let .Some(found) = at else { fail wrong(Pos { line: 1, col: 1 }, "the file has no module for the app") }
+    let app = file.modules[found]
+    let imported = [i.name.clone() for i in app.imports]
+    for m in file.modules {
+        if m.name != app.name && !imported.contains(m.name) { fail wrong(app.pos, "`${app.name}` doesn't import `${m.name}`") }
+    }
+    file.modules[found]
+}
+
+priv fn texts_of(file: File, module: Module, name: str) -> Vec<str> fails { ParseError } {
+    if val_of(module, name) is .Some(id) { return texts_at(file, id)? }
+    []
+}
+
+priv fn unplaced(d: Decl, place: str) -> ParseError { wrong(d.pos, "`${d.name}` isn't something $place can declare") }
+
+/// Reads `d` if it is a rule or a predicate. What `declare_record` and `lower_move` read is passed
+/// over, and anything else refused.
+priv fn lower_record_decl(
+    file: File, d: Decl, mut app: temper_ir.AppIr, r: u64, mut pool: temper_ir.ExprPool,
+) fails { ParseError } {
+    let record = app.records[r]
+    if d.kind is .Type || is_record_value(d.name) || is_paths(file, d) { return }
+    for m in record.moves { if d.name == "${m.name}_guard" || d.name == "${m.name}_apply" { return } }
+    if lower_rule(file, app, d, mut pool)? is .Some(rule) {
+        if rule.record_name != record.name { fail wrong(d.pos, "a rule about another record goes in the app's module") }
+        app.records[r].rules.push(rule.clone())
+        return
+    }
+    let .Def { params, result } = d.kind else { fail unplaced(d, "a record's module") }
+    let is_predicate = params.len() == 2 && is_name(file, params[0].ty, "Row") && is_name(file, params[1].ty, "Ctx")
+        && result is .Some(ty) && is_name(file, ty, "bool")
+    if !is_predicate { fail unplaced(d, "a record's module") }
+    let bound: Vec<Binding> = [
+        Binding { name: params[0].name.clone(), role: .Row }
+        Binding { name: params[1].name.clone(), role: .Ctx }
+    ]
+    let expr = lower_expr(Site { file, app, record, bound, inputs: [] }, mut pool, d.body)?
+    app.records[r].predicates.push(temper_ir.PredicateIr { name: d.name.clone(), expr })
+}

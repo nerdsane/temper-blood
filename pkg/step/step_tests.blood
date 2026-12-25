@@ -1,0 +1,369 @@
+namespace temper_step
+
+/// The outcome of a move that must go through.
+priv fn done(
+    app: temper_ir.AppIr,
+    record: str,
+    row: Option<temper_ir.Row>,
+    move_name: str,
+    inputs: Vec<temper_ir.FieldVal>,
+    cause: temper_ir.Cause,
+) -> StepOutcome fails { StepRefusal } {
+    match move step_move(app, record, row, move_name, inputs, ctx_with(cause)) { .Ok(o) => o, .Err(e) => fail e }
+}
+
+/// Why a move that must not go through is refused.
+priv fn refused(
+    app: temper_ir.AppIr,
+    record: str,
+    row: Option<temper_ir.Row>,
+    move_name: str,
+    inputs: Vec<temper_ir.FieldVal>,
+    cause: temper_ir.Cause,
+) -> Option<StepRefusal> {
+    match move step_move(app, record, row, move_name, inputs, ctx_with(cause)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn stopped(guard_index: u64, message: str) -> Option<StepRefusal> {
+    .Some(.GuardFailed { guard_index, message: message.clone() })
+}
+
+priv fn show_row(status: str, capacity: i64, sold: i64) -> temper_ir.Row {
+    let r = temper_ir.Row.new(status)
+    r.set("capacity", .VInt(capacity))
+    r.set("sold", .VInt(sold))
+    r
+}
+
+priv fn seats(n: i64) -> Vec<temper_ir.FieldVal> { [given("seats", .VInt(n))] }
+
+test "a show opens, sells, closes and is cancelled" {
+    let app = shows_app()
+    let opened = done(app, "Show", .None, "open", [given("capacity", .VInt(10))], .ByRequest)?
+    assert opened.next_row == show_row("Selling", 10, 0)
+    let sold = done(app, "Show", .Some(opened.next_row.clone()), "sell", seats(4), .ByRequest)?
+    assert sold.next_row == show_row("Selling", 10, 4)
+    let full = done(app, "Show", .Some(sold.next_row.clone()), "sell", seats(6), .ByRequest)?
+    assert full.next_row == show_row("Selling", 10, 10)
+    let closed = done(app, "Show", .Some(full.next_row.clone()), "close_sales", [], .ByRequest)?
+    assert closed.next_row == show_row("SoldOut", 10, 10)
+    let cancelled = done(app, "Show", .Some(closed.next_row.clone()), "cancel", [], .ByRequest)?
+    assert cancelled.next_row == show_row("Cancelled", 10, 10)
+    assert cancelled.follow.is_empty() && cancelled.arm_status_timers.is_empty()
+    assert cancelled.cancel_status_timers.is_empty()
+}
+
+test "the first guard that fails says its own sentence" {
+    let app = shows_app()
+    let row: Option<temper_ir.Row> = .Some(show_row("Selling", 10, 4))
+    assert refused(app, "Show", .None, "open", [given("capacity", .VInt(0))], .ByRequest)
+        == stopped(0, "A show has at least one seat.")
+    assert refused(app, "Show", row, "sell", seats(0), .ByRequest) == stopped(0, "A sale is of one seat or more.")
+    assert refused(app, "Show", row, "sell", seats(7), .ByRequest) == stopped(1, "A sale fits in the seats left.")
+    // The sum is out of range, so the second guard has no answer. It stops the move and doesn't trap.
+    assert refused(app, "Show", row, "sell", seats(std.i64.MAX), .ByRequest) == Option.Some(StepRefusal.Eval(.IntOverflow))
+}
+
+test "a move starts only from the places it names" {
+    let app = shows_app()
+    let row: Option<temper_ir.Row> = .Some(show_row("SoldOut", 10, 10))
+    assert refused(app, "Show", row, "sell", seats(1), .ByRequest)
+        == Option.Some(StepRefusal.WrongPlace { expected: .Statuses(["Selling"]), actual: .Some("SoldOut") })
+    assert refused(app, "Show", .None, "sell", seats(1), .ByRequest)
+        == Option.Some(StepRefusal.WrongPlace { expected: .Statuses(["Selling"]), actual: .None })
+    assert refused(app, "Show", row, "open", [given("capacity", .VInt(1))], .ByRequest)
+        == Option.Some(StepRefusal.WrongPlace { expected: .FirstMove, actual: .Some("SoldOut") })
+    assert refused(app, "Play", row, "open", [], .ByRequest) == Option.Some(StepRefusal.UnknownRecord("Play"))
+    assert refused(app, "Show", row, "fly", [], .ByRequest) == Option.Some(StepRefusal.UnknownMove("fly"))
+}
+
+test "a move takes exactly its own inputs, of their own types" {
+    let app = shows_app()
+    let row: Option<temper_ir.Row> = .Some(show_row("Selling", 10, 0))
+    let both: Vec<temper_ir.FieldVal> = [given("seats", .VInt(1)), given("price", .VInt(1))]
+    let twice: Vec<temper_ir.FieldVal> = [given("seats", .VInt(1)), given("seats", .VInt(9))]
+    assert refused(app, "Show", row, "sell", [], .ByRequest) == Option.Some(StepRefusal.MissingInput("seats"))
+    assert refused(app, "Show", row, "sell", both, .ByRequest) == Option.Some(StepRefusal.UnknownInput("price"))
+    assert refused(app, "Show", row, "sell", twice, .ByRequest) == Option.Some(StepRefusal.UnknownInput("seats"))
+    assert refused(app, "Show", row, "sell", [given("seats", .VStr("1"))], .ByRequest)
+        == Option.Some(StepRefusal.BadInputType { field: "seats", expected: .TInt })
+}
+
+// ---- What only a wrong app does
+
+/// An app with one record type `R`, one field `n` and one first move `make`, then changed.
+priv fn tiny_app(change: (mut temper_ir.AppIr) -> ()) -> temper_ir.AppIr {
+    let app = temper_ir.AppIr.new("tiny", "One record.", 1)
+    let make = plain_move("make", .FirstMove, .Some(lit_status(mut app.exprs, "On")))
+    make.updates = [assign("n", lit_int(mut app.exprs, 1))]
+    let r = plain_record("R", ["On"], [field("n", .TInt)])
+    r.moves = [make]
+    app.records = [r]
+    change(mut app)
+    app
+}
+
+priv fn why_tiny_refuses(app: temper_ir.AppIr) -> Option<StepRefusal> {
+    refused(app, "R", .None, "make", [], .ByRequest)
+}
+
+test "a move that would leave a bad record behind is refused" {
+    assert why_tiny_refuses(tiny_app() { mut _ => {} }).is_none()
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].next_status = .Some(lit_status(mut a.exprs, "Off")) })
+        == Option.Some(StepRefusal.InvalidNextStatus("Off"))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].next_status = .None })
+        == Option.Some(StepRefusal.IncompleteRow("phase"))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].next_status = .Some(lit_str(mut a.exprs, "On")) })
+        == Option.Some(StepRefusal.Eval(.TypeMismatch { expected: "status", got: "str" }))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].updates.clear() })
+        == Option.Some(StepRefusal.IncompleteRow("n"))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].updates = [assign("n", lit_str(mut a.exprs, "1"))] })
+        == Option.Some(StepRefusal.BadRowFieldType { field: "n", expected: .TInt })
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].updates.push(assign("m", lit_int(mut a.exprs, 1))) })
+        == Option.Some(StepRefusal.UnknownField("m"))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].guards.push(guard(lit_int(mut a.exprs, 1), "One.")) })
+        == Option.Some(StepRefusal.Eval(.TypeMismatch { expected: "bool", got: "int" }))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].guards.push(guard(row_field(mut a.exprs, "n"), "One.")) })
+        == Option.Some(StepRefusal.Eval(.MissingRow))
+    assert why_tiny_refuses(tiny_app() { mut a => a.records[0].moves[0].follow.push(arm_poll()) })
+        == Option.Some(StepRefusal.UnknownTimer("poll_cycle"))
+}
+
+test "a send whose target isn't an id is refused" {
+    let app = tiny_app() { mut a =>
+        a.records[0].moves[0].follow.push(.SendToRecord {
+            target_record: "R",
+            target_id_expr: lit_str(mut a.exprs, "r2"),
+            move_name: "make",
+            inputs: [],
+            paths: temper_ir.EffectPaths.none(),
+        })
+    }
+    assert why_tiny_refuses(app) == Option.Some(StepRefusal.Eval(.TypeMismatch { expected: "id", got: "str" }))
+}
+
+// ---- Follow-ons
+
+test "every follow-on comes out in order, with its inputs, target and paths worked out" {
+    let app = tiny_app() { mut a =>
+        let own = a.exprs.push(.CtxOwnId)
+        let now = a.exprs.push(.CtxNow)
+        let yes = lit_bool(mut a.exprs, true)
+        let no = lit_bool(mut a.exprs, false)
+        a.records[0].timers = [temper_ir.TimerDecl { name: "poll_cycle", fires: "tick" }]
+        a.records[0].moves[0].follow = [
+            .Intent { move_name: "next", inputs: [assign("at", now)] }
+            .If {
+                cond: yes,
+                then_f: [
+                    .If { cond: no, then_f: [cancel_poll()], else_f: [arm_poll(), .Intent { move_name: "deep", inputs: [] }] }
+                ],
+                else_f: [.Intent { move_name: "never", inputs: [] }],
+            }
+            .SendToRecord {
+                target_record: "R",
+                target_id_expr: own,
+                move_name: "note",
+                inputs: [assign("from", own)],
+                paths: temper_ir.EffectPaths.none(),
+            }
+            .SendToApp {
+                alias: "checker",
+                target_record: "Claim",
+                target_id_expr: own,
+                move_name: "check",
+                inputs: [],
+                paths: probe_paths(),
+            }
+            .CallOutside { destination: "api", inputs: [assign("at", now)], paths: probe_paths() }
+            .RunModule { mod_name: "score", inputs: [], paths: probe_paths() }
+            cancel_poll()
+        ]
+    }
+    let made = done(app, "R", .None, "make", [], .ByRequest)?
+    let want: Vec<EmittedFollowOn> = [
+        .Intent { move_name: "next", inputs: [given("at", .VTime(1000))] }
+        .ArmTimer { timer_name: "poll_cycle", delay_ms: 5000, fires: "tick", inputs: [] }
+        .Intent { move_name: "deep", inputs: [] }
+        .SendToRecord {
+            target_record: "R",
+            target_id: "r1",
+            move_name: "note",
+            inputs: [given("from", .VId("r1"))],
+            paths: temper_ir.EffectPaths.none(),
+        }
+        .SendToApp {
+            alias: "checker",
+            target_record: "Claim",
+            target_id: "r1",
+            move_name: "check",
+            inputs: [],
+            paths: probe_paths(),
+        }
+        .CallOutside { destination: "api", inputs: [given("at", .VTime(1000))], paths: probe_paths() }
+        .RunModule { mod_name: "score", inputs: [], paths: probe_paths() }
+        .CancelTimer { timer_name: "poll_cycle" }
+    ]
+    assert made.follow == want
+}
+
+test "updates and follow-ons read the record before the move" {
+    let app = shows_app()
+    let sold = row_field(mut app.exprs, "sold")
+    let capacity = row_field(mut app.exprs, "capacity")
+    // Each field takes the other's value, and the note tells what `sold` was.
+    app.records[0].moves[2].updates = [assign("sold", capacity), assign("capacity", sold)]
+    app.records[0].moves[2].follow = [.Intent { move_name: "note", inputs: [assign("sold", sold)] }]
+    let o = done(app, "Show", .Some(show_row("Selling", 10, 4)), "close_sales", [], .ByRequest)?
+    assert o.next_row == show_row("SoldOut", 4, 10)
+    assert o.follow == [EmittedFollowOn.Intent { move_name: "note", inputs: [given("sold", .VInt(4))] }]
+}
+
+// ---- The watchdog
+
+priv fn probe_inputs(max_retries: i64) -> Vec<temper_ir.FieldVal> {
+    [given("title", .VStr("Site")), given("budget", .VInt(10)), given("max_retries", .VInt(max_retries))]
+}
+
+priv fn new_probe(app: temper_ir.AppIr, max_retries: i64) -> temper_ir.Row fails { StepRefusal } {
+    let made = done(app, "Probe", .None, "create", probe_inputs(max_retries), .ByRequest)?
+    made.next_row.clone()
+}
+
+priv fn int_field(r: temper_ir.Row, name: str) -> i64 {
+    match r.get(name) { .Some(.VInt(n)) => n, _ => -1 }
+}
+
+priv fn poll_armed() -> Vec<EmittedFollowOn> {
+    [.ArmTimer { timer_name: "poll_cycle", delay_ms: 5000, fires: "tick_check", inputs: [] }]
+}
+
+priv fn poll_cancelled() -> Vec<EmittedFollowOn> { [.CancelTimer { timer_name: "poll_cycle" }] }
+
+/// What a probe's answer brings.
+priv fn answer(score: i64, cost: i64) -> Vec<temper_ir.FieldVal> {
+    [given("score", .VInt(score)), given("cost", .VInt(cost))]
+}
+
+test "a watchdog polls, is answered, is alerted, spends and closes" {
+    let app = watchloop_app()
+    let made = done(app, "Probe", .None, "create", probe_inputs(2), .ByRequest)?
+    assert made.next_row.status == "Idle"
+    assert int_field(made.next_row, "last_score") == 100
+    assert made.follow == poll_armed()
+    assert made.arm_status_timers.is_empty() && made.cancel_status_timers.is_empty()
+
+    let ticked = done(app, "Probe", .Some(made.next_row.clone()), "tick_check", [], .ByTimer)?
+    assert ticked.next_row.status == "Checking"
+    assert ticked.follow == [EmittedFollowOn.CallOutside {
+        destination: "target_health",
+        inputs: [given("method", .VStr("GET")), given("path", .VStr("/health")), given("body", .VStr(""))],
+        paths: probe_paths(),
+    }]
+    assert ticked.arm_status_timers == app.records[0].status_timers
+    assert ticked.cancel_status_timers.is_empty()
+
+    let ok = done(app, "Probe", .Some(ticked.next_row.clone()), "check_ok", answer(90, 3), .ByEffectAnswer)?
+    assert ok.next_row.status == "Idle"
+    assert int_field(ok.next_row, "spent") == 3 && int_field(ok.next_row, "last_score") == 90
+    assert ok.follow == poll_armed()
+    assert ok.arm_status_timers.is_empty()
+    assert ok.cancel_status_timers == ["check_timeout"]
+
+    let again = done(app, "Probe", .Some(ok.next_row.clone()), "tick_check", [], .ByTimer)?
+    let alert = done(app, "Probe", .Some(again.next_row.clone()), "check_alert", answer(20, 2), .ByEffectAnswer)?
+    assert alert.next_row.status == "Escalated" && int_field(alert.next_row, "spent") == 5
+    assert alert.follow.is_empty() && alert.cancel_status_timers == ["check_timeout"]
+    assert refused(app, "Probe", .Some(alert.next_row.clone()), "remediate", [given("cost", .VInt(6))], .ByRequest)
+        == stopped(2, "Remediation cannot exceed the hard budget ceiling.")
+
+    let fixed = done(app, "Probe", .Some(alert.next_row.clone()), "remediate", [given("cost", .VInt(5))], .ByRequest)?
+    assert fixed.next_row.status == "Idle" && int_field(fixed.next_row, "spent") == 10
+    assert fixed.follow == poll_armed()
+    let over = done(app, "Probe", .Some(fixed.next_row.clone()), "resolve", [], .ByRequest)?
+    assert over.next_row.status == "Resolved" && over.follow == poll_cancelled()
+}
+
+test "a failed check tries again until it is out of tries, then halts and stops polling" {
+    let app = watchloop_app()
+    let first = done(app, "Probe", .Some(new_probe(app, 2)?), "tick_check", [], .ByTimer)?
+    let retried = done(app, "Probe", .Some(first.next_row.clone()), "check_failed", [], .ByTimer)?
+    assert retried.next_row.status == "Idle" && int_field(retried.next_row, "retries") == 1
+    assert retried.next_row.get("halted") == Option.Some(temper_ir.Value.VBool(false))
+    assert retried.follow == poll_armed()
+    assert retried.cancel_status_timers == ["check_timeout"]
+
+    let second = done(app, "Probe", .Some(retried.next_row.clone()), "tick_check", [], .ByTimer)?
+    let halted = done(app, "Probe", .Some(second.next_row.clone()), "check_failed", [], .ByEffectAnswer)?
+    assert halted.next_row.status == "Halted" && int_field(halted.next_row, "retries") == 2
+    assert halted.next_row.get("halted") == Option.Some(temper_ir.Value.VBool(true))
+    assert halted.follow == poll_cancelled()
+    assert halted.cancel_status_timers == ["check_timeout"]
+
+    let resumed = done(app, "Probe", .Some(halted.next_row.clone()), "resume", [], .ByRequest)?
+    assert resumed.next_row.status == "Idle" && int_field(resumed.next_row, "retries") == 0
+    assert resumed.follow == poll_armed()
+    let stopped_by_hand = done(app, "Probe", .Some(resumed.next_row.clone()), "halt", [], .ByRequest)?
+    assert stopped_by_hand.next_row.status == "Halted" && stopped_by_hand.follow == poll_cancelled()
+}
+
+test "only a timer starts a check, and only a timer or an answer ends one" {
+    let app = watchloop_app()
+    let idle = new_probe(app, 1)?
+    assert refused(app, "Probe", .Some(idle.clone()), "tick_check", [], .ByRequest)
+        == stopped(0, "Only the durable poll timer starts a check.")
+    let checking = done(app, "Probe", .Some(idle.clone()), "tick_check", [], .ByTimer)?
+    let row: Option<temper_ir.Row> = .Some(checking.next_row.clone())
+    assert refused(app, "Probe", row, "check_failed", [], .ByRequest)
+        == stopped(0, "Only a timeout or failed call marks a check failed.")
+    assert refused(app, "Probe", row, "check_ok", answer(1, 1), .ByRequest)
+        == stopped(0, "Only a probe answer completes a check.")
+    assert refused(app, "Probe", row, "check_ok", answer(1, 11), .ByEffectAnswer)
+        == stopped(2, "Check cost fits inside the hard budget.")
+}
+
+test "a status timer runs on through a move that stays where it is" {
+    let app = watchloop_app()
+    let checking = lit_status(mut app.exprs, "Checking")
+    // One names the status it is in, and one names none.
+    app.records[0].moves.push(plain_move("say_again", .Statuses(["Checking"]), .Some(checking)))
+    app.records[0].moves.push(plain_move("stay", .Statuses(["Checking"]), .None))
+    let ticked = done(app, "Probe", .Some(new_probe(app, 1)?), "tick_check", [], .ByTimer)?
+    for name in ["say_again", "stay"] {
+        let o = done(app, "Probe", .Some(ticked.next_row.clone()), name, [], .ByRequest)?
+        assert o.next_row == ticked.next_row
+        assert o.arm_status_timers.is_empty() && o.cancel_status_timers.is_empty()
+    }
+}
+
+test "a move between two timed statuses stops one timer and starts the other, and a first move starts its own" {
+    let app = watchloop_app()
+    app.records[0].status_timers.push(temper_ir.StatusTimer {
+        name: "ignored",
+        while_in: "Escalated",
+        after_ms: 60000,
+        fires: "halt",
+    })
+    app.records[0].status_timers.push(temper_ir.StatusTimer {
+        name: "asleep",
+        while_in: "Idle",
+        after_ms: 90000,
+        fires: "halt",
+    })
+    let made = done(app, "Probe", .None, "create", probe_inputs(2), .ByRequest)?
+    assert [t.name.clone() for t in made.arm_status_timers] == ["asleep"]
+    assert made.cancel_status_timers.is_empty()
+    let ticked = done(app, "Probe", .Some(made.next_row.clone()), "tick_check", [], .ByTimer)?
+    let alert = done(app, "Probe", .Some(ticked.next_row.clone()), "check_alert", answer(1, 1), .ByEffectAnswer)?
+    assert [t.name.clone() for t in alert.arm_status_timers] == ["ignored"]
+    assert alert.cancel_status_timers == ["check_timeout"]
+}
+
+test "the same move on the same record gives the same outcome, and leaves the record alone" {
+    let app = shows_app()
+    let row: Option<temper_ir.Row> = .Some(show_row("Selling", 10, 4))
+    let one = done(app, "Show", row, "sell", seats(2), .ByRequest)?
+    let two = done(app, "Show", row, "sell", seats(2), .ByRequest)?
+    assert one == two
+    assert row == Option.Some(show_row("Selling", 10, 4))
+}

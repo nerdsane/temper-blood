@@ -1,0 +1,60 @@
+app desk v3
+record Ticket in ticket_record: phase of [Open, Waiting, Closed]
+  fields was TStatus, owner TUser, due TOpt { 0: TTime }, wait TMillis, tries TInt, parent TId { 0: Ticket }, claim TId { 0: Claim }, any_id TId { 0:  }, note TOpt { 0: TStr }
+  timer soon fires close
+  timer later fires nudge
+  predicate is_mine: (t.owner Eq acting_for)
+  predicate is_mine_and_open: ((t.owner Eq acting_for) And (t.<status> Eq Open))
+  move open from nothing (parent TId { 0: Ticket }, claim TId { 0: Claim }, note TOpt { 0: TStr }, other TId { 0:  })
+    require (is_person Or is_agent): Someone opens it.
+    status = (if IsSome(i.note) Open else Waiting)
+    was = (if IsSome(i.note) Open else Open)
+    owner = (if IsSome(i.note) acting_for else acting_for)
+    due = (if IsSome(i.note) MakeSome(now) else Value.VNone)
+    wait = (if IsSome(i.note) 9000 else 0)
+    tries = (if IsSome(i.note) 0 else 0)
+    parent = (if IsSome(i.note) i.parent else own_id)
+    claim = (if IsSome(i.note) i.claim else i.claim)
+    any_id = (if IsSome(i.note) own_id else own_id)
+    note = (if IsSome(i.note) i.note else MakeSome('none'))
+    then [intent nudge(by: acting_for); arm later 86400000(by: acting_for, why: MakeSome('late')); send Ticket i.parent close() -/-/-/-; send Ticket own_id keep() close/-/-/keep; send Ticket i.other close() -/keep/-/-; send checker.Claim i.claim check(job: own_id) close/-/-/keep; run score(tries: 1) close/-/-/keep]
+  move nudge from [Open, Waiting] (by TUser, why TOpt { 0: TStr })
+    require (cause is ByTimer Or cause is ByIntent): It nudges itself.
+    require ((t.owner Eq acting_for) And (t.<status> Eq Open)): It is mine.
+    tries = (t.tries Add 1)
+    was = t.<status>
+    due = MakeSome((t.due ?? now))
+  move close from [Open, Waiting] ()
+    require (cause is ByRequest Or cause is ByMessage): Asked for.
+    require cause is ByEffectAnswer: Scored.
+    require (agent kind is judge Or agent kind is clerk): A judge closes it.
+    status = (if (t.tries Gt 3) Closed else t.<status>)
+    tries = (if (t.tries Gt 3) t.tries else (if (t.tries Gt 1) 0 else t.tries))
+    then [if (t.tries Gt 3) [] else [if (t.tries Gt 1) [cancel soon] else [intent keep()]]]
+  move keep from [Open] ()
+    require IsSome(t.note): It has a note.
+  StepRule tries_never_fall of Ticket: (new.tries Ge old.tries): Tries never fall.
+  StepRule closed_stays of Ticket: ((old.<status> Eq Closed) Implies (new.<status> Eq Closed)): A closed ticket stays closed.
+Invariant waits_are_whole of Ticket: (t.wait Ge 0): No ticket waits a negative time.
+Invariant operators_group of Ticket: ((((((t.tries Sub 1) Sub (2 Mul Neg(3))) Gt ((8 Div 4) Mod 3)) And (t.tries Eq 0)) Or ((t.wait Lt 1) And (t.wait Gt 0))) Implies (if (t.tries Ne 2) true else ((false Or true) Eq true))): Operators group as Quint groups them.
+door DestinationDoor { name: api, scheme: http, host: api.example.com, port: 80, path_prefix: /v1/, deadline_ms: 60000, honours_keys: false, may_carry_personal_data: true, at_most_once: true, middleware: None, keys: [api_key] }
+door KeyDoor { name: api_key }
+door RouteDoor { name: answers, path: /answers, middleware: check, keys: [api_key], target_record: Ticket, target_move: nudge }
+roles [owner], groups [staff], agent kinds [judge, clerk]
+import ImportDecl { alias: checker, app: verifier, moves: [ImportedMove { record: Claim, move_name: check }] }
+module ModuleDecl { name: score, source_hash: aa11, form: Pure }
+module ModuleDecl { name: sweep, source_hash: bb22, form: Calling { 0: [api] } }
+module ModuleDecl { name: sign, source_hash: cc33, form: Signing }
+module ModuleDecl { name: check, source_hash: dd44, form: Verifying }
+Permit InGroup { 0: staff } MovesOf { record: Ticket, moves: [open] } Always
+Permit CallerPerson MovesOf { record: Ticket, moves: [close] } WhenHolds { 0: is_mine }
+Permit CallerAgentOfKind { 0: judge } ReadsOf { record: Ticket, all_fields: false, fields: [phase, tries] } Always
+Permit CallerApp MovesOf { record: Ticket, moves: [close] } Always
+Permit CallerPlatform ChangesOfApp { 0: AppReadProposals } Always
+Permit CallerHook ChangesOfApp { 0: AppSetApprover } Always
+Permit CallerAgent ChangesOfApp { 0: AppSetEnvelope } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppSetStandingPolicy } Always
+Forbid CallerAnonymous ChangesOfApp { 0: AppHold } Always
+Forbid CallerAnonymous ChangesOfApp { 0: AppRename } Always
+Forbid CallerAnonymous ChangesOfApp { 0: AppDelete } Always
+Forbid CallerAnonymous ChangesOfApp { 0: AppWriteVaultKey } Always

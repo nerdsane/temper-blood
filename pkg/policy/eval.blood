@@ -1,0 +1,167 @@
+namespace temper_policy
+
+/// What the policy says of one request. A `reason` opens with `NoMatchingPermit` or
+/// `ExplicitForbid` and never says which statement decided, so a caller learns nothing of the policy.
+@derive(Eq, Hash, Show)
+pub enum Decision { Allow, Deny { reason: str } }
+
+pub fn Decision.is_allowed(d: Decision) -> bool { d is .Allow }
+
+priv fn no_permit() -> Decision { .Deny { reason: "NoMatchingPermit: nothing lets this caller do this." } }
+
+priv fn forbidden() -> Decision { .Deny { reason: "ExplicitForbid: this caller is kept from doing this." } }
+
+/// Whether `who` names the caller of `ctx`. An agent is never the person it acts for.
+pub fn who_matches(who: temper_ir.Who, ctx: temper_ir.Ctx) -> bool {
+    match who {
+        .HasRole(role) => ctx.roles.contains(role),
+        .InGroup(group) => ctx.groups.contains(group),
+        .CallerPerson => ctx.principal is .Person(_),
+        .CallerAgent => ctx.principal is .Agent { .. },
+        .CallerAgentOfKind(wanted) => match ctx.principal {
+            .Agent { kind, .. } => kind == wanted,
+            _ => false,
+        },
+        .CallerApp => ctx.principal is .App(_),
+        .CallerPlatform => ctx.principal is .Platform,
+        .CallerHook => ctx.principal is .Hook(_),
+        .CallerAnonymous => ctx.principal is .Anonymous,
+    }
+}
+
+/// The record a statement is about, or `.None` for one about the app itself.
+priv fn record_of(what: temper_ir.What) -> Option<view str> {
+    match what {
+        .MovesOf { record, .. } => .Some(record),
+        .ReadsOf { record, .. } => .Some(record),
+        .ChangesOfApp(_) => .None,
+    }
+}
+
+/// The predicates to evaluate before asking about `record_name`, sorted, each once. A decision is
+/// only right when every one of these that holds is in `holding_predicates`: a conditional
+/// `Forbid` left out forbids nothing.
+pub fn needed_predicates(app: temper_ir.AppIr, record_name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in app.statements {
+        let .Some(record) = record_of(s.what) else { continue }
+        if record != record_name { continue }
+        if s.when is .WhenHolds(name) { names.push(name.clone()) }
+    }
+    names.sort()
+    names.dedup()
+    names
+}
+
+priv fn has_name(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The one rule every decision goes by: a `Forbid` that applies wins, then a `Permit` that
+/// applies, and with neither the answer is no. `covers` says whether a statement is about the request.
+priv fn decide(
+    app: temper_ir.AppIr,
+    ctx: temper_ir.Ctx,
+    holding: [str],
+    covers: temper_ir.What -> bool,
+) -> Decision {
+    let permitted = false
+    for s in app.statements {
+        if !covers(s.what) || !who_matches(s.who, ctx) { continue }
+        let holds = match s.when {
+            .Always => true,
+            .WhenHolds(name) => has_name(holding, name),
+        }
+        if !holds { continue }
+        match s.decide {
+            .Forbid => return forbidden(),
+            .Permit => { permitted = true },
+        }
+    }
+    if permitted { .Allow } else { no_permit() }
+}
+
+/// Whether the caller may make this move. A guard may still refuse it.
+pub fn decide_move(
+    app: temper_ir.AppIr,
+    record_name: str,
+    move_name: str,
+    ctx: temper_ir.Ctx,
+    holding_predicates: [str],
+) -> Decision {
+    decide(app, ctx, holding_predicates) { what => match what {
+        .MovesOf { record, moves } => record == record_name && moves.contains(move_name),
+        _ => false,
+    } }
+}
+
+/// Whether the caller may read this field, the status field included. A field the record doesn't
+/// have is never readable, not even under a permit for all of them.
+pub fn decide_read_field(
+    app: temper_ir.AppIr,
+    record_name: str,
+    field_name: str,
+    ctx: temper_ir.Ctx,
+    holding_predicates: [str],
+) -> Decision {
+    let .Some(r) = app.find_record(record_name) else { return no_permit() }
+    if !has_field(r, field_name) { return no_permit() }
+    decide(app, ctx, holding_predicates) { what => match what {
+        .ReadsOf { record, all_fields, fields } =>
+            record == record_name && (all_fields || fields.contains(field_name)),
+        _ => false,
+    } }
+}
+
+priv fn has_field(r: temper_ir.RecordIr, name: str) -> bool {
+    name == r.status_field || r.find_field(name).is_some()
+}
+
+/// Every field name of `r`, the status field first.
+priv fn field_names(r: temper_ir.RecordIr) -> Vec<str> {
+    let names = [r.status_field.clone()]
+    for f in r.fields { names.push(f.name.clone()) }
+    names
+}
+
+/// The fields of the record the caller may read: the status field first, then as declared.
+pub fn allowed_read_fields(
+    app: temper_ir.AppIr,
+    record_name: str,
+    ctx: temper_ir.Ctx,
+    holding_predicates: [str],
+) -> Vec<str> {
+    let .Some(r) = app.find_record(record_name) else { return [] }
+    [name.clone() for name in field_names(r)
+        if decide_read_field(app, record_name, name, ctx, holding_predicates).is_allowed()]
+}
+
+/// Whether the caller may change the app itself. There is no record to hold a predicate of, so
+/// only an `Always` statement counts.
+pub fn decide_app_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx) -> Decision {
+    decide(app, ctx, []) { what => match what {
+        .ChangesOfApp(kind) => kind == change,
+        _ => false,
+    } }
+}
+
+/// The caller an app's own timers, hooks and follow-ons move as: the app, with its owner's roles.
+/// Guards still say when each may happen. Never build one for a request from outside. The caller is
+/// `.App`, so a `Forbid` on `CallerApp` stops the app's own work too.
+pub fn internal_ctx(
+    app_name: str,
+    owner_roles: Vec<str>,
+    now_ms: i64,
+    cause: temper_ir.Cause,
+    own_id: str,
+) -> temper_ir.Ctx {
+    temper_ir.Ctx {
+        principal: .App(app_name.clone()),
+        roles: owner_roles.clone(),
+        groups: [],
+        now_ms,
+        cause,
+        own_id: own_id.clone(),
+    }
+}

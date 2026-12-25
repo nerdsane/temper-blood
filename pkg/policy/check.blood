@@ -1,0 +1,319 @@
+namespace temper_policy
+
+/// Something wrong with an app's policy or wiring. `code` is one word for a program to match on,
+/// and `message` tells the app's writer what to fix.
+@derive(Eq, Hash, Show)
+pub struct PolicyIssue { pub code: str, pub message: str }
+
+priv fn report(mut out: Vec<PolicyIssue>, code: str, message: str) {
+    out.push(PolicyIssue { code: code.clone(), message: message.clone() })
+}
+
+/// Everything wrong with `app`'s statements, doors, modules, imports and timers. Empty means every
+/// name used is declared, no sealed key can be read, and somebody can still change the app.
+///
+/// Codes: `UnknownRecord`, `UnknownMove`, `UnknownField`, `UnknownPredicate`, `UnknownStatus`,
+/// `ConditionalAppChange`, `UndeclaredRole`, `UndeclaredGroup`, `UndeclaredAgentKind`,
+/// `DuplicateDoor`, `DuplicateModule`, `DuplicateImport`, `UndeclaredKey`, `UndeclaredDestination`,
+/// `UndeclaredModule`, `UndeclaredMiddleware`, `UndeclaredImport`, `UnimportedMove`,
+/// `UndeclaredTimer`, `SealedKeyReadable`, `OwnerLockout`.
+pub fn check_policy(app: temper_ir.AppIr) -> Vec<PolicyIssue> {
+    let out: Vec<PolicyIssue> = []
+    for s in app.statements { check_statement(mut out, app, s) }
+    check_doors(mut out, app)
+    check_modules(mut out, app)
+    check_repeats(mut out, "DuplicateImport", "import alias", [i.alias.clone() for i in app.imports])
+    for r in app.records { check_wiring(mut out, app, r) }
+    check_owner_can_change(mut out, app)
+    out
+}
+
+// ---- Statements
+
+priv fn check_statement(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, s: temper_ir.PolicyStmt) {
+    check_who(mut out, app, s.who)
+    let record = match s.what {
+        .ChangesOfApp(_) => {
+            if s.when is .WhenHolds(name) {
+                report(mut out, "ConditionalAppChange", "A statement about changing the app waits on `$name`, but there is no record to check it on. Use Always.")
+            }
+            return
+        },
+        .MovesOf { record, .. } => record,
+        .ReadsOf { record, .. } => record,
+    }
+    let .Some(r) = app.find_record(record) else {
+        report(mut out, "UnknownRecord", "A statement is about `$record`, which is not a record of this app.")
+        return
+    }
+    if s.when is .WhenHolds(name) {
+        if r.find_predicate(name).is_none() {
+            report(mut out, "UnknownPredicate", "A statement on $record waits on `$name`, which is not a predicate of $record.")
+        }
+    }
+    match s.what {
+        .MovesOf { moves, .. } => for m in moves { check_move(mut out, r, m, "A statement") },
+        .ReadsOf { all_fields, fields, .. } => {
+            let named: Vec<str> = if all_fields { field_names(r) } else { fields.clone() }
+            for f in named {
+                if !has_field(r, f) {
+                    report(mut out, "UnknownField", "A statement reads `$f`, which is not a field of $record.")
+                }
+                if s.decide is .Permit && is_key(app, f) {
+                    report(mut out, "SealedKeyReadable", "A statement lets a caller read `$f` of $record, but `$f` is a sealed key. No field may carry a key's name.")
+                }
+            }
+        },
+        .ChangesOfApp(_) => {},
+    }
+}
+
+priv fn check_who(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, who: temper_ir.Who) {
+    match who {
+        .HasRole(role) => if !app.roles.contains(role) {
+            report(mut out, "UndeclaredRole", "A statement names the role `$role`, which this app does not declare.")
+        },
+        .InGroup(group) => if !app.groups.contains(group) {
+            report(mut out, "UndeclaredGroup", "A statement names the group `$group`, which this app does not declare.")
+        },
+        .CallerAgentOfKind(kind) => if !app.agent_kinds.contains(kind) {
+            report(mut out, "UndeclaredAgentKind", "A statement names agents of kind `$kind`, which this app does not declare.")
+        },
+        .CallerPerson | .CallerAgent | .CallerApp | .CallerPlatform | .CallerHook | .CallerAnonymous => {},
+    }
+}
+
+/// `user` opens the message: what names the move.
+priv fn check_move(mut out: Vec<PolicyIssue>, r: temper_ir.RecordIr, name: str, user: str) {
+    if r.find_move(name).is_none() {
+        report(mut out, "UnknownMove", "$user names `$name`, which is not a move of ${r.name}.")
+    }
+}
+
+// ---- Doors, modules and imports
+
+priv fn is_key(app: temper_ir.AppIr, name: str) -> bool {
+    for d in app.doors { if d is .KeyDoor { name: key } { if key == name { return true } } }
+    false
+}
+
+priv fn is_destination(app: temper_ir.AppIr, name: str) -> bool {
+    for d in app.doors { if d is .DestinationDoor { name: door, .. } { if door == name { return true } } }
+    false
+}
+
+priv fn is_module(app: temper_ir.AppIr, name: str) -> bool {
+    for m in app.modules { if m.name == name { return true } }
+    false
+}
+
+priv fn door_name(d: temper_ir.DoorDecl) -> view str {
+    match d {
+        .KeyDoor { name } => name,
+        .DestinationDoor { name, .. } => name,
+        .RouteDoor { name, .. } => name,
+    }
+}
+
+/// One issue for each name that more than one thing has.
+priv fn check_repeats(mut out: Vec<PolicyIssue>, code: str, kind: str, move names: Vec<str>) {
+    names.sort()
+    for i in 1..names.len() {
+        let first = i == 1 || names[i - 2] != names[i]
+        if names[i] == names[i - 1] && first {
+            report(mut out, code, "More than one $kind is called `${names[i]}`.")
+        }
+    }
+}
+
+/// Doors of every kind share one set of names.
+priv fn check_doors(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr) {
+    check_repeats(mut out, "DuplicateDoor", "door", [door_name(d).to_owned() for d in app.doors])
+    for d in app.doors {
+        match d {
+            .KeyDoor { .. } => {},
+            .DestinationDoor { name, middleware, keys, .. } => {
+                if middleware is .Some(m) { check_middleware(mut out, app, name, m) }
+                check_keys(mut out, app, name, keys)
+            },
+            .RouteDoor { name, middleware, keys, target_record, target_move, .. } => {
+                check_middleware(mut out, app, name, middleware)
+                check_keys(mut out, app, name, keys)
+                check_target(mut out, app, target_record, target_move, "Door `$name`")
+            },
+        }
+    }
+}
+
+/// A route has to name its middleware, so an empty name is reported like any undeclared one: a
+/// route nothing checks would let anybody in.
+priv fn check_middleware(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, door: str, name: str) {
+    if !is_module(app, name) {
+        report(mut out, "UndeclaredMiddleware", "Door `$door` is checked by `$name`, which is not a module of this app.")
+    }
+}
+
+priv fn check_keys(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, door: str, keys: Vec<str>) {
+    for k in keys {
+        if !is_key(app, k) {
+            report(mut out, "UndeclaredKey", "Door `$door` uses the key `$k`, which has no KeyDoor.")
+        }
+    }
+}
+
+priv fn check_destination(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, name: str, user: str) {
+    if !is_destination(app, name) {
+        report(mut out, "UndeclaredDestination", "$user calls `$name`, which has no DestinationDoor.")
+    }
+}
+
+/// `record` and `move_name` are of this app.
+priv fn check_target(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, record: str, move_name: str, user: str) {
+    let .Some(r) = app.find_record(record) else {
+        report(mut out, "UnknownRecord", "$user sends to `$record`, which is not a record of this app.")
+        return
+    }
+    check_move(mut out, r, move_name, user)
+}
+
+priv fn check_modules(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr) {
+    check_repeats(mut out, "DuplicateModule", "module", [m.name.clone() for m in app.modules])
+    for m in app.modules {
+        if m.form is .Calling(dests) {
+            for d in dests { check_destination(mut out, app, d, "Module `${m.name}`") }
+        }
+    }
+}
+
+// ---- Moves, their follow-ons and timers
+
+priv fn check_wiring(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, r: temper_ir.RecordIr) {
+    for t in r.timers { check_move(mut out, r, t.fires, "Timer `${t.name}`") }
+    for t in r.status_timers {
+        check_move(mut out, r, t.fires, "Timer `${t.name}`")
+        if !r.statuses.contains(t.while_in) {
+            report(mut out, "UnknownStatus", "Timer `${t.name}` runs while in `${t.while_in}`, which is not a status of ${r.name}.")
+        }
+    }
+    for m in r.moves { check_follow(mut out, app, r, m.follow, "Move `${m.name}` of ${r.name}") }
+}
+
+priv fn check_follow(
+    mut out: Vec<PolicyIssue>,
+    app: temper_ir.AppIr,
+    r: temper_ir.RecordIr,
+    follow: Vec<temper_ir.FollowOn>,
+    user: str,
+) {
+    for f in follow {
+        match f {
+            .Intent { move_name, .. } => check_move(mut out, r, move_name, user),
+            .ArmTimer { timer_name, .. } => check_timer(mut out, r, timer_name, user),
+            .CancelTimer { timer_name } => check_timer(mut out, r, timer_name, user),
+            .SendToRecord { target_record, move_name, paths, .. } => {
+                check_target(mut out, app, target_record, move_name, user)
+                check_paths(mut out, r, paths, user)
+            },
+            .SendToApp { alias, target_record, move_name, paths, .. } => {
+                let wanted = temper_ir.ImportedMove { record: target_record.clone(), move_name: move_name.clone() }
+                check_import(mut out, app, alias, wanted, user)
+                check_paths(mut out, r, paths, user)
+            },
+            .CallOutside { destination, paths, .. } => {
+                check_destination(mut out, app, destination, user)
+                check_paths(mut out, r, paths, user)
+            },
+            .RunModule { mod_name, paths, .. } => {
+                if !is_module(app, mod_name) {
+                    report(mut out, "UndeclaredModule", "$user runs `$mod_name`, which is not a module of this app.")
+                }
+                check_paths(mut out, r, paths, user)
+            },
+            .If { then_f, else_f, .. } => {
+                check_follow(mut out, app, r, then_f, user)
+                check_follow(mut out, app, r, else_f, user)
+            },
+        }
+    }
+}
+
+/// Only a timer a move arms by name can be armed or cancelled; a status timer follows its status.
+priv fn check_timer(mut out: Vec<PolicyIssue>, r: temper_ir.RecordIr, name: str, user: str) {
+    for t in r.timers { if t.name == name { return } }
+    report(mut out, "UndeclaredTimer", "$user arms or cancels `$name`, which is not a timer of ${r.name}.")
+}
+
+/// Answers come back to the record that sent, so each path is a move of `r`.
+priv fn check_paths(mut out: Vec<PolicyIssue>, r: temper_ir.RecordIr, p: temper_ir.EffectPaths, user: str) {
+    if p.applied is .Some(m) { check_move(mut out, r, m, "$user, once applied,") }
+    if p.failed is .Some(m) { check_move(mut out, r, m, "$user, once failed,") }
+    if p.unknown is .Some(m) { check_move(mut out, r, m, "$user, once unknown,") }
+    if p.refused is .Some(m) { check_move(mut out, r, m, "$user, once refused,") }
+}
+
+priv fn check_import(
+    mut out: Vec<PolicyIssue>,
+    app: temper_ir.AppIr,
+    alias: str,
+    wanted: temper_ir.ImportedMove,
+    user: str,
+) {
+    for i in app.imports {
+        if i.alias != alias { continue }
+        if !i.moves.contains(wanted) {
+            report(mut out, "UnimportedMove", "$user sends `${wanted.move_name}` to ${wanted.record} of `$alias`, which the import does not list.")
+        }
+        return
+    }
+    report(mut out, "UndeclaredImport", "$user sends to `$alias`, which is not an import of this app.")
+}
+
+// ---- The owner is never locked out
+
+/// An app that says who may do what has to leave somebody able to propose and deploy its next
+/// version, or no one could ever mend it.
+priv fn check_owner_can_change(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr) {
+    if app.statements.is_empty() { return }
+    if !someone_may_change(app, .AppPropose) {
+        report(mut out, "OwnerLockout", "Nobody may propose a change to this app. Permit AppPropose, and do not forbid it to the same callers.")
+    }
+    if !someone_may_change(app, .AppDeploy) {
+        report(mut out, "OwnerLockout", "Nobody may deploy this app. Permit AppDeploy, and do not forbid it to the same callers.")
+    }
+}
+
+/// Asks the evaluator itself, once for each caller a permit is plainly meant for, so a broader
+/// `Forbid` counts the same here as it will at run time.
+priv fn someone_may_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind) -> bool {
+    for s in app.statements {
+        if s.decide is .Forbid { continue }
+        for ctx in callers_meant(s.who) {
+            if decide_app_change(app, change, ctx).is_allowed() { return true }
+        }
+    }
+    false
+}
+
+/// The callers `who` names, holding nothing it doesn't ask for. A role or a group is held by a
+/// person or by an agent.
+priv fn callers_meant(who: temper_ir.Who) -> Vec<temper_ir.Ctx> {
+    match who {
+        .HasRole(role) => [caller(.Person(""), [role.clone()], []), caller(an_agent(""), [role.clone()], [])],
+        .InGroup(group) => [caller(.Person(""), [], [group.clone()]), caller(an_agent(""), [], [group.clone()])],
+        .CallerPerson => [caller(.Person(""), [], [])],
+        .CallerAgent => [caller(an_agent(""), [], [])],
+        .CallerAgentOfKind(kind) => [caller(an_agent(kind), [], [])],
+        .CallerApp => [caller(.App(""), [], [])],
+        .CallerPlatform => [caller(.Platform, [], [])],
+        .CallerHook => [caller(.Hook(""), [], [])],
+        .CallerAnonymous => [caller(.Anonymous, [], [])],
+    }
+}
+
+priv fn an_agent(kind: str) -> temper_ir.Principal {
+    .Agent { actor: "", acting_for: "", kind: kind.clone() }
+}
+
+priv fn caller(move principal: temper_ir.Principal, move roles: Vec<str>, move groups: Vec<str>) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal, roles, groups, now_ms: 0, cause: .ByRequest, own_id: "" }
+}

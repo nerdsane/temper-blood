@@ -1,0 +1,454 @@
+namespace temper_parse
+
+// ---- Helpers
+
+priv fn parsed(source: str) -> temper_ir.AppIr needs { std.test.Asserts } {
+    match parse_quint(source, 3) {
+        .Ok(app) => app.clone(),
+        .Err(e) => {
+            std.test.fail_msg("refused at ${e.line}:${e.col}: ${e.message}")
+            temper_ir.AppIr.new("refused", "", 0)
+        },
+    }
+}
+
+priv fn read_fixture(name: str) -> temper_ir.AppIr needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    parsed(std.sys.Fs.read_text("fixtures/$name.qnt")?)
+}
+
+/// The app reads as `testdata/<name>.txt` says, line for line.
+priv fn assert_described(app: temper_ir.AppIr, name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let got = describe(app).lines()
+    let want = std.sys.Fs.read_text("pkg/parse/testdata/$name.txt")?.lines()
+    for i in 0..std.num.min(got.len(), want.len()) { std.test.assert_eq("$name line ${i + 1}", got[i], want[i]) }
+    std.test.assert_eq("$name lines", got.len(), want.len())
+}
+
+/// `source` with `from` changed to `to` is refused with `message` in what it says, at the place
+/// where `at` starts. The first source holds `from` once, and the second `at`.
+priv fn assert_refused(source: str, from: str, to: str, at: str, message: str) needs { std.test.Asserts } {
+    std.test.assert_eq("places with `$from`", source.split(from).len(), 2)
+    let changed = source.replace(from, to)
+    std.test.assert_eq("places with `$at`", changed.split(at).len(), 2)
+    match parse_quint(changed, 1) {
+        .Ok(_) => std.test.fail_msg("`$to` was taken, not refused with `$message`"),
+        .Err(e) => {
+            if !e.message.contains(message) { std.test.fail_msg("`$to`: said `${e.message}`, not `$message`") }
+            let before = changed.split(at)[0].split("\n")
+            let col = before[before.len() - 1].len() + 1
+            std.test.assert_eq("where `$to` is refused", "${e.line}:${e.col}", "${before.len()}:$col")
+        },
+    }
+}
+
+// ---- The fixtures
+
+test "every fixture reads in full" {
+    provide { std.sys.Host } {
+        for name in ["shows", "bloody_temper", "watchloop"] { assert_described(read_fixture(name)?, name)? }
+    }
+}
+
+/// `pkg/ir`'s tests build this app by hand and pin its digest.
+test "shows.qnt has the digest of the same app built by hand" {
+    provide { std.sys.Host } {
+        let app = read_fixture("shows")?
+        assert app.version == 3
+        assert app.summary == ""
+        app.summary = "Seats for shows."
+        assert temper_ir.bundle_hash(app) == "c3b69b642fc00a10a6c66a4754e43847"
+    }
+}
+
+test "watchloop.qnt keeps its timers, its door and both sides of its follow-ons" {
+    provide { std.sys.Host } {
+        let app = read_fixture("watchloop")?
+        let .Some(probe) = app.find_record("Probe") else { std.test.fail_msg("no Probe"); return }
+        assert probe.timers == [temper_ir.TimerDecl { name: "poll_cycle", fires: "tick_check" }]
+        assert probe.status_timers[0].after_ms == 15000
+        let .Some(failed) = probe.find_move("check_failed") else { std.test.fail_msg("no check_failed"); return }
+        assert failed.follow.len() == 1
+        let .If { then_f, else_f, .. } = failed.follow[0] else { std.test.fail_msg("follow is no if"); return }
+        assert then_f[0] is .CancelTimer { .. }
+        let .ArmTimer { delay_ms, .. } = else_f[0] else { std.test.fail_msg("no timer armed"); return }
+        assert delay_ms == 5000
+        let .DestinationDoor { deadline_ms, port, .. } = app.doors[1] else { std.test.fail_msg("no destination"); return }
+        assert deadline_ms == 10000
+        assert port == 443
+    }
+}
+
+test "a comment, a generated part's marks or none, and spacing change nothing" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("fixtures/bloody_temper.qnt")?
+        let app = parsed(source)
+        let bare = source.replace("  // temper:generated begin\n  // temper:generated end\n", "")
+        assert bare.len() < source.len()
+        assert temper_ir.bundle_hash(parsed(bare)) == temper_ir.bundle_hash(app)
+        let spread = source.replace("{ ", "/* { \" */ {\r\n").replace(",\n", " // , }\n,\n")
+        assert temper_ir.bundle_hash(parsed(spread)) == temper_ir.bundle_hash(app)
+    }
+}
+
+// ---- What the fixtures don't use
+
+/// One app with every form the fixtures leave out.
+const DESK: str = r#"
+module ticket_record {
+  import temper.* from "./temper"
+
+  type TicketId = Id
+  type ClaimId = Id
+  type Phase = Open | Waiting | Closed
+  type Row = {
+    phase: Phase, was: Phase, owner: User, due: Option[Time], wait: Millis, tries: int,
+    parent: TicketId, claim: ClaimId, any_id: Id, note: Opt[str],
+  }
+  type Msg = DoNudge({ by: User, why: Opt[str] }) | DoClose(NoInput)
+  type Ask = AskScore({ tries: int })
+  type OpenIn = { parent: TicketId, claim: ClaimId, note: Opt[str], other: Id }
+  type NudgeIn = { by: User, why: Opt[str] }
+
+  pure val record: RecordDecl = { name: "Ticket", status: "phase" }
+  pure val initial: Row = {
+    phase: Open, was: Open, owner: "nobody", due: Some(5), wait: minutes(2), tries: -1,
+    parent: "", claim: "", any_id: "", note: None,
+  }
+  pure val moves: List[MoveDecl[Phase]] = [
+    { name: "open", from: FirstMove },
+    { name: "nudge", from: Statuses([Open, Waiting]) },
+    { name: "close", from: Statuses([Open, Waiting]) },
+    { name: "keep", from: Statuses([Open]) },
+  ]
+  pure val timers: List[TimerDecl] = [
+    { name: "soon", fires: "close", when: WaitFor(millis(250)) },
+    { name: "later", fires: "nudge", when: WaitFor(hours(24)) },
+  ]
+  pure val tell_paths: Paths = { applied: Some("close"), failed: None, unknown: None, refused: Some("keep") }
+  pure val score_paths: ModulePaths = { applied: ["close"], failed: [], unknown: [], refused: ["keep"] }
+
+  pure def is_mine(t: Row, c: Ctx): bool = t.owner == acting_for(c)
+  pure def is_mine_and_open(row: Row, ctx: Ctx): bool = is_mine(row, ctx) and row.phase == ticket_record::Open
+
+  pure def open_guard(i: OpenIn, c: Ctx): bool = require(is_person(c) or is_agent(c), "Someone opens it.")
+  pure def open_apply(i: OpenIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: if (is_some(i.note))
+      { phase: Open, was: Open, owner: acting_for(c), due: Some(c.now), wait: seconds(9), tries: 0,
+        parent: i.parent, claim: i.claim, any_id: own_id(c), note: i.note }
+    else
+      { phase: Waiting, was: Open, owner: acting_for(c), due: None, wait: 0, tries: 0,
+        parent: own_id(c), claim: i.claim, any_id: own_id(c), note: Some("none") },
+    follow: [
+      Intent(DoNudge({ by: acting_for(c) })),
+      ArmTimer({ timer: "later", input: DoNudge({ by: acting_for(c), why: Some("late") }) }),
+      SendToRecord({ to: i.parent, msg: DoClose(Nothing), paths: no_paths }),
+      SendToRecord({ to: own_id(c), msg: DoKeep(Nothing), paths: tell_paths }),
+      SendToRecord({ to: i.other, record: "Ticket", msg: DoClose(Nothing), paths: { applied: None, failed: Some("keep"), unknown: None, refused: None } }),
+      SendToApp({ alias: "checker", to: i.claim, msg: DoCheck({ job: own_id(c) }), paths: tell_paths }),
+      RunModule({ mod: "score", input: AskScore({ tries: 1 }), paths: score_paths }),
+    ],
+  }
+
+  pure def nudge_guard(t: Row, i: NudgeIn, c: Ctx): bool =
+    require(by_timer(c) or by_intent(c), "It nudges itself.") and require(is_mine_and_open(t, c), "It is mine.")
+  pure def nudge_apply(t: Row, i: NudgeIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { ...t, tries: t.tries + 1, was: t.phase, due: Some(or_else(t.due, now(c))) },
+    follow: [],
+  }
+
+  pure def close_guard(t: Row, i: NoInput, c: Ctx): bool = and {
+    true,
+    and { require(by_request(c) or by_message(c), "Asked for."), require(by_module_answer(c), "Scored.") },
+    require(agent_kind(c, "judge") or agent_kind_is(c, "clerk"), "A judge closes it."),
+  }
+  pure def close_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: if (t.tries > 3) { ...t, phase: Closed } else { if (t.tries > 1) { ...t, tries: 0 } else t },
+    follow: if (t.tries > 3) [] else if (t.tries > 1) [CancelTimer("soon")] else [Intent(DoKeep(Nothing))],
+  }
+
+  pure def keep_guard(t: Row, i: NoInput, c: Ctx): bool = and(require(t.note.is_some(), "It has a note."))
+  pure def keep_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: t, follow: [] }
+
+  val tries_never_fall: bool = rule(every_step(ticket_record_rows, (old, new) => new.tries >= old.tries), "Tries never fall.")
+  pure def closed_stays(before: Row, after_move: Row): bool =
+    step_rule(before.phase == Closed implies after_move.phase == Closed, "A closed ticket stays closed.")
+}
+
+module desk {
+  import temper.* from "./temper"
+  import ticket_record.*
+
+  type ScoreIn = { tries: int }
+  type ScoreOut = { ok: bool }
+  pure val roles: List[str] = ["owner"]
+  pure val groups: List[str] = ["staff"]
+  pure val agent_kinds: List[str] = ["judge", "clerk"]
+  pure val imports: List[ImportDecl] = [
+    { alias: "checker", app: "verifier", moves: [{ record: "Claim", move: "check" }] },
+  ]
+  pure val modules: List[ModuleDecl] = [
+    { name: "score", source_hash: "aa11", form: PureModule, input: "ScoreIn", answer: "ScoreOut", constraints: [] },
+    { name: "sweep", source_hash: "bb22", form: CallingModule(["api"]) },
+    { name: "sign", source_hash: "cc33", form: SigningModule, input: "", answer: "" },
+    { name: "check", source_hash: "dd44", form: VerifyingModule, input: "", answer: "" },
+  ]
+  pure val doors: List[DoorDecl] = [
+    DestinationDoor({
+      name: "api", deadline: minutes(1), honours_keys: false, may_carry_personal_data: true, at_most_once: true,
+      reach: ReachEndpoint({ scheme: PlainHttp, host: "api.example.com", port: 80, path_prefix: "/v1/" }),
+      middleware: None, keys: ["api_key"],
+    }),
+    KeyDoor({ name: "api_key" }),
+    RouteDoor({
+      name: "answers", path: "/answers", middleware: "check", keys: ["api_key"],
+      target_record: "Ticket", target_move: "nudge",
+    }),
+  ]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: InGroup("staff"), what: MovesOf({ record: "Ticket", moves: ["open"] }), when: Always },
+    { decide: Permit, who: CallerPerson, what: MovesOf({ record: "Ticket", moves: ["close"] }), when: WhenHolds("is_mine") },
+    { decide: Permit, who: CallerAgentOfKind("judge"), what: ReadsOf({ record: "Ticket", fields: OnlyFields(["phase", "tries"]) }), when: Always },
+    { decide: Permit, who: CallerApp, what: MovesOf({ record: "Ticket", moves: ["close"] }), when: Always },
+    { decide: Permit, who: CallerPlatform, what: ChangesOfApp(AppReadProposals), when: Always },
+    { decide: Permit, who: CallerHook, what: ChangesOfApp(AppSetApprover), when: Always },
+    { decide: Permit, who: CallerAgent, what: ChangesOfApp(AppSetEnvelope), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppSetStandingPolicy), when: Always },
+    { decide: Forbid, who: CallerAnonymous, what: ChangesOfApp(AppHold), when: Always },
+    { decide: Forbid, who: CallerAnonymous, what: ChangesOfApp(AppRename), when: Always },
+    { decide: Forbid, who: CallerAnonymous, what: ChangesOfApp(AppDelete), when: Always },
+    { decide: Forbid, who: CallerAnonymous, what: ChangesOfApp(AppWriteVaultKey), when: Always },
+  ]
+  val waits_are_whole: bool =
+    rule(every(ticket_record::ticket_record_rows, k => k.wait >= 0), "No ticket waits a negative time.")
+  val operators_group: bool = rule(
+    every(ticket_record_rows, (k) => k.tries - 1 - 2 * -3 > 8 / 4 % 3 and k.tries == 0 or k.wait < 1 and k.wait > 0 implies if (k.tries != 2) true else false or true iff true),
+    "Operators group as Quint groups them.",
+  )
+}
+"#
+
+test "every form the fixtures leave out reads in full" {
+    provide { std.sys.Host } {
+        let app = parsed(DESK)
+        assert_described(app, "desk")?
+        let .Some(row) = app.records[0].initial_row else { std.test.fail_msg("no initial row"); return }
+        let want = temper_ir.Row.new("Open")
+        want.set("was", .VStatus("Open"))
+        want.set("owner", .VUser("nobody"))
+        want.set("due", .VSome(.VTime(5)))
+        want.set("wait", .VInt(120000))
+        want.set("tries", .VInt(-1))
+        want.set("parent", .VId(""))
+        want.set("claim", .VId(""))
+        want.set("any_id", .VId(""))
+        want.set("note", .VNone)
+        assert row == want
+    }
+}
+
+// ---- Refusals
+
+/// A small whole app to break in one place at a time.
+const LAMP: str = r#"
+module lamp_record {
+  import temper.* from "./temper"
+  type LampId = Id
+  type Phase = Off | Lit
+  type Row = { phase: Phase, level: int }
+  type SetIn = { level: int }
+  pure val record: RecordDecl = { name: "Lamp", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [{ name: "make", from: FirstMove }, { name: "set", from: Statuses([Off, Lit]) }]
+  pure val timers: List[TimerDecl] = [{ name: "dim", fires: "set", when: WaitFor(seconds(5)) }]
+  pure val marks: List[Mark] = [Indexed("level")]
+  pure val tell_paths: Paths = { applied: Some("set"), failed: None, unknown: None, refused: None }
+  pure def make_guard(i: NoInput, c: Ctx): bool = true
+  pure def make_apply(i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { phase: Off, level: 0 }, follow: [] }
+  pure def set_guard(t: Row, i: SetIn, c: Ctx): bool = require(i.level >= 0, "A level is not negative.")
+  pure def set_apply(t: Row, i: SetIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { ...t, level: i.level },
+    follow: [
+      ArmTimer({ timer: "dim", input: DoSet({ level: 0 }) }),
+      CallOutside({ destination: "hub", request: { level: i.level }, paths: tell_paths }),
+    ],
+  }
+  val not_negative: bool = rule(every(lamp_record_rows, l => l.level + 0 >= 0), "No lamp is below zero.")
+}
+module lamps {
+  import temper.* from "./temper"
+  import lamp_record as lamp_record
+  pure val doors: List[DoorDecl] = [
+    KeyDoor({ name: "hub_key" }),
+    DestinationDoor({
+      name: "hub", deadline: seconds(10), honours_keys: true, may_carry_personal_data: false,
+      keeps_keys_for: None, status_query: None, at_most_once: false,
+      reach: ReachEndpoint({ scheme: SecureHttp, host: "hub.example.com", port: 443, path_prefix: "/", streamed: None }),
+      middleware: None, params: [], keys: ["hub_key"],
+    }),
+  ]
+  pure val roles: List[str] = ["owner"]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Lamp", moves: ["make"] }), when: Always },
+  ]
+}
+"#
+
+test "the app the refusals start from reads" {
+    let app = parsed(LAMP)
+    assert app.name == "lamps"
+    assert app.records[0].moves.len() == 2
+}
+
+test "broken syntax is refused where it breaks" {
+    assert_refused(LAMP, "level: int }\n  type SetIn", "level int }\n  type SetIn", "int }\n  type SetIn", "expected `:`, found `int`")
+    assert_refused(LAMP, "type LampId = Id", "type LampId Id", "Id\n  type Phase", "expected `=`, found `Id`")
+    assert_refused(LAMP, "l.level + 0 >= 0", "l.level + >= 0", ">= 0), \"No", "expected an expression, found `>=`")
+    assert_refused(LAMP, "[Indexed(\"level\")]", "[Indexed(\"level\"]", "]\n  pure val tell", "expected `,` or `)`, found `]`")
+    assert_refused(LAMP, "l.level + 0", "l.level @ 0", "@ 0", "unexpected character `@`")
+    assert_refused(LAMP, "l.level + 0", "l.level é 0", "é 0", "unexpected character `é`")
+    assert_refused(LAMP, "l.level + 0", "match", "match >=", "`match` isn't supported")
+    assert_refused(LAMP, "level: i.level },\n    follow", "level: i.level, level: 1 },\n    follow", "level: 1 }", "`level` is given twice")
+    assert_refused(LAMP, "pure def make_guard", "var make_guard", "var make_guard", "expected `import`, `type`, `val`, `def` or `}`")
+    assert_refused(LAMP, "l.level + 0", "99999999999999999999", "99999999999999999999", "too large")
+    assert_refused(LAMP, "  type LampId", "  /* type LampId", "/* type", "no closing `*/`")
+    assert_refused(LAMP, "type Phase = Off | Lit", "type Phase = Off | Off", "Off\n  type Row", "a second case")
+    assert_refused(LAMP, "  type LampId = Id\n", "  type LampId = Id\n  type LampId = Id\n", "LampId = Id\n  type Phase", "declared twice")
+}
+
+/// `source` is refused at `line`:`col` with just `message`.
+priv fn assert_error(source: str, line: u64, col: u64, message: str) needs { std.test.Asserts } {
+    let .Err(e) = parse_quint(source, 1) else { std.test.fail_msg("taken, not refused with `$message`"); return }
+    assert e == ParseError { line, col, message: message.clone() }
+}
+
+test "a file that stops short is refused where it stops, counting characters and not bytes" {
+    assert_error("", 1, 1, "the file has no module for the app")
+    assert_error("module a {\n  // é", 2, 7, "expected `import`, `type`, `val`, `def` or `}`, found the end of the file")
+    assert_error("module a {\n  val é", 2, 7, "unexpected character `é`")
+    assert_error("/* é */ \"é", 1, 9, "this text has no closing quote")
+}
+
+test "names nothing declares are refused" {
+    assert_refused(LAMP, "l.level + 0", "l.levels", "l.levels", "`Lamp` has no field `levels`")
+    assert_refused(LAMP, "l.level + 0", "x.level", "x.level", "nothing here has a field `level`")
+    assert_refused(LAMP, "l.level + 0", "Dim", "Dim >=", "unknown name `Dim`")
+    assert_refused(LAMP, "l.level + 0", "other::Lit", "other::Lit", "unknown name `other::Lit`")
+    assert_refused(LAMP, "l.level + 0", "size(l.level)", "size(", "unknown function `size`")
+    assert_refused(LAMP, "require(i.level >=", "require(i.size >=", "i.size", "this move's input has no field `size`")
+    assert_refused(LAMP, "Statuses([Off, Lit])", "Statuses([Off, Dim])", "Dim]", "`Lamp` has no status `Dim`")
+    assert_refused(LAMP, "phase: Phase, level: int }", "phase: Phase, level: number }", "number", "unknown type `number`")
+    assert_refused(LAMP, "phase: Phase, level: int }", "phase: Phase, level: DoorId }", "DoorId", "unknown type `DoorId`")
+    assert_refused(LAMP, "{ ...t, level: i.level }", "{ ...t, size: i.level }", "size: i.level", "`Lamp` has no field `size`")
+    assert_refused(LAMP, "Indexed(\"level\")", "Indexed(\"size\")", "\"size\"", "`Lamp` has no field `size`")
+    assert_refused(LAMP, "fires: \"set\"", "fires: \"sets\"", "\"sets\"", "`Lamp` has no move `sets`")
+    assert_refused(LAMP, "applied: Some(\"set\")", "applied: Some(\"sets\")", "\"sets\"", "`Lamp` has no move `sets`")
+    assert_refused(LAMP, "timer: \"dim\"", "timer: \"dims\"", "\"dims\"", "`timers` declares no `dims`")
+    assert_refused(LAMP, "DoSet({", "DoSets({", "DoSets", "`Lamp` has no move for `DoSets`")
+    assert_refused(LAMP, "DoSet({ level: 0 })", "DoMake(Nothing)", "DoMake", "the timer `dim` fires `set`, not `make`")
+    assert_refused(LAMP, "DoSet({ level: 0 })", "DoSet({ level: 0, size: 1 })", "size: 1", "the move `set` takes no `size`")
+    assert_refused(LAMP, "DoSet({ level: 0 })", "DoSet(Nothing)", "DoSet", "the move `set` needs `level`")
+    assert_refused(LAMP, "destination: \"hub\"", "destination: \"hubs\"", "\"hubs\"", "no `DestinationDoor` is named `hubs`")
+    assert_refused(LAMP, "paths: tell_paths", "paths: say_paths", "say_paths", "no `Paths` value is named `say_paths`")
+    assert_refused(LAMP, "lamp_record_rows, l", "lamp_rows, l", "lamp_rows", "no record's rows are named `lamp_rows`")
+    assert_refused(LAMP, "HasRole(\"owner\")", "HasRole(\"admin\")", "\"admin\"", "`roles` doesn't list `admin`")
+    assert_refused(LAMP, "record: \"Lamp\", moves", "record: \"Light\", moves", "\"Light\"", "the app has no record `Light`")
+    assert_refused(LAMP, "moves: [\"make\"]", "moves: [\"made\"]", "\"made\"", "`Lamp` has no move `made`")
+    assert_refused(LAMP, "when: Always", "when: WhenHolds(\"mine\")", "\"mine\"", "`Lamp` has no predicate `mine`")
+    assert_refused(LAMP, "keys: [\"hub_key\"]", "keys: [\"key\"]", "[\"key\"]", "no `KeyDoor` is named `key`")
+    assert_refused(LAMP, "import lamp_record as lamp_record", "", "lamps {", "`lamps` doesn't import `lamp_record`")
+    assert_refused(LAMP, "import lamp_record as lamp_record", "import lamp", "lamp\n", "no module is named `lamp`")
+}
+
+test "a timer that doesn't wait a set time is refused, never dropped" {
+    let timer = "WaitFor(seconds(5))"
+    assert_refused(LAMP, timer, "WaitFromRecord", "WaitFromRecord", "the timer `dim` can only wait a set time")
+    assert_refused(LAMP, timer, "CronAt({ schedule: \"0 0 * * *\", zone: \"UTC\" })", "CronAt", "the timer `dim` can only wait a set time")
+    assert_refused(LAMP, timer, "WaitFor(whole_days(1))", "whole_days", "expected a length of time")
+    assert_refused(LAMP, timer, "WaitFor(seconds(t.level))", "seconds(t.level)", "a whole number written out")
+    assert_refused(LAMP, timer, "WaitFor(hours(9223372036854775807))", "hours", "too long")
+}
+
+test "a door's settings the IR can't hold are refused, never dropped" {
+    assert_refused(LAMP, "keeps_keys_for: None", "keeps_keys_for: Some(hours(1))", "Some(hours(1))", "`keeps_keys_for` isn't supported")
+    assert_refused(LAMP, "status_query: None", "status_query: Some(\"/status\")", "Some(\"/status\")", "`status_query` isn't supported")
+    assert_refused(LAMP, "streamed: None", "streamed: Some(1)", "Some(1)", "`streamed` isn't supported")
+    assert_refused(LAMP, "params: []", "params: [{ name: \"header\", value: \"x\" }]", "[{ name: \"header\"", "`params` isn't supported")
+    assert_refused(LAMP, "middleware: None", "retries: 3, middleware: None", "retries: 3", "no setting `retries`")
+    assert_refused(LAMP, "honours_keys: true, ", "", "{\n      name: \"hub\"", "this leaves out `honours_keys`")
+    assert_refused(LAMP, "port: 443", "port: 70000", "70000", "a port is a number from 1 to 65535")
+    assert_refused(LAMP, "ReachEndpoint(", "ReachService(", "ReachService", "nothing else is supported")
+}
+
+test "what a module can't declare is refused, never dropped" {
+    let val = "  val not_negative"
+    assert_refused(LAMP, val, "  pure val most: int = 5\n$val", "most: int", "`most` isn't something a record's module can declare")
+    assert_refused(LAMP, val, "  pure def twice(n: int): int = n * 2\n$val", "twice(", "`twice` isn't something")
+    assert_refused(LAMP, val, "  pure def gone_guard(t: Row, i: NoInput, c: Ctx): bool = true\n$val", "gone_guard", "`gone_guard` isn't something")
+    assert_refused(LAMP, "  pure val roles", "  pure val limits: List[LimitDecl] = []\n  pure val roles", "limits:", "`limits` isn't something the app's module can declare")
+    assert_refused(LAMP, "Indexed(\"level\")", "ServerDerived(\"level\")", "ServerDerived", "the mark `ServerDerived` isn't supported")
+    assert_refused(LAMP, "every(lamp_record_rows, l =>", "leads_to(lamp_record_rows, l =>", "leads_to", "a rule here claims")
+    assert_refused(LAMP, "every(lamp_record_rows, l =>", "every_step(lamp_record_rows, l =>", "l => l.level", "holds 2 of the record's rows, not 1")
+    assert_refused(LAMP, "pure def set_guard", "pure def set_check", "\"set\", from", "this move needs `pure def set_guard`")
+    assert_refused(LAMP, "set_guard(t: Row, i: SetIn", "set_guard(v: View, i: SetIn", "set_guard(v", "`set_guard` takes (t: Row, i: .., c: Ctx)")
+    assert_refused(LAMP, "set_guard(t: Row, i: SetIn", "set_guard(t: Row, i: NoInput", "SetIn, c: Ctx): Move", "`set_guard` takes `NoInput`, and so must `set_apply`")
+}
+
+test "a guard, an apply and a message that aren't written out are refused" {
+    assert_refused(LAMP, "require(i.level >= 0, \"A level is not negative.\")", "i.level >= 0", "i.level >= 0", "a guard is `true`")
+    assert_refused(LAMP, "{ phase: Off, level: 0 }", "{ phase: Off }", "{ phase: Off }", "this leaves out `level`")
+    assert_refused(LAMP, "{ phase: Off, level: 0 }", "{ level: 0 }", "{ level: 0 }, follow", "this leaves out `phase`")
+    assert_refused(LAMP, "{ phase: Off, level: 0 }", "{ ...i, phase: Off }", "i, phase", "only this move's own record can be copied")
+    assert_refused(LAMP, "request: { level: i.level }", "request: AskSet({ level: i.level })", "AskSet", "a request is written as a record")
+    assert_refused(LAMP, "ArmTimer({ timer: \"dim\", input: DoSet({ level: 0 }) })", "GiveGrant({ holder: 1 })", "GiveGrant", "the follow-on `GiveGrant` isn't supported")
+    assert_refused(LAMP, "ArmTimer({ timer: \"dim\", input: DoSet({ level: 0 }) })",
+        "SendToRecord({ to: i.level, msg: DoMake(Nothing), paths: no_paths })", "i.level, msg", "say whose id this is")
+    assert_refused(DESK, "to: i.other, record: \"Ticket\"", "to: i.claim, record: \"Ticket\"", "i.claim, record: \"Ticket\"", "an id of `Claim`, not of `Ticket`")
+    assert_refused(DESK, "applied: [\"close\"], failed", "applied: [\"close\", \"keep\"], failed", "[\"close\", \"keep\"], failed", "not a choice of them")
+}
+
+test "removing any one line of a fixture is refused or changes the app" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("fixtures/bloody_temper.qnt")?.lines()
+        let whole = temper_ir.bundle_hash(parsed(std.text.join(lines, "\n")))
+        let tried: u64 = 0
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            let says_nothing = line.is_empty() || line.starts_with("//") || line.starts_with("import temper.")
+                || line.starts_with("type Msg") || line.starts_with("type Ask") || line.ends_with("Id = Id")
+            if says_nothing { continue }
+            let rest = [lines[j].clone() for j in 0..lines.len() if j != i]
+            tried += 1
+            if parse_quint(std.text.join(rest, "\n"), 1) is .Ok(app) && temper_ir.bundle_hash(app) == whole {
+                std.test.fail_msg("line ${i + 1} can go unnoticed: $line")
+            }
+        }
+        assert tried > 280
+    }
+}
+
+test "a source cut off anywhere is refused, not a crash" {
+    let taken = [at for at in 0..LAMP.len() - 2 if parse_quint(LAMP[0..at].clone(), 1).is_ok()]
+    assert taken == []
+}
+
+test "nesting without end is refused, not a crash" {
+    let deep = LAMP.replace("l.level + 0 >= 0", "${repeated("not(", 150)}true${repeated(")", 150)}")
+    assert parsed(deep).exprs.len() > 150
+    for shape in ["(", "[", "{", "-", "not(", "if (", "a.b(", "x => ", "0 + (", "{ a: ", "and { "] {
+        assert_too_deep("module a { val b = ${repeated(shape, 50000)}")
+    }
+    assert_too_deep("module a { val b = 0${repeated(" + 0", 50000)} }")
+    assert_too_deep("module a { val b = t${repeated(".a", 50000)} }")
+    assert_too_deep("module a { type B = ${repeated("Option[", 50000)}")
+    assert_too_deep("module a { type B = ${repeated("int -> ", 50000)}")
+}
+
+priv fn repeated(part: str, times: u64) -> str {
+    let all = ""
+    for _ in 0..times { all.push(part) }
+    all
+}
+
+priv fn assert_too_deep(source: str) needs { std.test.Asserts } {
+    let .Err(e) = parse_quint(source, 1) else { std.test.fail_msg("taken: ${source[0..40]}"); return }
+    std.test.assert_eq("${source[0..40]}", e.message, "this nests more than 200 deep")
+}

@@ -1,0 +1,148 @@
+app blood_temper v3
+record Wave in wave_record: phase of [Queued, Running, Shipped, Paused]
+  fields title TStr, wave_order TInt, owner_label TStr, headline TStr, summary TStr, repo_ref TStr, tests_passed TInt, states_proved TInt, lines_of_blood TInt
+  move plan from nothing (title TStr, wave_order TInt, owner_label TStr, headline TStr, summary TStr)
+    require (i.title Ne ''): A wave needs a title.
+    require (i.headline Ne ''): A wave needs a one-line headline.
+    require (i.wave_order Ge 1): Wave order starts at one.
+    status = Queued
+    title = i.title
+    wave_order = i.wave_order
+    owner_label = i.owner_label
+    headline = i.headline
+    summary = i.summary
+    repo_ref = ''
+    tests_passed = 0
+    states_proved = 0
+    lines_of_blood = 0
+  move begin from [Queued, Paused] ()
+    status = Running
+  move update_progress from [Queued, Running, Shipped] (headline TStr, summary TStr, repo_ref TStr, tests_passed TInt, states_proved TInt, lines_of_blood TInt)
+    require (i.headline Ne ''): Headline cannot be empty.
+    require (i.tests_passed Ge 0): Tests passed cannot be negative.
+    require (i.states_proved Ge 0): Proved states cannot be negative.
+    require (i.lines_of_blood Ge 0): Lines of Blood cannot be negative.
+    require ((t.<status> Ne Shipped) Or (i.repo_ref Ne '')): A shipped wave keeps its commit or artifact reference.
+    headline = i.headline
+    summary = i.summary
+    repo_ref = i.repo_ref
+    tests_passed = i.tests_passed
+    states_proved = i.states_proved
+    lines_of_blood = i.lines_of_blood
+  move ship from [Running] (headline TStr, summary TStr, repo_ref TStr, tests_passed TInt, states_proved TInt, lines_of_blood TInt)
+    require (i.headline Ne ''): Headline cannot be empty.
+    require (i.repo_ref Ne ''): Record the commit or artifact reference before shipping.
+    require (i.tests_passed Ge 0): Tests passed cannot be negative.
+    require (i.states_proved Ge 0): Proved states cannot be negative.
+    require (i.lines_of_blood Ge 0): Lines of Blood cannot be negative.
+    status = Shipped
+    headline = i.headline
+    summary = i.summary
+    repo_ref = i.repo_ref
+    tests_passed = i.tests_passed
+    states_proved = i.states_proved
+    lines_of_blood = i.lines_of_blood
+  move pause from [Running] ()
+    status = Paused
+  move reopen from [Shipped] ()
+    status = Running
+  Invariant counts_non_negative of Wave: (((t.tests_passed Ge 0) And (t.states_proved Ge 0)) And (t.lines_of_blood Ge 0)): Verified test, proof, and line counts never drop below zero.
+  Invariant shipped_has_ref of Wave: ((t.<status> Eq Shipped) Implies (t.repo_ref Ne '')): A shipped wave always carries a commit or artifact reference.
+  mark Indexed { 0: wave_order }
+  mark Indexed { 0: title }
+  mark Indexed { 0: headline }
+  mark StatusSays { status: Queued, says: Queued }
+  mark StatusSays { status: Running, says: Running }
+  mark StatusSays { status: Shipped, says: Shipped }
+  mark StatusSays { status: Paused, says: Paused }
+  mark MoveSays { move_name: plan, says: Plan wave }
+  mark MoveSays { move_name: begin, says: Start wave }
+  mark MoveSays { move_name: update_progress, says: Update numbers }
+  mark MoveSays { move_name: ship, says: Mark shipped }
+  mark MoveSays { move_name: pause, says: Pause wave }
+  mark MoveSays { move_name: reopen, says: Reopen wave }
+  mark FieldSays { field: title, says: Wave }
+  mark FieldSays { field: wave_order, says: Sequence }
+  mark FieldSays { field: owner_label, says: Runner }
+  mark FieldSays { field: headline, says: Headline }
+  mark FieldSays { field: summary, says: Summary }
+  mark FieldSays { field: repo_ref, says: Commit or artifact }
+  mark FieldSays { field: tests_passed, says: Tests passed }
+  mark FieldSays { field: states_proved, says: Proved states }
+  mark FieldSays { field: lines_of_blood, says: Lines of Blood }
+record Dispatch in dispatch_record: status of [Live, Pinned, Archived]
+  fields seq TInt, title TStr, wave_label TStr, tag TStr, lead TStr, body TStr, metric_line TStr, commit_ref TStr, author_note TStr
+  move publish from nothing (seq TInt, title TStr, wave_label TStr, tag TStr, lead TStr, body TStr, metric_line TStr, commit_ref TStr)
+    require (i.seq Ge 1): Dispatch number starts at one.
+    require (i.title Ne ''): A dispatch needs a title.
+    require (i.lead Ne ''): A dispatch needs a lead line.
+    require (i.body Ne ''): A dispatch needs a body.
+    status = Live
+    seq = i.seq
+    title = i.title
+    wave_label = i.wave_label
+    tag = i.tag
+    lead = i.lead
+    body = i.body
+    metric_line = i.metric_line
+    commit_ref = i.commit_ref
+    author_note = ''
+  move revise from [Live, Pinned] (title TStr, lead TStr, body TStr, metric_line TStr, commit_ref TStr)
+    require (i.title Ne ''): Title cannot be empty.
+    require (i.lead Ne ''): Lead line cannot be empty.
+    require (i.body Ne ''): Body cannot be empty.
+    title = i.title
+    lead = i.lead
+    body = i.body
+    metric_line = i.metric_line
+    commit_ref = i.commit_ref
+  move pin from [Live] ()
+    status = Pinned
+  move unpin from [Pinned] ()
+    status = Live
+  move add_note from [Live, Pinned] (author_note TStr)
+    require (i.author_note Ne ''): Write a short note before saving.
+    author_note = i.author_note
+  move archive from [Live, Pinned] ()
+    status = Archived
+  move restore from [Archived] ()
+    status = Live
+  Invariant dispatch_has_headline of Dispatch: ((t.title Ne '') And (t.lead Ne '')): Every live dispatch carries a title and a lead line.
+  Invariant seq_positive of Dispatch: (t.seq Ge 1): Every dispatch has a positive sequence number.
+  mark Indexed { 0: seq }
+  mark Indexed { 0: title }
+  mark Indexed { 0: wave_label }
+  mark Indexed { 0: tag }
+  mark Indexed { 0: lead }
+  mark StatusSays { status: Live, says: Live }
+  mark StatusSays { status: Pinned, says: Pinned }
+  mark StatusSays { status: Archived, says: Archived }
+  mark MoveSays { move_name: publish, says: Publish dispatch }
+  mark MoveSays { move_name: revise, says: Revise dispatch }
+  mark MoveSays { move_name: pin, says: Pin to top }
+  mark MoveSays { move_name: unpin, says: Unpin }
+  mark MoveSays { move_name: add_note, says: Leave a note }
+  mark MoveSays { move_name: archive, says: Archive }
+  mark MoveSays { move_name: restore, says: Restore to live }
+  mark FieldSays { field: seq, says: Dispatch number }
+  mark FieldSays { field: title, says: Title }
+  mark FieldSays { field: wave_label, says: Wave }
+  mark FieldSays { field: tag, says: Kind }
+  mark FieldSays { field: lead, says: Lead line }
+  mark FieldSays { field: body, says: Dispatch body }
+  mark FieldSays { field: metric_line, says: Verified numbers }
+  mark FieldSays { field: commit_ref, says: Commit or artifact }
+  mark FieldSays { field: author_note, says: Owner note }
+roles [owner], groups [], agent kinds []
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppPropose } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppDeploy } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppGiveGrant } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppTakeGrant } Always
+Permit HasRole { 0: owner } MovesOf { record: Wave, moves: [plan, begin, update_progress, ship, pause, reopen] } Always
+Permit CallerAgent MovesOf { record: Wave, moves: [plan, begin, update_progress, ship, pause, reopen] } Always
+Permit CallerPerson ReadsOf { record: Wave, all_fields: true, fields: [] } Always
+Permit CallerAgent ReadsOf { record: Wave, all_fields: true, fields: [] } Always
+Permit HasRole { 0: owner } MovesOf { record: Dispatch, moves: [publish, revise, pin, unpin, add_note, archive, restore] } Always
+Permit CallerAgent MovesOf { record: Dispatch, moves: [publish, revise, pin, unpin, add_note, archive, restore] } Always
+Permit CallerPerson ReadsOf { record: Dispatch, all_fields: true, fields: [] } Always
+Permit CallerAgent ReadsOf { record: Dispatch, all_fields: true, fields: [] } Always

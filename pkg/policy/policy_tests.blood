@@ -1,0 +1,535 @@
+namespace temper_policy
+
+// ---- Builders
+
+priv fn stmt(decide: temper_ir.Decide, move who: temper_ir.Who, move what: temper_ir.What) -> temper_ir.PolicyStmt {
+    temper_ir.PolicyStmt { decide, who, what, when: .Always }
+}
+
+priv fn permit(move who: temper_ir.Who, move what: temper_ir.What) -> temper_ir.PolicyStmt { stmt(.Permit, who, what) }
+
+priv fn forbid(move who: temper_ir.Who, move what: temper_ir.What) -> temper_ir.PolicyStmt { stmt(.Forbid, who, what) }
+
+/// `s`, counting only while `name` holds.
+priv fn only_while(move s: temper_ir.PolicyStmt, name: str) -> temper_ir.PolicyStmt {
+    s.when = .WhenHolds(name.clone())
+    s
+}
+
+priv fn moves_of(record: str, move moves: Vec<str>) -> temper_ir.What { .MovesOf { record: record.clone(), moves } }
+
+priv fn all_of(record: str) -> temper_ir.What { .ReadsOf { record: record.clone(), all_fields: true, fields: [] } }
+
+priv fn reads_of(record: str, move fields: Vec<str>) -> temper_ir.What {
+    .ReadsOf { record: record.clone(), all_fields: false, fields }
+}
+
+priv fn bare_move(name: str, move from: Vec<str>) -> temper_ir.MoveIr {
+    temper_ir.MoveIr {
+        name: name.clone(), from: .Statuses(from), inputs: [], guards: [], next_status: .None, updates: [], follow: [],
+    }
+}
+
+priv fn text_field(name: str) -> temper_ir.FieldDecl { temper_ir.FieldDecl { name: name.clone(), ty: .TStr } }
+
+priv fn paths_to(name: str) -> temper_ir.EffectPaths {
+    temper_ir.EffectPaths {
+        applied: .Some(name.clone()), failed: .Some(name.clone()), unknown: .Some(name.clone()), refused: .Some(name.clone()),
+    }
+}
+
+priv fn paths_applied(name: str) -> temper_ir.EffectPaths {
+    temper_ir.EffectPaths { applied: .Some(name.clone()), ..temper_ir.EffectPaths.none() }
+}
+
+/// A door out to `status.example.com`.
+priv fn health_door(name: str, move middleware: Option<str>, move keys: Vec<str>) -> temper_ir.DoorDecl {
+    .DestinationDoor {
+        name: name.clone(), scheme: "https", host: "status.example.com", port: 443, path_prefix: "/", deadline_ms: 10000,
+        honours_keys: true, may_carry_personal_data: false, at_most_once: false, middleware, keys,
+    }
+}
+
+priv fn route(middleware: str, move keys: Vec<str>, record: str, move_name: str) -> temper_ir.DoorDecl {
+    .RouteDoor {
+        name: "answers", path: "/answers", middleware: middleware.clone(), keys,
+        target_record: record.clone(), target_move: move_name.clone(),
+    }
+}
+
+/// A watchdog with one of everything a policy or a wire can name, and nothing wrong.
+priv fn probe_app() -> temper_ir.AppIr {
+    let app = temper_ir.AppIr.new("watchloop", "Watches a service.", 3)
+    let own_id = app.exprs.push(.CtxOwnId)
+    let yes = app.exprs.push(.Lit(.VBool(true)))
+    let tick = bare_move("tick", ["Idle"])
+    tick.follow = [
+        .Intent { move_name: "halt", inputs: [] }
+        .ArmTimer { timer_name: "poll", delay_ms: 5000, inputs: [] }
+        .CancelTimer { timer_name: "poll" }
+        .SendToRecord { target_record: "Log", target_id_expr: own_id, move_name: "add", inputs: [], paths: paths_to("halt") }
+        .SendToApp {
+            alias: "pager", target_record: "Page", target_id_expr: own_id, move_name: "ring", inputs: [], paths: paths_to("halt"),
+        }
+        .If {
+            cond: yes,
+            then_f: [.CallOutside { destination: "health", inputs: [], paths: paths_to("halt") }],
+            else_f: [.RunModule { mod_name: "score", inputs: [], paths: paths_to("halt") }],
+        }
+    ]
+    app.records = [
+        temper_ir.RecordIr {
+            module_name: "probe_record", name: "Probe", status_field: "phase", statuses: ["Idle", "Halted"],
+            fields: [text_field("title"), text_field("notes")], initial_row: .None,
+            moves: [tick, bare_move("halt", ["Idle"])],
+            predicates: [
+                temper_ir.PredicateIr { name: "is_mine", expr: yes }
+                temper_ir.PredicateIr { name: "is_frozen", expr: yes }
+            ],
+            rules: [], marks: [],
+            timers: [temper_ir.TimerDecl { name: "poll", fires: "tick" }],
+            status_timers: [temper_ir.StatusTimer { name: "stuck", while_in: "Idle", after_ms: 15000, fires: "halt" }],
+        }
+        temper_ir.RecordIr {
+            module_name: "log_record", name: "Log", status_field: "phase", statuses: ["Open"],
+            fields: [text_field("line")], initial_row: .None, moves: [bare_move("add", ["Open"])],
+            predicates: [temper_ir.PredicateIr { name: "is_old", expr: yes }],
+            rules: [], marks: [], timers: [], status_timers: [],
+        }
+    ]
+    app.roles = ["owner"]
+    app.groups = ["oncall"]
+    app.agent_kinds = ["judge"]
+    app.imports = [temper_ir.ImportDecl {
+        alias: "pager", app: "pager-app", moves: [temper_ir.ImportedMove { record: "Page", move_name: "ring" }],
+    }]
+    app.modules = [
+        temper_ir.ModuleDecl { name: "door_auth", source_hash: "aa11", form: .Signing }
+        temper_ir.ModuleDecl { name: "check_in", source_hash: "bb22", form: .Verifying }
+        temper_ir.ModuleDecl { name: "score", source_hash: "cc33", form: .Pure }
+        temper_ir.ModuleDecl { name: "ask", source_hash: "dd44", form: .Calling(["health"]) }
+    ]
+    app.doors = [
+        .KeyDoor { name: "probe_token" }
+        health_door("health", .Some("door_auth"), ["probe_token"])
+        route("check_in", ["probe_token"], "Probe", "halt")
+    ]
+    app.statements = [
+        permit(.HasRole("owner"), .ChangesOfApp(.AppPropose))
+        permit(.HasRole("owner"), .ChangesOfApp(.AppDeploy))
+        permit(.HasRole("owner"), moves_of("Probe", ["tick", "halt"]))
+        only_while(permit(.CallerPerson, moves_of("Probe", ["halt"])), "is_mine")
+        permit(.InGroup("oncall"), all_of("Probe"))
+        forbid(.CallerAgentOfKind("judge"), reads_of("Probe", ["notes"]))
+        only_while(forbid(.CallerPerson, moves_of("Probe", ["halt"])), "is_frozen")
+    ]
+    app
+}
+
+/// `probe_app` with these statements and no others.
+priv fn with_statements(move statements: Vec<temper_ir.PolicyStmt>) -> temper_ir.AppIr {
+    let app = probe_app()
+    app.statements = move statements
+    app
+}
+
+priv fn ctx_of(move principal: temper_ir.Principal) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal, roles: [], groups: [], now_ms: 0, cause: .ByRequest, own_id: "p1" }
+}
+
+priv fn person() -> temper_ir.Ctx { ctx_of(.Person("ana")) }
+
+priv fn agent(kind: str) -> temper_ir.Ctx {
+    ctx_of(.Agent { actor: "a1", acting_for: "ana", kind: kind.clone() })
+}
+
+priv fn owner() -> temper_ir.Ctx { temper_ir.Ctx { roles: ["owner"], ..person() } }
+
+priv fn is_no_permit(d: Decision) -> bool {
+    match d { .Allow => false, .Deny { reason } => reason.starts_with("NoMatchingPermit") }
+}
+
+priv fn is_forbidden(d: Decision) -> bool {
+    match d { .Allow => false, .Deny { reason } => reason.starts_with("ExplicitForbid") }
+}
+
+priv fn codes(app: temper_ir.AppIr) -> Vec<str> { [i.code.clone() for i in check_policy(app)] }
+
+// ---- Who
+
+test "each kind of caller is matched by its own word and by no other" {
+    let callers = [
+        person(), agent("judge"), ctx_of(.App("pager")), ctx_of(.Platform), ctx_of(.Hook("h1")), ctx_of(.Anonymous)
+    ]
+    let words: Vec<temper_ir.Who> = [
+        .CallerPerson, .CallerAgent, .CallerApp, .CallerPlatform, .CallerHook, .CallerAnonymous
+    ]
+    for i in 0..callers.len() {
+        for j in 0..words.len() { assert who_matches(words[j], callers[i]) == (i == j) }
+    }
+}
+
+test "a role, a group and an agent's kind are matched exactly" {
+    let ctx = temper_ir.Ctx { roles: ["owner"], groups: ["oncall"], ..agent("judge") }
+    assert who_matches(.HasRole("owner"), ctx)
+    assert !who_matches(.HasRole("own"), ctx)
+    assert !who_matches(.HasRole("oncall"), ctx)
+    assert who_matches(.InGroup("oncall"), ctx)
+    assert !who_matches(.InGroup("owner"), ctx)
+    assert who_matches(.CallerAgentOfKind("judge"), ctx)
+    assert !who_matches(.CallerAgentOfKind("Judge"), ctx)
+    assert !who_matches(.CallerAgentOfKind("ana"), person())
+}
+
+// ---- Moves
+
+test "with no statement about it, a move is denied" {
+    let empty = with_statements([])
+    assert is_no_permit(decide_move(empty, "Probe", "halt", owner(), []))
+    let app = with_statements([permit(.CallerPerson, moves_of("Probe", ["halt"]))])
+    assert decide_move(app, "Probe", "halt", person(), []) == Decision.Allow
+    assert is_no_permit(decide_move(app, "Probe", "tick", person(), []))
+    assert is_no_permit(decide_move(app, "Log", "halt", person(), []))
+    assert is_no_permit(decide_move(app, "Probe", "halt", agent("judge"), []))
+}
+
+test "a permit to read a record permits none of its moves, and a move none of its fields" {
+    let reads = with_statements([permit(.CallerPerson, all_of("Probe"))])
+    assert is_no_permit(decide_move(reads, "Probe", "halt", person(), []))
+    let moves = with_statements([permit(.CallerPerson, moves_of("Probe", ["halt"]))])
+    assert is_no_permit(decide_read_field(moves, "Probe", "title", person(), []))
+}
+
+test "a forbid beats a permit whichever comes first" {
+    let yes = permit(.HasRole("owner"), moves_of("Probe", ["halt"]))
+    let no = forbid(.CallerPerson, moves_of("Probe", ["halt"]))
+    assert is_forbidden(decide_move(with_statements([yes.clone(), no.clone()]), "Probe", "halt", owner(), []))
+    assert is_forbidden(decide_move(with_statements([no, yes]), "Probe", "halt", owner(), []))
+}
+
+test "a conditional statement counts only while its predicate holds" {
+    let app = probe_app()
+    assert is_no_permit(decide_move(app, "Probe", "halt", person(), []))
+    assert is_no_permit(decide_move(app, "Probe", "halt", person(), ["is_old"]))
+    assert decide_move(app, "Probe", "halt", person(), ["is_mine"]).is_allowed()
+    assert is_forbidden(decide_move(app, "Probe", "halt", person(), ["is_mine", "is_frozen"]))
+}
+
+test "the predicates a record needs come sorted, once each, and only its own" {
+    let app = probe_app()
+    app.statements.push(only_while(permit(.CallerAgent, all_of("Probe")), "is_mine"))
+    app.statements.push(only_while(permit(.CallerAgent, all_of("Log")), "is_old"))
+    assert needed_predicates(app, "Probe") == ["is_frozen", "is_mine"]
+    assert needed_predicates(app, "Log") == ["is_old"]
+    assert needed_predicates(app, "Nothing").is_empty()
+}
+
+// ---- Reads
+
+test "a permit for every field takes in the status field, and a forbid takes single fields back out" {
+    let app = with_statements([permit(.CallerAgent, all_of("Probe"))])
+    assert allowed_read_fields(app, "Probe", agent("judge"), []) == ["phase", "title", "notes"]
+    app.statements.push(forbid(.CallerAgentOfKind("judge"), reads_of("Probe", ["notes", "phase"])))
+    assert allowed_read_fields(app, "Probe", agent("judge"), []) == ["title"]
+    assert is_forbidden(decide_read_field(app, "Probe", "notes", agent("judge"), []))
+    assert allowed_read_fields(app, "Probe", agent("scout"), []) == ["phase", "title", "notes"]
+    app.statements.push(forbid(.CallerAgent, all_of("Probe")))
+    assert allowed_read_fields(app, "Probe", agent("scout"), []).is_empty()
+}
+
+test "a permit for named fields opens those and leaves the status field shut unless named" {
+    let app = with_statements([permit(.CallerPerson, reads_of("Probe", ["title"]))])
+    assert allowed_read_fields(app, "Probe", person(), []) == ["title"]
+    assert is_no_permit(decide_read_field(app, "Probe", "phase", person(), []))
+    app.statements.push(permit(.CallerPerson, reads_of("Probe", ["phase"])))
+    assert allowed_read_fields(app, "Probe", person(), []) == ["phase", "title"]
+}
+
+test "a field the record doesn't have can't be read, even under a permit for every field" {
+    let app = with_statements([permit(.CallerPerson, all_of("Probe")), permit(.CallerPerson, reads_of("Probe", ["ghost"]))])
+    assert is_no_permit(decide_read_field(app, "Probe", "ghost", person(), []))
+    assert is_no_permit(decide_read_field(app, "Probe", "probe_token", person(), []))
+    assert is_no_permit(decide_read_field(app, "Ghost", "title", person(), []))
+    assert allowed_read_fields(app, "Ghost", person(), []).is_empty()
+}
+
+test "a conditional read opens and shuts with its predicate" {
+    let app = with_statements([
+        only_while(permit(.CallerPerson, all_of("Probe")), "is_mine")
+        only_while(forbid(.CallerPerson, reads_of("Probe", ["notes"])), "is_frozen")
+    ])
+    assert allowed_read_fields(app, "Probe", person(), []).is_empty()
+    assert allowed_read_fields(app, "Probe", person(), ["is_mine"]) == ["phase", "title", "notes"]
+    assert allowed_read_fields(app, "Probe", person(), ["is_mine", "is_frozen"]) == ["phase", "title"]
+}
+
+// ---- Changes of the app, and its own work
+
+test "changing the app needs its own permit, for that very change" {
+    let app = probe_app()
+    assert decide_app_change(app, .AppDeploy, owner()).is_allowed()
+    assert is_no_permit(decide_app_change(app, .AppDelete, owner()))
+    assert is_no_permit(decide_app_change(app, .AppDeploy, person()))
+    app.statements.push(forbid(.CallerPerson, .ChangesOfApp(.AppDeploy)))
+    assert is_forbidden(decide_app_change(app, .AppDeploy, owner()))
+    assert decide_app_change(app, .AppPropose, owner()).is_allowed()
+}
+
+test "a conditional permit never lets anyone change the app" {
+    let app = with_statements([only_while(permit(.CallerPerson, .ChangesOfApp(.AppDeploy)), "is_mine")])
+    assert is_no_permit(decide_app_change(app, .AppDeploy, person()))
+}
+
+test "an app's own timer moves with its owner's roles" {
+    let app = probe_app()
+    let ctx = internal_ctx("watchloop", ["owner"], 42, .ByTimer, "p1")
+    assert ctx.principal == temper_ir.Principal.App("watchloop")
+    assert ctx.now_ms == 42 && ctx.cause == temper_ir.Cause.ByTimer && ctx.own_id == "p1"
+    assert decide_move(app, "Probe", "tick", ctx, []).is_allowed()
+    assert is_no_permit(decide_move(app, "Probe", "tick", internal_ctx("watchloop", [], 42, .ByTimer, "p1"), []))
+}
+
+// ---- The checker
+
+test "a sound app has no issues" {
+    let issues = check_policy(probe_app())
+    assert issues.is_empty()
+    assert check_policy(temper_ir.AppIr.new("empty", "", 1)).is_empty()
+}
+
+test "a statement may only name records, moves, fields and predicates that exist" {
+    let app = probe_app()
+    app.statements.push(permit(.CallerPerson, moves_of("Ghost", ["tick"])))
+    app.statements.push(permit(.CallerPerson, all_of("Ghost")))
+    app.statements.push(permit(.CallerPerson, moves_of("Probe", ["tick", "ghost"])))
+    app.statements.push(permit(.CallerPerson, reads_of("Probe", ["title", "phase", "ghost"])))
+    app.statements.push(only_while(permit(.CallerPerson, all_of("Probe")), "is_old"))
+    assert codes(app) == ["UnknownRecord", "UnknownRecord", "UnknownMove", "UnknownField", "UnknownPredicate"]
+}
+
+test "a statement about the app can't wait on a predicate" {
+    let app = probe_app()
+    app.statements.push(only_while(permit(.CallerPerson, .ChangesOfApp(.AppRename)), "is_mine"))
+    assert codes(app) == ["ConditionalAppChange"]
+}
+
+test "a statement may only name declared roles, groups and kinds of agent" {
+    let app = probe_app()
+    app.statements.push(permit(.HasRole("boss"), all_of("Probe")))
+    app.statements.push(permit(.InGroup("owner"), all_of("Probe")))
+    app.statements.push(forbid(.CallerAgentOfKind("scout"), .ChangesOfApp(.AppRename)))
+    assert codes(app) == ["UndeclaredRole", "UndeclaredGroup", "UndeclaredAgentKind"]
+}
+
+test "doors, modules and imports each have a name of their own, and one repeated is reported once" {
+    let app = probe_app()
+    app.doors.push(.KeyDoor { name: "health" })
+    app.doors.push(.KeyDoor { name: "health" })
+    app.modules.push(temper_ir.ModuleDecl { name: "score", source_hash: "ee55", form: .Pure })
+    app.imports.push(temper_ir.ImportDecl { alias: "pager", app: "other", moves: [] })
+    assert codes(app) == ["DuplicateDoor", "DuplicateModule", "DuplicateImport"]
+}
+
+test "a door may only use declared keys, and a destination isn't one" {
+    let app = probe_app()
+    app.doors[1] = health_door("health", .Some("door_auth"), ["probe_token", "ghost"])
+    app.doors[2] = route("check_in", ["health"], "Probe", "halt")
+    assert codes(app) == ["UndeclaredKey", "UndeclaredKey"]
+}
+
+test "a door's middleware has to be a declared module, and a route can't go without" {
+    let app = probe_app()
+    app.doors[1] = health_door("health", .Some("ghost"), [])
+    app.doors[2] = route("", [], "Probe", "halt")
+    assert codes(app) == ["UndeclaredMiddleware", "UndeclaredMiddleware"]
+    app.doors[1] = health_door("health", .None, [])
+    app.doors[2] = route("check_in", [], "Probe", "halt")
+    assert codes(app).is_empty()
+}
+
+test "middleware is reported when the app declares no modules at all" {
+    let app = probe_app()
+    app.modules = []
+    app.records[0].moves[0].follow = []
+    assert codes(app) == ["UndeclaredMiddleware", "UndeclaredMiddleware"]
+}
+
+test "a route leads to a real move of a real record" {
+    let app = probe_app()
+    app.doors[2] = route("check_in", [], "Ghost", "halt")
+    assert codes(app) == ["UnknownRecord"]
+    app.doors[2] = route("check_in", [], "Log", "halt")
+    assert codes(app) == ["UnknownMove"]
+}
+
+test "a module may only call declared destinations, and a key isn't one" {
+    let app = probe_app()
+    app.modules[3].form = .Calling(["health", "ghost", "probe_token"])
+    assert codes(app) == ["UndeclaredDestination", "UndeclaredDestination"]
+}
+
+test "every follow-on names something real, however deep it sits" {
+    let app = probe_app()
+    let id = app.exprs.push(.CtxOwnId)
+    let none = temper_ir.EffectPaths.none()
+    app.records[0].moves[0].follow = [
+        .Intent { move_name: "ghost", inputs: [] }
+        .ArmTimer { timer_name: "ghost", delay_ms: 1, inputs: [] }
+        .CancelTimer { timer_name: "stuck" }
+        .SendToRecord { target_record: "Ghost", target_id_expr: id, move_name: "add", inputs: [], paths: none.clone() }
+        .SendToRecord { target_record: "Log", target_id_expr: id, move_name: "halt", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "ghost", target_record: "Page", target_id_expr: id, move_name: "ring", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "pager", target_record: "Page", target_id_expr: id, move_name: "hush", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "pager", target_record: "Probe", target_id_expr: id, move_name: "ring", inputs: [], paths: none.clone() }
+        .If {
+            cond: id,
+            then_f: [.If { cond: id, then_f: [], else_f: [.CallOutside { destination: "ghost", inputs: [], paths: none.clone() }] }],
+            else_f: [.RunModule { mod_name: "ghost", inputs: [], paths: none.clone() }],
+        }
+    ]
+    assert codes(app) == [
+        "UnknownMove", "UndeclaredTimer", "UndeclaredTimer", "UnknownRecord", "UnknownMove", "UndeclaredImport",
+        "UnimportedMove", "UnimportedMove", "UndeclaredDestination", "UndeclaredModule"
+    ]
+}
+
+test "each outcome of each effect leads to a move of the record that sent it" {
+    let pool = temper_ir.ExprPool.new()
+    let id = pool.push(.CtxOwnId)
+    let effects: Vec<temper_ir.FollowOn> = [
+        .SendToRecord { target_record: "Log", target_id_expr: id, move_name: "add", inputs: [], paths: paths_to("add") }
+        .SendToApp { alias: "pager", target_record: "Page", target_id_expr: id, move_name: "ring", inputs: [], paths: paths_to("ring") }
+        .CallOutside { destination: "health", inputs: [], paths: paths_to("ghost") }
+        .RunModule { mod_name: "score", inputs: [], paths: paths_to("ghost") }
+    ]
+    for effect in effects {
+        let app = probe_app()
+        app.records[0].moves[0].follow = [effect.clone()]
+        assert codes(app) == ["UnknownMove", "UnknownMove", "UnknownMove", "UnknownMove"]
+    }
+    let app = probe_app()
+    app.records[0].moves[0].follow = [.CallOutside { destination: "health", inputs: [], paths: paths_applied("ghost") }]
+    let issues = check_policy(app)
+    assert issues.len() == 1
+    assert issues[0].message == "Move `tick` of Probe, once applied, names `ghost`, which is not a move of Probe."
+}
+
+test "a timer fires a real move, and one tied to a status names a real status" {
+    let app = probe_app()
+    app.records[0].timers[0].fires = "add"
+    app.records[0].status_timers[0].fires = "ghost"
+    app.records[0].status_timers[0].while_in = "Open"
+    assert codes(app) == ["UnknownMove", "UnknownMove", "UnknownStatus"]
+}
+
+test "no permit may read a field that carries a sealed key's name" {
+    let app = probe_app()
+    app.records[1].fields.push(text_field("probe_token"))
+    assert codes(app).is_empty()
+    app.statements.push(permit(.CallerPerson, all_of("Log")))
+    app.statements.push(permit(.CallerPerson, reads_of("Log", ["probe_token"])))
+    app.statements.push(forbid(.CallerPerson, reads_of("Log", ["probe_token"])))
+    assert codes(app) == ["SealedKeyReadable", "SealedKeyReadable"]
+    let named = probe_app()
+    named.statements.push(permit(.CallerPerson, reads_of("Probe", ["probe_token"])))
+    assert codes(named) == ["UnknownField", "SealedKeyReadable"]
+}
+
+// ---- Lockout
+
+test "an app nobody could propose or deploy again is reported" {
+    let app = with_statements([permit(.CallerPerson, all_of("Probe"))])
+    assert codes(app) == ["OwnerLockout", "OwnerLockout"]
+    app.statements.push(permit(.HasRole("owner"), .ChangesOfApp(.AppPropose)))
+    assert codes(app) == ["OwnerLockout"]
+    assert check_policy(app)[0].message.contains("deploy")
+    app.statements.push(permit(.HasRole("owner"), .ChangesOfApp(.AppDeploy)))
+    assert codes(app).is_empty()
+}
+
+test "a forbid on the same callers, or on more, locks the owner out" {
+    let app = with_statements([
+        permit(.CallerAgentOfKind("judge"), .ChangesOfApp(.AppPropose))
+        permit(.CallerAgentOfKind("judge"), .ChangesOfApp(.AppDeploy))
+    ])
+    assert codes(app).is_empty()
+    app.statements.push(forbid(.CallerAgentOfKind("judge"), .ChangesOfApp(.AppDeploy)))
+    assert codes(app) == ["OwnerLockout"]
+    app.statements.push(forbid(.CallerAgent, .ChangesOfApp(.AppPropose)))
+    assert codes(app) == ["OwnerLockout", "OwnerLockout"]
+}
+
+test "an owner stopped one way but not another isn't locked out" {
+    let app = probe_app()
+    app.statements.push(forbid(.CallerAgent, .ChangesOfApp(.AppDeploy)))
+    assert codes(app).is_empty()
+    app.statements.push(forbid(.CallerPerson, .ChangesOfApp(.AppDeploy)))
+    assert codes(app) == ["OwnerLockout"]
+}
+
+// ---- The sheet
+
+test "the sheet says who can do what and lists every edge of the app" {
+    let want: Vec<str> = [
+        "Policy of watchloop, version 3"
+        "Whatever is not permitted here is refused, and a \"cannot\" beats every \"can\"."
+        ""
+        "Who can do what"
+        "  Anyone with the role owner"
+        "    can propose a change to the app"
+        "    can deploy the app"
+        "    can make moves of Probe: tick, halt"
+        "  Any person"
+        "    can make moves of Probe: halt (only while is_mine holds)"
+        "    cannot make moves of Probe: halt (only while is_frozen holds)"
+        "  Anyone in the group oncall"
+        "    can read every field of Probe"
+        "  Any agent of kind judge"
+        "    cannot read these fields of Probe: notes"
+        ""
+        "Sealed keys (names only)"
+        "  probe_token"
+        ""
+        "Calls out to"
+        "  health: https://status.example.com:443/, through door_auth, sealed keys probe_token, deadline 10000 ms, at_most_once: no, may_carry_personal_data: no, honours_keys: yes"
+        ""
+        "Lets in"
+        "  answers: /answers makes Probe.halt, checked by check_in, sealed keys probe_token"
+        ""
+        "Sends to other apps"
+        "  pager: app pager-app, moves Page.ring"
+        ""
+        "Modules"
+        "  door_auth: signs calls going out (source aa11)"
+        "  check_in: verifies calls coming in (source bb22)"
+        "  score: computes only, reaches nothing (source cc33)"
+        "  ask: may call health (source dd44)"
+        ""
+    ]
+    assert format_policy_sheet(probe_app()) == std.text.join(want, "\n")
+}
+
+test "an app with no statements is shown as shut" {
+    let sheet = format_policy_sheet(temper_ir.AppIr.new("empty", "", 1))
+    assert sheet.contains("  Nobody can do anything.\n")
+    assert sheet.contains("Sealed keys (names only)\n  None\n")
+}
+
+test "a summary keeps a caller's rights together and a key's name out of what can be read" {
+    let sum = summarize_policy(probe_app())
+    assert [c.who.clone() for c in sum.callers] == [
+        "Anyone with the role owner", "Any person", "Anyone in the group oncall", "Any agent of kind judge"
+    ]
+    assert sum.callers[1].can == ["make moves of Probe: halt (only while is_mine holds)"]
+    assert sum.callers[1].cannot == ["make moves of Probe: halt (only while is_frozen holds)"]
+    assert sum.sealed_keys == ["probe_token"]
+}
+
+test "a line break in a name can't add a line to the sheet" {
+    let app = probe_app()
+    let lines = format_policy_sheet(app).lines().len()
+    app.doors[0] = .KeyDoor { name: "k\r\n    can deploy the app" }
+    let sheet = format_policy_sheet(app)
+    assert sheet.lines().len() == lines
+    assert sheet.contains("\n  k      can deploy the app\n")
+}

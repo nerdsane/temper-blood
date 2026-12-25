@@ -1,0 +1,352 @@
+namespace temper_parse
+
+/// The guard, the updates and the follow-ons of the move `declared` of `record`.
+priv fn lower_move(
+    file: File, module: Module, app: temper_ir.AppIr, record: temper_ir.RecordIr, extra: Extra,
+    declared: temper_ir.MoveIr, mut pool: temper_ir.ExprPool,
+) -> temper_ir.MoveIr fails { ParseError } {
+    let first = declared.from is .FirstMove
+    let guard = move_part(module, "${declared.name}_guard", module.pos)?
+    let guards: Vec<temper_ir.GuardCheck> = []
+    lower_guard(move_site(file, app, record, declared, guard), mut pool, guard.body, mut guards)?
+
+    let apply = move_part(module, "${declared.name}_apply", module.pos)?
+    let site = move_site(file, app, record, declared, apply)
+    let outcome = settings(file, apply.body, "what a move does", ["next", "follow"])?
+    let next = lower_next(site, first, mut pool, need(file, apply.body, outcome, "next")?)?
+    let follow = lower_follow(site, extra, mut pool, need(file, apply.body, outcome, "follow")?)?
+    let Next { status, updates } = move next
+    temper_ir.MoveIr { guards, next_status: status, updates, follow, ..declared.clone() }
+}
+
+/// What `part`, the guard or the apply of `declared`, can name.
+priv fn move_site(
+    file: File, app: temper_ir.AppIr, record: temper_ir.RecordIr, declared: temper_ir.MoveIr, part: Decl,
+) -> Site {
+    let params = params_of(part)
+    let roles: Vec<Role> = if declared.from is .FirstMove { [.Input, .Ctx] } else { [.Row, .Input, .Ctx] }
+    let bound = [Binding { name: params[i].name.clone(), role: roles[i] } for i in 0..roles.len()]
+    Site { file, app, record, bound, inputs: declared.inputs.clone() }
+}
+
+/// Adds each `require` of a guard to `checks`, in the order they are written.
+priv fn lower_guard(
+    site: Site, mut pool: temper_ir.ExprPool, id: NodeId, mut checks: Vec<temper_ir.GuardCheck>,
+) fails { ParseError } {
+    match shape(site.file, id) {
+        .Bool(b) if b => {},
+        .Chain { op, links } if op == temper_ir.BinaryOp.And => {
+            for link in links { lower_guard(site, mut pool, link, mut checks)? }
+        },
+        .Infix { op, left, right } if op == temper_ir.BinaryOp.And => {
+            lower_guard(site, mut pool, left, mut checks)?
+            lower_guard(site, mut pool, right, mut checks)?
+        },
+        .Call { name, args } if name == "require" && args.len() == 2 => {
+            let expr = lower_expr(site, mut pool, args[0])?
+            checks.push(temper_ir.GuardCheck { expr, message: text_at(site.file, args[1])? })
+        },
+        _ => fail wrong(pos_of(site.file, id), "a guard is `true`, or `require(.., \"why\")` joined with `and { .. }`"),
+    }
+}
+
+// ---- The record after the move
+
+/// What a move changes: `.None` and no updates keep the record as it is.
+priv struct Next { priv status: Option<temper_ir.ExprId>, priv updates: Vec<temper_ir.FieldAssign> }
+
+priv fn update_of(next: Next, field: str) -> Option<temper_ir.ExprId> {
+    for u in next.updates { if u.field == field { return .Some(u.expr) } }
+    .None
+}
+
+priv fn lower_next(site: Site, first: bool, mut pool: temper_ir.ExprPool, id: NodeId) -> Next fails { ParseError } {
+    if is_role(site, id, .Row) { return Next { status: .None, updates: [] } }
+    match shape(site.file, id) {
+        .Record { base, entries } => lower_next_record(site, mut pool, id, base, entries)?,
+        .If { cond, yes, no } => {
+            let cond_e = lower_expr(site, mut pool, cond)?
+            let then_n = lower_next(site, first, mut pool, yes)?
+            let else_n = lower_next(site, first, mut pool, no)?
+            either_next(site.record, mut pool, cond_e, then_n, else_n)
+        },
+        _ => fail wrong(pos_of(site.file, id), if first {
+            "the new record is written out, as `{ status: .., .. }`"
+        } else {
+            "the record after a move is written out, as `{ ...t, field: value }`"
+        }),
+    }
+}
+
+priv fn lower_next_record(
+    site: Site, mut pool: temper_ir.ExprPool, id: NodeId, base: Option<NodeId>, entries: Vec<Entry>,
+) -> Next fails { ParseError } {
+    let record = site.record
+    match base {
+        .Some(b) => if !is_role(site, b, .Row) { fail wrong(pos_of(site.file, b), "only this move's own record can be copied") },
+        .None => {
+            let _ = need(site.file, id, entries, record.status_field)?
+            for f in record.fields { let _ = need(site.file, id, entries, f.name)? }
+        },
+    }
+    let next = Next { status: .None, updates: [] }
+    for e in entries {
+        if e.name != record.status_field { check_field(record, e.name, e.pos)? }
+        let expr = lower_expr(site, mut pool, e.value)?
+        if e.name == record.status_field {
+            next.status = .Some(expr)
+        } else {
+            next.updates.push(temper_ir.FieldAssign { field: e.name.clone(), expr })
+        }
+    }
+    next
+}
+
+/// `yes` where `cond` holds and `no` where it doesn't, picked field by field. A field only one
+/// side changes keeps its value on the other.
+priv fn either_next(
+    record: temper_ir.RecordIr, mut pool: temper_ir.ExprPool, cond: temper_ir.ExprId, yes: Next, no: Next,
+) -> Next {
+    let next = Next { status: .None, updates: [] }
+    if yes.status.is_some() || no.status.is_some() {
+        let then_e = yes.status ?? pool.push(.RowStatus)
+        let else_e = no.status ?? pool.push(.RowStatus)
+        next.status = .Some(pool.push(.If { cond, then_e, else_e }))
+    }
+    for f in record.fields {
+        let then_u = update_of(yes, f.name)
+        let else_u = update_of(no, f.name)
+        if then_u.is_none() && else_u.is_none() { continue }
+        let then_e = then_u ?? pool.push(.RowField(f.name.clone()))
+        let else_e = else_u ?? pool.push(.RowField(f.name.clone()))
+        next.updates.push(temper_ir.FieldAssign { field: f.name.clone(), expr: pool.push(.If { cond, then_e, else_e }) })
+    }
+    next
+}
+
+// ---- Follow-ons
+
+priv fn lower_follow(
+    site: Site, extra: Extra, mut pool: temper_ir.ExprPool, id: NodeId,
+) -> Vec<temper_ir.FollowOn> fails { ParseError } {
+    match shape(site.file, id) {
+        .List(items) => {
+            let follow: Vec<temper_ir.FollowOn> = []
+            for item in items { follow.push(lower_follow_on(site, extra, mut pool, item)?) }
+            follow
+        },
+        .If { cond, yes, no } => {
+            let cond_e = lower_expr(site, mut pool, cond)?
+            let then_f = lower_follow(site, extra, mut pool, yes)?
+            let else_f = lower_follow(site, extra, mut pool, no)?
+            [.If { cond: cond_e, then_f, else_f }]
+        },
+        _ => fail wrong(pos_of(site.file, id), "`follow` is a list of follow-ons, or an `if` between two"),
+    }
+}
+
+priv fn lower_follow_on(
+    site: Site, extra: Extra, mut pool: temper_ir.ExprPool, id: NodeId,
+) -> temper_ir.FollowOn fails { ParseError } {
+    let file = site.file
+    let built = built_at(file, id, "a follow-on, as `Intent(DoSell(Nothing))`")?
+    let at = built.arg
+    match built.name {
+        "Intent" => {
+            let Message { move_name, inputs } = lower_message(site, mut pool, at, site.record)?
+            .Intent { move_name, inputs }
+        },
+        "ArmTimer" => {
+            let entries = settings(file, at, "`ArmTimer`", ["timer", "input"])?
+            let timer_node = need(file, at, entries, "timer")?
+            let Wait { timer, ms } = timer_at(site, extra, timer_node)?
+            let input = need(file, at, entries, "input")?
+            let Message { move_name, inputs } = lower_message(site, mut pool, input, site.record)?
+            for t in site.record.timers {
+                if t.name == timer && t.fires != move_name {
+                    fail wrong(pos_of(file, input), "the timer `$timer` fires `${t.fires}`, not `$move_name`")
+                }
+            }
+            .ArmTimer { timer_name: timer, delay_ms: ms, inputs }
+        },
+        "CancelTimer" => .CancelTimer { timer_name: timer_at(site, extra, at)?.timer },
+        "SendToRecord" => {
+            let entries = settings(file, at, "`SendToRecord`", ["to", "record", "msg", "paths"])?
+            let to = need(file, at, entries, "to")?
+            let target = target_record(site, to, setting(entries, "record"))?
+            let target_id_expr = lower_expr(site, mut pool, to)?
+            let Message { move_name, inputs } = lower_message(site, mut pool, need(file, at, entries, "msg")?, target)?
+            let paths = lower_paths(site, extra, need(file, at, entries, "paths")?)?
+            .SendToRecord { target_record: target.name.clone(), target_id_expr, move_name, inputs, paths }
+        },
+        "SendToApp" => lower_send_to_app(site, extra, mut pool, at)?,
+        "CallOutside" => {
+            let entries = settings(file, at, "`CallOutside`", ["destination", "request", "paths"])?
+            let door = need(file, at, entries, "destination")?
+            let destination = text_at(file, door)?
+            if !has_destination(site.app, destination) {
+                fail wrong(pos_of(file, door), "no `DestinationDoor` is named `$destination`")
+            }
+            let request = need(file, at, entries, "request")?
+            if !(shape(file, request) is .Record { .. }) {
+                fail wrong(pos_of(file, request), "a request is written as a record, `{ .. }`")
+            }
+            let inputs = lower_inputs(site, mut pool, request)?
+            .CallOutside { destination, inputs, paths: lower_paths(site, extra, need(file, at, entries, "paths")?)? }
+        },
+        "RunModule" => {
+            let entries = settings(file, at, "`RunModule`", ["mod", "input", "paths"])?
+            let mod_node = need(file, at, entries, "mod")?
+            let mod_name = text_at(file, mod_node)?
+            if ![m.name.clone() for m in site.app.modules].contains(mod_name) {
+                fail wrong(pos_of(file, mod_node), "`modules` declares no `$mod_name`")
+            }
+            // A case of `Ask` around the input, `AskScore({ .. })`, only says which type it is.
+            let input = need(file, at, entries, "input")?
+            let plain = if shape(file, input) is .Call { args, .. } && args.len() == 1 { args[0] } else { input }
+            let inputs = lower_inputs(site, mut pool, plain)?
+            .RunModule { mod_name, inputs, paths: lower_paths(site, extra, need(file, at, entries, "paths")?)? }
+        },
+        _ => fail wrong(pos_of(file, id), "the follow-on `${built.name}` isn't supported"),
+    }
+}
+
+priv fn lower_send_to_app(
+    site: Site, extra: Extra, mut pool: temper_ir.ExprPool, at: NodeId,
+) -> temper_ir.FollowOn fails { ParseError } {
+    let file = site.file
+    let entries = settings(file, at, "`SendToApp`", ["alias", "to", "record", "msg", "paths"])?
+    let alias_node = need(file, at, entries, "alias")?
+    let alias = text_at(file, alias_node)?
+    let msg = need(file, at, entries, "msg")?
+    let built = built_at(file, msg, "a move and its input, as `DoCheck({ job: own_id(c) })`")?
+    let record: Option<str> = if setting(entries, "record") is .Some(r) { .Some(text_at(file, r)?) } else { .None }
+    let found: Vec<temper_ir.ImportedMove> = []
+    let imported = false
+    for i in site.app.imports {
+        if i.alias != alias { continue }
+        imported = true
+        for m in i.moves {
+            if makes_move(built.name, m.move_name) && (record.is_none() || record == Option.Some(m.record.clone())) {
+                found.push(m.clone())
+            }
+        }
+    }
+    if !imported { fail wrong(pos_of(file, alias_node), "`imports` has no `$alias`") }
+    if found.is_empty() { fail wrong(pos_of(file, msg), "the import `$alias` has no move for `${built.name}`") }
+    if found.len() > 1 {
+        fail wrong(pos_of(file, msg), "several records of `$alias` have this move: say which with `record: \"..\"`")
+    }
+    let to = need(file, at, entries, "to")?
+    check_id_of(site, to, found[0].record)?
+    let target_id_expr = lower_expr(site, mut pool, to)?
+    let inputs = lower_inputs(site, mut pool, built.arg)?
+    .SendToApp {
+        alias,
+        target_record: found[0].record.clone(),
+        target_id_expr,
+        move_name: found[0].move_name.clone(),
+        inputs,
+        paths: lower_paths(site, extra, need(file, at, entries, "paths")?)?,
+    }
+}
+
+/// A move and what it is given, as `DoSell({ seats: i.seats })` or `DoCancel(Nothing)`.
+priv struct Message { priv move_name: str, priv inputs: Vec<temper_ir.FieldAssign> }
+
+/// The message at `id` to a move of `target`, giving all the inputs the move needs and no others.
+priv fn lower_message(
+    site: Site, mut pool: temper_ir.ExprPool, id: NodeId, target: temper_ir.RecordIr,
+) -> Message fails { ParseError } {
+    let file = site.file
+    let built = built_at(file, id, "a move and its input, as `DoSell({ seats: 1 })`")?
+    for m in target.moves {
+        if !makes_move(built.name, m.name) { continue }
+        let given = input_entries(file, built.arg)?
+        let known = [f.name.clone() for f in m.inputs]
+        for e in given {
+            if !known.contains(e.name) { fail wrong(e.pos, "the move `${m.name}` takes no `${e.name}`") }
+        }
+        for f in m.inputs {
+            if !(f.ty is .TOpt(_)) && setting(given, f.name).is_none() {
+                fail wrong(pos_of(file, id), "the move `${m.name}` needs `${f.name}`")
+            }
+        }
+        return Message { move_name: m.name.clone(), inputs: lower_inputs(site, mut pool, built.arg)? }
+    }
+    fail wrong(pos_of(file, id), "`${target.name}` has no move for `${built.name}`")
+}
+
+/// Whether `DoClose_sales` is the value for the move `close_sales`.
+priv fn makes_move(value: str, move_name: str) -> bool {
+    if move_name.is_empty() || value.len() != move_name.len() + 2 || !value.starts_with("Do") { return false }
+    let head = move_name.byte(0)
+    let upper = if head >= 'a' && head <= 'z' { head - 32 } else { head }
+    value.byte(2) == upper && value.ends_with(move_name[1..])
+}
+
+/// The fields of a record written out, or none for `Nothing`.
+priv fn input_entries(file: File, id: NodeId) -> Vec<Entry> fails { ParseError } {
+    if shape(file, id) is .Name(name) && name == "Nothing" { return [] }
+    if shape(file, id) is .Record { base, entries } && base.is_none() { return entries.clone() }
+    fail wrong(pos_of(file, id), "an input is written out, as `{ field: value }`, or is `Nothing`")
+}
+
+priv fn lower_inputs(site: Site, mut pool: temper_ir.ExprPool, id: NodeId) -> Vec<temper_ir.FieldAssign> fails { ParseError } {
+    let inputs: Vec<temper_ir.FieldAssign> = []
+    for e in input_entries(site.file, id)? {
+        inputs.push(temper_ir.FieldAssign { field: e.name.clone(), expr: lower_expr(site, mut pool, e.value)? })
+    }
+    inputs
+}
+
+/// The timer named at `id`, which `timers` declares.
+priv fn timer_at(site: Site, extra: Extra, id: NodeId) -> Wait fails { ParseError } {
+    let name = text_at(site.file, id)?
+    for w in extra.waits { if w.timer == name { return w.clone() } }
+    fail wrong(pos_of(site.file, id), "`timers` declares no `$name`")
+}
+
+priv fn lower_paths(site: Site, extra: Extra, id: NodeId) -> temper_ir.EffectPaths fails { ParseError } {
+    let .Name(name) = shape(site.file, id) else { return paths_at(site.file, site.record, id)? }
+    if name == "no_paths" { return temper_ir.EffectPaths.none() }
+    for p in extra.paths { if p.name == name { return p.paths.clone() } }
+    fail wrong(pos_of(site.file, id), "no `Paths` value is named `$name`")
+}
+
+/// The record a message to the id `to` goes to: the one `to` is an id of, or the one `named` says
+/// where the type of `to` doesn't.
+priv fn target_record(
+    site: Site, to: NodeId, named: Option<NodeId>,
+) -> view temper_ir.RecordIr from { site } fails { ParseError } {
+    let at = named ?? to
+    let name = if named is .Some(id) {
+        let said = text_at(site.file, id)?
+        check_id_of(site, to, said)?
+        said
+    } else {
+        id_record(site, to) ?? fail wrong(pos_of(site.file, to), "say whose id this is, with `record: \"..\"`")
+    }
+    site.app.find_record(name) ?? fail wrong(pos_of(site.file, at), "the app has no record `$name`")
+}
+
+/// Refuses an id at `to` that is known to be of another record than `record`.
+priv fn check_id_of(site: Site, to: NodeId, record: str) fails { ParseError } {
+    if id_record(site, to) is .Some(known) && known != record {
+        fail wrong(pos_of(site.file, to), "this is an id of `$known`, not of `$record`")
+    }
+}
+
+/// The record the id at `id` is of, where a field's type or `own_id(c)` says it.
+priv fn id_record(site: Site, id: NodeId) -> Option<str> {
+    if arg_of(site.file, id, "own_id").is_some() { return .Some(site.record.name.clone()) }
+    let .Dot { of, field } = shape(site.file, id) else { return .None }
+    let fields = if is_role(site, of, .Input) { site.inputs.view_of() } else { site.record.fields.view_of() }
+    for f in fields { if f.name == field && f.ty is .TId(record) && !record.is_empty() { return .Some(record.clone()) } }
+    .None
+}
+
+priv fn has_destination(app: temper_ir.AppIr, name: str) -> bool {
+    for d in app.doors { if d is .DestinationDoor { name: door, .. } && door == name { return true } }
+    false
+}

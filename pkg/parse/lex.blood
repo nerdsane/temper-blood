@@ -1,0 +1,120 @@
+namespace temper_parse
+
+/// Where something starts in the source, counted as `ParseError` counts.
+@derive(Copy, Eq)
+priv struct Pos { priv line: u64, priv col: u64 }
+
+@derive(Copy, Eq)
+priv enum TokenKind { Word, Int, Text, Sign, End }
+
+/// `text` is what the source says, without the quotes of a `Text`. A `Word` may be qualified, as
+/// in `show_record::Selling`.
+priv struct Token { priv kind: TokenKind, priv text: str, priv pos: Pos }
+
+/// Longer signs come before the ones they start with.
+const SIGNS: [str; 25] = [
+    "...", "==", "!=", "<=", ">=", "=>", "->", "{", "}", "(", ")", "[", "]", ",", ":", "=", "<", ">",
+    "+", "-", "*", "/", "%", ".", "|"
+]
+
+@derive(Copy)
+priv struct Cursor { priv at: u64, priv pos: Pos }
+
+/// The tokens of `source`, comments left out, ending in one `End`.
+priv fn lex(source: str) -> Vec<Token> fails { ParseError } {
+    let tokens: Vec<Token> = []
+    let c = Cursor { at: 0, pos: Pos { line: 1, col: 1 } }
+    while c.at < source.len() {
+        let b = source.byte(c.at)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            advance(mut c, source, 1)
+        } else if starts(source, c.at, "//") {
+            while c.at < source.len() && source.byte(c.at) != '\n' { advance(mut c, source, 1) }
+        } else if starts(source, c.at, "/*") {
+            skip_block_comment(mut c, source)?
+        } else {
+            tokens.push(next_token(mut c, source, b)?)
+        }
+    }
+    tokens.push(Token { kind: .End, text: "", pos: c.pos })
+    tokens
+}
+
+priv fn next_token(mut c: Cursor, source: str, first: u8) -> Token fails { ParseError } {
+    let pos = c.pos
+    let from = c.at
+    if is_word_start(first) {
+        skip_word(mut c, source)
+        while starts(source, c.at, "::") && c.at + 2 < source.len() && is_word_start(source.byte(c.at + 2)) {
+            advance(mut c, source, 2)
+            skip_word(mut c, source)
+        }
+        return Token { kind: .Word, text: source[from..c.at].clone(), pos }
+    }
+    if is_digit(first) {
+        while c.at < source.len() && (is_digit(source.byte(c.at)) || source.byte(c.at) == '_') {
+            advance(mut c, source, 1)
+        }
+        return Token { kind: .Int, text: source[from..c.at].clone().replace("_", ""), pos }
+    }
+    if first == '"' { return text_token(mut c, source)? }
+    for sign in SIGNS {
+        if starts(source, from, sign) {
+            advance(mut c, source, sign.len())
+            return Token { kind: .Sign, text: sign.clone(), pos }
+        }
+    }
+    let next = std.text.decode_char(source, from)
+    fail wrong(pos, "unexpected character `${source[from..from + next.len]}`")
+}
+
+/// Quint has no escapes: a text runs to the next quote, and every character in it is itself.
+priv fn text_token(mut c: Cursor, source: str) -> Token fails { ParseError } {
+    let pos = c.pos
+    advance(mut c, source, 1)
+    let from = c.at
+    while c.at < source.len() && source.byte(c.at) != '"' { advance(mut c, source, 1) }
+    if c.at == source.len() { fail wrong(pos, "this text has no closing quote") }
+    let text = source[from..c.at].clone()
+    advance(mut c, source, 1)
+    Token { kind: .Text, text, pos }
+}
+
+priv fn skip_block_comment(mut c: Cursor, source: str) fails { ParseError } {
+    let pos = c.pos
+    advance(mut c, source, 2)
+    while !starts(source, c.at, "*/") {
+        if c.at >= source.len() { fail wrong(pos, "this comment has no closing `*/`") }
+        advance(mut c, source, 1)
+    }
+    advance(mut c, source, 2)
+}
+
+priv fn skip_word(mut c: Cursor, source: str) {
+    while c.at < source.len() && (is_word_start(source.byte(c.at)) || is_digit(source.byte(c.at))) {
+        advance(mut c, source, 1)
+    }
+}
+
+/// Moves over `count` bytes. A character of several bytes is one column.
+priv fn advance(mut c: Cursor, source: str, count: u64) {
+    for _ in 0..count {
+        let b = source.byte(c.at)
+        c.at += 1
+        if b == '\n' {
+            c.pos = Pos { line: c.pos.line + 1, col: 1 }
+        } else if b & 0xC0 != 0x80 {
+            c.pos.col += 1
+        }
+    }
+}
+
+priv fn starts(source: str, at: u64, word: str) -> bool {
+    if at + word.len() > source.len() { return false }
+    for i in 0..word.len() { if source.byte(at + i) != word.byte(i) { return false } }
+    true
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_word_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }

@@ -1,0 +1,120 @@
+namespace temper_step
+
+/// A rule that doesn't hold. `sentence` is what the app says of it.
+@derive(Eq, Hash, Show)
+pub struct RuleViolation { pub rule_name: str, pub sentence: str }
+
+/// Whether predicate `pred_name` of the record type holds of `row` for this caller.
+pub fn eval_predicate(
+    app: temper_ir.AppIr,
+    record_name: str,
+    pred_name: str,
+    row: temper_ir.Row,
+    ctx: temper_ir.Ctx,
+) -> Result<bool, EvalError> {
+    try {
+        let record = known_record(app, record_name)?
+        let .Some(p) = record.find_predicate(pred_name) else { fail EvalError.UnknownPredicate("$pred_name") }
+        eval_bool(app.exprs, p.expr, EvalEnv { row: .Some(row), inputs: [], ctx: .Some(ctx) })?
+    }
+}
+
+/// The names of the record type's predicates that hold, in the order it declares them. One that
+/// has no value fails them all, so a `Forbid` that rests on it is never lost.
+pub fn holding_predicates(
+    app: temper_ir.AppIr,
+    record_name: str,
+    row: temper_ir.Row,
+    ctx: temper_ir.Ctx,
+) -> Result<Vec<str>, EvalError> {
+    try {
+        let env = EvalEnv { row: .Some(row), inputs: [], ctx: .Some(ctx) }
+        let names: Vec<str> = []
+        for p in known_record(app, record_name)?.predicates {
+            if eval_bool(app.exprs, p.expr, env)? { names.push(p.name.clone()) }
+        }
+        names
+    }
+}
+
+/// The invariants `row` breaks: the record type's own first, then the app's about it.
+pub fn check_invariants(
+    app: temper_ir.AppIr,
+    record_name: str,
+    row: temper_ir.Row,
+) -> Result<Vec<RuleViolation>, EvalError> {
+    try broken_rules(app, record_name, .Invariant, EvalEnv { row: .Some(row), inputs: [] })
+}
+
+/// The step rules a move from `old_row` to `new_row` breaks, in the order of `check_invariants`.
+pub fn check_step_rules(
+    app: temper_ir.AppIr,
+    record_name: str,
+    old_row: temper_ir.Row,
+    new_row: temper_ir.Row,
+    ctx: temper_ir.Ctx,
+) -> Result<Vec<RuleViolation>, EvalError> {
+    try broken_rules(app, record_name, .StepRule, EvalEnv {
+        old_row: .Some(old_row),
+        new_row: .Some(new_row),
+        inputs: [],
+        ctx: .Some(ctx),
+    })
+}
+
+priv fn broken_rules(
+    app: temper_ir.AppIr,
+    record_name: str,
+    kind: temper_ir.RuleKind,
+    env: EvalEnv,
+) -> Vec<RuleViolation> fails { EvalError } {
+    let broken: Vec<RuleViolation> = []
+    for r in known_record(app, record_name)?.rules { check_rule(app.exprs, r, kind, env, mut broken)? }
+    for r in app.rules { if r.record_name == record_name { check_rule(app.exprs, r, kind, env, mut broken)? } }
+    broken
+}
+
+priv fn check_rule(
+    pool: temper_ir.ExprPool,
+    r: temper_ir.RuleIr,
+    kind: temper_ir.RuleKind,
+    env: EvalEnv,
+    mut broken: Vec<RuleViolation>,
+) -> () fails { EvalError } {
+    if r.kind != kind || eval_bool(pool, r.expr, env)? { return }
+    broken.push(RuleViolation { rule_name: r.name.clone(), sentence: r.sentence.clone() })
+}
+
+/// An unknown record type is an error and never "nothing broken".
+priv fn known_record(app: temper_ir.AppIr, name: str) -> view temper_ir.RecordIr fails { EvalError } {
+    match app.find_record(name) { .Some(r) => r, .None => fail .UnknownRecord("$name") }
+}
+
+/// The log entry of a move that left the record at `next_row`, sealed with its hash. `prev_hash`
+/// is the entry's before it, or empty for a record's first. `from_status` is `.None` for the move
+/// that made the record.
+pub fn event_entry(
+    app_name: str,
+    seq: u64,
+    prev_hash: str,
+    record_name: str,
+    record_id: str,
+    from_status: Option<str>,
+    move_name: str,
+    ctx: temper_ir.Ctx,
+    next_row: temper_ir.Row,
+) -> temper_ir.EventEntry {
+    temper_ir.EventEntry {
+        seq,
+        prev_hash: prev_hash.clone(),
+        event_hash: "",
+        app: app_name.clone(),
+        record: record_name.clone(),
+        record_id: record_id.clone(),
+        move_name: move_name.clone(),
+        from_status: from_status.clone(),
+        to_status: next_row.status.clone(),
+        cause: ctx.cause,
+        now_ms: ctx.now_ms,
+    }.sealed()
+}

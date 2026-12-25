@@ -1,0 +1,276 @@
+namespace temper_parse
+
+// What the app's module declares: imports, modules, doors and the policy.
+
+/// Refuses a setting the IR has no place for, unless it is left empty.
+priv fn unset(file: File, entries: [Entry], name: str) fails { ParseError } {
+    let .Some(id) = setting(entries, name) else { return }
+    if is_name(file, id, "None") || (shape(file, id) is .List(items) && items.is_empty()) { return }
+    fail wrong(pos_of(file, id), "the setting `$name` isn't supported: leave it `None` or `[]`")
+}
+
+priv fn lower_imports(file: File, module: Module) -> Vec<temper_ir.ImportDecl> fails { ParseError } {
+    let imports: Vec<temper_ir.ImportDecl> = []
+    let taken: Vec<str> = []
+    for id in listed(file, module, "imports")? {
+        let entries = settings(file, id, "an import", ["alias", "app", "moves"])?
+        let alias = text_at(file, need(file, id, entries, "alias")?)?
+        claim(mut taken, alias, pos_of(file, id), "import")?
+        let moves: Vec<temper_ir.ImportedMove> = []
+        for m in list_at(file, need(file, id, entries, "moves")?)? {
+            let named = settings(file, m, "an imported move", ["record", "move"])?
+            moves.push(temper_ir.ImportedMove {
+                record: text_at(file, need(file, m, named, "record")?)?,
+                move_name: text_at(file, need(file, m, named, "move")?)?,
+            })
+        }
+        imports.push(temper_ir.ImportDecl { alias, app: text_at(file, need(file, id, entries, "app")?)?, moves })
+    }
+    imports
+}
+
+/// `input` and `answer` name types of this module, which have no place in the IR: they describe
+/// what the module's source declares, and `source_hash` stands for that.
+priv fn lower_modules(file: File, module: Module) -> Vec<temper_ir.ModuleDecl> fails { ParseError } {
+    let modules: Vec<temper_ir.ModuleDecl> = []
+    let taken: Vec<str> = []
+    for id in listed(file, module, "modules")? {
+        let entries = settings(file, id, "a module", ["name", "source_hash", "form", "input", "answer", "constraints"])?
+        unset(file, entries, "constraints")?
+        for key in ["input", "answer"] {
+            let .Some(type_node) = setting(entries, key) else { continue }
+            let name = text_at(file, type_node)?
+            let declared = decl_of(module, name) is .Some(d) && d.kind is .Type
+            if !name.is_empty() && !declared { fail wrong(pos_of(file, type_node), "unknown type `$name`") }
+        }
+        let name = text_at(file, need(file, id, entries, "name")?)?
+        claim(mut taken, name, pos_of(file, id), "module")?
+        modules.push(temper_ir.ModuleDecl {
+            name,
+            source_hash: text_at(file, need(file, id, entries, "source_hash")?)?,
+            form: module_form(file, need(file, id, entries, "form")?)?,
+        })
+    }
+    modules
+}
+
+priv fn module_form(file: File, id: NodeId) -> temper_ir.ModuleForm fails { ParseError } {
+    if arg_of(file, id, "CallingModule") is .Some(doors) { return .Calling(texts_at(file, doors)?) }
+    match name_at(file, id, "a module's form")? {
+        "PureModule" => .Pure,
+        "SigningModule" => .Signing,
+        "VerifyingModule" => .Verifying,
+        _ => fail wrong(pos_of(file, id), "a module is `PureModule`, `CallingModule([..])`, `SigningModule` or `VerifyingModule`"),
+    }
+}
+
+// ---- Doors
+
+priv fn lower_doors(file: File, module: Module, app: temper_ir.AppIr) -> Vec<temper_ir.DoorDecl> fails { ParseError } {
+    let nodes = listed(file, module, "doors")?
+    let taken: Vec<str> = []
+    let doors: Vec<temper_ir.DoorDecl> = []
+    let key_doors: Vec<str> = []
+    for id in nodes {
+        if arg_of(file, id, "KeyDoor") is .Some(at) {
+            key_doors.push(text_at(file, need(file, at, settings(file, at, "`KeyDoor`", ["name"])?, "name")?)?)
+        }
+    }
+    for id in nodes {
+        let built = built_at(file, id, "a door")?
+        let at = built.arg
+        let door = match built.name {
+            "KeyDoor" => key_door(file, at)?,
+            "DestinationDoor" => destination_door(file, at, key_doors)?,
+            "RouteDoor" => route_door(file, at, key_doors, app)?,
+            _ => fail wrong(pos_of(file, id), "the door `${built.name}` isn't supported"),
+        }
+        let name = match door { .KeyDoor { name } | .DestinationDoor { name, .. } | .RouteDoor { name, .. } => name.clone() }
+        claim(mut taken, name, pos_of(file, id), "door")?
+        doors.push(door)
+    }
+    for m in app.modules {
+        let .Calling(called) = m.form else { continue }
+        for name in called {
+            let known = [n.clone() for n in taken if !key_doors.contains(n)]
+            if !known.contains(name) { fail wrong(module.pos, "the module `${m.name}` calls `$name`, which no door names") }
+        }
+    }
+    doors
+}
+
+priv fn key_door(file: File, at: NodeId) -> temper_ir.DoorDecl fails { ParseError } {
+    .KeyDoor { name: text_at(file, need(file, at, settings(file, at, "`KeyDoor`", ["name"])?, "name")?)? }
+}
+
+priv fn destination_door(file: File, at: NodeId, key_doors: Vec<str>) -> temper_ir.DoorDecl fails { ParseError } {
+    let entries = settings(file, at, "`DestinationDoor`", [
+        "name", "deadline", "honours_keys", "may_carry_personal_data", "keeps_keys_for", "status_query",
+        "at_most_once", "reach", "middleware", "params", "keys",
+    ])?
+    for name in ["keeps_keys_for", "status_query", "params"] { unset(file, entries, name)? }
+    let reach_node = need(file, at, entries, "reach")?
+    let .Some(endpoint) = arg_of(file, reach_node, "ReachEndpoint") else {
+        fail wrong(pos_of(file, reach_node), "a door reaches a `ReachEndpoint({ .. })`: nothing else is supported")
+    }
+    let reach = settings(file, endpoint, "`ReachEndpoint`", ["scheme", "host", "port", "path_prefix", "streamed"])?
+    unset(file, reach, "streamed")?
+    let scheme_node = need(file, endpoint, reach, "scheme")?
+    let scheme = match name_at(file, scheme_node, "a scheme")? {
+        "SecureHttp" => "https",
+        "PlainHttp" => "http",
+        _ => fail wrong(pos_of(file, scheme_node), "a scheme is `SecureHttp` or `PlainHttp`"),
+    }
+    let port_node = need(file, endpoint, reach, "port")?
+    let port = whole_number(file, port_node) ?? 0
+    if port < 1 || port > 65535 { fail wrong(pos_of(file, port_node), "a port is a number from 1 to 65535") }
+    let middleware: Option<str> = match option_at(file, need(file, at, entries, "middleware")?)? {
+        .Some(id) => .Some(text_at(file, id)?),
+        .None => .None,
+    }
+    .DestinationDoor {
+        name: text_at(file, need(file, at, entries, "name")?)?,
+        scheme: scheme.clone(),
+        host: text_at(file, need(file, endpoint, reach, "host")?)?,
+        port: port.to_u16(),
+        path_prefix: text_at(file, need(file, endpoint, reach, "path_prefix")?)?,
+        deadline_ms: duration_at(file, need(file, at, entries, "deadline")?)?.to_u64(),
+        honours_keys: bool_at(file, need(file, at, entries, "honours_keys")?)?,
+        may_carry_personal_data: bool_at(file, need(file, at, entries, "may_carry_personal_data")?)?,
+        at_most_once: bool_at(file, need(file, at, entries, "at_most_once")?)?,
+        middleware,
+        keys: keys_at(file, need(file, at, entries, "keys")?, key_doors)?,
+    }
+}
+
+/// A `RouteDoor` runs one move, `target_move` of `target_record`.
+priv fn route_door(
+    file: File, at: NodeId, key_doors: Vec<str>, app: temper_ir.AppIr,
+) -> temper_ir.DoorDecl fails { ParseError } {
+    let entries = settings(file, at, "`RouteDoor`", [
+        "name", "path", "middleware", "params", "keys", "event_id", "moves", "target_record", "target_move",
+    ])?
+    for name in ["params", "event_id", "moves"] { unset(file, entries, name)? }
+    let record = record_at(file, app, need(file, at, entries, "target_record")?)?
+    .RouteDoor {
+        name: text_at(file, need(file, at, entries, "name")?)?,
+        path: text_at(file, need(file, at, entries, "path")?)?,
+        middleware: text_at(file, need(file, at, entries, "middleware")?)?,
+        keys: keys_at(file, need(file, at, entries, "keys")?, key_doors)?,
+        target_record: record.name.clone(),
+        target_move: move_at(file, record, need(file, at, entries, "target_move")?)?,
+    }
+}
+
+priv fn keys_at(file: File, id: NodeId, key_doors: Vec<str>) -> Vec<str> fails { ParseError } {
+    let keys = texts_at(file, id)?
+    for k in keys { if !key_doors.contains(k) { fail wrong(pos_of(file, id), "no `KeyDoor` is named `$k`") } }
+    keys
+}
+
+/// The record named by the text at `id`.
+priv fn record_at(file: File, app: temper_ir.AppIr, id: NodeId) -> view temper_ir.RecordIr from { app } fails { ParseError } {
+    let name = text_at(file, id)?
+    app.find_record(name) ?? fail wrong(pos_of(file, id), "the app has no record `$name`")
+}
+
+// ---- Policy
+
+priv fn lower_statement(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.PolicyStmt fails { ParseError } {
+    let entries = settings(file, id, "a statement", ["decide", "who", "what", "when"])?
+    let decide_node = need(file, id, entries, "decide")?
+    let what = lower_what(file, app, need(file, id, entries, "what")?)?
+    temper_ir.PolicyStmt {
+        decide: match name_at(file, decide_node, "`Permit` or `Forbid`")? {
+            "Permit" => .Permit,
+            "Forbid" => .Forbid,
+            _ => fail wrong(pos_of(file, decide_node), "expected `Permit` or `Forbid`"),
+        },
+        who: lower_who(file, app, need(file, id, entries, "who")?)?,
+        when: lower_when(file, app, what, need(file, id, entries, "when")?)?,
+        what,
+    }
+}
+
+priv fn lower_who(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.Who fails { ParseError } {
+    if arg_of(file, id, "HasRole") is .Some(role) { return .HasRole(listed_text(file, app.roles, role, "roles")?) }
+    if arg_of(file, id, "InGroup") is .Some(group) { return .InGroup(listed_text(file, app.groups, group, "groups")?) }
+    if arg_of(file, id, "CallerAgentOfKind") is .Some(kind) {
+        return .CallerAgentOfKind(listed_text(file, app.agent_kinds, kind, "agent_kinds")?)
+    }
+    let name = if shape(file, id) is .Name(n) { n.clone() } else { "" }
+    match name {
+        "CallerPerson" => .CallerPerson,
+        "CallerAgent" => .CallerAgent,
+        "CallerApp" => .CallerApp,
+        "CallerPlatform" => .CallerPlatform,
+        "CallerHook" => .CallerHook,
+        "CallerAnonymous" => .CallerAnonymous,
+        _ => fail wrong(pos_of(file, id), "expected who the statement is about, as `CallerPerson` or `HasRole(\"owner\")`"),
+    }
+}
+
+priv fn lower_what(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.What fails { ParseError } {
+    let built = built_at(file, id, "what the statement is about, as `MovesOf({ .. })`")?
+    let at = built.arg
+    match built.name {
+        "MovesOf" => {
+            let entries = settings(file, at, "`MovesOf`", ["record", "moves"])?
+            let record = record_at(file, app, need(file, at, entries, "record")?)?
+            let moves: Vec<str> = []
+            for m in list_at(file, need(file, at, entries, "moves")?)? { moves.push(move_at(file, record, m)?) }
+            .MovesOf { record: record.name.clone(), moves }
+        },
+        "ReadsOf" => {
+            let entries = settings(file, at, "`ReadsOf`", ["record", "fields"])?
+            let record = record_at(file, app, need(file, at, entries, "record")?)?
+            let read = need(file, at, entries, "fields")?
+            if is_name(file, read, "AllFields") {
+                return .ReadsOf { record: record.name.clone(), all_fields: true, fields: [] }
+            }
+            let .Some(only) = arg_of(file, read, "OnlyFields") else {
+                fail wrong(pos_of(file, read), "expected `AllFields` or `OnlyFields([..])`")
+            }
+            let fields: Vec<str> = []
+            for f in list_at(file, only)? { fields.push(field_at(file, record, f)?) }
+            .ReadsOf { record: record.name.clone(), all_fields: false, fields }
+        },
+        "ChangesOfApp" => .ChangesOfApp(app_change(file, at)?),
+        _ => fail wrong(pos_of(file, id), "a statement about `${built.name}` isn't supported"),
+    }
+}
+
+priv fn app_change(file: File, id: NodeId) -> temper_ir.AppChangeKind fails { ParseError } {
+    match name_at(file, id, "a change of the app")? {
+        "AppPropose" => .AppPropose,
+        "AppDeploy" => .AppDeploy,
+        "AppGiveGrant" => .AppGiveGrant,
+        "AppTakeGrant" => .AppTakeGrant,
+        "AppReadProposals" => .AppReadProposals,
+        "AppSetApprover" => .AppSetApprover,
+        "AppSetEnvelope" => .AppSetEnvelope,
+        "AppSetStandingPolicy" => .AppSetStandingPolicy,
+        "AppHold" => .AppHold,
+        "AppRename" => .AppRename,
+        "AppDelete" => .AppDelete,
+        "AppWriteVaultKey" => .AppWriteVaultKey,
+        _ => fail wrong(pos_of(file, id), "unknown change of the app"),
+    }
+}
+
+/// `WhenHolds` names a predicate of the record the statement is about.
+priv fn lower_when(
+    file: File, app: temper_ir.AppIr, what: temper_ir.What, id: NodeId,
+) -> temper_ir.When fails { ParseError } {
+    if is_name(file, id, "Always") { return .Always }
+    let .Some(named) = arg_of(file, id, "WhenHolds") else {
+        fail wrong(pos_of(file, id), "expected `Always` or `WhenHolds(\"..\")`")
+    }
+    let name = text_at(file, named)?
+    let about = match what {
+        .MovesOf { record, .. } | .ReadsOf { record, .. } => record.clone(),
+        .ChangesOfApp(_) => fail wrong(pos_of(file, id), "a change of the app has no record for a condition to read"),
+    }
+    if app.find_record(about) is .Some(r) && r.find_predicate(name).is_some() { return .WhenHolds(name) }
+    fail wrong(pos_of(file, named), "`$about` has no predicate `$name`")
+}

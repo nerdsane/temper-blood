@@ -1,0 +1,505 @@
+namespace temper_parse
+
+// ---- The tree
+
+/// A node of a `File`. Expressions and types are nodes of the same list.
+@derive(Copy)
+priv struct NodeId { priv raw: u64 }
+
+/// One `name: value` of a record, or `name: type` of a record type.
+priv struct Entry { priv name: str, priv pos: Pos, priv value: NodeId }
+
+/// One case of a sum type.
+priv struct Case { priv name: str, priv pos: Pos, priv has_payload: bool }
+
+priv enum Shape {
+    Int(i64),
+    Bool(bool),
+    Text(str),
+    /// A value's name or a type's.
+    Name(str),
+    Dot { of: NodeId, field: str },
+    Call { name: str, args: Vec<NodeId> },
+    /// `base` is the `t` of `{ ...t, sold: 0 }`.
+    Record { base: Option<NodeId>, entries: Vec<Entry> },
+    List(Vec<NodeId>),
+    Negative(NodeId),
+    Infix { op: temper_ir.BinaryOp, left: NodeId, right: NodeId },
+    /// `and { a, b }` or `or { a, b }`, with one link or more.
+    Chain { op: temper_ir.BinaryOp, links: Vec<NodeId> },
+    If { cond: NodeId, yes: NodeId, no: NodeId },
+    Lambda { params: Vec<str>, body: NodeId },
+    /// A type given types: `Option[int]`.
+    Applied { name: str, args: Vec<NodeId> },
+    Sum(Vec<Case>),
+    /// The type `key -> value`.
+    Mapping { key: NodeId, value: NodeId },
+}
+
+priv struct Node { priv pos: Pos, priv depth: u64, priv shape: Shape }
+
+priv struct Param { priv name: str, priv ty: NodeId }
+
+priv enum DeclKind {
+    Type,
+    Val { ty: Option<NodeId> },
+    Def { params: Vec<Param>, result: Option<NodeId> },
+}
+
+/// `body` is a `Type`'s type, and a `Val`'s or a `Def`'s expression.
+priv struct Decl { priv name: str, priv pos: Pos, priv kind: DeclKind, priv body: NodeId }
+
+priv struct Import { priv name: str, priv pos: Pos }
+
+/// `imports` leaves out the Temper library.
+priv struct Module { priv name: str, priv pos: Pos, priv imports: Vec<Import>, priv decls: Vec<Decl> }
+
+priv struct File { priv modules: Vec<Module>, priv nodes: Vec<Node> }
+
+priv fn shape(file: File, id: NodeId) -> view Shape { file.nodes[id.raw].shape }
+
+priv fn pos_of(file: File, id: NodeId) -> Pos { file.nodes[id.raw].pos }
+
+// ---- The parser
+
+/// How deep expressions and types may nest. Reading a level takes stack, so a source that nests
+/// without end would crash the process that reads it.
+const MAX_DEPTH: u64 = 200
+
+/// Quint's words that no expression here can hold.
+const UNSUPPORTED: [str; 9] = ["match", "all", "any", "nondet", "val", "def", "pure", "assume", "temporal"]
+
+priv struct Parser { priv tokens: Vec<Token>, priv at: u64, priv depth: u64, priv nodes: Vec<Node> }
+
+priv fn parse_file(source: str) -> File fails { ParseError } {
+    let p = Parser { tokens: lex(source)?, at: 0, depth: 0, nodes: [] }
+    let modules: Vec<Module> = []
+    while !(peek(p).kind is .End) {
+        let module = parse_module(mut p)?
+        for m in modules {
+            if m.name == module.name { fail wrong(module.pos, "a second module is named `${m.name}`") }
+        }
+        modules.push(module)
+    }
+    let Parser { nodes, .. } = move p
+    File { modules, nodes }
+}
+
+priv fn peek(p: Parser) -> view Token { p.tokens[p.at] }
+
+/// The token `ahead` places on, or the `End`.
+priv fn peek_at(p: Parser, ahead: u64) -> view Token { p.tokens[std.num.min(p.at + ahead, p.tokens.len() - 1)] }
+
+/// Whether `t` is the sign or the bare word `text`. A text in quotes never is.
+priv fn says(t: Token, text: str) -> bool { t.kind is .Sign | .Word && t.text == text }
+
+/// Steps over `text` if it comes next.
+priv fn take(mut p: Parser, text: str) -> bool {
+    if !says(peek(p), text) { return false }
+    p.at += 1
+    true
+}
+
+priv fn expect(mut p: Parser, text: str) fails { ParseError } {
+    if !take(mut p, text) { fail expected(p, "`$text`") }
+}
+
+priv fn expected(p: Parser, what: str) -> ParseError {
+    let t = peek(p)
+    let found = match t.kind {
+        .End => "the end of the file",
+        .Text => "a text",
+        _ => "`${t.text}`",
+    }
+    wrong(t.pos, "expected $what, found $found")
+}
+
+priv fn expect_word(mut p: Parser, what: str) -> str fails { ParseError } {
+    if !(peek(p).kind is .Word) { fail expected(p, what) }
+    let word = peek(p).text.clone()
+    p.at += 1
+    word
+}
+
+/// The items of a list up to `close`, which may have a comma before it.
+priv fn parse_items(mut p: Parser, close: str) -> Vec<NodeId> fails { ParseError } {
+    let items: Vec<NodeId> = []
+    while !take(mut p, close) {
+        items.push(parse_expr(mut p)?)
+        end_item(mut p, close)?
+    }
+    items
+}
+
+/// After an item comes a comma or `close`, which is left for the caller.
+priv fn end_item(mut p: Parser, close: str) fails { ParseError } {
+    if !take(mut p, ",") && !says(peek(p), close) { fail expected(p, "`,` or `$close`") }
+}
+
+priv fn add(mut p: Parser, pos: Pos, move shape: Shape) -> NodeId fails { ParseError } {
+    let depth = 1 + depth_below(p.nodes, shape)
+    if depth > MAX_DEPTH { fail too_deep(pos) }
+    p.nodes.push(Node { pos, depth, shape })
+    NodeId { raw: p.nodes.len() - 1 }
+}
+
+priv fn too_deep(pos: Pos) -> ParseError { wrong(pos, "this nests more than $MAX_DEPTH deep") }
+
+/// The depth of the deepest node `shape` holds.
+priv fn depth_below(nodes: Vec<Node>, shape: Shape) -> u64 {
+    match shape {
+        .Int(_) | .Bool(_) | .Text(_) | .Name(_) | .Sum(_) => 0,
+        .Dot { of, .. } => nodes[of.raw].depth,
+        .Negative(arg) => nodes[arg.raw].depth,
+        .Lambda { body, .. } => nodes[body.raw].depth,
+        .Call { args, .. } => deepest(nodes, args),
+        .Applied { args, .. } => deepest(nodes, args),
+        .List(items) => deepest(nodes, items),
+        .Chain { links, .. } => deepest(nodes, links),
+        .Record { base, entries } => {
+            let depth: u64 = if base is .Some(b) { nodes[b.raw].depth } else { 0 }
+            for e in entries { depth = std.num.max(depth, nodes[e.value.raw].depth) }
+            depth
+        },
+        .Infix { left, right, .. } => std.num.max(nodes[left.raw].depth, nodes[right.raw].depth),
+        .Mapping { key, value } => std.num.max(nodes[key.raw].depth, nodes[value.raw].depth),
+        .If { cond, yes, no } => deepest(nodes, [cond, yes, no]),
+    }
+}
+
+priv fn deepest(nodes: Vec<Node>, ids: Vec<NodeId>) -> u64 {
+    let depth: u64 = 0
+    for id in ids { depth = std.num.max(depth, nodes[id.raw].depth) }
+    depth
+}
+
+// ---- Modules and declarations
+
+priv fn parse_module(mut p: Parser) -> Module fails { ParseError } {
+    expect(mut p, "module")?
+    let pos = peek(p).pos
+    let module = Module { name: expect_word(mut p, "a module's name")?, pos, imports: [], decls: [] }
+    expect(mut p, "{")?
+    while !take(mut p, "}") {
+        if take(mut p, "import") {
+            if parse_import(mut p)? is .Some(import) { module.imports.push(import.clone()) }
+            continue
+        }
+        let decl = parse_decl(mut p)?
+        for d in module.decls {
+            if d.name == decl.name { fail wrong(decl.pos, "`${d.name}` is declared twice") }
+        }
+        module.decls.push(decl)
+    }
+    module
+}
+
+/// `temper.* from "./temper"`, which gives `.None`, or another module of the file:
+/// `show_record as show_record` or `show_record.*`.
+priv fn parse_import(mut p: Parser) -> Option<Import> fails { ParseError } {
+    let pos = peek(p).pos
+    let name = expect_word(mut p, "a module's name")?
+    if take(mut p, ".") { expect(mut p, "*")? }
+    if take(mut p, "as") {
+        let alias_pos = peek(p).pos
+        if expect_word(mut p, "a module's name")? != name {
+            fail wrong(alias_pos, "import `$name` under its own name")
+        }
+    }
+    if !take(mut p, "from") { return .Some(Import { name, pos }) }
+    if !(peek(p).kind is .Text) { fail expected(p, "a file's path") }
+    p.at += 1
+    if name != "temper" { fail wrong(pos, "only the Temper library comes from another file, not `$name`") }
+    .None
+}
+
+priv fn parse_decl(mut p: Parser) -> Decl fails { ParseError } {
+    if take(mut p, "type") {
+        let pos = peek(p).pos
+        let name = expect_word(mut p, "a type's name")?
+        expect(mut p, "=")?
+        return Decl { name, pos, kind: .Type, body: parse_type(mut p)? }
+    }
+    let pure = take(mut p, "pure")
+    if take(mut p, "val") {
+        let pos = peek(p).pos
+        let name = expect_word(mut p, "a value's name")?
+        let ty: Option<NodeId> = if take(mut p, ":") { .Some(parse_type(mut p)?) } else { .None }
+        expect(mut p, "=")?
+        return Decl { name, pos, kind: .Val { ty }, body: parse_expr(mut p)? }
+    }
+    if !take(mut p, "def") {
+        fail expected(p, if pure { "`val` or `def`" } else { "`import`, `type`, `val`, `def` or `}`" })
+    }
+    let pos = peek(p).pos
+    let name = expect_word(mut p, "a definition's name")?
+    expect(mut p, "(")?
+    let params: Vec<Param> = []
+    while !take(mut p, ")") {
+        let param = expect_word(mut p, "a parameter's name")?
+        expect(mut p, ":")?
+        params.push(Param { name: param, ty: parse_type(mut p)? })
+        end_item(mut p, ")")?
+    }
+    let result: Option<NodeId> = if take(mut p, ":") { .Some(parse_type(mut p)?) } else { .None }
+    expect(mut p, "=")?
+    Decl { name, pos, kind: .Def { params, result }, body: parse_expr(mut p)? }
+}
+
+// ---- Types
+
+priv fn parse_type(mut p: Parser) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail too_deep(pos) }
+    let ty = if says(peek(p), "{") || says(peek(p), "(") {
+        parse_type_group(mut p)?
+    } else if says(peek(p), "|") || says(peek_at(p, 1), "|") || says(peek_at(p, 1), "(") {
+        parse_sum(mut p)?
+    } else {
+        let name = expect_word(mut p, "a type")?
+        if take(mut p, "[") {
+            let args: Vec<NodeId> = []
+            while !take(mut p, "]") {
+                args.push(parse_type(mut p)?)
+                end_item(mut p, "]")?
+            }
+            add(mut p, pos, .Applied { name, args })?
+        } else {
+            add(mut p, pos, .Name(name))?
+        }
+    }
+    if take(mut p, "->") {
+        let value = parse_type(mut p)?
+        ty = add(mut p, pos, .Mapping { key: ty, value })?
+    }
+    p.depth -= 1
+    ty
+}
+
+/// A record type, or a type in parentheses.
+priv fn parse_type_group(mut p: Parser) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    if take(mut p, "(") {
+        let inner = parse_type(mut p)?
+        expect(mut p, ")")?
+        return inner
+    }
+    expect(mut p, "{")?
+    let entries: Vec<Entry> = []
+    while !take(mut p, "}") {
+        let entry_pos = peek(p).pos
+        let name = entry_name(mut p, entries)?
+        entries.push(Entry { name, pos: entry_pos, value: parse_type(mut p)? })
+        end_item(mut p, "}")?
+    }
+    add(mut p, pos, .Record { base: .None, entries })?
+}
+
+priv fn parse_sum(mut p: Parser) -> NodeId fails { ParseError } {
+    let sum_pos = peek(p).pos
+    let cases: Vec<Case> = []
+    let _ = take(mut p, "|")
+    loop {
+        let pos = peek(p).pos
+        let name = expect_word(mut p, "a case's name")?
+        for c in cases { if c.name == name { fail wrong(pos, "a second case is named `$name`") } }
+        let has_payload = take(mut p, "(")
+        if has_payload {
+            let _ = parse_type(mut p)?
+            expect(mut p, ")")?
+        }
+        cases.push(Case { name, pos, has_payload })
+        if !take(mut p, "|") { break }
+    }
+    add(mut p, sum_pos, .Sum(cases))?
+}
+
+/// The `name:` of a record's next entry, which no entry before it has.
+priv fn entry_name(mut p: Parser, entries: Vec<Entry>) -> str fails { ParseError } {
+    let pos = peek(p).pos
+    let name = expect_word(mut p, "a field's name")?
+    for e in entries { if e.name == name { fail wrong(pos, "`$name` is given twice") } }
+    expect(mut p, ":")?
+    name
+}
+
+// ---- Expressions
+
+/// An operator between two operands. A higher `binds` holds its operands tighter.
+@derive(Copy)
+priv struct InfixOp { priv op: temper_ir.BinaryOp, priv binds: u64 }
+
+/// `iff` of two bools is `==`, binding as loosely as Quint's `iff` does.
+priv fn infix_op(t: Token) -> Option<InfixOp> {
+    if t.kind is .Text { return .None }
+    match t.text {
+        "implies" => .Some(InfixOp { op: .Implies, binds: 1 }),
+        "iff" => .Some(InfixOp { op: .Eq, binds: 2 }),
+        "or" => .Some(InfixOp { op: .Or, binds: 3 }),
+        "and" => .Some(InfixOp { op: .And, binds: 4 }),
+        "==" => .Some(InfixOp { op: .Eq, binds: 5 }),
+        "!=" => .Some(InfixOp { op: .Ne, binds: 5 }),
+        "<" => .Some(InfixOp { op: .Lt, binds: 5 }),
+        "<=" => .Some(InfixOp { op: .Le, binds: 5 }),
+        ">" => .Some(InfixOp { op: .Gt, binds: 5 }),
+        ">=" => .Some(InfixOp { op: .Ge, binds: 5 }),
+        "+" => .Some(InfixOp { op: .Add, binds: 6 }),
+        "-" => .Some(InfixOp { op: .Sub, binds: 6 }),
+        "*" => .Some(InfixOp { op: .Mul, binds: 7 }),
+        "/" => .Some(InfixOp { op: .Div, binds: 7 }),
+        "%" => .Some(InfixOp { op: .Mod, binds: 7 }),
+        _ => .None,
+    }
+}
+
+priv fn parse_expr(mut p: Parser) -> NodeId fails { ParseError } { parse_infix(mut p, 1)? }
+
+/// Operands joined by operators that bind at least as tight as `lowest`, each grouping to the left.
+priv fn parse_infix(mut p: Parser, lowest: u64) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    let left = parse_operand(mut p)?
+    while infix_op(peek(p)) is .Some(next) && next.binds >= lowest {
+        p.at += 1
+        let right = parse_infix(mut p, next.binds + 1)?
+        left = add(mut p, pos, .Infix { op: next.op, left, right })?
+    }
+    left
+}
+
+/// One operand, with any `-` before it and `.field` or `.name(..)` after it.
+priv fn parse_operand(mut p: Parser) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail too_deep(pos) }
+    let node = if take(mut p, "-") {
+        let arg = parse_operand(mut p)?
+        add(mut p, pos, .Negative(arg))?
+    } else {
+        parse_primary(mut p)?
+    }
+    while take(mut p, ".") {
+        let name = expect_word(mut p, "a field's name")?
+        // `x.f(y)` is Quint for `f(x, y)`.
+        node = if take(mut p, "(") {
+            let args: Vec<NodeId> = [node]
+            args.append_copy(parse_items(mut p, ")")?)
+            add(mut p, pos, .Call { name, args })?
+        } else {
+            add(mut p, pos, .Dot { of: node, field: name })?
+        }
+    }
+    p.depth -= 1
+    node
+}
+
+priv fn parse_primary(mut p: Parser) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    match peek(p).kind {
+        .Int => {
+            let n = std.num.parse_i64(peek(p).text) catch { _ => fail wrong(pos, "this number is too large") }
+            p.at += 1
+            add(mut p, pos, .Int(n))?
+        },
+        .Text => {
+            let text = peek(p).text.clone()
+            p.at += 1
+            add(mut p, pos, .Text(text))?
+        },
+        .Word => parse_word(mut p)?,
+        .Sign => parse_group(mut p)?,
+        .End => fail expected(p, "an expression"),
+    }
+}
+
+/// An expression that opens with a word: a literal, a name, a call, a lambda, `if`, `and` or `or`.
+priv fn parse_word(mut p: Parser) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    let word = expect_word(mut p, "an expression")?
+    if word == "true" || word == "false" { return add(mut p, pos, .Bool(word == "true"))? }
+    if word == "if" {
+        expect(mut p, "(")?
+        let cond = parse_expr(mut p)?
+        expect(mut p, ")")?
+        let yes = parse_expr(mut p)?
+        expect(mut p, "else")?
+        let no = parse_expr(mut p)?
+        return add(mut p, pos, .If { cond, yes, no })?
+    }
+    if word == "and" || word == "or" {
+        let close = if says(peek(p), "(") { ")" } else { "}" }
+        if !take(mut p, "(") { expect(mut p, "{")? }
+        let links = parse_items(mut p, close)?
+        if links.is_empty() { fail wrong(pos, "`$word` joins nothing") }
+        return add(mut p, pos, .Chain { op: if word == "and" { .And } else { .Or }, links })?
+    }
+    for u in UNSUPPORTED { if word == u { fail wrong(pos, "`$word` isn't supported in an expression") } }
+    if take(mut p, "(") {
+        let args = parse_items(mut p, ")")?
+        return add(mut p, pos, .Call { name: word, args })?
+    }
+    if take(mut p, "=>") {
+        let body = parse_expr(mut p)?
+        return add(mut p, pos, .Lambda { params: [word], body })?
+    }
+    add(mut p, pos, .Name(word))?
+}
+
+/// An expression that opens with a bracket: a list, a record, a lambda of several parameters, or
+/// an expression in parentheses or braces.
+priv fn parse_group(mut p: Parser) -> NodeId fails { ParseError } {
+    let pos = peek(p).pos
+    if take(mut p, "[") {
+        let items = parse_items(mut p, "]")?
+        return add(mut p, pos, .List(items))?
+    }
+    if take(mut p, "(") {
+        if opens_lambda(p) { return parse_lambda(mut p, pos)? }
+        let inner = parse_expr(mut p)?
+        expect(mut p, ")")?
+        return inner
+    }
+    if !take(mut p, "{") { fail expected(p, "an expression") }
+    if says(peek(p), "...") || says(peek(p), "}") || says(peek_at(p, 1), ":") { return parse_record(mut p, pos)? }
+    let inner = parse_expr(mut p)?
+    expect(mut p, "}")?
+    inner
+}
+
+/// Whether what follows an open parenthesis is `a, b) =>`.
+priv fn opens_lambda(p: Parser) -> bool {
+    loop (i: u64 = 0) {
+        if !(peek_at(p, i).kind is .Word) { return false }
+        if says(peek_at(p, i + 1), ")") { return says(peek_at(p, i + 2), "=>") }
+        if !says(peek_at(p, i + 1), ",") { return false }
+        continue(i + 2)
+    }
+}
+
+priv fn parse_lambda(mut p: Parser, pos: Pos) -> NodeId fails { ParseError } {
+    let params: Vec<str> = []
+    while !take(mut p, ")") {
+        params.push(expect_word(mut p, "a parameter's name")?)
+        end_item(mut p, ")")?
+    }
+    expect(mut p, "=>")?
+    let body = parse_expr(mut p)?
+    add(mut p, pos, .Lambda { params, body })?
+}
+
+/// A record whose `{` is behind.
+priv fn parse_record(mut p: Parser, pos: Pos) -> NodeId fails { ParseError } {
+    let base: Option<NodeId> = .None
+    if take(mut p, "...") {
+        base = .Some(parse_expr(mut p)?)
+        end_item(mut p, "}")?
+    }
+    let entries: Vec<Entry> = []
+    while !take(mut p, "}") {
+        let entry_pos = peek(p).pos
+        let name = entry_name(mut p, entries)?
+        entries.push(Entry { name, pos: entry_pos, value: parse_expr(mut p)? })
+        end_item(mut p, "}")?
+    }
+    add(mut p, pos, .Record { base, entries })?
+}

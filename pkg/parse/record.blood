@@ -1,0 +1,335 @@
+namespace temper_parse
+
+// What a record module declares, before any expression in it is read. Every record is declared
+// before the first move is lowered, so a move can name a record of a later module.
+
+/// How long a timer waits. The IR keeps it on each `ArmTimer`.
+priv struct Wait { priv timer: str, priv ms: u64 }
+
+priv struct NamedPaths { priv name: str, priv paths: temper_ir.EffectPaths }
+
+/// What lowering a record's moves needs that its `RecordIr` has no place for.
+priv struct Extra { priv waits: Vec<Wait>, priv paths: Vec<NamedPaths> }
+
+priv struct Declared { priv record: temper_ir.RecordIr, priv extra: Extra }
+
+/// The record type of `module`, its moves with no guard, update or follow-on yet.
+priv fn declare_record(file: File, module: Module, record_decl: NodeId) -> Declared fails { ParseError } {
+    let named = settings(file, record_decl, "a record", ["name", "status"])?
+    let status_node = need(file, record_decl, named, "status")?
+    let row = row_type(file, module)?
+    let status_field = text_at(file, status_node)?
+    let .Some(status_type) = setting(row, status_field) else {
+        fail wrong(pos_of(file, status_node), "`Row` has no field `$status_field`")
+    }
+    let status_name = name_at(file, status_type, "a status type's name")?
+    let fields: Vec<temper_ir.FieldDecl> = []
+    for e in row {
+        if e.name == status_field { continue }
+        fields.push(temper_ir.FieldDecl { name: e.name.clone(), ty: field_type(file, module, status_name, e.value)? })
+    }
+    let record = temper_ir.RecordIr {
+        module_name: module.name.clone(),
+        name: text_at(file, need(file, record_decl, named, "name")?)?,
+        status_field,
+        statuses: statuses_of(file, module, status_name, status_type)?,
+        fields,
+        initial_row: .None,
+        moves: [],
+        predicates: [],
+        rules: [],
+        marks: [],
+        timers: [],
+        status_timers: [],
+    }
+    declare_moves(file, module, status_name, mut record)?
+    if val_of(module, "initial") is .Some(id) { record.initial_row = .Some(initial_row(file, record, id)?) }
+    let waits = declare_timers(file, module, mut record)?
+    for id in listed(file, module, "marks")? { record.marks.push(lower_mark(file, record, id)?) }
+    let paths: Vec<NamedPaths> = []
+    for d in module.decls {
+        if is_paths(file, d) { paths.push(NamedPaths { name: d.name.clone(), paths: paths_at(file, record, d.body)? }) }
+    }
+    Declared { record, extra: Extra { waits, paths } }
+}
+
+priv fn row_type(file: File, module: Module) -> [Entry] from { file } fails { ParseError } {
+    if decl_of(module, "Row") is .Some(d) && d.kind is .Type && shape(file, d.body) is .Record { entries, .. } {
+        return entries.view_of()
+    }
+    fail wrong(module.pos, "`${module.name}` needs `type Row = { .. }`")
+}
+
+priv fn statuses_of(file: File, module: Module, name: str, used: NodeId) -> Vec<str> fails { ParseError } {
+    if decl_of(module, name) is .Some(d) && shape(file, d.body) is .Sum(cases) {
+        for c in cases { if c.has_payload { fail wrong(c.pos, "the status `${c.name}` can't carry a value") } }
+        return [c.name.clone() for c in cases]
+    }
+    fail wrong(pos_of(file, used), "`$name` needs its statuses, as `type $name = Open | Closed`, or `| Open` for one")
+}
+
+/// The type at `id` of a field or an input of `module`. A bare `Id` gives `.TId("")`, since it
+/// doesn't say what record it is of.
+priv fn field_type(file: File, module: Module, status_name: str, id: NodeId) -> temper_ir.FieldType fails { ParseError } {
+    if shape(file, id) is .Applied { name, args } && (name == "Option" || name == "Opt") && args.len() == 1 {
+        return .TOpt(field_type(file, module, status_name, args[0])?)
+    }
+    let pos = pos_of(file, id)
+    let name = name_at(file, id, "a type a field can have")?
+    match name {
+        "int" => .TInt,
+        "bool" => .TBool,
+        "str" => .TStr,
+        "User" => .TUser,
+        "Time" => .TTime,
+        "Millis" => .TMillis,
+        "Id" => .TId(""),
+        _ if name == status_name => .TStatus,
+        _ => .TId(id_target(file, module, name) ?? fail wrong(pos, "unknown type `$name`")),
+    }
+}
+
+/// The record `Show` that `ShowId` names, if `module` or one it imports has `type ShowId = Id`.
+priv fn id_target(file: File, module: Module, name: str) -> Option<str> {
+    let bare = bare_name(name)
+    if !bare.ends_with("Id") { return .None }
+    let target = bare[0..bare.len() - 2].clone()
+    if bare == name && declares_id(file, module, name) { return .Some(target) }
+    for i in module.imports {
+        if bare != name && !name.starts_with("${i.name}::") { continue }
+        if module_of(file, i.name) is .Some(m) && declares_id(file, m, bare) { return .Some(target) }
+    }
+    .None
+}
+
+priv fn declares_id(file: File, module: Module, name: str) -> bool {
+    if decl_of(module, name) is .Some(d) { return d.kind is .Type && is_name(file, d.body, "Id") }
+    false
+}
+
+/// `Selling` of `show_record::Selling`.
+priv fn bare_name(name: str) -> str {
+    let parts = name.split("::")
+    parts[parts.len() - 1].clone()
+}
+
+// ---- Moves
+
+priv fn declare_moves(file: File, module: Module, status_name: str, mut record: temper_ir.RecordIr) fails { ParseError } {
+    if val_of(module, "moves") is .None { fail wrong(module.pos, "`${module.name}` needs `pure val moves`") }
+    let taken: Vec<str> = []
+    for id in listed(file, module, "moves")? {
+        let entries = settings(file, id, "a move", ["name", "from"])?
+        let name_node = need(file, id, entries, "name")?
+        let name = text_at(file, name_node)?
+        claim(mut taken, name, pos_of(file, name_node), "move")?
+        let from = move_from(file, record, need(file, id, entries, "from")?)?
+        let inputs = move_inputs(file, module, status_name, name, from is .FirstMove, pos_of(file, name_node))?
+        record.moves.push(temper_ir.MoveIr { name, from, inputs, guards: [], next_status: .None, updates: [], follow: [] })
+    }
+}
+
+priv fn move_from(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.MoveFrom fails { ParseError } {
+    if is_name(file, id, "FirstMove") { return .FirstMove }
+    let .Some(list) = arg_of(file, id, "Statuses") else {
+        fail wrong(pos_of(file, id), "a move is from `FirstMove` or `Statuses([..])`")
+    }
+    let statuses: Vec<str> = []
+    for s in list_at(file, list)? { statuses.push(status_at(file, record, s)?) }
+    .Statuses(statuses)
+}
+
+/// The status named at `id`, written as a name.
+priv fn status_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> str fails { ParseError } {
+    let name = name_at(file, id, "a status")?
+    check_status(record, name, pos_of(file, id))?
+    name
+}
+
+/// What `<move>_guard` and `<move>_apply` take, which they must agree on.
+priv fn move_inputs(
+    file: File, module: Module, status_name: str, move_name: str, first: bool, pos: Pos,
+) -> Vec<temper_ir.FieldDecl> fails { ParseError } {
+    let guard_type = input_type(file, move_part(module, "${move_name}_guard", pos)?, first)?
+    let apply = move_part(module, "${move_name}_apply", pos)?
+    let apply_type = input_type(file, apply, first)?
+    let name = name_at(file, guard_type, "an input type's name")?
+    if !is_name(file, apply_type, name) {
+        fail wrong(pos_of(file, apply_type), "`${move_name}_guard` takes `$name`, and so must `${apply.name}`")
+    }
+    if name == "NoInput" { return [] }
+    if decl_of(module, name) is .Some(d) && shape(file, d.body) is .Record { entries, .. } {
+        let inputs: Vec<temper_ir.FieldDecl> = []
+        for e in entries {
+            inputs.push(temper_ir.FieldDecl { name: e.name.clone(), ty: field_type(file, module, status_name, e.value)? })
+        }
+        return inputs
+    }
+    fail wrong(pos_of(file, guard_type), "`$name` needs its fields, as `type $name = { .. }`")
+}
+
+/// The definition of one half of a move.
+priv fn move_part(module: Module, name: str, pos: Pos) -> view Decl from { module } fails { ParseError } {
+    if decl_of(module, name) is .Some(d) && d.kind is .Def { .. } { return d }
+    fail wrong(pos, "this move needs `pure def $name`")
+}
+
+/// The input's type in `(i: In, c: Ctx)` for a first move, or `(t: Row, i: In, c: Ctx)`.
+priv fn input_type(file: File, part: Decl, first: bool) -> NodeId fails { ParseError } {
+    let params = params_of(part)
+    let at: u64 = if first { 0 } else { 1 }
+    let fits = params.len() == at + 2 && is_name(file, params[at + 1].ty, "Ctx") && (first || is_name(file, params[0].ty, "Row"))
+    if !fits {
+        let wants = if first { "(i: .., c: Ctx), as a first move does" } else { "(t: Row, i: .., c: Ctx)" }
+        fail wrong(part.pos, "`${part.name}` takes $wants")
+    }
+    params[at].ty
+}
+
+priv fn params_of(d: Decl) -> Vec<Param> {
+    if d.kind is .Def { params, .. } { return params.clone() }
+    []
+}
+
+// ---- Timers, marks and paths
+
+priv fn declare_timers(file: File, module: Module, mut record: temper_ir.RecordIr) -> Vec<Wait> fails { ParseError } {
+    let waits: Vec<Wait> = []
+    let taken: Vec<str> = []
+    for id in listed(file, module, "timers")? {
+        let entries = settings(file, id, "a timer", ["name", "fires", "when"])?
+        let name = text_at(file, need(file, id, entries, "name")?)?
+        claim(mut taken, name, pos_of(file, id), "timer")?
+        let when = need(file, id, entries, "when")?
+        let .Some(length) = arg_of(file, when, "WaitFor") else {
+            fail wrong(pos_of(file, when), "the timer `$name` can only wait a set time, as `WaitFor(seconds(5))`")
+        }
+        waits.push(Wait { timer: name.clone(), ms: duration_at(file, length)?.to_u64() })
+        record.timers.push(temper_ir.TimerDecl { name, fires: move_at(file, record, need(file, id, entries, "fires")?)? })
+    }
+    for id in listed(file, module, "status_timers")? {
+        let entries = settings(file, id, "a status timer", ["name", "while_in", "after", "fires"])?
+        let name = text_at(file, need(file, id, entries, "name")?)?
+        claim(mut taken, name, pos_of(file, id), "timer")?
+        record.status_timers.push(temper_ir.StatusTimer {
+            name,
+            while_in: status_at(file, record, need(file, id, entries, "while_in")?)?,
+            after_ms: duration_at(file, need(file, id, entries, "after")?)?.to_u64(),
+            fires: move_at(file, record, need(file, id, entries, "fires")?)?,
+        })
+    }
+    waits
+}
+
+/// The move of `record` named by the text at `id`.
+priv fn move_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> str fails { ParseError } {
+    let name = text_at(file, id)?
+    if record.find_move(name) is .None { fail wrong(pos_of(file, id), "`${record.name}` has no move `$name`") }
+    name
+}
+
+/// The field of `record` named by the text at `id`, its status field included.
+priv fn field_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> str fails { ParseError } {
+    let name = text_at(file, id)?
+    if name != record.status_field { check_field(record, name, pos_of(file, id))? }
+    name
+}
+
+priv fn check_field(record: temper_ir.RecordIr, name: str, pos: Pos) fails { ParseError } {
+    if record.find_field(name) is .None { fail wrong(pos, "`${record.name}` has no field `$name`") }
+}
+
+priv fn check_status(record: temper_ir.RecordIr, name: str, pos: Pos) fails { ParseError } {
+    if !record.statuses.contains(name) { fail wrong(pos, "`${record.name}` has no status `$name`") }
+}
+
+priv fn lower_mark(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.MarkIr fails { ParseError } {
+    let mark = built_at(file, id, "a mark, as `Indexed(\"title\")`")?
+    if mark.name == "Indexed" { return .Indexed(field_at(file, record, mark.arg)?) }
+    let about = match mark.name {
+        "StatusSays" => "status",
+        "MoveSays" => "move",
+        "FieldSays" => "field",
+        _ => fail wrong(pos_of(file, id), "the mark `${mark.name}` isn't supported"),
+    }
+    let entries = settings(file, mark.arg, "`${mark.name}`", [about.clone(), "says"])?
+    let named = need(file, mark.arg, entries, about)?
+    let says = text_at(file, need(file, mark.arg, entries, "says")?)?
+    match about {
+        "status" => {
+            let status = text_at(file, named)?
+            check_status(record, status, pos_of(file, named))?
+            .StatusSays { status, says }
+        },
+        "move" => .MoveSays { move_name: move_at(file, record, named)?, says },
+        _ => .FieldSays { field: field_at(file, record, named)?, says },
+    }
+}
+
+priv fn is_paths(file: File, d: Decl) -> bool {
+    if d.kind is .Val { ty } && ty is .Some(id) { return is_name(file, id, "Paths") || is_name(file, id, "ModulePaths") }
+    false
+}
+
+/// The moves of `record` an effect's outcomes go on to.
+priv fn paths_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.EffectPaths fails { ParseError } {
+    let entries = settings(file, id, "`Paths`", ["applied", "failed", "unknown", "refused"])?
+    temper_ir.EffectPaths {
+        applied: outcome_at(file, record, need(file, id, entries, "applied")?)?,
+        failed: outcome_at(file, record, need(file, id, entries, "failed")?)?,
+        unknown: outcome_at(file, record, need(file, id, entries, "unknown")?)?,
+        refused: outcome_at(file, record, need(file, id, entries, "refused")?)?,
+    }
+}
+
+/// `Some("move")` or `None`, or a `ModulePaths` list of one move or none.
+priv fn outcome_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> Option<str> fails { ParseError } {
+    let named: Option<NodeId> = if shape(file, id) is .List(moves) {
+        if moves.len() > 1 { fail wrong(pos_of(file, id), "an outcome can go on to one move, not a choice of them") }
+        moves.get_cloned(0)
+    } else {
+        option_at(file, id)?
+    }
+    if named is .Some(move_node) { return .Some(move_at(file, record, move_node)?) }
+    .None
+}
+
+// ---- The row a record stored before a field was added gets
+
+priv fn initial_row(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.Row fails { ParseError } {
+    let known = [f.name.clone() for f in record.fields]
+    known.push(record.status_field.clone())
+    let entries = settings(file, id, "`initial`", known)?
+    let row = temper_ir.Row.new(status_at(file, record, need(file, id, entries, record.status_field)?)?)
+    for f in record.fields { row.set(f.name, constant(file, record, f.ty, need(file, id, entries, f.name)?)?) }
+    row
+}
+
+/// A value of type `ty` written out.
+priv fn constant(
+    file: File, record: temper_ir.RecordIr, ty: temper_ir.FieldType, id: NodeId,
+) -> temper_ir.Value fails { ParseError } {
+    let pos = pos_of(file, id)
+    match ty {
+        .TOpt(inner) => match option_at(file, id)? {
+            .None => .VNone,
+            .Some(held) => .VSome(constant(file, record, inner, held)?),
+        },
+        .TBool => .VBool(bool_at(file, id)?),
+        .TStr => .VStr(text_at(file, id)?),
+        .TId(_) => .VId(text_at(file, id)?),
+        .TUser => .VUser(text_at(file, id)?),
+        .TStatus => .VStatus(status_at(file, record, id)?),
+        .TTime => .VTime(whole_number(file, id) ?? fail wrong(pos, "expected a time in milliseconds")),
+        .TInt => .VInt(whole_number(file, id) ?? fail wrong(pos, "expected a whole number")),
+        .TMillis => .VInt(whole_number(file, id) ?? duration_at(file, id)?),
+    }
+}
+
+priv fn whole_number(file: File, id: NodeId) -> Option<i64> {
+    match shape(file, id) {
+        .Int(n) => .Some(n),
+        .Negative(arg) => if shape(file, arg) is .Int(n) { .Some(-n) } else { .None },
+        _ => .None,
+    }
+}

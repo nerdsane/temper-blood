@@ -1,0 +1,114 @@
+namespace temper_parse
+
+// An app written out as text, one line for each thing it declares, so a test can hold all of it.
+
+priv fn describe(app: temper_ir.AppIr) -> str {
+    let lines: Vec<str> = ["app ${app.name} v${app.version}"]
+    for r in app.records { describe_record(app, r, mut lines) }
+    for r in app.rules { lines.push(rule_line(app, r)) }
+    for d in app.doors { lines.push("door $d") }
+    lines.push("roles ${app.roles}, groups ${app.groups}, agent kinds ${app.agent_kinds}")
+    for i in app.imports { lines.push("import $i") }
+    for m in app.modules { lines.push("module $m") }
+    for s in app.statements { lines.push("${s.decide} ${s.who} ${s.what} ${s.when}") }
+    let text = std.text.join(lines, "\n")
+    for owner in ["FieldType", "BinaryOp", "UnaryOp", "RuleKind", "MarkIr", "DoorDecl", "ModuleForm", "Decide", "Who", "What", "When", "AppChangeKind", "Cause", "Option"] {
+        text = text.replace("$owner.", "")
+    }
+    text
+}
+
+priv fn describe_record(app: temper_ir.AppIr, r: temper_ir.RecordIr, mut lines: Vec<str>) {
+    lines.push("record ${r.name} in ${r.module_name}: ${r.status_field} of ${r.statuses}")
+    lines.push("  fields ${fields_text(r.fields)}")
+    for t in r.timers { lines.push("  timer ${t.name} fires ${t.fires}") }
+    for t in r.status_timers { lines.push("  timer ${t.name} in ${t.while_in} after ${t.after_ms} fires ${t.fires}") }
+    for p in r.predicates { lines.push("  predicate ${p.name}: ${expr_text(app, p.expr)}") }
+    for m in r.moves { describe_move(app, m, mut lines) }
+    for rule in r.rules { lines.push("  ${rule_line(app, rule)}") }
+    for m in r.marks { lines.push("  mark $m") }
+}
+
+priv fn describe_move(app: temper_ir.AppIr, m: temper_ir.MoveIr, mut lines: Vec<str>) {
+    let from = match m.from { .FirstMove => "nothing", .Statuses(s) => "$s" }
+    lines.push("  move ${m.name} from $from (${fields_text(m.inputs)})")
+    for g in m.guards { lines.push("    require ${expr_text(app, g.expr)}: ${g.message}") }
+    if m.next_status is .Some(s) { lines.push("    status = ${expr_text(app, s)}") }
+    for u in m.updates { lines.push("    ${u.field} = ${expr_text(app, u.expr)}") }
+    if !m.follow.is_empty() { lines.push("    then ${follow_text(app, m.follow)}") }
+}
+
+priv fn rule_line(app: temper_ir.AppIr, r: temper_ir.RuleIr) -> str {
+    "${r.kind} ${r.name} of ${r.record_name}: ${expr_text(app, r.expr)}: ${r.sentence}"
+}
+
+priv fn fields_text(fields: Vec<temper_ir.FieldDecl>) -> str {
+    let parts = ["${f.name} ${f.ty}" for f in fields]
+    std.text.join(parts, ", ")
+}
+
+priv fn assigns_text(app: temper_ir.AppIr, assigns: Vec<temper_ir.FieldAssign>) -> str {
+    let parts = ["${a.field}: ${expr_text(app, a.expr)}" for a in assigns]
+    std.text.join(parts, ", ")
+}
+
+priv fn paths_text(p: temper_ir.EffectPaths) -> str {
+    "${p.applied ?? "-"}/${p.failed ?? "-"}/${p.unknown ?? "-"}/${p.refused ?? "-"}"
+}
+
+priv fn follow_text(app: temper_ir.AppIr, follow: Vec<temper_ir.FollowOn>) -> str {
+    let parts = [follow_on_text(app, f) for f in follow]
+    "[${std.text.join(parts, "; ")}]"
+}
+
+priv fn follow_on_text(app: temper_ir.AppIr, f: temper_ir.FollowOn) -> str {
+    match f {
+        .Intent { move_name, inputs } => "intent $move_name(${assigns_text(app, inputs)})",
+        .ArmTimer { timer_name, delay_ms, inputs } => "arm $timer_name $delay_ms(${assigns_text(app, inputs)})",
+        .CancelTimer { timer_name } => "cancel $timer_name",
+        .SendToRecord { target_record, target_id_expr, move_name, inputs, paths } =>
+            "send $target_record ${expr_text(app, target_id_expr)} $move_name(${assigns_text(app, inputs)}) ${paths_text(paths)}",
+        .SendToApp { alias, target_record, target_id_expr, move_name, inputs, paths } =>
+            "send $alias.$target_record ${expr_text(app, target_id_expr)} $move_name(${assigns_text(app, inputs)}) ${paths_text(paths)}",
+        .CallOutside { destination, inputs, paths } => "call $destination(${assigns_text(app, inputs)}) ${paths_text(paths)}",
+        .RunModule { mod_name, inputs, paths } => "run $mod_name(${assigns_text(app, inputs)}) ${paths_text(paths)}",
+        .If { cond, then_f, else_f } =>
+            "if ${expr_text(app, cond)} ${follow_text(app, then_f)} else ${follow_text(app, else_f)}",
+    }
+}
+
+/// `t` is the record before the move, `i` the input. Every operator is in parentheses, so the text
+/// shows how operands were grouped.
+priv fn expr_text(app: temper_ir.AppIr, id: temper_ir.ExprId) -> str {
+    match app.exprs.node(id) {
+        .Lit(v) => value_text(v),
+        .RowField(name) => "t.$name",
+        .RowStatus => "t.<status>",
+        .InputField(name) => "i.$name",
+        .OldField(name) => "old.$name",
+        .OldStatus => "old.<status>",
+        .NewField(name) => "new.$name",
+        .NewStatus => "new.<status>",
+        .CtxActingFor => "acting_for",
+        .CtxNow => "now",
+        .CtxOwnId => "own_id",
+        .CtxCauseIs(cause) => "cause is $cause",
+        .CtxIsPerson => "is_person",
+        .CtxIsAgent => "is_agent",
+        .CtxAgentKindIs(kind) => "agent kind is $kind",
+        .Unary { op, arg } => "$op(${expr_text(app, arg)})",
+        .Binary { op, left, right } => "(${expr_text(app, left)} $op ${expr_text(app, right)})",
+        .If { cond, then_e, else_e } => "(if ${expr_text(app, cond)} ${expr_text(app, then_e)} else ${expr_text(app, else_e)})",
+        .OrElse { opt, fallback } => "(${expr_text(app, opt)} ?? ${expr_text(app, fallback)})",
+    }
+}
+
+priv fn value_text(v: temper_ir.Value) -> str {
+    match v {
+        .VInt(n) => "$n",
+        .VBool(b) => "$b",
+        .VStr(s) => "'$s'",
+        .VStatus(s) => s.clone(),
+        _ => "$v",
+    }
+}

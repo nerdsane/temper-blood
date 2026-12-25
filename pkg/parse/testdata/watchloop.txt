@@ -1,0 +1,92 @@
+app watchloop v3
+record Probe in probe_record: phase of [Idle, Checking, Escalated, Halted, Resolved]
+  fields title TStr, budget TInt, spent TInt, retries TInt, max_retries TInt, halted TBool, last_score TInt
+  timer poll_cycle fires tick_check
+  timer check_timeout in Checking after 15000 fires check_failed
+  move create from nothing (title TStr, budget TInt, max_retries TInt)
+    require (i.title Ne ''): A watchdog needs a title.
+    require (i.budget Ge 0): Budget cannot be negative.
+    require (i.max_retries Ge 1): At least one retry is required.
+    status = Idle
+    title = i.title
+    budget = i.budget
+    spent = 0
+    retries = 0
+    max_retries = i.max_retries
+    halted = false
+    last_score = 100
+    then [arm poll_cycle 5000()]
+  move tick_check from [Idle] ()
+    require cause is ByTimer: Only the durable poll timer starts a check.
+    require Not(t.halted): Halted watchdogs never run checks.
+    status = Checking
+    then [call target_health(method: 'GET', path: '/health', body: '') check_ok/check_failed/check_failed/check_failed]
+  move check_ok from [Checking] (score TInt, cost TInt)
+    require cause is ByEffectAnswer: Only a probe answer completes a check.
+    require (i.cost Ge 0): Cost cannot be negative.
+    require ((t.spent Add i.cost) Le t.budget): Check cost fits inside the hard budget.
+    status = Idle
+    spent = (t.spent Add i.cost)
+    retries = 0
+    last_score = i.score
+    then [arm poll_cycle 5000()]
+  move check_alert from [Checking] (score TInt, cost TInt)
+    require (cause is ByEffectAnswer Or cause is ByRequest): Only a probe answer or operator triggers an alert.
+    require (i.cost Ge 0): Cost cannot be negative.
+    require ((t.spent Add i.cost) Le t.budget): Alert cost fits inside the hard budget.
+    status = Escalated
+    spent = (t.spent Add i.cost)
+    last_score = i.score
+  move check_failed from [Checking] ()
+    require (cause is ByTimer Or cause is ByEffectAnswer): Only a timeout or failed call marks a check failed.
+    status = (if ((t.retries Add 1) Ge t.max_retries) Halted else Idle)
+    retries = (if ((t.retries Add 1) Ge t.max_retries) t.max_retries else (t.retries Add 1))
+    halted = (if ((t.retries Add 1) Ge t.max_retries) true else t.halted)
+    then [if ((t.retries Add 1) Ge t.max_retries) [cancel poll_cycle] else [arm poll_cycle 5000()]]
+  move remediate from [Escalated] (cost TInt)
+    require Not(t.halted): Halted watchdogs never spend budget.
+    require (i.cost Gt 0): Remediation cost must be positive.
+    require ((t.spent Add i.cost) Le t.budget): Remediation cannot exceed the hard budget ceiling.
+    status = Idle
+    spent = (t.spent Add i.cost)
+    retries = 0
+    then [arm poll_cycle 5000()]
+  move halt from [Idle, Checking, Escalated] ()
+    status = Halted
+    halted = true
+    then [cancel poll_cycle]
+  move resume from [Halted] ()
+    status = Idle
+    halted = false
+    retries = 0
+    then [arm poll_cycle 5000()]
+  move resolve from [Idle, Escalated, Halted] ()
+    status = Resolved
+    then [cancel poll_cycle]
+  Invariant within_budget of Probe: ((t.spent Ge 0) And (t.spent Le t.budget)): Spent budget never drops below zero or exceeds the hard ceiling.
+  Invariant retries_bounded of Probe: ((t.retries Ge 0) And (t.retries Le t.max_retries)): Retry count never exceeds the configured retry limit.
+  Invariant halted_flag_matches of Probe: ((t.<status> Eq Halted) Implies t.halted): A halted watchdog always carries its circuit-breaker flag.
+  mark Indexed { 0: title }
+  mark Indexed { 0: spent }
+  mark StatusSays { status: Idle, says: Watching }
+  mark StatusSays { status: Checking, says: Checking }
+  mark StatusSays { status: Escalated, says: Needs action }
+  mark StatusSays { status: Halted, says: Halted }
+  mark StatusSays { status: Resolved, says: Resolved }
+  mark MoveSays { move_name: create, says: Start watchdog }
+  mark MoveSays { move_name: remediate, says: Spend budget to remediate }
+  mark MoveSays { move_name: halt, says: Trip circuit breaker }
+  mark MoveSays { move_name: resume, says: Resume watchdog }
+  mark MoveSays { move_name: resolve, says: Close watchdog }
+door KeyDoor { name: probe_token }
+door DestinationDoor { name: target_health, scheme: https, host: status.example.com, port: 443, path_prefix: /, deadline_ms: 10000, honours_keys: true, may_carry_personal_data: false, at_most_once: false, middleware: Some { value: door_auth }, keys: [probe_token] }
+roles [owner], groups [], agent kinds []
+module ModuleDecl { name: door_auth, source_hash: a7c91e04b51288f0, form: Signing }
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppPropose } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppDeploy } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppGiveGrant } Always
+Permit HasRole { 0: owner } ChangesOfApp { 0: AppTakeGrant } Always
+Permit HasRole { 0: owner } MovesOf { record: Probe, moves: [create, tick_check, check_ok, check_alert, check_failed, remediate, halt, resume, resolve] } Always
+Permit CallerAgent MovesOf { record: Probe, moves: [create, tick_check, check_ok, check_alert, check_failed, remediate, halt, resume, resolve] } Always
+Permit CallerPerson ReadsOf { record: Probe, all_fields: true, fields: [] } Always
+Permit CallerAgent ReadsOf { record: Probe, all_fields: true, fields: [] } Always

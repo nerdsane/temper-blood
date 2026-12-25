@@ -1,0 +1,256 @@
+namespace temper_step
+
+/// Why an expression has no value. A valid app only meets `DivByZero` and `IntOverflow`; the rest
+/// say the app, or what it was given to read, is wrong.
+@derive(Eq, Hash, Show)
+pub enum EvalError {
+    BadExprId,
+    MissingRow,
+    MissingOldRow,
+    MissingNewRow,
+    MissingField(str),
+    MissingInput(str),
+    MissingCtx,
+    TypeMismatch { expected: str, got: str },
+    DivByZero,
+    IntOverflow,
+    /// A predicate or a rule was asked for on a record type the app doesn't have.
+    UnknownRecord(str),
+    UnknownPredicate(str),
+}
+
+/// What an expression may read. It borrows all of it, so an env costs nothing to make. A guard has
+/// no `row` on a record's first move, and only a step rule has `old_row` and `new_row`.
+pub struct EvalEnv {
+    pub row: Option<view temper_ir.Row> = .None,
+    pub old_row: Option<view temper_ir.Row> = .None,
+    pub new_row: Option<view temper_ir.Row> = .None,
+    pub inputs: [temper_ir.FieldVal],
+    pub ctx: Option<view temper_ir.Ctx> = .None,
+}
+
+/// The value of expression `id`. It never traps: what has no value is an `EvalError`.
+/// `And`, `Or`, `Implies`, `If` and `OrElse` read only the operands they need.
+pub fn eval_expr(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> Result<temper_ir.Value, EvalError> {
+    try eval(pool, id, env)
+}
+
+/// What is left to do. All but `Read` start from the last value made.
+@derive(Copy)
+priv enum Task {
+    Read(temper_ir.ExprId),
+    Unary(temper_ir.UnaryOp),
+    Both(temper_ir.BinaryOp),
+    /// The left side of `And`, `Or` or `Implies` is known: it decides, or `right` does.
+    Decide { op: temper_ir.BinaryOp, right: temper_ir.ExprId },
+    /// The right side decided, and has to be a bool.
+    NeedBool,
+    Choose { then_e: temper_ir.ExprId, else_e: temper_ir.ExprId },
+    Fallback(temper_ir.ExprId),
+}
+
+/// Keeps its own list of what is left to do instead of calling itself, because an app writes its
+/// own expressions: a sum of ten thousand terms would otherwise run the process out of stack.
+priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> temper_ir.Value fails { EvalError } {
+    let todo: Vec<Task> = [.Read(id)]
+    let vals: Vec<temper_ir.Value> = []
+    loop {
+        let task = try { todo.pop()? } catch { std.NotFound { .. } => break }
+        match task {
+            .Read(at) => {
+                if at.index() >= pool.len() { fail .BadExprId }
+                match pool.node(at) {
+                    .Unary { op, arg } => { todo.push(.Unary(op)); todo.push(.Read(arg)) },
+                    .Binary { op, left, right } => {
+                        if op is .And | .Or | .Implies {
+                            todo.push(.Decide { op, right })
+                        } else {
+                            todo.push(.Both(op))
+                            todo.push(.Read(right))
+                        }
+                        todo.push(.Read(left))
+                    },
+                    .If { cond, then_e, else_e } => { todo.push(.Choose { then_e, else_e }); todo.push(.Read(cond)) },
+                    .OrElse { opt, fallback } => { todo.push(.Fallback(fallback)); todo.push(.Read(opt)) },
+                    leaf => vals.push(read(leaf, env)?),
+                }
+            },
+            .Unary(op) => vals.push(unary(op, last(mut vals)?)?),
+            .Both(op) => {
+                let right = last(mut vals)?
+                vals.push(binary(op, last(mut vals)?, right)?)
+            },
+            .Decide { op, right } => {
+                let left = bool_of(last(mut vals)?)?
+                if left == (op is .Or) {
+                    vals.push(.VBool(!(op is .And)))
+                } else {
+                    todo.push(.NeedBool)
+                    todo.push(.Read(right))
+                }
+            },
+            .NeedBool => vals.push(.VBool(bool_of(last(mut vals)?)?)),
+            .Choose { then_e, else_e } => todo.push(.Read(if bool_of(last(mut vals)?)? { then_e } else { else_e })),
+            .Fallback(fallback) => match last(mut vals)? {
+                .VSome(held) => vals.push(held.clone()),
+                .VNone => todo.push(.Read(fallback)),
+                other => fail mismatch("option", other),
+            },
+        }
+    }
+    last(mut vals)?
+}
+
+/// Takes the last value made. Each task follows the ones that make its values, so there is one.
+priv fn last(mut vals: Vec<temper_ir.Value>) -> temper_ir.Value fails { EvalError } {
+    try { vals.pop()? } catch { std.NotFound { .. } => fail .BadExprId }
+}
+
+/// The value of a node with no operands.
+priv fn read(n: temper_ir.ExprNode, env: EvalEnv) -> temper_ir.Value fails { EvalError } {
+    match n {
+        .Lit(v) => v.clone(),
+        .RowField(name) => field_of(row_of(env)?, name)?,
+        .RowStatus => .VStatus(row_of(env)?.status.clone()),
+        .InputField(name) => input_of(env.inputs, name)?,
+        .OldField(name) => field_of(old_row_of(env)?, name)?,
+        .OldStatus => .VStatus(old_row_of(env)?.status.clone()),
+        .NewField(name) => field_of(new_row_of(env)?, name)?,
+        .NewStatus => .VStatus(new_row_of(env)?.status.clone()),
+        .CtxActingFor => match ctx_of(env)?.principal.acting_for() {
+            .Some(user) => .VSome(.VUser(user)),
+            .None => .VNone,
+        },
+        .CtxNow => .VTime(ctx_of(env)?.now_ms),
+        .CtxOwnId => .VId(ctx_of(env)?.own_id.clone()),
+        .CtxCauseIs(cause) => .VBool(ctx_of(env)?.cause == cause),
+        .CtxIsPerson => .VBool(ctx_of(env)?.principal is .Person(_)),
+        .CtxIsAgent => .VBool(ctx_of(env)?.principal is .Agent { .. }),
+        .CtxAgentKindIs(wanted) => match ctx_of(env)?.principal {
+            .Agent { kind, .. } => .VBool(kind == wanted),
+            _ => .VBool(false),
+        },
+        .Unary { .. } | .Binary { .. } | .If { .. } | .OrElse { .. } => fail .BadExprId,
+    }
+}
+
+/// The value of a condition.
+priv fn eval_bool(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> bool fails { EvalError } {
+    bool_of(eval(pool, id, env)?)?
+}
+
+priv fn bool_of(v: temper_ir.Value) -> bool fails { EvalError } {
+    match v {
+        .VBool(b) => b,
+        _ => fail mismatch("bool", v),
+    }
+}
+
+priv fn unary(op: temper_ir.UnaryOp, move v: temper_ir.Value) -> temper_ir.Value fails { EvalError } {
+    match op {
+        .Not => .VBool(!bool_of(v)?),
+        .Neg => {
+            let n = int_of(v)?
+            try { .VInt(n.checked_neg()?) } catch { std.Overflow { .. } => fail .IntOverflow }
+        },
+        .IsSome => match v {
+            .VSome(_) => .VBool(true),
+            .VNone => .VBool(false),
+            _ => fail mismatch("option", v),
+        },
+        .MakeSome => .VSome(v),
+    }
+}
+
+/// The operators that read both sides.
+priv fn binary(op: temper_ir.BinaryOp, a: temper_ir.Value, b: temper_ir.Value) -> temper_ir.Value fails { EvalError } {
+    match op {
+        .Eq => .VBool(a == b),
+        .Ne => .VBool(a != b),
+        .Lt => .VBool(compare(a, b)? is .Less),
+        .Le => .VBool(!(compare(a, b)? is .Greater)),
+        .Gt => .VBool(compare(a, b)? is .Greater),
+        .Ge => .VBool(!(compare(a, b)? is .Less)),
+        .Add | .Sub | .Mul | .Div | .Mod => .VInt(arithmetic(op, int_of(a)?, int_of(b)?)?),
+        .And | .Or | .Implies => fail mismatch("a two-sided operator", a),
+    }
+}
+
+priv fn arithmetic(op: temper_ir.BinaryOp, a: i64, b: i64) -> i64 fails { EvalError } {
+    try {
+        match op {
+            .Add => a.checked_add(b)?,
+            .Sub => a.checked_sub(b)?,
+            .Mul => a.checked_mul(b)?,
+            .Div => a.checked_div(b)?,
+            _ => a.checked_rem(b)?,
+        }
+    } catch {
+        std.DivByZero { .. } => fail .DivByZero,
+        std.Overflow { .. } => fail .IntOverflow,
+    }
+}
+
+/// How two numbers, two times or two texts are ordered. Nothing else has an order.
+priv fn compare(a: temper_ir.Value, b: temper_ir.Value) -> Ordering fails { EvalError } {
+    match a {
+        .VInt(x) => if b is .VInt(y) { x.cmp(y) } else { fail mismatch("int", b) },
+        .VTime(x) => if b is .VTime(y) { x.cmp(y) } else { fail mismatch("time", b) },
+        .VStr(x) => if b is .VStr(y) { x.cmp(y) } else { fail mismatch("str", b) },
+        _ => fail mismatch("int, time or str", a),
+    }
+}
+
+priv fn int_of(v: temper_ir.Value) -> i64 fails { EvalError } {
+    match v {
+        .VInt(n) => n,
+        _ => fail mismatch("int", v),
+    }
+}
+
+priv fn row_of(env: EvalEnv) -> view temper_ir.Row fails { EvalError } {
+    match env.row { .Some(r) => r, .None => fail .MissingRow }
+}
+
+priv fn old_row_of(env: EvalEnv) -> view temper_ir.Row fails { EvalError } {
+    match env.old_row { .Some(r) => r, .None => fail .MissingOldRow }
+}
+
+priv fn new_row_of(env: EvalEnv) -> view temper_ir.Row fails { EvalError } {
+    match env.new_row { .Some(r) => r, .None => fail .MissingNewRow }
+}
+
+priv fn ctx_of(env: EvalEnv) -> view temper_ir.Ctx fails { EvalError } {
+    match env.ctx { .Some(c) => c, .None => fail .MissingCtx }
+}
+
+// A refusal here holds "$name", a fresh text: the checker reads `name.clone()` as a borrow of the pool.
+priv fn field_of(row: temper_ir.Row, name: str) -> temper_ir.Value fails { EvalError } {
+    match row.get(name) { .Some(v) => v.to_owned(), .None => fail .MissingField("$name") }
+}
+
+priv fn input_of(inputs: [temper_ir.FieldVal], name: str) -> temper_ir.Value fails { EvalError } {
+    match find_input(inputs, name) { .Some(v) => v.to_owned(), .None => fail .MissingInput("$name") }
+}
+
+priv fn find_input(inputs: [temper_ir.FieldVal], name: str) -> Option<view temper_ir.Value> {
+    for i in 0..inputs.len() { if inputs[i].name == name { return .Some(inputs[i].value) } }
+    .None
+}
+
+priv fn mismatch(expected: str, got: temper_ir.Value) -> EvalError {
+    .TypeMismatch { expected: expected.clone(), got: type_word(got) }
+}
+
+priv fn type_word(v: temper_ir.Value) -> str {
+    match v {
+        .VInt(_) => "int",
+        .VBool(_) => "bool",
+        .VStr(_) => "str",
+        .VStatus(_) => "status",
+        .VId(_) => "id",
+        .VUser(_) => "user",
+        .VTime(_) => "time",
+        .VNone | .VSome(_) => "option",
+    }
+}

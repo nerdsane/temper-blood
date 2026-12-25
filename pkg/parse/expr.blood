@@ -1,0 +1,162 @@
+namespace temper_parse
+
+/// What a parameter stands for in the expression it is read in.
+@derive(Copy, Eq)
+priv enum Role { Row, Input, Ctx, Old, New }
+
+priv struct Binding { priv name: str, priv role: Role }
+
+/// What an expression can name: the record it is about, its parameters, and a move's inputs.
+priv struct Site {
+    priv file: view File,
+    priv app: view temper_ir.AppIr,
+    priv record: view temper_ir.RecordIr,
+    priv bound: Vec<Binding>,
+    priv inputs: Vec<temper_ir.FieldDecl>,
+}
+
+/// What the name at `id` stands for, if it is a parameter.
+priv fn role_at(site: Site, id: NodeId) -> Option<Role> {
+    if shape(site.file, id) is .Name(name) {
+        for b in site.bound { if b.name == name { return .Some(b.role) } }
+    }
+    .None
+}
+
+priv fn is_role(site: Site, id: NodeId, role: Role) -> bool { role_at(site, id) is .Some(r) && r == role }
+
+priv fn lower_expr(site: Site, mut pool: temper_ir.ExprPool, id: NodeId) -> temper_ir.ExprId fails { ParseError } {
+    let pos = pos_of(site.file, id)
+    match shape(site.file, id) {
+        .Int(n) => pool.push(.Lit(.VInt(n))),
+        .Bool(b) => pool.push(.Lit(.VBool(b))),
+        .Text(s) => pool.push(.Lit(.VStr(s.clone()))),
+        .Name(name) => {
+            if role_at(site, id) is .Some(_) { fail wrong(pos, "`$name` can't stand alone: read one of its fields") }
+            pool.push(.Lit(named_value(site, name, pos)?))
+        },
+        .Dot { of, field } => pool.push(field_read(site, of, field, pos)?),
+        .Call { name, args } => lower_call(site, mut pool, id, name, args)?,
+        .Negative(arg) => {
+            let arg_e = lower_expr(site, mut pool, arg)?
+            pool.push(.Unary { op: .Neg, arg: arg_e })
+        },
+        .Infix { op, left, right } => {
+            let left_e = lower_expr(site, mut pool, left)?
+            let right_e = lower_expr(site, mut pool, right)?
+            pool.push(.Binary { op, left: left_e, right: right_e })
+        },
+        .Chain { op, links } => {
+            let all = lower_expr(site, mut pool, links[0])?
+            for i in 1..links.len() {
+                let next = lower_expr(site, mut pool, links[i])?
+                all = pool.push(.Binary { op, left: all, right: next })
+            }
+            all
+        },
+        .If { cond, yes, no } => {
+            let cond_e = lower_expr(site, mut pool, cond)?
+            let then_e = lower_expr(site, mut pool, yes)?
+            let else_e = lower_expr(site, mut pool, no)?
+            pool.push(.If { cond: cond_e, then_e, else_e })
+        },
+        .Record { .. } | .List(_) | .Lambda { .. } | .Applied { .. } | .Sum(_) | .Mapping { .. } =>
+            fail wrong(pos, "expected a single value: a number, a text, a bool, a status, an id or an option"),
+    }
+}
+
+/// `None`, or a status of the record.
+priv fn named_value(site: Site, name: str, pos: Pos) -> temper_ir.Value fails { ParseError } {
+    if name == "None" { return .VNone }
+    let status = bare_name(name)
+    if status != name && name != "${site.record.module_name}::$status" { fail wrong(pos, "unknown name `$name`") }
+    if !site.record.statuses.contains(status) { fail wrong(pos, "unknown name `$name`") }
+    .VStatus(status)
+}
+
+/// `t.sold`, `i.seats`, `c.now`, `old.sold` or `new.sold`.
+priv fn field_read(site: Site, of: NodeId, field: str, pos: Pos) -> temper_ir.ExprNode fails { ParseError } {
+    let .Some(role) = role_at(site, of) else { fail wrong(pos, "nothing here has a field `$field`") }
+    match role {
+        .Input => {
+            for f in site.inputs { if f.name == field { return .InputField(field.clone()) } }
+            fail wrong(pos, "this move's input has no field `$field`")
+        },
+        .Ctx => {
+            if field != "now" { fail wrong(pos, "the context has no field `$field` here") }
+            .CtxNow
+        },
+        .Row => if field == site.record.status_field { .RowStatus } else { .RowField(row_field(site, field, pos)?) },
+        .Old => if field == site.record.status_field { .OldStatus } else { .OldField(row_field(site, field, pos)?) },
+        .New => if field == site.record.status_field { .NewStatus } else { .NewField(row_field(site, field, pos)?) },
+    }
+}
+
+priv fn row_field(site: Site, field: str, pos: Pos) -> str fails { ParseError } {
+    check_field(site.record, field, pos)?
+    field.clone()
+}
+
+priv fn lower_call(
+    site: Site, mut pool: temper_ir.ExprPool, id: NodeId, name: str, args: Vec<NodeId>,
+) -> temper_ir.ExprId fails { ParseError } {
+    let pos = pos_of(site.file, id)
+    if about_caller(name) is .Some(node) {
+        if args.len() != 1 || !is_role(site, args[0], .Ctx) { fail wrong(pos, "`$name` takes the context alone") }
+        return pool.push(node.clone())
+    }
+    if name == "agent_kind" || name == "agent_kind_is" {
+        if args.len() != 2 || !is_role(site, args[0], .Ctx) { fail wrong(pos, "`$name` takes the context and a kind") }
+        return pool.push(.CtxAgentKindIs(listed_text(site.file, site.app.agent_kinds, args[1], "agent_kinds")?))
+    }
+    let unary: Option<temper_ir.UnaryOp> = match name {
+        "not" => .Some(.Not),
+        "is_some" => .Some(.IsSome),
+        "Some" => .Some(.MakeSome),
+        _ => .None,
+    }
+    if unary is .Some(op) {
+        if args.len() != 1 { fail wrong(pos, "`$name` takes one value") }
+        let arg = lower_expr(site, mut pool, args[0])?
+        return pool.push(.Unary { op, arg })
+    }
+    if name == "or_else" {
+        if args.len() != 2 { fail wrong(pos, "`or_else` takes an option and what stands in for `None`") }
+        let opt = lower_expr(site, mut pool, args[0])?
+        let fallback = lower_expr(site, mut pool, args[1])?
+        return pool.push(.OrElse { opt, fallback })
+    }
+    if duration_of(site.file, id)? is .Some(ms) { return pool.push(.Lit(.VInt(ms))) }
+    if site.record.find_predicate(name) is .Some(predicate) {
+        if args.len() != 2 || !is_role(site, args[0], .Row) || !is_role(site, args[1], .Ctx) {
+            fail wrong(pos, "`$name` takes this move's record and context")
+        }
+        return predicate.expr
+    }
+    fail wrong(pos, "unknown function `$name`")
+}
+
+/// What a function of the context alone reads. A module's answer has the cause of every other
+/// effect's, so `by_module_answer` is `by_effect_answer`.
+priv fn about_caller(name: str) -> Option<temper_ir.ExprNode> {
+    match name {
+        "by_request" => .Some(.CtxCauseIs(.ByRequest)),
+        "by_timer" => .Some(.CtxCauseIs(.ByTimer)),
+        "by_intent" => .Some(.CtxCauseIs(.ByIntent)),
+        "by_message" => .Some(.CtxCauseIs(.ByMessage)),
+        "by_effect_answer" | "by_module_answer" => .Some(.CtxCauseIs(.ByEffectAnswer)),
+        "is_person" => .Some(.CtxIsPerson),
+        "is_agent" => .Some(.CtxIsAgent),
+        "acting_for" => .Some(.CtxActingFor),
+        "now" => .Some(.CtxNow),
+        "own_id" => .Some(.CtxOwnId),
+        _ => .None,
+    }
+}
+
+/// The text at `id`, which must be one of `known`, the app's list `list_name`.
+priv fn listed_text(file: File, known: Vec<str>, id: NodeId, list_name: str) -> str fails { ParseError } {
+    let name = text_at(file, id)?
+    if !known.contains(name) { fail wrong(pos_of(file, id), "`$list_name` doesn't list `$name`") }
+    name
+}

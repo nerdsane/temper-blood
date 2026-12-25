@@ -1,0 +1,124 @@
+namespace temper_parse
+
+// Reads the parts of a declaration that are plain data: names, texts, lists and settings.
+
+/// The entries of a record written out, all of them named in `known`.
+priv fn settings(file: File, id: NodeId, what: str, known: Vec<str>) -> [Entry] from { file } fails { ParseError } {
+    let .Record { base, entries } = shape(file, id) else { fail wrong(pos_of(file, id), "expected $what as `{ .. }`") }
+    if base is .Some(b) { fail wrong(pos_of(file, b), "$what is written out whole, with no `...`") }
+    for e in entries {
+        if !known.contains(e.name) { fail wrong(e.pos, "$what has no setting `${e.name}` here") }
+    }
+    entries.view_of()
+}
+
+priv fn setting(entries: [Entry], name: str) -> Option<NodeId> {
+    for e in entries { if e.name == name { return .Some(e.value) } }
+    .None
+}
+
+/// The setting `name` of the record at `id`, which must have it.
+priv fn need(file: File, id: NodeId, entries: [Entry], name: str) -> NodeId fails { ParseError } {
+    setting(entries, name) ?? fail wrong(pos_of(file, id), "this leaves out `$name`")
+}
+
+priv fn text_at(file: File, id: NodeId) -> str fails { ParseError } {
+    if shape(file, id) is .Text(s) { return s.clone() }
+    fail wrong(pos_of(file, id), "expected a text in quotes")
+}
+
+priv fn name_at(file: File, id: NodeId, what: str) -> str fails { ParseError } {
+    if shape(file, id) is .Name(s) { return s.clone() }
+    fail wrong(pos_of(file, id), "expected $what")
+}
+
+priv fn bool_at(file: File, id: NodeId) -> bool fails { ParseError } {
+    if shape(file, id) is .Bool(b) { return b }
+    fail wrong(pos_of(file, id), "expected `true` or `false`")
+}
+
+priv fn list_at(file: File, id: NodeId) -> [NodeId] from { file } fails { ParseError } {
+    let .List(items) = shape(file, id) else { fail wrong(pos_of(file, id), "expected a list in `[ ]`") }
+    items.view_of()
+}
+
+priv fn texts_at(file: File, id: NodeId) -> Vec<str> fails { ParseError } {
+    let texts: Vec<str> = []
+    for item in list_at(file, id)? { texts.push(text_at(file, item)?) }
+    texts
+}
+
+/// `Some(x)` or `None`.
+priv fn option_at(file: File, id: NodeId) -> Option<NodeId> fails { ParseError } {
+    if shape(file, id) is .Name(s) && s == "None" { return .None }
+    if arg_of(file, id, "Some") is .Some(arg) { return .Some(arg) }
+    fail wrong(pos_of(file, id), "expected `Some(..)` or `None`")
+}
+
+/// The one argument of the call `name(x)`, or `.None` for anything else.
+priv fn arg_of(file: File, id: NodeId, name: str) -> Option<NodeId> {
+    if shape(file, id) is .Call { name: called, args } && called == name && args.len() == 1 { return .Some(args[0]) }
+    .None
+}
+
+/// A constructor of one argument, as `HasRole("owner")`.
+priv struct Built { priv name: str, priv arg: NodeId }
+
+priv fn built_at(file: File, id: NodeId, what: str) -> Built fails { ParseError } {
+    if shape(file, id) is .Call { name, args } && args.len() == 1 { return Built { name: name.clone(), arg: args[0] } }
+    fail wrong(pos_of(file, id), "expected $what")
+}
+
+/// A length of time in milliseconds: `seconds(5)`, `minutes(5)`, `hours(5)` or `millis(5)`.
+priv fn duration_at(file: File, id: NodeId) -> i64 fails { ParseError } {
+    if duration_of(file, id)? is .Some(ms) { return ms }
+    fail wrong(pos_of(file, id), "expected a length of time: `seconds(n)`, `minutes(n)`, `hours(n)` or `millis(n)`")
+}
+
+/// As `duration_at`, with `.None` for what isn't a length of time at all.
+priv fn duration_of(file: File, id: NodeId) -> Option<i64> fails { ParseError } {
+    let .Call { name, args } = shape(file, id) else { return .None }
+    let unit: i64 = match name {
+        "millis" => 1,
+        "seconds" => 1_000,
+        "minutes" => 60_000,
+        "hours" => 3_600_000,
+        _ => return .None,
+    }
+    if args.len() == 1 && shape(file, args[0]) is .Int(n) {
+        if n > std.i64.MAX / unit { fail wrong(pos_of(file, id), "this length of time is too long") }
+        return .Some(n * unit)
+    }
+    fail wrong(pos_of(file, id), "`$name` takes a whole number written out")
+}
+
+priv fn decl_of(module: Module, name: str) -> Option<view Decl> {
+    for i in 0..module.decls.len() { if module.decls[i].name == name { return .Some(module.decls[i]) } }
+    .None
+}
+
+/// The value the module gives `name`, if it declares one.
+priv fn val_of(module: Module, name: str) -> Option<NodeId> {
+    if decl_of(module, name) is .Some(d) && d.kind is .Val { .. } { return .Some(d.body) }
+    .None
+}
+
+/// The items of the list value `name`, or none if the module has no such value.
+priv fn listed(file: File, module: Module, name: str) -> Vec<NodeId> fails { ParseError } {
+    if val_of(module, name) is .Some(id) { return list_at(file, id)?.to_vec() }
+    []
+}
+
+priv fn module_of(file: File, name: str) -> Option<view Module> {
+    for i in 0..file.modules.len() { if file.modules[i].name == name { return .Some(file.modules[i]) } }
+    .None
+}
+
+/// Whether `id` is just the name `name`, of a type or of a value.
+priv fn is_name(file: File, id: NodeId, name: str) -> bool { shape(file, id) is .Name(s) && s == name }
+
+/// Adds `name` to the names `what` has already, refusing it a second time.
+priv fn claim(mut taken: Vec<str>, name: str, pos: Pos, what: str) fails { ParseError } {
+    if taken.contains(name) { fail wrong(pos, "a second $what is named `$name`") }
+    taken.push(name.clone())
+}
