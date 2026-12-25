@@ -1,0 +1,17 @@
+Package {
+    name: "temper_serve"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "ownership", caps: [] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "execution", caps: [] }
+        Dep { name: "temper_ir", caps: [] }
+        Dep { name: "temper_parse", caps: [] }
+        Dep { name: "temper_policy", caps: [] }
+        Dep { name: "temper_step", caps: [] }
+        Dep { name: "temper_admit", caps: [] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+}

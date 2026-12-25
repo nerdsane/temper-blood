@@ -1,0 +1,15 @@
+Workspace {
+    members: [
+        "vendor/verify"
+        "vendor/bsqlite"
+        "vendor/temperd/ownership"
+        "vendor/temperd/storage"
+        "vendor/temperd/execution"
+        "pkg/ir"
+        "pkg/parse"
+        "pkg/policy"
+        "pkg/step"
+        "pkg/admit"
+        "pkg/serve"
+    ]
+}

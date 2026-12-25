@@ -1,0 +1,14 @@
+Package {
+    name: "temper_admit"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "verify", caps: [] }
+        Dep { name: "temper_ir", caps: [] }
+        Dep { name: "temper_parse", caps: [] }
+        Dep { name: "temper_policy", caps: [] }
+        Dep { name: "temper_step", caps: [] }
+    ]
+    caps: []
+    test_caps: [.Fs]
+}

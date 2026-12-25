@@ -1,0 +1,5 @@
+.blood/
+/tmp/
+*.db
+*.db-wal
+*.db-shm

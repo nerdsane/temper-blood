@@ -1,0 +1,8 @@
+Package {
+    name: "temper_ir"
+    version: "0.1.0"
+    src: "."
+    deps: []
+    caps: []
+    test_caps: []
+}

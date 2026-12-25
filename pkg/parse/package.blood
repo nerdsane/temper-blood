@@ -1,0 +1,10 @@
+Package {
+    name: "temper_parse"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "temper_ir", caps: [] }
+    ]
+    caps: []
+    test_caps: [.Fs]
+}

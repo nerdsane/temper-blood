@@ -1,0 +1,11 @@
+Package {
+    name: "temper_step"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "temper_ir", caps: [] }
+        Dep { name: "temper_policy", caps: [] }
+    ]
+    caps: []
+    test_caps: []
+}
