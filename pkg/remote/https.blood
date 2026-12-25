@@ -1,0 +1,537 @@
+/// One HTTP/1.1 request to an `http://` or `https://` address, and its answer.
+///
+/// Each request has a connection of its own and says `Connection: close`. Over `https://` that is TLS
+/// 1.3, and the server's certificate must lead to an anchor in the trust store and carry the host's
+/// name. A redirect is handed back like any other answer, so a header never follows one to another
+/// server. This connects wherever the address points, private networks included. Whoever takes
+/// addresses from others has to judge them first.
+///
+/// An `HttpError` can end up in a log. It names the host and never holds the rest of the address, a
+/// header's value or a body, because those can be secrets. The request types have no `Show` for the
+/// same reason.
+namespace temper_remote
+
+@derive(Eq)
+pub struct Header { pub name: str, pub value: str }
+
+/// `Host`, `Content-Length` and `Connection` are written for the caller, who may not set them.
+@derive(Eq)
+pub struct HttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    /// How long everything may take, from the first connection to the last byte. The system looks up a
+    /// host's name at its own pace, which nothing can cut short.
+    pub timeout_ms: u64,
+    /// The longest body to take.
+    pub max_response_bytes: u64,
+}
+
+@derive(Eq)
+pub struct HttpResponse { pub status: u64, pub headers: Vec<Header>, pub body: Vec<u8> }
+
+/// The first header of this name, in whichever case the server wrote it.
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Why there is no answer. `sent` says that the server may have had the whole request.
+@derive(Eq, Show)
+pub enum HttpError {
+    InvalidUrl { reason: str },
+    /// The method or a header would not read as HTTP.
+    InvalidRequest { reason: str },
+    Dns { host: str, reason: str },
+    Connect { host: str, reason: str },
+    Tls { host: str, reason: str, sent: bool },
+    Timeout { host: str, sent: bool },
+    /// The connection broke or ended before the answer did.
+    Cut { host: str, reason: str, sent: bool },
+    TooLarge { host: str, limit: u64 },
+    BadResponse { host: str, reason: str },
+}
+
+/// Whether the server may have done what was asked. If not, it is safe to ask again.
+pub fn HttpError.may_have_happened(e: HttpError) -> bool {
+    match e {
+        .InvalidUrl { .. } | .InvalidRequest { .. } | .Dns { .. } | .Connect { .. } => false,
+        .Tls { sent, .. } | .Timeout { sent, .. } | .Cut { sent, .. } => sent,
+        .TooLarge { .. } | .BadResponse { .. } => true,
+    }
+}
+
+/// Send a request. Over `https://` this trusts what the system trusts, and reads that anew each time.
+pub fn send_http(req: HttpRequest) -> HttpResponse needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { HttpError } {
+    let url = parse_url(req.url)?
+    let roots = if url.secure { system_roots(url.host)? } else { tls.TrustStore.new() }
+    send_http_with_roots(req, roots)?
+}
+
+/// Send a request, and over `https://` trust only these anchors.
+pub fn send_http_with_roots(req: HttpRequest, roots: tls.TrustStore) -> HttpResponse needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random } fails { HttpError } {
+    let url = parse_url(req.url)?
+    let bytes = request_bytes(req, url)?
+    let reply = Reply {
+        host: url.host.clone(),
+        got: std.bytes.Bytes.new(),
+        at: 0,
+        part: .Head,
+        no_body: req.method == "HEAD",
+        limit: req.max_response_bytes,
+        status: 0,
+        headers: [],
+        body: std.bytes.Bytes.new(),
+    }
+    let poller = std.sys.Poll.open() catch { e => fail .Cut { host: url.host.clone(), reason: e.kind.message(), sent: false } }
+    defer close_poller(mut poller)
+    let until = deadline(std.sys.Clock.now(), req.timeout_ms)
+    let fd = dial(url, mut poller, until)?
+    if url.secure {
+        talk_tls(move fd, url, roots, bytes, mut poller, until, mut reply)?
+    } else {
+        talk_plain(move fd, url, bytes, mut poller, until, mut reply)?
+    }
+    HttpResponse { status: reply.status, headers: reply.headers, body: reply.body.into_vec() }
+}
+
+/// What the system trusts, for a server named `host`.
+priv fn system_roots(host: str) -> tls.TrustStore needs { std.sys.TlsRoots } fails { HttpError } {
+    tls.TrustStore.system() catch { e => fail .Tls { host: host.clone(), reason: "the system's trust anchors: $e", sent: false } }
+}
+
+priv fn deadline(now_ns: u64, timeout_ms: u64) -> u64 {
+    if timeout_ms >= (std.u64.MAX - now_ns) / 1_000_000 { std.u64.MAX } else { now_ns + timeout_ms * 1_000_000 }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // Closing fails only if it is closed already.
+    let _ = (try std.sys.Poll.close(mut p)).is_ok()
+}
+
+// ---- Addresses
+
+/// `host` is a name in small letters, or an IP address without brackets. `target` is the path and the
+/// query, as they were written. `name` is the host as a certificate has it.
+@derive(Eq, Show)
+priv struct Url { priv secure: bool, priv name: tls.ServerName, priv host: str, priv port: u16, priv target: str }
+
+priv fn parse_url(text: str) -> Url fails { HttpError } {
+    for i in 0..text.len() {
+        if text.byte(i) <= ' ' || text.byte(i) >= 0x7f { fail bad_url("it has a space, a control character or a letter outside ASCII") }
+    }
+    let whole = text.split("#")[0]
+    let mark = std.text.find(whole, "://") catch { std.NotFound => fail bad_url("it does not start with http:// or https://") }
+    let secure = if std.text.eq_ignore_ascii_case(whole[0..mark], "https") {
+        true
+    } else if std.text.eq_ignore_ascii_case(whole[0..mark], "http") {
+        false
+    } else {
+        fail bad_url("it does not start with http:// or https://")
+    }
+    let from = mark + 3
+    let to = std.bytes.find_byte2(whole, from, whole.len(), '/', '?')
+    let place: str = whole[from..to].clone()
+    let rest: str = whole[to..].clone()
+    // Some readers take what is before an `@` for the host, and it can be a password.
+    if place.contains("@") { fail bad_url("it has a user name in it") }
+
+    // The colons of an IPv6 address are inside its brackets.
+    let after = if place.starts_with("[") { std.bytes.find_byte(place, 0, place.len(), ']') } else { 0 }
+    let colon = std.bytes.find_byte(place, after, place.len(), ':')
+    let port: u64 = if colon == place.len() {
+        if secure { 443 } else { 80 }
+    } else {
+        std.num.parse_u64(place[colon + 1..]) catch { std.Malformed { .. } | std.Overflow => fail bad_url("its port is not a number") }
+    }
+    if port == 0 || port > 65_535 { fail bad_url("its port is not from 1 to 65535") }
+    let host: str = place[0..colon].clone()
+    if host.contains(":") && !host.starts_with("[") { fail bad_url("an IPv6 address goes in brackets") }
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail bad_url("its host is neither a name nor an IP address") }
+    Url {
+        secure,
+        host: match name { .Dns { name: plain } => plain.clone(), .Ip4 { .. } => host.clone(), .Ip6 { .. } => host[1..host.len() - 1].clone() },
+        name,
+        port: port.to_u16(),
+        target: if rest.starts_with("/") { rest } else { "/$rest" },
+    }
+}
+
+priv fn bad_url(reason: str) -> HttpError { .InvalidUrl { reason: reason.clone() } }
+
+/// What the `Host` header says: the host, and the port if it is not the usual one.
+priv fn authority(u: Url) -> str {
+    let host = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+    if u.port == (if u.secure { 443 } else { 80 }) { host } else { "$host:${u.port}" }
+}
+
+// ---- The request
+
+priv fn request_bytes(req: HttpRequest, url: Url) -> std.bytes.Bytes fails { HttpError } {
+    if !is_token(req.method) { fail bad_request("the method is not a word") }
+    let out = std.bytes.Bytes.with_capacity(req.body.len() + 1_024)
+    out.push_str("${req.method} ${url.target} HTTP/1.1\r\nHost: ${authority(url)}\r\nConnection: close\r\n")
+    for h in req.headers {
+        if !is_token(h.name) { fail bad_request("a header's name is not a word") }
+        // A line break in a value would start another header, or another request.
+        if std.bytes.of_str(h.value).any({ b => (b < ' ' && b != '\t') || b == 0x7f }) { fail bad_request("the header ${h.name} has a control character in it") }
+        for own in ["Host", "Connection", "Content-Length", "Transfer-Encoding"] {
+            if std.text.eq_ignore_ascii_case(h.name, own) { fail bad_request("the header $own is written for you") }
+        }
+        out.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if !req.body.is_empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        out.push_str("Content-Length: ${req.body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(req.body)
+    out
+}
+
+priv fn bad_request(reason: str) -> HttpError { .InvalidRequest { reason: reason.clone() } }
+
+/// Whether HTTP takes this for a method's or a header's name.
+priv fn is_token(text: str) -> bool {
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && std.bytes.find_byte("!#$%&'*+-.^_`|~", 0, 15, c) == 15 { return false }
+    }
+    !text.is_empty()
+}
+
+// ---- The connection
+
+/// Wait until the socket is ready. False once the time is up.
+priv fn wait_for(mut poller: std.sys.Poller, fd: std.os.BorrowedFd, interest: std.sys.Interest, until: u64) -> bool needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    while events.is_empty() && now < until {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now))?
+        now = std.sys.Clock.now()
+    }
+    std.sys.Poll.deregister_fd(mut poller, fd)?
+    !events.is_empty()
+}
+
+/// Wait until there is more to read, or room for the rest of the request.
+priv fn wait_to_talk(mut poller: std.sys.Poller, fd: std.os.BorrowedFd, writing: bool, until: u64) -> bool needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let reading = std.sys.Interest.of(.Readable)
+    wait_for(mut poller, fd, if writing { reading.with(.Writable) } else { reading }, until)?
+}
+
+/// Connect to the first of the host's addresses that answers. Each gets an even share of the time that
+/// is left, so one that is silent does not use up the others'.
+priv fn dial(url: Url, mut poller: std.sys.Poller, until: u64) -> std.os.Fd needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } fails { HttpError } {
+    let all = addresses(url)?
+    let why: HttpError = .Dns { host: url.host.clone(), reason: "it has no address" }
+    for i in 0..all.len() {
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Timeout { host: url.host.clone(), sent: false } }
+        let share = now + (until - now) / (all.len() - i)
+        let fd = connect(url.host, all[i], mut poller, share) catch { e => {
+            why = e
+            continue
+        } }
+        return fd
+    }
+    fail why
+}
+
+priv fn addresses(url: Url) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { HttpError } {
+    // `localhost` is this machine, whatever a name server says.
+    if url.host == "localhost" { return [std.sys.SocketAddr.localhost(url.port), std.sys.SocketAddr.localhost_v6(url.port)] }
+    if (try std.sys.IpAddr.parse(url.host)) is .Ok(ip) { return [std.sys.SocketAddr.from_ip(ip, url.port)] }
+    let found = std.sys.Dns.resolve(url.host) catch { e => fail .Dns { host: url.host.clone(), reason: dns_reason(e) } }
+    let out: Vec<std.sys.SocketAddr> = []
+    for text in found { if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { out.push(std.sys.SocketAddr.from_ip(ip, url.port)) } }
+    out
+}
+
+priv fn dns_reason(e: std.sys.DnsError) -> str {
+    match e {
+        .InvalidHost { .. } => "it is not a host's name",
+        .NotFound { .. } => "there is no such host",
+        .TemporaryFailure { .. } => "the name server did not answer",
+        .ServerFailure { .. } => "the name server failed",
+        .OutOfMemory { .. } => "the resolver ran out of memory",
+        .Platform { code, .. } => "the resolver failed with $code",
+    }
+}
+
+priv fn connect(host: str, address: std.sys.SocketAddr, mut poller: std.sys.Poller, until: u64) -> std.os.Fd needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { HttpError } {
+    let started = std.sys.Net.connect_start(address) catch { e => fail .Connect { host: host.clone(), reason: e.kind.message() } }
+    match move started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            let ready = wait_for(mut poller, fd.borrow(), std.sys.Interest.of(.Writable), until) catch { e => fail .Connect { host: host.clone(), reason: e.kind.message() } }
+            if !ready { fail .Timeout { host: host.clone(), sent: false } }
+            std.sys.Net.connect_finish(fd) catch { e => fail .Connect { host: host.clone(), reason: e.kind.message() } }
+            fd
+        }
+    }
+}
+
+/// The most to read at once, in bytes.
+priv const READ: u64 = 65_536
+
+priv fn talk_plain(move fd: std.os.Fd, url: Url, request: std.bytes.Bytes, mut poller: std.sys.Poller, until: u64, mut reply: Reply) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { HttpError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let at: u64 = 0
+    // A server may refuse a long body and hang up before it has all of it. Its answer still counts.
+    let refused = false
+    loop {
+        while at < request.len() && !refused {
+            at += std.sys.Net.send_from(fd, request, at) catch { e => {
+                refused = !(e.kind is .WouldBlock)
+                break
+            } }
+        }
+        let sent = at == request.len()
+        let n = std.sys.Net.recv_upto(fd, mut reply.got, READ) catch { e => {
+            if !(e.kind is .WouldBlock) { fail .Cut { host: url.host.clone(), reason: e.kind.message(), sent } }
+            let ready = wait_to_talk(mut poller, fd.borrow(), !sent && !refused, until) catch { e => fail .Cut { host: url.host.clone(), reason: e.kind.message(), sent } }
+            if !ready { fail .Timeout { host: url.host.clone(), sent } }
+            continue
+        } }
+        if reply.read(n == 0)? { return }
+        if n == 0 { fail .Cut { host: url.host.clone(), reason: "the connection ended before the answer did", sent } }
+        if std.sys.Clock.now() >= until { fail .Timeout { host: url.host.clone(), sent } }
+    }
+}
+
+priv fn talk_tls(move fd: std.os.Fd, url: Url, roots: tls.TrustStore, request: std.bytes.Bytes, mut poller: std.sys.Poller, until: u64, mut reply: Reply) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { HttpError } {
+    let opened = open_tls(move fd, url, roots, mut poller, until)?
+    // This takes the whole request at once. Each read then sends on what the socket had no room for.
+    let (started, taken) = opened.write(request)
+    if taken is .Failed(error) {
+        started.close()
+        fail .Tls { host: url.host.clone(), reason: "$error", sent: false }
+    }
+    loop (stream: tls.io.Stream = started) {
+        let (next, flow) = stream.read(mut reply.got)
+        let sent = !next.wants_write()
+        let late = std.sys.Clock.now() >= until
+        let end: Option<HttpError> = match flow {
+            .Moved { .. } | .Ended => match (try reply.read(flow is .Ended)) {
+                .Ok(true) => {
+                    // The answer is whole, so it no longer matters if the server hears the goodbye.
+                    let _ = next.shutdown_write().close()
+                    return
+                }
+                .Ok(false) if flow is .Ended => .Some(.Cut { host: url.host.clone(), reason: "the connection ended before the answer did", sent }),
+                .Ok(false) if late => .Some(.Timeout { host: url.host.clone(), sent }),
+                .Ok(false) => .None,
+                .Err(e) => .Some(e.clone()),
+            },
+            .Blocked => match (try wait_to_talk(mut poller, next.borrow_fd(), next.wants_write(), until)) {
+                .Ok(true) => .None,
+                .Ok(false) => .Some(.Timeout { host: url.host.clone(), sent }),
+                .Err(e) => .Some(.Cut { host: url.host.clone(), reason: e.kind.message(), sent }),
+            },
+            // A stream that fails forgets what it had left to send, so the server may have it all.
+            .Failed(error) => .Some(.Tls { host: url.host.clone(), reason: "$error", sent: true }),
+        }
+        if end is .Some(e) {
+            next.close()
+            fail e.clone()
+        }
+        continue(next)
+    }
+}
+
+/// Shake hands, and make sure of who is on the other side.
+priv fn open_tls(move fd: std.os.Fd, url: Url, roots: tls.TrustStore, mut poller: std.sys.Poller, until: u64) -> tls.io.Stream needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { HttpError } {
+    let seed = std.sys.Random.bytes(32) catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls { host: url.host.clone(), reason: "the system gave no random bytes", sent: false }
+    } }
+    let config = tls.ClientConfig { server_name: url.name.clone(), roots: roots.clone(), alpn: ["http/1.1"] }
+    let start = tls.io.Handshake.client_manual(move config, move fd, tls.array32(seed), std.sys.Clock.wall())
+    loop (shake: tls.io.Handshake = start) {
+        let step = shake.advance() catch { e => fail .Tls { host: url.host.clone(), reason: "$e", sent: false } }
+        match move step {
+            .Open { stream } => return stream,
+            .Waiting { hs } => {
+                let ready = wait_to_talk(mut poller, hs.borrow_fd(), hs.wants_write(), until) catch { e => {
+                    hs.close()
+                    fail .Cut { host: url.host.clone(), reason: e.kind.message(), sent: false }
+                } }
+                if !ready {
+                    hs.close()
+                    fail .Timeout { host: url.host.clone(), sent: false }
+                }
+                continue(hs)
+            }
+        }
+    }
+}
+
+// ---- The answer
+
+/// The longest headers of an answer, and the longest line between two chunks. They are held in memory
+/// before anything is known about them, so they need an end that the server does not choose.
+priv const HEAD_MAX: u64 = 65_536
+
+/// What comes next in an answer.
+@derive(Copy, Eq, Show)
+priv enum Part {
+    Head,
+    /// This many bytes, and then nothing.
+    Body { left: u64 },
+    ChunkSize,
+    Chunk { left: u64 },
+    ChunkEnd,
+    /// Headers after the last chunk, which nobody asked for.
+    Trailer,
+    /// Everything until the connection ends.
+    ToEnd,
+    Whole,
+}
+
+/// An answer that is still coming in. What is before `at` in `got` has been read.
+priv struct Reply {
+    priv host: str,
+    priv got: std.bytes.Bytes,
+    priv at: u64,
+    priv part: Part,
+    priv no_body: bool,
+    priv limit: u64,
+    priv status: u64,
+    priv headers: Vec<Header>,
+    priv body: std.bytes.Bytes,
+}
+
+/// Read what has come. True once the answer is whole. `ended` says that no more will come.
+priv fn Reply.read(mut r: Reply, ended: bool) -> bool fails { HttpError } {
+    while r.step()? {}
+    r.got.consume(r.at)
+    r.at = 0
+    if ended && r.part is .ToEnd { r.part = .Whole }
+    r.part is .Whole
+}
+
+/// Read one part. False if that takes more bytes, or if there is nothing left to read.
+priv fn Reply.step(mut r: Reply) -> bool fails { HttpError } {
+    match r.part {
+        .Head => {
+            let end = std.bytes.find(r.got.view_of(), r.at, r.got.len(), "\r\n\r\n")
+            if end - r.at > HEAD_MAX { fail r.bad("its headers are too long") }
+            if end == r.got.len() { return false }
+            let head = std.text.from_utf8_lossy(r.got.view_range(r.at, end))
+            r.at = end + 4
+            r.read_head(head)?
+            true
+        }
+        .Body { left: 0 } => { r.part = .Whole; true }
+        .Body { left } => {
+            let n = r.keep(left)?
+            r.part = .Body { left: left - n }
+            n > 0
+        }
+        .ChunkSize => {
+            let .Some(line) = r.line()? else { return false }
+            let size = chunk_size(line) ?? { fail r.bad("a chunk has no size") }
+            if size > r.limit - r.body.len() { fail .TooLarge { host: r.host.clone(), limit: r.limit } }
+            r.part = if size == 0 { .Trailer } else { .Chunk { left: size } }
+            true
+        }
+        .Chunk { left } => {
+            let n = r.keep(left)?
+            r.part = if n == left { .ChunkEnd } else { .Chunk { left: left - n } }
+            n > 0
+        }
+        .ChunkEnd => {
+            let .Some(line) = r.line()? else { return false }
+            if !line.is_empty() { fail r.bad("a chunk is longer than it says") }
+            r.part = .ChunkSize
+            true
+        }
+        .Trailer => {
+            let .Some(line) = r.line()? else { return false }
+            if line.is_empty() { r.part = .Whole }
+            true
+        }
+        .ToEnd => r.keep(std.u64.MAX)? > 0,
+        .Whole => false,
+    }
+}
+
+priv fn Reply.bad(r: Reply, reason: str) -> HttpError { .BadResponse { host: r.host.clone(), reason: reason.clone() } }
+
+/// Move up to `most` bytes to the body, and say how many there were.
+priv fn Reply.keep(mut r: Reply, most: u64) -> u64 fails { HttpError } {
+    let n = std.num.min(most, r.got.len() - r.at)
+    if n > r.limit - r.body.len() { fail .TooLarge { host: r.host.clone(), limit: r.limit } }
+    r.body.push_bytes(r.got.view_range(r.at, r.at + n))
+    r.at += n
+    n
+}
+
+/// The next line, once all of it is here.
+priv fn Reply.line(mut r: Reply) -> Option<str> fails { HttpError } {
+    let end = std.bytes.find(r.got.view_of(), r.at, r.got.len(), "\r\n")
+    if end - r.at > HEAD_MAX { fail r.bad("a line between its chunks is too long") }
+    if end == r.got.len() { return .None }
+    let line = std.text.from_utf8_lossy(r.got.view_range(r.at, end))
+    r.at = end + 2
+    .Some(line)
+}
+
+/// The number at the start of a chunk's first line. An extension may follow it, which means nothing here.
+priv fn chunk_size(line: str) -> Option<u64> {
+    let digits = line.split(";")[0].trim()
+    // Fifteen digits are more than any memory holds, and fit in 64 bits.
+    if digits.is_empty() || digits.len() > 15 { return .None }
+    let size: u64 = 0
+    for i in 0..digits.len() { size = size * 16 + std.enc.hex_nibble(digits.byte(i))?.to_u64() }
+    .Some(size)
+}
+
+/// Read the status and the headers, and find out how the body ends.
+priv fn Reply.read_head(mut r: Reply, head: str) fails { HttpError } {
+    let lines = head.split("\r\n")
+    r.status = status_of(lines[0]) ?? { fail r.bad("it does not start as an HTTP/1.1 answer does") }
+    r.headers = []
+    let length: Option<u64> = .None
+    let chunked = false
+    for line in lines[1..] {
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || !is_token(line[0..colon]) { fail r.bad("a header has no name") }
+        let name: str = line[0..colon].clone()
+        let value: str = line[colon + 1..].trim().clone()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let digits = !value.is_empty() && !std.bytes.of_str(value).any({ b => b < '0' || b > '9' })
+            if !digits { fail r.bad("its Content-Length is not a number") }
+            let n = std.num.parse_u64(value) ?? std.u64.MAX
+            if length is .Some(other) && other != n { fail r.bad("it has two Content-Lengths") }
+            length = .Some(n)
+        }
+        if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            if chunked || !std.text.eq_ignore_ascii_case(value, "chunked") { fail r.bad("its Transfer-Encoding is not chunked") }
+            chunked = true
+        }
+        r.headers.push(Header { name, value })
+    }
+    // Two answers to where the body ends are none.
+    if chunked && length.is_some() { fail r.bad("it has a Content-Length and is chunked") }
+    if r.status == 101 { fail r.bad("it changes to another protocol") }
+    // `100 Continue` and its kind come before the answer.
+    if r.status < 200 { return }
+    if r.no_body || r.status == 204 || r.status == 304 { r.part = .Whole; return }
+    if chunked { r.part = .ChunkSize; return }
+    let .Some(n) = length else { r.part = .ToEnd; return }
+    if n > r.limit { fail .TooLarge { host: r.host.clone(), limit: r.limit } }
+    r.part = .Body { left: n }
+}
+
+/// The status in `HTTP/1.1 200 OK`.
+priv fn status_of(line: str) -> Option<u64> {
+    let words = line.split(" ")
+    if words.len() < 2 || (words[0] != "HTTP/1.1" && words[0] != "HTTP/1.0") || words[1].len() != 3 { return .None }
+    let status = (try std.num.parse_u64(words[1])).ok()?
+    if status < 100 { .None } else { .Some(status) }
+}

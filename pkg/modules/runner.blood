@@ -1,0 +1,333 @@
+/// Runs the modules an automaton brings, outside this process: each call is one envelope out and one answer
+/// back, with a time and a size it may not pass. A module keeps nothing from one call to the next.
+///
+/// `tools/wasm_runner.mjs` is the runner that both ways here are made for. It tells a missing module and a
+/// wrong hash apart from other failures by its exit code or its HTTP status.
+///
+/// Every call waits for its answer, so a caller that also has other work should leave it to a task.
+namespace temper_modules
+
+@derive(Eq, Show)
+pub enum RunnerConfig {
+    /// No module runs. Signing and verifying are done as `builtin.blood` says, and nothing else is.
+    Disabled,
+    /// Start `cmd` for each call, with `wasm_dir` as its last argument. The envelope goes in on stdin, so
+    /// that no key is in the process list, and the environment is empty, so that none of this server's own
+    /// secrets are in it. `wasm_dir` may be empty for a runner that finds its modules by itself.
+    Process { cmd: Vec<str>, wasm_dir: str, timeout_ms: u64, max_output_bytes: u64 },
+    /// POST each envelope to a runner that stays up on this machine. It has to check the hashes, because
+    /// this side never sees the files.
+    Http { host: str, port: u16, path: str, timeout_ms: u64, max_output_bytes: u64 },
+}
+
+/// Run a module that works on its inputs alone. `inputs_json` is a JSON object, and so is what comes back.
+/// A module that is declared to call destinations runs too, but a runner gives it no way to reach one.
+pub fn run_pure(
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, inputs_json: str,
+) -> PureOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
+    if !(decl.form is .Pure | .Calling(_)) { fail wrong_form(decl) }
+    if config is .Disabled { fail .NotConfigured { module: decl.name.clone(), why: "it has no module runner" } }
+    let .Some(input) = object_text(inputs_json) else {
+        fail .ExecutionFailed { module: decl.name.clone(), why: "its inputs are not a JSON object" }
+    }
+    let answer = ask(config, envelope(.Pure, decl, input, .None, Map.new()))?
+    let .Some(output_json) = object_text(answer) else { fail bad(decl.name, "it is not a JSON object") }
+    PureOutcome { output_json }
+}
+
+/// Have a module sign a request. `keys` are those the integration names, in its order. The path that comes
+/// back is the module's, so whoever sends it checks again that the path may be asked for.
+pub fn run_signing(
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>,
+) -> SignedRequest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
+    if !(decl.form is .Signing) { fail wrong_form(decl) }
+    if config is .Disabled { return sign_builtin(decl.name, req, keys)? }
+    let answer = ask(config, envelope(.Sign, decl, "null", .Some(req.clone()), keys))?
+    let signed = std.json.decode<SignedRequest>(answer) catch { std.json.Bad { .. } =>
+        fail bad(decl.name, "it is not a request with a method, a path, headers and a body")
+    }
+    if !is_sendable(signed) { fail bad(decl.name, "it is not a request that may be sent") }
+    signed
+}
+
+/// Have a module say whether an incoming request is to be believed. `keys` are those the route names. An
+/// outcome that is not `ok` is an answer too: an error means that nobody checked.
+pub fn run_verifying(
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>,
+) -> VerifyOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
+    if !(decl.form is .Verifying) { fail wrong_form(decl) }
+    if config is .Disabled { return verify_builtin(req, keys) }
+    let answer = ask(config, envelope(.Verify, decl, "null", .Some(req.clone()), keys))?
+    let said = std.json.decode<VerifyOutcome>(answer) catch { std.json.Bad { .. } =>
+        fail bad(decl.name, "it does not have ok, reason and inputs_json")
+    }
+    if repeats_key(said, keys) { fail bad(decl.name, "it repeats a key") }
+    if !said.ok { return turned_away(said.reason) }
+    let .Some(inputs_json) = object_text(said.inputs_json) else { fail bad(decl.name, "its inputs_json is not a JSON object") }
+    VerifyOutcome { ok: true, reason: said.reason, inputs_json }
+}
+
+priv fn envelope(
+    kind: ModuleKind, decl: temper_ir.ModuleDecl, input: str, move request: Option<WireRequest>, keys: Map<str, str>,
+) -> RunnerEnvelope {
+    RunnerEnvelope { kind, module: decl.name.clone(), source_hash: decl.source_hash.clone(), input: input.clone(), request, keys: keys.clone() }
+}
+
+/// A module gets what its form allows, so that no key reaches one that was not declared to have it.
+priv fn wrong_form(decl: temper_ir.ModuleDecl) -> ModuleError {
+    .ExecutionFailed { module: decl.name.clone(), why: "the automaton declares it for other work than this" }
+}
+
+priv fn bad(module: str, why: str) -> ModuleError { .BadResponse { module: module.clone(), why: why.clone() } }
+
+// ---- One call
+
+/// What an error about a call may say. The envelope is not in it.
+priv struct Call { module: str, declared: str, timeout_ms: u64, max_bytes: u64 }
+
+/// The time in nanoseconds. A timeout of 0 would mean none at all to the calls below.
+priv fn Call.nanos(c: Call) -> u64 { std.num.clamp(c.timeout_ms, 1, std.u64.MAX / 1_000_000) * 1_000_000 }
+
+priv fn Call.failed(c: Call, why: str) -> ModuleError { .ExecutionFailed { module: c.module.clone(), why: why.clone() } }
+
+priv fn Call.misset(c: Call, why: str) -> ModuleError { .NotConfigured { module: c.module.clone(), why: why.clone() } }
+
+priv fn Call.unknown(c: Call) -> ModuleError { .UnknownModule { module: c.module.clone() } }
+
+priv fn Call.mismatch(c: Call) -> ModuleError { .HashMismatch { module: c.module.clone(), declared: c.declared.clone() } }
+
+priv fn Call.timed_out(c: Call) -> ModuleError { .Timeout { module: c.module.clone(), after_ms: c.timeout_ms } }
+
+priv fn Call.too_large(c: Call) -> ModuleError { .OutputTooLarge { module: c.module.clone(), max_bytes: c.max_bytes } }
+
+/// Send `e` to the runner and return what the module answered.
+priv fn ask(
+    config: RunnerConfig, e: RunnerEnvelope,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
+    // The name becomes a file's name.
+    let plain = std.bytes.of_str(e.module).all { b =>
+        (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '-'
+    }
+    if e.module.is_empty() || !plain { fail .UnknownModule { module: e.module.clone() } }
+    let answer = match config {
+        .Disabled => fail .NotConfigured { module: e.module.clone(), why: "it has no module runner" },
+        .Process { cmd, wasm_dir, timeout_ms, max_output_bytes } => {
+            let c = Call { module: e.module.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
+            c.check_file(wasm_dir)?
+            c.ask_process(cmd, wasm_dir, e.encode())?
+        },
+        .Http { host, port, path, timeout_ms, max_output_bytes } => {
+            let c = Call { module: e.module.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
+            c.ask_http(host, port, path, e.encode())?
+        },
+    }
+    answer.to_str() catch { std.Malformed { .. } => fail bad(e.module, "it is not UTF-8") }
+}
+
+/// Refuse a module whose file is missing, or is not the one that was declared. The runner reads the file
+/// again, so `tools/wasm_runner.mjs` checks the hash of the very bytes it runs as well.
+priv fn Call.check_file(c: Call, wasm_dir: str) needs { std.sys.Fs } fails { ModuleError } {
+    if wasm_dir.is_empty() { return }
+    let wasm = std.sys.Fs.read("$wasm_dir/${c.module}.wasm") catch { e =>
+        if e.kind is .NotFound { fail c.unknown() } else { fail c.failed("its file can't be read") }
+    }
+    if !std.enc.hex_str(std.hash.blake3(wasm)).starts_with(c.declared) { fail c.mismatch() }
+}
+
+// ---- A process for each call
+
+/// The exit codes of `tools/wasm_runner.mjs` that mean something more than a failure.
+priv const EXIT_UNKNOWN: u8 = 66
+priv const EXIT_MISMATCH: u8 = 67
+
+priv fn Call.ask_process(
+    c: Call, cmd: Vec<str>, wasm_dir: str, sealed: str,
+) -> std.bytes.Bytes needs { std.sys.Process } fails { ModuleError } {
+    if cmd.is_empty() { fail c.misset("its module runner has no command") }
+    let args = cmd.slice(1, cmd.len())
+    if !wasm_dir.is_empty() { args.push(wasm_dir.clone()) }
+    // A runner that ends before it has read everything must not end this process too.
+    let quiet = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail c.failed("its runner can't be started") }
+    defer std.sys.SigpipeGuard.restore(move quiet)
+    let child = std.sys.spawn_stdin(std.sys.Command {
+        program: cmd[0].clone(),
+        args,
+        cwd: "",
+        env: .Some([]),
+        stdout: .Capture,
+        // Nobody may read this: a runner that fails can print what it was given.
+        stderr: .Null,
+        timeout_ns: c.nanos(),
+    }) catch { std.sys.IoError { .. } => fail c.failed("its runner can't be started") }
+    let heard = try c.hear_process(mut child, sealed)
+    let answer = match move heard {
+        .Ok(bytes) => bytes,
+        .Err(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail e
+        },
+    }
+    let exit = std.sys.PipeChild.close_exit(move child) catch { e => fail c.process_error(e) }
+    match exit {
+        .Code { code: 0 } => answer,
+        .Code { code } if code == EXIT_UNKNOWN => fail c.unknown(),
+        .Code { code } if code == EXIT_MISMATCH => fail c.mismatch(),
+        .Code { code } => fail c.failed("its runner ended with code $code"),
+        .Signal { number } => fail c.failed("its runner was ended by signal $number"),
+        .Unknown => fail c.failed("its runner ended, and nobody knows how"),
+    }
+}
+
+/// Give the runner its envelope and read all it says.
+priv fn Call.hear_process(
+    c: Call, mut child: std.sys.PipeChild, sealed: str,
+) -> std.bytes.Bytes needs { std.sys.Process } fails { ModuleError } {
+    // One that stops reading may still have answered. Its exit code tells.
+    child.write_all(sealed) catch { e => if !(e.kind is .BrokenPipe) { fail c.process_error(e) } }
+    child.close_stdin()
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_some(mut heard) catch { e => fail c.process_error(e) }
+        if heard.len() > c.max_bytes { fail c.too_large() }
+        if n == 0 { break }
+    }
+    heard
+}
+
+priv fn Call.process_error(c: Call, e: std.sys.IoError) -> ModuleError {
+    if e.kind is .TimedOut { c.timed_out() } else { c.failed("its runner stopped in the middle") }
+}
+
+// ---- A runner that stays up
+
+/// A runner's answer starts with a few short headers, and they are read before anything is known of them.
+priv const HEAD_MAX: u64 = 16_384
+
+priv fn Call.ask_http(
+    c: Call, host: str, port: u16, path: str, sealed: str,
+) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ModuleError } {
+    let .Some(address) = loopback(host, port) else {
+        // The envelope goes in the clear, so on a network anyone on the way could read the keys.
+        fail c.misset("its module runner has to be on this machine, at a loopback address")
+    }
+    if !path.starts_with("/") || std.bytes.of_str(path).any({ b => b <= ' ' || b >= 127 }) {
+        fail c.misset("its module runner's path does not read as one")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST $path HTTP/1.1\r\nHost: localhost:$port\r\nContent-Type: application/json\r\nContent-Length: ${sealed.len()}\r\nConnection: close\r\n\r\n")
+    out.push_str(sealed)
+
+    let now = std.sys.Clock.now()
+    let ends_ns = now + std.num.min(c.nanos(), std.u64.MAX - now)
+    let started = std.sys.Net.connect_start(address) catch { std.sys.IoError { .. } => fail c.failed("its runner can't be reached") }
+    let (fd, open) = match move started { .Connected { fd } => (move fd, true), .InProgress { fd } => (move fd, false) }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => fail c.failed("its runner can't be reached") }
+    defer close_poller(mut poller)
+
+    if !open {
+        c.wait(fd, mut poller, .Writable, ends_ns)?
+        std.sys.Net.connect_finish(fd) catch { std.sys.IoError { .. } => fail c.failed("its runner can't be reached") }
+    }
+    let sent: u64 = 0
+    while sent < out.len() {
+        sent += std.sys.Net.send_from(fd, out, sent) catch { e => {
+            // A runner that turns the request away early may have said why.
+            if !would_block(e) { break }
+            c.wait(fd, mut poller, .Writable, ends_ns)?
+            continue
+        } }
+    }
+    let heard = std.bytes.Bytes.new()
+    loop {
+        if c.read_answer(heard)? is .Some((status, body)) { break c.by_status(status, body)? }
+        let n = std.sys.Net.recv_upto(fd, mut heard, 65_536) catch { e => {
+            if !would_block(e) { fail c.failed("its runner hung up") }
+            c.wait(fd, mut poller, .Readable, ends_ns)?
+            continue
+        } }
+        if n == 0 { fail c.failed("its runner hung up") }
+    }
+}
+
+/// Wait until `fd` is ready, or fail once the call's time is up.
+priv fn Call.wait(
+    c: Call, fd: std.os.Fd, mut poller: std.sys.Poller, want: std.sys.InterestFlag, ends_ns: u64,
+) needs { std.sys.Clock, std.sys.Poll } fails { ModuleError } {
+    let now = std.sys.Clock.now()
+    if now >= ends_ns { fail c.timed_out() }
+    let events: Vec<std.sys.PollEvent> = []
+    let woke = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(want))?
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(ends_ns - now))?
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+        n
+    } catch { std.sys.IoError { .. } => fail c.failed("its runner can't be waited for") }
+    if woke == 0 && std.sys.Clock.now() >= ends_ns { fail c.timed_out() }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // The process is done with it either way.
+    let _ = (try std.sys.Poll.close(mut p)).is_ok()
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || (e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))
+}
+
+/// The address of a runner on this machine, or `.None` if `host` is anywhere else.
+priv fn loopback(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if port == 0 { return .None }
+    if host == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    if host == "::1" { return .Some(std.sys.SocketAddr.localhost_v6(port)) }
+    let ip = (try std.sys.Ipv4Addr.parse(host)).ok()?
+    if ip.octets()[0] == 127 { .Some(std.sys.SocketAddr.v4(ip, port)) } else { .None }
+}
+
+/// The statuses of `tools/wasm_runner.mjs`.
+priv fn Call.by_status(c: Call, status: u64, move body: std.bytes.Bytes) -> std.bytes.Bytes fails { ModuleError } {
+    match status {
+        200 => body,
+        404 => fail c.unknown(),
+        409 => fail c.mismatch(),
+        _ => fail c.failed("its runner answered with status $status"),
+    }
+}
+
+/// The status and body in what a runner has sent, or `.None` if more has to come. The body has to say how
+/// long it is, so that one cut short never passes for a whole one.
+priv fn Call.read_answer(c: Call, heard: std.bytes.Bytes) -> Option<(u64, std.bytes.Bytes)> fails { ModuleError } {
+    let got = heard.view_of()
+    let .Some(end) = head_end(got) else {
+        if got.len() > HEAD_MAX { fail bad(c.module, "its runner does not speak HTTP") }
+        return .None
+    }
+    let head = std.text.from_utf8_slice(got[0..end]) catch { std.Malformed { .. } => fail bad(c.module, "its runner does not speak HTTP") }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { fail bad(c.module, "its runner does not speak HTTP") }
+    let status = std.num.parse_u64(first[1]) catch { std.Malformed { .. } | std.Overflow => fail bad(c.module, "its runner does not speak HTTP") }
+    let length: Option<u64> = .None
+    for line in lines[1..lines.len()] {
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        if !std.text.eq_ignore_ascii_case(line[0..colon], "Content-Length") { continue }
+        length = (try std.num.parse_u64(line[colon + 1..line.len()].trim())).ok()
+    }
+    let .Some(size) = length else { fail bad(c.module, "its runner does not say how long it is") }
+    if size > c.max_bytes { fail c.too_large() }
+    let from = end + 4
+    if got.len() - from < size { return .None }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(got[from..from + size])
+    .Some((status, body))
+}
+
+/// Where the blank line that ends the headers starts.
+priv fn head_end(got: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= got.len() && i <= HEAD_MAX {
+        if got[i] == '\r' && got[i + 1] == '\n' && got[i + 2] == '\r' && got[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}

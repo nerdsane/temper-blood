@@ -1,0 +1,536 @@
+/// The client against real sockets on this machine: servers that answer well, badly, slowly and not at
+/// all, and a TLS 1.3 server with certificates made here.
+namespace temper_remote
+
+// ---- A server that does as it is told
+
+/// A request as a test's server read it. `target` is as it was sent.
+priv struct Asked { priv method: str, priv target: str, priv headers: Vec<Header>, priv body: Vec<u8> }
+
+/// The header of this name, or nothing.
+priv fn said(a: Asked, name: str) -> str {
+    for h in a.headers { if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() } }
+    ""
+}
+
+/// How a server treats one connection.
+priv enum Act {
+    /// Read the request, send these pieces with a pause between them, and hang up.
+    Answer { pieces: Vec<str> },
+    /// Read the request, and say nothing until the client hangs up.
+    Silence,
+    /// Answer without reading more than the start of the request.
+    TurnAway { text: str },
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn port_of(door: std.os.Fd) -> str needs { std.sys.Net } { "${std.sys.Net.local_port(door) ?? 0}" }
+
+/// The next connection. It waits long enough for any test, and then gives up, so none can hang.
+priv fn next_caller(door: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { e => { dbg(e.kind); return .None } }
+    defer close_poller(mut poller)
+    let ready = wait_for(mut poller, door.borrow(), std.sys.Interest.of(.Readable), deadline(std.sys.Clock.now(), 10_000)) ?? false
+    if !ready { return .None }
+    match move (try std.sys.Net.accept(door)) { .Ok(fd) => .Some(fd), .Err(_) => .None }
+}
+
+/// The request in these bytes, once all of it is there.
+priv fn read_asked(got: [u8]) -> Option<Asked> {
+    let end = std.bytes.find(got, 0, got.len(), "\r\n\r\n")
+    if end == got.len() { return .None }
+    let lines = std.text.from_utf8_lossy(got[0..end]).split("\r\n")
+    let first = lines[0].split(" ")
+    let headers = [Header { name: line.split(": ")[0].clone(), value: line[line.split(": ")[0].len() + 2..].clone() } for line in lines[1..]]
+    let asked = Asked { method: first[0].clone(), target: first[1].clone(), headers, body: std.slice.to_vec(got[end + 4..]) }
+    let length = std.num.parse_u64(said(asked, "content-length")) ?? 0
+    if asked.body.len() < length { .None } else { .Some(asked) }
+}
+
+priv fn hear(fd: std.os.Fd) -> Option<Asked> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, READ) ?? 0) > 0 {
+        if read_asked(got.view_of()) is .Some(asked) { return .Some(asked.clone()) }
+    }
+    .None
+}
+
+/// Send all of it, unless the client has hung up.
+priv fn say(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { let _ = (try std.sys.Net.send(fd, bytes)).is_ok() }
+
+/// Do one act for each connection, and return the requests that were read.
+priv fn act_out(door: std.os.Fd, acts: Vec<Act>) -> Vec<Asked> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let heard: Vec<Asked> = []
+    for act in acts {
+        let .Some(fd) = next_caller(door) else { break }
+        defer std.sys.Net.close_quiet(move fd)
+        if act is .TurnAway { text } {
+            let start = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut start, 64) ?? 0
+            say(fd, text)
+            let _ = (try std.sys.Net.shutdown_write(fd)).is_ok()
+            // Hanging up on unread bytes would reset the connection and could lose the answer.
+            while (std.sys.Net.recv_upto(fd, mut start, READ) ?? 0) > 0 { start.clear() }
+            continue
+        }
+        let .Some(asked) = hear(fd) else { continue }
+        heard.push(asked)
+        match act {
+            .Answer { pieces } => for piece in pieces {
+                say(fd, piece)
+                if pieces.len() > 1 { std.sys.Clock.sleep(std.time.millis(3)) }
+            },
+            _ => {
+                let more = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(fd, mut more, 1) ?? 0
+            }
+        }
+    }
+    heard
+}
+
+priv fn request(method: str, url: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), url: url.clone(), headers: [], body: [], timeout_ms: 5_000, max_response_bytes: 1_000_000 }
+}
+
+/// Send each request, whose address is only a path, to a server that acts like this.
+priv fn trade(calls: Vec<HttpRequest>, acts: Vec<Act>) -> (Vec<Result<HttpResponse, HttpError>>, Vec<Asked>) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let door = listen()?
+    defer std.sys.Net.close_quiet(move door)
+    let site = "http://127.0.0.1:${port_of(door)}"
+    scope {
+        let server = fork { act_out(door, acts) }
+        let got = [try send_http(HttpRequest { url: "$site${call.url}", ..call.clone() }) for call in calls]
+        (got, std.tasks.Task.join_ok(move server))
+    }
+}
+
+/// What a client makes of one answer, sent in these pieces.
+priv fn answer_to(method: str, pieces: Vec<str>, limit: u64) -> Result<HttpResponse, HttpError> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (got, _) = trade([HttpRequest { max_response_bytes: limit, ..request(method, "/") }], [.Answer { pieces: pieces.clone() }])?
+    got[0].clone()
+}
+
+/// The status and body, or the name of the error.
+priv fn outcome(r: Result<HttpResponse, HttpError>) -> str {
+    match r {
+        .Ok(a) => "${a.status} ${std.text.from_utf8_lossy(a.body)}",
+        .Err(e) => match e {
+            .InvalidUrl { .. } => "InvalidUrl",
+            .InvalidRequest { .. } => "InvalidRequest",
+            .Dns { .. } => "Dns",
+            .Connect { .. } => "Connect",
+            .Tls { sent, .. } => if sent { "Tls, sent" } else { "Tls" },
+            .Timeout { sent, .. } => if sent { "Timeout, sent" } else { "Timeout" },
+            .Cut { sent, .. } => if sent { "Cut, sent" } else { "Cut" },
+            .TooLarge { .. } => "TooLarge",
+            .BadResponse { .. } => "BadResponse",
+        },
+    }
+}
+
+/// Each byte of a text by itself.
+priv fn dribble(text: str) -> Vec<str> { [text[i..i + 1].clone() for i in 0..text.len()] }
+
+// ---- Requests
+
+test "every method arrives with its path, headers and body, and its answer comes back" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let calls: Vec<HttpRequest> = [
+            HttpRequest { headers: [Header { name: "X-One", value: "a b" }], ..request("GET", "/a%20b?c=d&e#f") },
+            HttpRequest { body: std.bytes.of_str("{\"n\":1}"), ..request("POST", "/p") },
+            HttpRequest { body: std.bytes.of_str("put"), ..request("PUT", "?q") },
+            request("DELETE", ""),
+            request("PUT", "/empty"),
+        ]
+        let acts: Vec<Act> = [
+            .Answer { pieces: ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Two:  z \r\n\r\nhello"] },
+            .Answer { pieces: ["HTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n"] },
+            .Answer { pieces: ["HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 2\r\n\r\nok"] },
+            .Answer { pieces: ["HTTP/1.1 204 No Content\r\n\r\n"] },
+            .Answer { pieces: ["HTTP/1.1 503\r\nContent-Length: 4\r\n\r\nbusy"] },
+        ]
+        let (got, asked) = trade(calls, acts)?
+        assert [outcome(r) for r in got] == ["200 hello", "201 ", "200 ok", "204 ", "503 busy"]
+        assert ["${a.method} ${a.target}" for a in asked] == ["GET /a%20b?c=d&e", "POST /p", "PUT /?q", "DELETE /", "PUT /empty"]
+        assert [std.text.from_utf8_lossy(a.body) for a in asked] == ["", "{\"n\":1}", "put", "", ""]
+        assert [said(a, "Content-Length") for a in asked] == ["", "7", "3", "", "0"]
+        assert said(asked[0], "x-one") == "a b" && said(asked[0], "connection") == "close" && said(asked[0], "host").starts_with("127.0.0.1:")
+        let .Ok(first) = got[0].clone() else { std.test.fail_msg("no answer"); return }
+        assert first.header("x-TWO") == .Some("z") && first.header("X-Three").is_none()
+    }
+}
+
+test "a body far larger than the socket's buffers goes out and comes back whole" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let long: str = ""
+        for i in 0..300_000 { long.push("${i % 10}") }
+        let up = HttpRequest { body: std.bytes.of_str(long), ..request("PUT", "/long") }
+        let (got, asked) = trade([up], [.Answer { pieces: ["HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n$long"] }])?
+        assert outcome(got[0]) == "200 $long"
+        assert asked.len() == 1 && std.text.from_utf8_lossy(asked[0].body) == long
+    }
+}
+
+test "a request that would not read as HTTP is not sent, and its secret is not told" {
+    provide { std.sys.Host } {
+        for header in [
+            Header { name: "Authorization", value: "hunter2\r\nX-Evil: 1" },
+            Header { name: "hunter2 x", value: "v" },
+            Header { name: "", value: "hunter2" },
+            Header { name: "Host", value: "hunter2" },
+            Header { name: "transfer-encoding", value: "hunter2" },
+        ] {
+            let got = try send_http(HttpRequest { headers: [header.clone()], ..request("GET", "http://127.0.0.1:1/") })
+            assert outcome(got) == "InvalidRequest"
+            if got is .Err(e) { assert !"$e".contains("hunter2") && !e.may_have_happened() }
+        }
+        assert outcome(try send_http(request("GET /x", "http://127.0.0.1:1/"))) == "InvalidRequest"
+    }
+}
+
+// ---- Addresses
+
+test "an address is taken apart" {
+    let show = ["${u.secure} ${u.host} ${u.port} ${u.target} ${authority(u)}" for u in [
+        parse_url("http://Example.COM")?,
+        parse_url("HTTPS://example.com:443/a/b?c#d")?,
+        parse_url("https://example.com:8443?x=/y")?,
+        parse_url("http://127.0.0.1:9000/")?,
+        parse_url("http://[::1]:80/z")?,
+        parse_url("https://[2001:DB8::1]:9/")?,
+    ]]
+    assert show == [
+        "false example.com 80 / example.com",
+        "true example.com 443 /a/b?c example.com",
+        "true example.com 8443 /?x=/y example.com:8443",
+        "false 127.0.0.1 9000 / 127.0.0.1:9000",
+        "false ::1 80 /z [::1]",
+        "true 2001:DB8::1 9 / [2001:DB8::1]:9",
+    ]
+}
+
+test "an address that could mislead is refused, and not repeated" {
+    for url in [
+        "", "secret", "ftp://secret/", "http://", "http:///secret", "http://me:secret@host/", "http://host:0/secret", "http://host:65536/secret",
+        "http://host:/secret", "http://host:8x/secret", "http://ho st/secret", "http://host/secret\r\nX: y", "http://::1/secret", "http://[::1/secret",
+        "http://1.2.3/secret", "http://1.2.3.256/secret", "http://0x7f000001/secret", "http://hé/secret", "http://a..b/secret", "http://[::1]x/secret",
+    ] {
+        let got = try parse_url(url)
+        assert got is .Err(.InvalidUrl { .. })
+        if got is .Err(e) { assert !"$e".contains("secret") }
+    }
+}
+
+test "a host's name is looked up, and each of its addresses is tried" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Memory } {
+        let door = listen()?
+        defer std.sys.Net.close_quiet(move door)
+        // Nothing listens on the IPv6 address.
+        std.sys.DnsTable.set("two.test", ["::1", "127.0.0.1"])
+        std.sys.DnsTable.set("none.test", [])
+        let acts: Vec<Act> = [.Answer { pieces: ["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"] }]
+        let port = port_of(door)
+        let (got, asked) = scope {
+            let server = fork { act_out(door, acts) }
+            let got = try send_http(request("GET", "http://two.test:$port/"))
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        assert outcome(got) == "200 " && said(asked[0], "host") == "two.test:$port"
+        assert outcome(try send_http(request("GET", "http://none.test/"))) == "Dns"
+        assert outcome(try send_http(request("GET", "http://unknown.test/"))) == "Dns"
+    }
+}
+
+test "an IPv6 address and localhost are reached without a name server" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Memory } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let acts: Vec<Act> = [.Answer { pieces: ["HTTP/1.1 200 OK\r\n\r\none"] }, .Answer { pieces: ["HTTP/1.1 200 OK\r\n\r\ntwo"] }]
+        let port = port_of(door)
+        let got = scope {
+            let server = fork { act_out(door, acts) }
+            let got = [outcome(try send_http(request("GET", "http://$host:$port/"))) for host in ["[::1]", "localhost"]]
+            let _ = std.tasks.Task.join_ok(move server)
+            got
+        }
+        assert got == ["200 one", "200 two"]
+    }
+}
+
+test "a port where nobody listens cannot be connected to" {
+    provide { std.sys.Host } {
+        let door = listen()?
+        let port = port_of(door)
+        std.sys.Net.close(move door)?
+        let got = try send_http(request("GET", "http://127.0.0.1:$port/"))
+        assert outcome(got) == "Connect"
+        if got is .Err(e) { assert !e.may_have_happened() }
+    }
+}
+
+// ---- Answers
+
+test "chunks are put together, wherever the packets are cut" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let text = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4\r\nWiki\r\nb;x=\"y\"\r\npedia \r\nin \r\n00\r\nTrailer: t\r\n\r\n"
+        assert outcome(answer_to("GET", [text.clone()], 1_000)?) == "200 Wikipedia \r\nin "
+        assert outcome(answer_to("GET", dribble(text), 1_000)?) == "200 Wikipedia \r\nin "
+        assert outcome(answer_to("GET", ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1A\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n"], 26)?) == "200 abcdefghijklmnopqrstuvwxyz"
+        assert outcome(answer_to("GET", ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"], 0)?) == "200 "
+    }
+}
+
+test "without a length the body goes on until the connection ends" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert outcome(answer_to("GET", dribble("HTTP/1.0 404 Not Found\r\nX: y\r\n\r\nnot here"), 100)?) == "404 not here"
+    }
+}
+
+test "an answer to HEAD, and a 304, have no body whatever they say" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert outcome(answer_to("HEAD", ["HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n"], 10)?) == "200 "
+        assert outcome(answer_to("GET", ["HTTP/1.1 304 Not Modified\r\nContent-Length: 9000\r\n\r\n"], 10)?) == "304 "
+    }
+}
+
+test "a body over the limit is refused, however its length is told" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for (head, body) in [("Content-Length: 5", "12345"), ("Transfer-Encoding: chunked", "2\r\n12\r\n3\r\n345\r\n0\r\n\r\n"), ("X: y", "12345")] {
+            let text = "HTTP/1.1 200 OK\r\n$head\r\n\r\n$body"
+            assert outcome(answer_to("GET", [text.clone()], 5)?) == "200 12345"
+            assert outcome(answer_to("GET", [text.clone()], 4)?) == "TooLarge"
+        }
+        assert outcome(answer_to("GET", ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffff\r\n"], 5)?) == "TooLarge"
+    }
+}
+
+test "an answer that ends too soon is no answer" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for text in ["", "HTTP/1.1 200 OK\r\nContent-", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n1234", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWi"] {
+            assert outcome(answer_to("GET", [text.clone()], 100)?) == "Cut, sent"
+        }
+    }
+}
+
+test "an answer that is not HTTP, or could be read two ways, is refused" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let long: str = ""
+        for _ in 0..HEAD_MAX { long.push("x") }
+        for head in [
+            "SSH-2.0-x", "HTTP/2 200 OK", "HTTP/1.1 20 OK", "HTTP/1.1 2000 OK", "HTTP/1.1 099 X", "HTTP/1.1 101 Switching", "HTTP/1.1 200 OK\r\nno colon", "HTTP/1.1 200 OK\r\n folded: x",
+            "HTTP/1.1 200 OK\r\nContent-Length: -1", "HTTP/1.1 200 OK\r\nContent-Length: ", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip", "HTTP/1.1 200 OK\r\nX: $long",
+        ] {
+            assert outcome(answer_to("GET", ["$head\r\n\r\n1"], 100)?) == "BadResponse"
+        }
+        for chunks in ["\r\n", "x\r\n", "-1\r\n", "1\r\nab\r\n", "1 1\r\n", "1000000000000000\r\n"] {
+            assert outcome(answer_to("GET", ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$chunks"], 100)?) == "BadResponse"
+        }
+    }
+}
+
+test "time runs out on a server that is silent, and on one that never finishes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let slow: Vec<str> = ["HTTP/1.1 200 OK\r\n\r\n"]
+        for _ in 0..200 { slow.push(".") }
+        let quick = HttpRequest { timeout_ms: 100, ..request("GET", "/") }
+        let (got, _) = trade([quick.clone(), quick], [.Silence, .Answer { pieces: slow }])?
+        assert [outcome(r) for r in got] == ["Timeout, sent", "Timeout, sent"]
+        assert std.sys.Clock.now() - start < 4_000_000_000
+        assert outcome(try send_http(HttpRequest { timeout_ms: 0, ..request("GET", "http://127.0.0.1:1/") })) == "Timeout"
+    }
+}
+
+test "the answer of a server that turns a long body away still counts" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let body: Vec<u8> = []
+        for _ in 0..4_000_000 { body.push('x') }
+        let (got, _) = trade([HttpRequest { body, ..request("PUT", "/") }], [.TurnAway { text: "HTTP/1.1 413 Too Long\r\nContent-Length: 2\r\n\r\nno" }])?
+        assert outcome(got[0]) == "413 no"
+    }
+}
+
+// ---- TLS
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [9; 32]
+
+/// Certificates that hold for some hours around now.
+priv fn validity() -> tls.CertValidity needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    tls.CertValidity { not_before: std.time.Timestamp { ns: now - 3_600_000_000_000 }, not_after: std.time.Timestamp { ns: now + 3_600_000_000_000 } }
+}
+
+priv fn authority_cert(name: str) -> Vec<u8> needs { std.sys.Clock } fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: name.clone(), key: CA_KEY, serial: [1; 16], validity: validity() })?
+}
+
+priv fn trusting(ca: Vec<u8>) -> tls.TrustStore fails { tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca)?
+    roots
+}
+
+/// A certificate from this authority for a server named `host`.
+priv fn leaf_cert(ca: Vec<u8>, host: str, valid: tls.CertValidity) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_leaf_p256(host, valid, ca, CA_KEY, LEAF_KEY, [2; 16])?
+}
+
+/// A server that shows this certificate.
+priv fn tls_server(leaf: Vec<u8>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity { chain: [leaf.clone()], key: tls.ServerKey.p256(LEAF_KEY)?, names: ["localhost"] }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+/// Shake hands with the next caller, read its request, and send this answer. `goodbye` says that the
+/// server ends the way TLS asks for. The sockets here wait, so every step runs to its end.
+priv fn act_tls(door: std.os.Fd, leaf: Vec<u8>, answer: str, goodbye: bool) -> Option<Asked> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let server = tls_server(leaf) catch { e => { dbg(e); return .None } }
+    defer tls.TlsServer.close(move server)
+    let fd = next_caller(door)?
+    loop (shake: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, [3; 32])) {
+        match move (try shake.advance()) {
+            .Err(_) => return .None,
+            .Ok(.Waiting { hs }) => continue(hs),
+            .Ok(.Open { stream }) => return talk_back(move stream, answer, goodbye),
+        }
+    }
+}
+
+priv fn talk_back(move stream: tls.io.Stream, answer: str, goodbye: bool) -> Option<Asked> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop (at: tls.io.Stream = stream) {
+        let (next, flow) = at.read(mut got)
+        if !(flow is .Moved { .. }) {
+            next.close()
+            return .None
+        }
+        let .Some(asked) = read_asked(got.view_of()) else { continue(next) }
+        let (done, _) = next.write(answer)
+        if goodbye {
+            let _ = done.shutdown_write().close()
+        } else {
+            done.close()
+        }
+        return .Some(asked)
+    }
+}
+
+/// Ask a TLS server on this machine for something. `host` is who the client thinks it is.
+priv fn trade_tls(call: HttpRequest, host: str, leaf: Vec<u8>, roots: tls.TrustStore, answer: str, goodbye: bool) -> (Result<HttpResponse, HttpError>, Option<Asked>) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let door = listen()?
+    defer std.sys.Net.close_quiet(move door)
+    let port = port_of(door)
+    scope {
+        let there = fork { act_tls(door, leaf, answer, goodbye) }
+        let got = try send_http_with_roots(HttpRequest { url: "https://$host:$port${call.url}", ..call.clone() }, roots)
+        (got, std.tasks.Task.join_ok(move there))
+    }
+}
+
+test "a request goes over TLS 1.3 to a server whose certificate the client can trust" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ca = authority_cert("Test Root")?
+        for host in ["localhost", "127.0.0.1"] {
+            let leaf = leaf_cert(ca, host, validity())?
+            let call = HttpRequest { headers: [Header { name: "X-Key", value: "k" }], body: std.bytes.of_str("over tls"), ..request("POST", "/s?t") }
+            let (got, asked) = trade_tls(call, host, leaf, trusting(ca)?, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecret\r\n0\r\n\r\n", true)?
+            assert outcome(got) == "200 secret"
+            let .Some(a) = asked else { std.test.fail_msg("the server read no request"); return }
+            assert "${a.method} ${a.target}" == "POST /s?t" && said(a, "x-key") == "k" && std.text.from_utf8_lossy(a.body) == "over tls"
+        }
+    }
+}
+
+test "a long body goes over TLS both ways, in many records" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ca = authority_cert("Test Root")?
+        let leaf = leaf_cert(ca, "localhost", validity())?
+        let long: str = ""
+        for i in 0..200_000 { long.push("${i % 7}") }
+        let call = HttpRequest { body: std.bytes.of_str(long), ..request("PUT", "/long") }
+        let (got, asked) = trade_tls(call, "localhost", leaf, trusting(ca)?, "HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n$long", true)?
+        assert outcome(got) == "200 $long"
+        assert asked is .Some(a) && std.text.from_utf8_lossy(a.body) == long
+    }
+}
+
+test "nothing is sent to a server that cannot prove who it is" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ca = authority_cert("Test Root")?
+        let now = validity()
+        let past = tls.CertValidity { not_before: std.time.Timestamp { ns: now.not_before.ns - 3_600_000_000_000 }, not_after: now.not_before }
+        let call = HttpRequest { headers: [Header { name: "Authorization", value: "hunter2" }], ..request("GET", "/hunter2") }
+        for (name, valid, roots) in [
+            ("localhost", now, tls.TrustStore.new()),
+            ("localhost", now, trusting(authority_cert("Another Root")?)?),
+            ("other.test", now, trusting(ca)?),
+            ("localhost", past, trusting(ca)?),
+        ] {
+            let leaf = leaf_cert(ca, name, valid)?
+            let (got, asked) = trade_tls(call, "localhost", leaf, roots, "HTTP/1.1 200 OK\r\n\r\n", true)?
+            assert outcome(got) == "Tls" && asked.is_none()
+            if got is .Err(e) { assert !"$e".contains("hunter2") && !e.may_have_happened() }
+        }
+    }
+}
+
+test "send_http trusts what the system trusts" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test } {
+        let ca = authority_cert("Test Root")?
+        for (known, want) in [(true, "200 yes"), (false, "Tls")] {
+            std.sys.TlsRoots.Test.set_der(if known { [ca.clone()] } else { [] })
+            let leaf = leaf_cert(ca, "localhost", validity())?
+            let door = listen()?
+            defer std.sys.Net.close_quiet(move door)
+            let port = port_of(door)
+            let got = scope {
+                let there = fork { act_tls(door, leaf, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes", true) }
+                let got = try send_http(request("GET", "https://localhost:$port/"))
+                let _ = std.tasks.Task.join_ok(move there)
+                got
+            }
+            assert outcome(got) == want
+        }
+        std.sys.TlsRoots.Test.set_error(.Denied, "/roots")
+        assert outcome(try send_http(request("GET", "https://localhost:1/"))) == "Tls"
+    }
+}
+
+test "a TLS connection that is cut does not pass for the end of a body" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ca = authority_cert("Test Root")?
+        for (goodbye, want) in [(true, "200 all of it"), (false, "Tls, sent")] {
+            let leaf = leaf_cert(ca, "localhost", validity())?
+            let (got, _) = trade_tls(request("GET", "/"), "localhost", leaf, trusting(ca)?, "HTTP/1.1 200 OK\r\n\r\nall of it", goodbye)?
+            assert outcome(got) == want
+        }
+    }
+}
+
+test "time runs out on a server that never shakes hands, and a server without TLS is told apart" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let door = listen()?
+        defer std.sys.Net.close_quiet(move door)
+        let port = port_of(door)
+        // The system takes the connection, and nobody ever reads from it.
+        let got = try send_http_with_roots(HttpRequest { timeout_ms: 100, ..request("GET", "https://127.0.0.1:$port/") }, tls.TrustStore.new())
+        assert outcome(got) == "Timeout"
+        let plain = listen()?
+        defer std.sys.Net.close_quiet(move plain)
+        let port = port_of(plain)
+        let acts: Vec<Act> = [.TurnAway { text: "HTTP/1.1 400 Bad Request\r\n\r\n" }]
+        let got = scope {
+            let server = fork { act_out(plain, acts) }
+            let got = try send_http_with_roots(request("GET", "https://127.0.0.1:$port/"), tls.TrustStore.new())
+            let _ = std.tasks.Task.join_ok(move server)
+            got
+        }
+        assert outcome(got) == "Tls"
+    }
+}

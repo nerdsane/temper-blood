@@ -2,6 +2,8 @@ Workspace {
     members: [
         "vendor/verify"
         "vendor/bsqlite"
+        "vendor/tls"
+        "vendor/tls_io"
         "vendor/temperd/ownership"
         "vendor/temperd/storage"
         "vendor/temperd/execution"
@@ -10,6 +12,8 @@ Workspace {
         "pkg/policy"
         "pkg/step"
         "pkg/admit"
+        "pkg/remote"
+        "pkg/modules"
         "pkg/serve"
     ]
 }

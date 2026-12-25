@@ -1,0 +1,11 @@
+Package {
+    name: "temper_remote"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+        Dep { name: "ownership" }
+    ]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+}

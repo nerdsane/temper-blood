@@ -1,0 +1,129 @@
+/// What passes between this server and a module that runs outside it, as JSON.
+///
+/// The server sends one envelope and reads one answer:
+///
+/// | `kind` | The envelope has | The answer is |
+/// | --- | --- | --- |
+/// | `pure` | `input`, an object | an object, which the move that hears it takes its inputs from |
+/// | `sign` | `request`, `keys` | the whole request to send: `method`, `path`, `headers`, `body` |
+/// | `verify` | `request`, `keys` | `ok`, `reason`, and `inputs_json`, a text that holds a JSON object |
+///
+/// An envelope holds the values of keys, and so may a signed request. None of the types that can hold one
+/// has a `Show`, so no log line, failed assert or error can print it by accident.
+namespace temper_modules
+
+/// One header. The value may be a key.
+@derive(Eq, std.Json)
+pub struct Header { pub name: str, pub value: str }
+
+/// A request on its way out, before it is signed, or one that came in and is not yet believed.
+@derive(Eq, std.Json)
+pub struct WireRequest { pub method: str, pub path: str, pub headers: Vec<Header>, pub body: str }
+
+/// A request that is ready to send.
+@derive(Eq, std.Json)
+pub struct SignedRequest { pub method: str, pub path: str, pub headers: Vec<Header>, pub body: str }
+
+/// What a pure module made of its inputs: a JSON object.
+@derive(Eq, Show)
+pub struct PureOutcome { pub output_json: str }
+
+/// Whether an incoming request is to be believed. `reason` says why not, for whoever runs this node, and
+/// `inputs_json` is the JSON object that the move takes its inputs from.
+@derive(Eq, Show, std.Json)
+pub struct VerifyOutcome { pub ok: bool, pub reason: str, pub inputs_json: str }
+
+/// Why a module gave no answer. `why` is always one of this package's own sentences. It never quotes the
+/// module, its runner or the envelope, because any of those may hold a key.
+@derive(Eq, Show)
+pub enum ModuleError {
+    /// This node has no runner that could run it.
+    NotConfigured { module: str, why: str },
+    UnknownModule { module: str },
+    /// The module's file is not the one the automaton declares. It was not run.
+    HashMismatch { module: str, declared: str },
+    Timeout { module: str, after_ms: u64 },
+    OutputTooLarge { module: str, max_bytes: u64 },
+    ExecutionFailed { module: str, why: str },
+    /// It ran, and its answer is not one this server can use.
+    BadResponse { module: str, why: str },
+}
+
+pub fn ModuleError.message(e: ModuleError) -> str {
+    match e {
+        .NotConfigured { module, why } => "the module `$module` can't run on this node: $why",
+        .UnknownModule { module } => "there is no module `$module` here",
+        .HashMismatch { module, declared } => "the module `$module` is not the one the automaton declares, whose hash starts with $declared",
+        .Timeout { module, after_ms } => "the module `$module` gave no answer in $after_ms ms",
+        .OutputTooLarge { module, max_bytes } => "the module `$module` answered with more than $max_bytes bytes",
+        .ExecutionFailed { module, why } => "the module `$module` failed: $why",
+        .BadResponse { module, why } => "the module `$module` gave an answer that can't be used: $why",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModuleKind {
+    @std.Json(rename: "pure") Pure,
+    @std.Json(rename: "sign") Sign,
+    @std.Json(rename: "verify") Verify,
+}
+
+/// Everything a module is told. `keys` keeps the order the automaton names them in.
+@derive(Eq, std.Json)
+pub struct RunnerEnvelope {
+    pub kind: ModuleKind,
+    pub module: str,
+    pub source_hash: str,
+    /// A JSON object for a pure module, and else `null`.
+    @std.Json(raw) pub input: str,
+    pub request: Option<WireRequest>,
+    pub keys: Map<str, str>,
+}
+
+pub fn RunnerEnvelope.encode(e: RunnerEnvelope) -> str { std.json.encode(e) }
+
+/// Read an envelope back. It does not say what is wrong with a bad one, which may be a key.
+pub fn RunnerEnvelope.decode(text: str) -> Option<RunnerEnvelope> { (try std.json.decode<RunnerEnvelope>(text)).ok() }
+
+// ---- Reading what comes back
+
+/// `text` as compact JSON, if it is one JSON object.
+priv fn object_text(text: str) -> Option<str> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    if doc.root().is_object() { .Some(doc.root().encode()) } else { .None }
+}
+
+/// Whether a request can go on the wire as it stands. A line break in any part of it would let that part
+/// start another header or another request. The length and framing are left to whoever sends it, since a
+/// second say on them lets two readers disagree on where the request ends.
+priv fn is_sendable(r: SignedRequest) -> bool {
+    if !is_token(r.method) || !r.path.starts_with("/") { return false }
+    if std.bytes.of_str(r.path).any({ b => b <= ' ' || b >= 127 }) { return false }
+    r.headers.all { h =>
+        is_token(h.name) && !is_framing(h.name) && !std.bytes.of_str(h.value).any({ b => (b < ' ' && b != '\t') || b == 127 })
+    }
+}
+
+priv fn is_framing(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "Content-Length") || std.text.eq_ignore_ascii_case(name, "Transfer-Encoding")
+}
+
+/// Whether `text` is what HTTP calls a token, as methods and header names have to be.
+priv fn is_token(text: str) -> bool {
+    let marks = std.bytes.of_str(r"!#$%&'*+-.^_`|~")
+    !text.is_empty() && std.bytes.of_str(text).all { b =>
+        (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || marks.contains(b)
+    }
+}
+
+/// Whether the outcome of a verification repeats a key. Its parts go into a log and a record, where no
+/// key may be. This finds a module that is careless with a key, and not one that means to give it away.
+priv fn repeats_key(v: VerifyOutcome, keys: Map<str, str>) -> bool {
+    for name in keys.keys_view() {
+        let key = keys.lookup(name) ?? ""
+        if key.is_empty() { continue }
+        let quoted = std.json.encode(key)
+        if v.reason.contains(key) || v.inputs_json.contains(key) || v.inputs_json.contains(quoted[1..quoted.len() - 1]) { return true }
+    }
+    false
+}

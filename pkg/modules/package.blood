@@ -1,0 +1,9 @@
+Package {
+    name: "temper_modules"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process]
+    deps: [
+        Dep { name: "temper_ir" }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process]
+}

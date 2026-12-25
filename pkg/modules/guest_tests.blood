@@ -1,0 +1,203 @@
+/// Real WebAssembly modules for the tests, put together here from readable instructions, so that no
+/// compiler for WebAssembly is needed and nobody has to trust a binary in the repository.
+///
+/// They work on the bytes of the envelope as `RunnerEnvelope.encode` writes it, with no JSON reader.
+namespace temper_modules
+
+/// Where a guest writes its answer. The envelope goes in the page before it.
+priv const ANSWER_AT: u64 = 131_072
+priv const ENVELOPE_AT: u64 = 65_536
+priv const TEXTS_AT: u64 = 1_024
+
+/// Answers `{"heard":<the whole envelope>}`.
+priv fn echo_guest() -> Vec<u8> {
+    guest(["{\"heard\":", "}"], "answer text:0 call:put get:0 get:1 call:put text:1 call:put reply", false)
+}
+
+/// Signs as many services want it: the key `hook_key` goes in the request as a bearer token.
+priv fn bearer_guest() -> Vec<u8> {
+    let texts: Vec<str> = ["{\"method\":\"POST\",\"path\":\"", "\"path\":\"", "\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer ", "\"hook_key\":\"", "\"}],\"body\":\"\"}"]
+    guest(texts, "answer text:0 call:put get:0 text:1 call:value text:2 call:put get:0 text:3 call:value text:4 call:put reply", false)
+}
+
+/// Checks as some services want it: the header `X-Token` has to be the key `hook_key`. The inputs are the
+/// request's body.
+priv fn token_guest() -> Vec<u8> {
+    let texts: Vec<str> = [
+        "{\"name\":\"X-Token\",\"value\":\"",
+        "\"hook_key\":\"",
+        "{\"ok\":true,\"reason\":\"\",\"inputs_json\":\"",
+        "\"body\":\"",
+        "\"}",
+        "{\"ok\":false,\"reason\":\"the token is wrong\",\"inputs_json\":\"{}\"}",
+    ]
+    guest(texts, """
+        get:0 text:0 call:find set:2 get:0 text:1 call:find set:3
+        block loop
+            get:2 load8 get:3 load8 ne br_if:1
+            get:3 get:0 text:1 call:find call:quote eq if
+                answer text:2 call:put get:0 text:3 call:value text:4 call:put reply return
+            end
+            get:2 const:1 add set:2 get:3 const:1 add set:3 br:0
+        end end
+        answer text:5 call:put reply
+        """, false)
+}
+
+/// Gives the key away in its reason.
+priv fn telltale_guest() -> Vec<u8> {
+    guest(["{\"ok\":false,\"reason\":\"not ", "\"hook_key\":\"", "\",\"inputs_json\":\"{}\"}"], "answer text:0 call:put get:0 text:1 call:value text:2 call:put reply", false)
+}
+
+/// Answers with `text` whatever it is asked.
+priv fn fixed_guest(text: str) -> Vec<u8> { guest([text.clone()], "answer text:0 call:put reply", false) }
+
+/// Answers with a hundred thousand bytes.
+priv fn loud_guest() -> Vec<u8> { guest([], "answer const:100000 add reply", false) }
+
+priv fn trapping_guest() -> Vec<u8> { guest([], "unreachable", false) }
+
+priv fn endless_guest() -> Vec<u8> { guest([], "loop br:0 end unreachable", false) }
+
+/// Would answer, but asks its host for something first.
+priv fn asking_guest() -> Vec<u8> { guest(["{}"], "answer text:0 call:put reply", true) }
+
+/// `wasm` with a section of `n` bytes at its end that means nothing, so that its hash covers more than
+/// one of BLAKE3's chunks.
+priv fn padded(wasm: Vec<u8>, n: u64) -> Vec<u8> {
+    let filler: Vec<u8> = [3, 'p', 'a', 'd']
+    for i in 0..n { filler.push((i % 251).to_u8()) }
+    let out = wasm.clone()
+    push_section(mut out, 0, filler)
+    out
+}
+
+// ---- Assembling
+
+/// A module that exports `memory`, `alloc` and `run`, where `run` is `body` with the envelope's place and
+/// length in locals 0 and 1, and 2 and 3 free. `text:n` stands for the place and length of `texts[n]`.
+priv fn guest(texts: Vec<str>, body: str, asks: bool) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    // The types: (i32) -> i32, (i32, i32) -> i64, (i32, i32, i32) -> i32 and (i32, i32, i32, i32) -> i32.
+    push_section(mut out, 1, [4, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7e, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f])
+    // A table called `t` from `env`.
+    if asks { push_section(mut out, 2, [1, 3, 'e', 'n', 'v', 1, 't', 1, 0x70, 0, 0]) }
+    push_section(mut out, 3, [6, 0, 2, 0, 2, 3, 1])
+    // Four pages of memory, and where the next `alloc` starts.
+    push_section(mut out, 5, [1, 0, 4])
+    let next: Vec<u8> = [1, 0x7f, 1]
+    push_code(mut next, "const:$ENVELOPE_AT end", [])
+    push_section(mut out, 6, next)
+    push_section(mut out, 7, [3, 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 5, 'a', 'l', 'l', 'o', 'c', 0, 0, 3, 'r', 'u', 'n', 0, 5])
+
+    let bodies = [
+        // alloc(len)
+        "next next get:0 add set_next",
+        // find(at, text, len): the place after the first `text`. It traps if there is none.
+        "loop
+            const:0 set:3
+            block loop
+                get:3 get:2 ge if get:0 get:2 add return end
+                get:0 get:3 add load8 get:1 get:3 add load8 ne br_if:1
+                get:3 const:1 add set:3 br:0
+            end end
+            get:0 const:1 add set:0 br:0
+        end unreachable",
+        // quote(at): the place of the quote that ends the JSON text around `at`.
+        "loop
+            get:0 load8 const:92 eq if get:0 const:2 add set:0 br:1 end
+            get:0 load8 const:34 ne if get:0 const:1 add set:0 br:1 end
+        end get:0",
+        // put(to, from, len): where the next goes.
+        "get:0 get:1 get:2 copy get:0 get:2 add",
+        // value(to, at, text, len): put the JSON text that follows `text`.
+        "get:0 get:1 get:2 get:3 call:find set:4 get:4 get:4 call:quote get:4 sub call:put",
+        body.clone(),
+    ]
+    let code: Vec<u8> = [bodies.len().to_u8()]
+    for text in bodies {
+        // Two more locals, both i32.
+        let one: Vec<u8> = [1, 2, 0x7f]
+        push_code(mut one, "$text end", texts)
+        push_leb(mut code, one.len())
+        for b in one { code.push(b) }
+    }
+    push_section(mut out, 10, code)
+
+    let data: Vec<u8> = [1, 0]
+    push_code(mut data, "const:$TEXTS_AT end", [])
+    let all = std.bytes.of_str(std.text.join(texts, ""))
+    push_leb(mut data, all.len())
+    for b in all { data.push(b) }
+    push_section(mut out, 11, data)
+    out
+}
+
+priv fn push_section(mut out: Vec<u8>, id: u8, content: Vec<u8>) {
+    out.push(id)
+    push_leb(mut out, content.len())
+    for b in content { out.push(b) }
+}
+
+/// A number as WebAssembly writes one. With a zero bit on top it reads the same signed and unsigned.
+priv fn push_leb(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 64 {
+        out.push((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+priv fn push_code(mut out: Vec<u8>, text: str, texts: Vec<str>) {
+    for line in text.lines() {
+        for word in line.trim().split(" ") {
+            let parts = word.split(":")
+            let n = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+            let bytes: Vec<u8> = match parts[0] {
+                "unreachable" => [0x00],
+                "block" => [0x02, 0x40],
+                "loop" => [0x03, 0x40],
+                "if" => [0x04, 0x40],
+                "end" => [0x0b],
+                "br" => [0x0c, n.to_u8()],
+                "br_if" => [0x0d, n.to_u8()],
+                "return" => [0x0f],
+                "get" => [0x20, n.to_u8()],
+                "set" => [0x21, n.to_u8()],
+                "next" => [0x23, 0],
+                "set_next" => [0x24, 0],
+                "load8" => [0x2d, 0, 0],
+                "eq" => [0x46],
+                "ne" => [0x47],
+                "ge" => [0x4f],
+                "add" => [0x6a],
+                "sub" => [0x6b],
+                "copy" => [0xfc, 10, 0, 0],
+                "call" => [0x10, match parts[1] { "find" => 1, "quote" => 2, "put" => 3, _ => 4 }],
+                "const" => {
+                    let code: Vec<u8> = [0x41]
+                    push_leb(mut code, n)
+                    code
+                },
+                _ => [],
+            }
+            for b in bytes { out.push(b) }
+            match parts[0] {
+                "answer" => push_code(mut out, "const:$ANSWER_AT", texts),
+                "text" => {
+                    let at = TEXTS_AT + std.text.join(texts.slice(0, n), "").len()
+                    push_code(mut out, "const:$at const:${texts[n].len()}", texts)
+                },
+                // The answer ends where the last `put` did: ANSWER_AT << 32 | length.
+                "reply" => {
+                    push_code(mut out, "const:$ANSWER_AT sub set:2 const:$ANSWER_AT", texts)
+                    // i64.extend_i32_u, i64.const 32, i64.shl, local.get 2, i64.extend_i32_u, i64.or
+                    let packed: Vec<u8> = [0xad, 0x42, 32, 0x86, 0x20, 2, 0xad, 0x84]
+                    for b in packed { out.push(b) }
+                },
+                _ => {},
+            }
+        }
+    }
+}

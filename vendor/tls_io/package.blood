@@ -1,0 +1,6 @@
+Package {
+    name: "tls.io"
+    src: "."
+    caps: [.Fs, .Net]
+    deps: [Dep { name: "tls", caps: [.Fs] }]
+}
