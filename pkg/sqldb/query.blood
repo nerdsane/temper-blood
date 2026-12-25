@@ -13,12 +13,22 @@ pub struct QueryError { pub reason: str, pub names: str }
 @derive(Copy, Eq, Show)
 priv enum Compare { Same, Differs, Over, AtLeast, Under, AtMost }
 
+@derive(Copy, Eq, Show)
+priv enum StringFn { Contains, StartsWith, EndsWith }
+
 /// A column that a query may name, and the type of what it holds.
 @derive(Eq, Show)
 priv struct Named { priv name: str, priv column: str, priv ty: temper_ir.FieldType }
 
 @derive(Eq, Show)
-priv enum Filter { Test { on: Named, op: Compare, value: SqlParam }, And(Vec<Filter>), Or(Vec<Filter>) }
+priv enum Filter {
+    Test { on: Named, op: Compare, value: SqlParam },
+    StrCall { on: Named, func: StringFn, pattern: str },
+    In { on: Named, values: Vec<SqlParam> },
+    Not(Filter),
+    And(Vec<Filter>),
+    Or(Vec<Filter>),
+}
 
 @derive(Eq, Show)
 priv struct Order { priv by: Named, priv down: bool }
@@ -120,11 +130,11 @@ priv fn Words.at_end(mut w: Words) -> bool { w.skip(); w.at == w.text.len() }
 
 priv fn Words.rest(w: Words) -> str { w.text[w.at..w.text.len()].clone() }
 
-/// The word that comes next, up to a space or a parenthesis.
+/// The word that comes next, up to a space, comma or parenthesis.
 priv fn Words.peek(mut w: Words) -> str {
     w.skip()
     let end = w.at
-    while end < w.text.len() && !(w.text.byte(end) is ' ' | '(' | ')') { end += 1 }
+    while end < w.text.len() && !(w.text.byte(end) is ' ' | '(' | ')' | ',') { end += 1 }
     w.text[w.at..end].clone()
 }
 
@@ -146,10 +156,22 @@ priv fn read_or(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fai
     if sides.len() == 1 { sides[0].clone() } else { .Or(sides) }
 }
 
+/// Most values an `in (...)` list may carry.
+priv const IN_MAX: u64 = 256
+
 priv fn read_and(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fails { QueryError } {
-    let sides: Vec<Filter> = [read_test(rec, mut w, depth)?]
-    while w.peek() == "and" { let _ = w.next(); sides.push(read_test(rec, mut w, depth)?) }
+    let sides: Vec<Filter> = [read_not(rec, mut w, depth)?]
+    while w.peek() == "and" { let _ = w.next(); sides.push(read_not(rec, mut w, depth)?) }
     if sides.len() == 1 { sides[0].clone() } else { .And(sides) }
+}
+
+priv fn read_not(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fails { QueryError } {
+    if w.peek() == "not" {
+        if depth == FILTER_DEPTH { fail wrong("`$$filter` is nested too deeply", "$$filter") }
+        let _ = w.next()
+        return .Not(read_not(rec, mut w, depth + 1)?)
+    }
+    read_test(rec, mut w, depth)?
 }
 
 priv fn read_test(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter fails { QueryError } {
@@ -161,8 +183,38 @@ priv fn read_test(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter f
     }
     let field = w.next()
     if field.is_empty() { fail wrong("`$$filter` ends where a field should be", "$$filter") }
+    if field is "contains" | "startswith" | "endswith" && w.pass('(') {
+        let func: StringFn = match field {
+            "contains" => .Contains,
+            "startswith" => .StartsWith,
+            _ => .EndsWith,
+        }
+        let target = w.next()
+        if target.is_empty() { fail wrong("`$field(...)` needs a field name", "$$filter") }
+        let on = named(rec, target)?
+        if !(held(on.ty) is .Words) { fail wrong("`$field(...)` only works on text fields, not `${on.name}`", on.name) }
+        if !w.pass(',') { fail wrong("`$field(...)` needs a comma before the text to match", "$$filter") }
+        let pattern = read_quoted(mut w)?
+        if !w.pass(')') { fail wrong("`$field(...)` is missing its closing `)`", "$$filter") }
+        return .StrCall { on, func, pattern }
+    }
     let on = named(rec, field)?
     let word = w.next()
+    if word == "in" {
+        if held(on.ty) is .Json { fail wrong("`${on.name}` can't be tested with `in`", on.name) }
+        if !w.pass('(') { fail wrong("`in` expects a parenthesized list of values", "$$filter") }
+        let values: Vec<SqlParam> = []
+        loop {
+            if values.len() >= IN_MAX { fail wrong("`in (...)` has too many values", "$$filter") }
+            let val = read_value(mut w, on)?
+            if val is .Null { fail wrong("`in (...)` does not take `null`", on.name) }
+            values.push(val)
+            if w.pass(',') { continue }
+            break
+        }
+        if !w.pass(')') { fail wrong("`in (...)` is missing its closing `)`", "$$filter") }
+        return .In { on, values }
+    }
     let op: Compare = match word {
         "eq" => .Same,
         "ne" => .Differs,
@@ -170,12 +222,26 @@ priv fn read_test(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter f
         "ge" => .AtLeast,
         "lt" => .Under,
         "le" => .AtMost,
-        _ => fail wrong("`$$filter` compares with eq, ne, gt, ge, lt or le, and not `$word`", "$$filter"),
+        _ => fail wrong("`$$filter` compares with eq, ne, gt, ge, lt, le or in, and not `$word`", "$$filter"),
     }
     if !(op is .Same | .Differs) && held(on.ty) is .Json | .Truth { fail wrong("`${on.name}` can only be compared with eq and ne", on.name) }
     let value = read_value(mut w, on)?
     if value is .Null && !(op is .Same | .Differs) { fail wrong("null can only be compared with eq and ne", on.name) }
     .Test { on, op, value }
+}
+
+priv fn read_quoted(mut w: Words) -> str fails { QueryError } {
+    if !w.pass('\'') { fail wrong("`$$filter` expects a single-quoted text", "$$filter") }
+    let text: str = ""
+    loop {
+        let end = std.text.find_from(w.text, "'", w.at) catch { std.NotFound => fail wrong("`$$filter` has a text without its closing quote", "$$filter") }
+        text.push(w.text[w.at..end])
+        w.at = end + 1
+        if w.at == w.text.len() || w.text.byte(w.at) != '\'' { break }
+        text.push("'")
+        w.at += 1
+    }
+    text
 }
 
 /// A text in quotes, with a quote in it written twice, or a whole number, `true`, `false` or `null`.
@@ -237,7 +303,8 @@ fn Ask.names(a: Ask) -> Vec<str> {
 
 priv fn filter_names(f: Filter, mut names: Vec<str>) {
     match f {
-        .Test { on, .. } => names.push(on.name.clone()),
+        .Test { on, .. } | .StrCall { on, .. } | .In { on, .. } => names.push(on.name.clone()),
+        .Not(inner) => filter_names(inner, mut names),
         .And(sides) | .Or(sides) => for side in sides { filter_names(side, mut names) },
     }
 }
@@ -314,10 +381,42 @@ priv fn count_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, li
     w.done()
 }
 
+priv fn escape_like(text: str) -> str {
+    text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
 priv fn write_filter(mut w: Writer, f: Filter) {
     match f {
         .And(sides) => write_sides(mut w, sides, " AND "),
         .Or(sides) => write_sides(mut w, sides, " OR "),
+        .Not(inner) => {
+            w.push("(NOT ")
+            write_filter(mut w, inner)
+            w.push(")")
+        },
+        .StrCall { on, func, pattern } => {
+            let escaped = escape_like(pattern)
+            let like_pat = match func {
+                .Contains => "%$escaped%",
+                .StartsWith => "$escaped%",
+                .EndsWith => "%$escaped",
+            }
+            w.push("(")
+            w.push(quoted(on.column, w.dialect))
+            w.push(" LIKE ")
+            w.bind(.Text(like_pat))
+            w.push(" ESCAPE '\\')")
+        },
+        .In { on, values } => {
+            w.push("(")
+            w.push(quoted(on.column, w.dialect))
+            w.push(" IN (")
+            for i in 0..values.len() {
+                if i > 0 { w.push(", ") }
+                w.bind(values[i].clone())
+            }
+            w.push("))")
+        },
         .Test { on, op, value } => {
             w.push(quoted(on.column, w.dialect))
             if value is .Null {

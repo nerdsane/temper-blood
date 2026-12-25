@@ -1,0 +1,73 @@
+/// OData v4.01 `$metadata` CSDL XML generator for an admitted automaton.
+namespace temper_serve
+
+/// Render a standard OData v4.01 EDMX/CSDL XML `$metadata` document from `app`.
+pub fn metadata_xml(app: temper_ir.AppIr) -> str {
+    let ns = xml_escape(app.name)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    out.push_str("<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\">\n")
+    out.push_str("  <edmx:DataServices>\n")
+    out.push_str("    <Schema Namespace=\"$ns\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">\n")
+
+    for rec in app.records {
+        let rname = xml_escape(rec.name)
+        out.push_str("      <EnumType Name=\"${rname}Status\">\n")
+        for i in 0..rec.statuses.len() {
+            out.push_str("        <Member Name=\"${xml_escape(rec.statuses[i])}\" Value=\"$i\"/>\n")
+        }
+        out.push_str("      </EnumType>\n")
+    }
+
+    for rec in app.records {
+        let rname = xml_escape(rec.name)
+        out.push_str("      <EntityType Name=\"$rname\">\n")
+        out.push_str("        <Key>\n          <PropertyRef Name=\"id\"/>\n        </Key>\n")
+        out.push_str("        <Property Name=\"id\" Type=\"Edm.String\" Nullable=\"false\"/>\n")
+        out.push_str("        <Property Name=\"${xml_escape(rec.status_field)}\" Type=\"$ns.${rname}Status\" Nullable=\"false\"/>\n")
+        for f in rec.fields {
+            let nullable = if f.ty is .TOpt(_) { "true" } else { "false" }
+            out.push_str("        <Property Name=\"${xml_escape(f.name)}\" Type=\"${edm_type(f.ty)}\" Nullable=\"$nullable\"/>\n")
+        }
+        out.push_str("        <Property Name=\"created\" Type=\"Edm.Int64\" Nullable=\"false\"/>\n")
+        out.push_str("        <Property Name=\"updated\" Type=\"Edm.Int64\" Nullable=\"false\"/>\n")
+        out.push_str("      </EntityType>\n")
+
+        for mv in rec.moves {
+            out.push_str("      <Action Name=\"${xml_escape(mv.wire().to_owned())}\" IsBound=\"true\">\n")
+            out.push_str("        <Parameter Name=\"bindingParameter\" Type=\"$ns.$rname\" Nullable=\"false\"/>\n")
+            for inp in mv.inputs {
+                let nullable = if inp.ty is .TOpt(_) { "true" } else { "false" }
+                out.push_str("        <Parameter Name=\"${xml_escape(inp.name)}\" Type=\"${edm_type(inp.ty)}\" Nullable=\"$nullable\"/>\n")
+            }
+            out.push_str("        <ReturnType Type=\"$ns.$rname\"/>\n")
+            out.push_str("      </Action>\n")
+        }
+    }
+
+    out.push_str("      <EntityContainer Name=\"Container\">\n")
+    for rec in app.records {
+        let rname = xml_escape(rec.name)
+        out.push_str("        <EntitySet Name=\"$rname\" EntityType=\"$ns.$rname\"/>\n")
+    }
+    out.push_str("      </EntityContainer>\n")
+    out.push_str("    </Schema>\n")
+    out.push_str("  </edmx:DataServices>\n")
+    out.push_str("</edmx:Edmx>")
+    out.to_str() ?? ""
+}
+
+priv fn edm_type(ty: temper_ir.FieldType) -> str {
+    match ty {
+        .TInt | .TTime | .TMillis => "Edm.Int64",
+        .TBool => "Edm.Boolean",
+        .TBlob => "Edm.Binary",
+        .TStr | .TStatus | .TId(_) | .TUser | .TSum { .. } | .TMap(_, _) | .TRecord(_) => "Edm.String",
+        .TOpt(inner) => edm_type(inner),
+        .TList(inner) | .TSet(inner) => "Collection(${edm_type(inner)})",
+    }
+}
+
+priv fn xml_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}

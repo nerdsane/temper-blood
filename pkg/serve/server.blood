@@ -104,6 +104,8 @@ pub enum Call {
     /// The proof sheet, as text or as JSON lines.
     Sheet { app: str, lines: bool = false },
     OpenApi { app: str },
+    /// OData v4.01 `$metadata` CSDL XML document.
+    Metadata { app: str },
     /// Retire the automaton for good.
     Retire { app: str, caller: Caller },
     /// The page the automaton shows to people.
@@ -161,10 +163,11 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
     let app: str = parts[2].clone()
     if !is_name(app) { return .Err(Answer.refuse(404, "there is no automaton `$app`")) }
     if parts.len() == 3 { return if r.method == "DELETE" { .Ok(.Retire { app, caller: caller.clone() }) } else { .Err(if tenant.is_empty() { no_path() } else { wrong_method("DELETE") }) } }
-    if parts.len() == 4 && parts[3] is "sheet" | "$$sheet" | "openapi.json" | "stream" {
+    if parts.len() == 4 && parts[3] is "sheet" | "$$sheet" | "openapi.json" | "$$metadata" | "stream" {
         if r.method != "GET" { return .Err(wrong_method("GET")) }
         return .Ok(match parts[3] {
             "openapi.json" => .OpenApi { app },
+            "$$metadata" => .Metadata { app },
             "stream" => .Watch { app, caller: caller.clone() },
             "$$sheet" => .Sheet { app, lines: !(r.header("Accept") ?? "").contains("text/plain") },
             _ => .Sheet { app },
@@ -176,6 +179,10 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
         // This one is what a client such as curl says when nobody told it what the body is.
         let content_type = r.header("Content-Type").filter { t => !std.text.eq_ignore_ascii_case(t, "application/x-www-form-urlencoded") }
         return .Ok(.PutSurface { app, caller: caller.clone(), content_type, body: r.body.clone() })
+    }
+    if parts.len() == 5 && parts[3] == "tdata" && parts[4] == "$$metadata" {
+        if r.method != "GET" { return .Err(wrong_method("GET")) }
+        return .Ok(.Metadata { app })
     }
     if parts.len() == 4 && parts[3] == "evolve" {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
@@ -626,6 +633,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         },
         .Sheet { app, lines } => s.engine.sheet(app, lines),
         .OpenApi { app } => s.engine.open_api(app),
+        .Metadata { app } => s.engine.metadata(app),
         .Retire { app, caller } => s.retire(app, caller),
         .GetSurface { app } => match s.engine.surface(app) {
             .Ok(page) => {

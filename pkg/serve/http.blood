@@ -107,6 +107,8 @@ priv fn bad(status: u64, reason: str) -> Parsed { .Bad { answer: Answer.refuse(s
 pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool) {
     let kind = if answer.html {
         "text/html; charset=utf-8"
+    } else if answer.xml {
+        "application/xml; charset=utf-8"
     } else if answer.plain {
         "text/plain; charset=utf-8"
     } else {

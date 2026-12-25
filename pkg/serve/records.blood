@@ -76,10 +76,10 @@ pub enum Command {
     History { caller: Caller, top: u64 },
 }
 
-/// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html` a text. `bundle` is the
+/// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html`/`xml` a text. `bundle` is the
 /// digest of the automaton it describes, if it describes one.
 @derive(Eq, Show)
-pub struct Answer { pub status: u64, pub body: str, pub plain: bool = false, pub html: bool = false, pub bundle: str = "" }
+pub struct Answer { pub status: u64, pub body: str, pub plain: bool = false, pub html: bool = false, pub xml: bool = false, pub bundle: str = "" }
 
 /// `reason` and `why` are the same sentence, `names` is the move, field or rule it is about, and
 /// `would_pass` says from where a move that was refused for the record's place can be made.

@@ -234,6 +234,13 @@ pub fn Engine.open_api(mut e: Engine, app: str) -> Answer needs { Outside } {
     Answer { status: 200, body: api_document(its.app), bundle: its.bundle_hash.clone() }
 }
 
+/// The OData v4.01 `$metadata` CSDL XML document of an automaton.
+pub fn Engine.metadata(mut e: Engine, app: str) -> Answer needs { Outside } {
+    let i = e.load(app) catch { Turned { answer } => return answer }
+    let its = e.loaded[i].admitted
+    Answer { status: 200, body: metadata_xml(its.app), xml: true, bundle: its.bundle_hash.clone() }
+}
+
 // ---- Records
 
 /// How often a request starts again because another node deployed a version in the middle of it.

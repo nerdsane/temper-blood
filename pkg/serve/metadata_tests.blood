@@ -1,0 +1,68 @@
+/// Tests for OData v4.01 `$metadata` CSDL XML and pure-Blood `.blood` deployment through `pkg/serve`.
+namespace temper_serve
+
+test "OData $metadata routes cleanly and renders EDMX/CSDL XML for a pure-Blood automaton" {
+    let source = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/order.blood")? }
+    assert route(Request { method: "GET", path: "/automatons/shop/$$metadata", headers: [], body: [], keep_alive: true }) == .Ok(.Metadata { app: "shop" })
+    assert route(Request { method: "GET", path: "/apps/shop/$$metadata", headers: [], body: [], keep_alive: true }) == .Ok(.Metadata { app: "shop" })
+    assert route(Request { method: "GET", path: "/automatons/shop/tdata/$$metadata", headers: [], body: [], keep_alive: true }) == .Ok(.Metadata { app: "shop" })
+    assert route(Request { method: "POST", path: "/automatons/shop/$$metadata", headers: [], body: [], keep_alive: true }) is .Err(Answer { status: 405, .. })
+
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = engine("meta")?
+        defer Engine.close(move e)
+
+        let admitted = e.admit(source)
+        assert admitted.status == 200
+
+        let meta = e.metadata("shop")
+        assert meta.status == 200
+        assert meta.xml
+        assert !meta.bundle.is_empty()
+        let wire = std.bytes.Bytes.new()
+        write_response(mut wire, meta, true)
+        let wire_text = wire.to_str() ?? ""
+        assert wire_text.contains("Content-Type: application/xml; charset=utf-8\r\n")
+        assert has(meta.body, [
+            "<edmx:Edmx Version=\"4.0\"",
+            "<Schema Namespace=\"shop\"",
+            "<EnumType Name=\"OrderStatus\">",
+            "<Member Name=\"Draft\" Value=\"0\"/>",
+            "<EntityType Name=\"Order\">",
+            "<Property Name=\"owner\" Type=\"Edm.String\" Nullable=\"false\"/>",
+            "<Property Name=\"total_cents\" Type=\"Edm.Int64\" Nullable=\"false\"/>",
+            "<Action Name=\"submit\" IsBound=\"true\">",
+            "<EntitySet Name=\"Order\" EntityType=\"shop.Order\"/>",
+        ])
+
+        // Create orders as alice and bob, then query via extended $filter + $select + policy SQL pushdown.
+        let alice = Caller { person: .Some("alice") }
+        let bob = Caller { person: .Some("bob") }
+        let admin = Caller { person: .Some("root"), roles: ["admin"] }
+        let o1 = Place { app: "shop", record: "Order", id: "o1" }
+        let o2 = Place { app: "shop", record: "Order", id: "o2" }
+        let o3 = Place { app: "shop", record: "Order", id: "o3" }
+        assert e.ask(o1, .Move { caller: alice.clone(), move_name: "create", req_id: .None, inputs: "{\"total_cents\":500,\"internal_margin\":50}" }).status == 200
+        assert e.ask(o2, .Move { caller: bob.clone(), move_name: "create", req_id: .None, inputs: "{\"total_cents\":900,\"internal_margin\":90}" }).status == 200
+        assert e.ask(o3, .Move { caller: alice.clone(), move_name: "create", req_id: .None, inputs: "{\"total_cents\":1200,\"internal_margin\":120}" }).status == 200
+        assert e.ask(o3, .Move { caller: alice.clone(), move_name: "submit", req_id: .None, inputs: "{}" }).status == 200
+
+        let ask = ListAsk.parse("$$filter=not+(status+eq+'Expired')+and+total_cents+in+(500,1200)&$$select=status,total_cents")
+        assert ask is .Ok(_)
+        if ask is .Ok(q) {
+            let alice_page = e.list("shop", "Order", q.clone(), alice)
+            assert alice_page.status == 200
+            assert alice_page.body.contains("\"count\":2")
+            assert alice_page.body.contains("\"id\":\"o1\"")
+            assert alice_page.body.contains("\"id\":\"o3\"")
+            assert !alice_page.body.contains("\"id\":\"o2\"")
+            assert !alice_page.body.contains("internal_margin")
+
+            let admin_page = e.list("shop", "Order", ListAsk { filter: "status in ('Draft', 'Submitted')" }, admin)
+            assert admin_page.status == 200
+            assert admin_page.body.contains("\"count\":3")
+            assert admin_page.body.contains("internal_margin")
+        }
+    }
+}

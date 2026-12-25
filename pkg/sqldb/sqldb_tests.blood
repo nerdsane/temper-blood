@@ -875,3 +875,28 @@ test "a value of any type is read back from its cell as it was" {
     assert from_param(.Null, .TInt).is_none()
     assert from_param(.Text("{\"Ghost\":1}"), shooter).is_none()
 }
+
+test "extended OData $filter supports contains, startswith, endswith, not and in with wildcard escaping" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/watchloop.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let me = owner(1_000)
+        let _ = s.apply_move("Probe", "p1", "create", [words_in("title", "api-100%_edge"), input("budget", .VInt(10)), input("max_retries", .VInt(2))], me, .None)?
+        let _ = s.apply_move("Probe", "p2", "create", [words_in("title", "api-worker"), input("budget", .VInt(20)), input("max_retries", .VInt(2))], owner(2_000), .None)?
+        let _ = s.apply_move("Probe", "p3", "create", [words_in("title", "db-replica"), input("budget", .VInt(30)), input("max_retries", .VInt(2))], owner(3_000), .None)?
+        let _ = s.apply_move("Probe", "p3", "halt", [], owner(4_000), .None)?
+
+        assert ids(s.list_records("Probe", "startswith(title, 'api-')", "created asc", 10, .None, me)?) == "p1 p2"
+        assert ids(s.list_records("Probe", "endswith(title, 'replica')", "created asc", 10, .None, me)?) == "p3"
+        // `%` and `_` inside the pattern are escaped literally, not treated as SQL wildcards.
+        assert ids(s.list_records("Probe", "contains(title, '100%_')", "created asc", 10, .None, me)?) == "p1"
+        assert ids(s.list_records("Probe", "not (phase eq 'Halted')", "created asc", 10, .None, me)?) == "p1 p2"
+        assert ids(s.list_records("Probe", "budget in (10, 30)", "created asc", 10, .None, me)?) == "p1 p3"
+        assert ids(s.list_records("Probe", "phase in ('Halted', 'Resolved') or contains(title, 'worker')", "created asc", 10, .None, me)?) == "p2 p3"
+        // Non-text columns are rejected by string functions.
+        assert outcome(try s.list_records("Probe", "contains(budget, '1')", "", 10, .None, me)) == "InputRefused budget"
+    }
+}
