@@ -1,7 +1,7 @@
 /// What a browser and this gateway say to each other, one JSON object in each WebSocket message.
 ///
 /// A browser sends MOVE, EPHEMERAL, SUBSCRIBE, UNSUBSCRIBE and PING. It is sent HELLO, SNAPSHOT, ACK, ERROR,
-/// EPHEMERAL and PONG. A MOVE or an EPHEMERAL that names no record is about the one in the socket's path.
+/// EPHEMERAL, EVOLVED and PONG. A MOVE or an EPHEMERAL that names no record is about the one in the socket's path.
 namespace temper_gateway
 
 /// Which record of the socket's automaton a message is about, if it says.
@@ -88,8 +88,8 @@ pub fn hello_text(subject: str, now_ms: u64) -> str { object([("type", "\"HELLO\
 
 pub fn pong_text(now_ms: u64) -> str { object([("type", "\"PONG\""), ("serverTime", "$now_ms")]) }
 
-/// A record as it is now. `reason` says why it is sent: `initial` or `reconnect` for the first one, and
-/// `commit` once it has moved.
+/// A record as it is now. `reason` says why it is sent: `initial` or `reconnect` for the first one, `commit`
+/// once it has moved, and `evolved` when its automaton has a new version.
 pub fn snapshot_text(target: Target, s: Snapshot, reason: str, now_ms: u64) -> str {
     object([
         ("type", "\"SNAPSHOT\""),
@@ -123,5 +123,16 @@ pub fn ephemeral_text(target: Target, channel: str, from: str, data: str) -> str
         ("channel", std.json.encode(channel)),
         ("from", std.json.encode(from)),
         ("data", data.clone()),
+    ])
+}
+
+/// The socket's automaton has another version or another page than before. The socket stays as it is.
+pub fn evolved_text(a: Automaton) -> str {
+    object([
+        ("type", "\"EVOLVED\""),
+        ("automaton", std.json.encode(a.name)),
+        ("version", "${a.version}"),
+        ("bundle_hash", std.json.encode(a.bundle_hash)),
+        ("surface_version", "${a.surface}"),
     ])
 }

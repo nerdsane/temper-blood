@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0a0a0b">
+<title>UniKon</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="side" aria-label="Automatons">
+    <header class="brand">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 2.5 5.6 11a7.6 7.6 0 1 0 12.8 0Z" fill="#dc2626"/><path d="M12 9.5v9M8.5 14H12" stroke="#0a0a0b" stroke-width="1.8" fill="none"/></svg>
+      <h1>UniKon</h1>
+      <span class="badge" id="backend"></span>
+    </header>
+    <button class="primary" id="spawn" hidden>New automaton</button>
+    <nav id="directory"></nav>
+  </aside>
+  <main>
+    <header class="top">
+      <div class="title"><h2 id="name">Loading</h2><span class="badge strong" id="version" hidden></span><span class="line" id="line" role="status">Connecting</span></div>
+      <div class="actions"><div class="people" id="people" aria-label="People here"></div><a class="button" id="open" hidden>Open page</a></div>
+      <div class="tabs" role="tablist" id="tabs">
+        <button role="tab" id="tab-live" data-tab="live" aria-controls="stage">Records</button>
+        <button role="tab" id="tab-proof" data-tab="proof" aria-controls="stage">Proof and policy</button>
+        <button role="tab" id="tab-evolve" data-tab="evolve" aria-controls="stage">Constructor</button>
+      </div>
+    </header>
+    <section id="stage" role="tabpanel" tabindex="-1"></section>
+  </main>
+  <aside class="room" aria-label="Room">
+    <header><h3>Room</h3><label class="me">You are <input id="me" maxlength="40" autocomplete="off" aria-label="Your name"></label></header>
+    <ol id="feed" aria-live="polite"></ol>
+    <form id="say"><input id="words" maxlength="280" autocomplete="off" placeholder="Tell everyone here" aria-label="Message"><button>Send</button></form>
+  </aside>
+</div>
+<dialog id="maker" aria-labelledby="maker-title"></dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

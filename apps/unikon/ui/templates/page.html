@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>automaton_name</title>
+<style>
+:root { color-scheme: dark; }
+body { margin: 0; min-height: 100dvh; display: grid; place-content: center; gap: 24px; background: #0a0a0b; color: #ededf0; font: 16px/1.5 system-ui, sans-serif; text-align: center; padding: 24px; box-sizing: border-box; }
+h1 { font-size: 20px; font-weight: 600; margin: 0; }
+output { font-size: clamp(72px, 24vw, 180px); font-weight: 700; line-height: 1; letter-spacing: -0.05em; font-variant-numeric: tabular-nums; color: #dc2626; }
+div { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+button { font: inherit; color: #fff; background: #dc2626; border: 0; border-radius: 8px; padding: 12px 22px; cursor: pointer; }
+p { margin: 0; color: #9a9aa4; min-height: 1.5em; }
+</style>
+</head>
+<body>
+<h1 id="title">automaton_name</h1>
+<output id="value">0</output>
+<div id="moves"></div>
+<p id="said">Connecting</p>
+<script type="module">
+const APP = "automaton_name";
+const RECORD = "record_name";
+const ID = "main";
+const at = (id) => document.getElementById(id);
+const base = `${location.origin}/automatons/${APP}`;
+const { token } = await (await fetch(`${base}/auth/guest`, { method: "POST" })).json();
+let page = null;
+let line;
+
+async function moves() {
+  const doc = await (await fetch(`/api/automatons/${APP}/openapi`)).json();
+  const found = Object.entries(doc.paths).flatMap(([path, item]) => {
+    const name = path.startsWith(`/tdata/${RECORD}(`) ? path.split("/App.")[1] : null;
+    return name ? [{ name, input: item.post.requestBody.content["application/json"].schema.properties }] : [];
+  });
+  at("moves").replaceChildren(...found.map(({ name, input }) => {
+    const button = document.createElement("button");
+    button.textContent = name.replaceAll("_", " ");
+    button.onclick = () => {
+      const values = Object.fromEntries(Object.entries(input).map(([key, schema]) => [key, schema.type === "integer" ? 1 : key === "title" ? APP : schema.enum?.[0] ?? key]));
+      line.send(JSON.stringify({ type: "MOVE", commandId: `c${Date.now()}${Math.random().toString(36).slice(2, 8)}`, move: name, input: values }));
+    };
+    return button;
+  }));
+}
+
+function connect() {
+  line = new WebSocket(`${base.replace(/^http/, "ws")}/ws/${RECORD}/${ID}?token=${token}`);
+  line.onopen = () => { at("said").textContent = ""; };
+  line.onclose = () => { at("said").textContent = "Connecting again"; setTimeout(connect, 1000); };
+  line.onmessage = (event) => {
+    const said = JSON.parse(event.data);
+    if (said.type === "SNAPSHOT") {
+      const fields = said.data?.fields ?? {};
+      at("title").textContent = fields.title ?? fields.question ?? APP;
+      at("value").textContent = Object.entries(fields).find(([key, value]) => typeof value === "number" && key !== "created" && key !== "updated")?.[1] ?? 0;
+    }
+    if (said.type === "ERROR") at("said").textContent = said.error?.words ?? said.error?.why ?? "That did not work.";
+    if (said.type === "ACK") at("said").textContent = "";
+    if (said.type === "EVOLVED") {
+      if (page !== null && said.surface_version !== page) location.reload();
+      page = said.surface_version;
+      moves();
+    }
+  };
+}
+
+const list = await (await fetch("/api/automatons")).json();
+page = list.automatons.find((one) => one.name === APP)?.surface_version ?? null;
+await moves();
+connect();
+</script>
+</body>
+</html>
