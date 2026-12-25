@@ -1,0 +1,495 @@
+namespace temper_ir
+
+// ---- The bundle's digest
+
+/// The digest of what an app says, in 32 hex digits. `version` is left out: it counts deploys of
+/// the app, and the same bundle proposed again is the same bundle.
+///
+/// The order of things looked up by name or held as a set (records, fields, statuses, moves,
+/// updates, rules, statements) doesn't change it, nor does the order an `ExprPool` was filled in.
+/// The order of guards and follow-ons does: it decides which refusal shows and what runs first.
+pub fn bundle_hash(app: AppIr) -> str {
+    let exprs = expr_digests(app.exprs)
+    let c = canon("app")
+    put_str(mut c, app.name)
+    put_str(mut c, app.summary)
+    put_named(mut c, [Named { name: r.name.clone(), digest: record_digest(r, exprs) } for r in app.records])
+    put_set(mut c, app.roles)
+    put_set(mut c, app.groups)
+    put_set(mut c, app.agent_kinds)
+    put_named(mut c, [Named { name: i.alias.clone(), digest: import_digest(i) } for i in app.imports])
+    put_named(mut c, [Named { name: m.name.clone(), digest: module_digest(m) } for m in app.modules])
+    put_set(mut c, [door_digest(d) for d in app.doors])
+    put_set(mut c, [statement_digest(s) for s in app.statements])
+    put_named(mut c, [Named { name: r.name.clone(), digest: rule_digest(r, exprs) } for r in app.rules])
+    finish(c)
+}
+
+/// Something looked up by name, digested.
+priv struct Named { priv name: str, priv digest: str }
+
+/// Things looked up by name. Those that share one, which no valid app has, keep their order.
+priv fn put_named(mut c: Canon, move items: Vec<Named>) {
+    items.sort_by { a, b => a.name.cmp(b.name) }
+    put_list(mut c, [i.digest.clone() for i in items])
+}
+
+/// Each node's digest, by its place in the pool. A node's is made of its operands' digests and
+/// not their ids, so equal expressions agree wherever they sit, and a shared one is read once.
+priv fn expr_digests(pool: ExprPool) -> Vec<str> {
+    let done: Vec<str> = Vec.with_capacity(pool.len())
+    for n in pool.nodes_view() { done.push(node_digest(n, done)) }
+    done
+}
+
+priv fn put_expr(mut c: Canon, id: ExprId, exprs: Vec<str>) { put_str(mut c, exprs[id.index()]) }
+
+priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
+    let c = canon("expr")
+    match n {
+        .Lit(v) => { put_str(mut c, "lit"); put_value(mut c, v) },
+        .RowField(name) => { put_str(mut c, "row_field"); put_str(mut c, name) },
+        .RowStatus => put_str(mut c, "row_status"),
+        .InputField(name) => { put_str(mut c, "input_field"); put_str(mut c, name) },
+        .OldField(name) => { put_str(mut c, "old_field"); put_str(mut c, name) },
+        .OldStatus => put_str(mut c, "old_status"),
+        .NewField(name) => { put_str(mut c, "new_field"); put_str(mut c, name) },
+        .NewStatus => put_str(mut c, "new_status"),
+        .CtxActingFor => put_str(mut c, "acting_for"),
+        .CtxNow => put_str(mut c, "now"),
+        .CtxOwnId => put_str(mut c, "own_id"),
+        .CtxCauseIs(cause) => { put_str(mut c, "cause_is"); put_str(mut c, cause_word(cause)) },
+        .CtxIsPerson => put_str(mut c, "is_person"),
+        .CtxIsAgent => put_str(mut c, "is_agent"),
+        .CtxAgentKindIs(kind) => { put_str(mut c, "agent_kind_is"); put_str(mut c, kind) },
+        .Unary { op, arg } => { put_str(mut c, unary_word(op)); put_expr(mut c, arg, exprs) },
+        .Binary { op, left, right } => {
+            put_str(mut c, binary_word(op))
+            put_expr(mut c, left, exprs)
+            put_expr(mut c, right, exprs)
+        },
+        .If { cond, then_e, else_e } => {
+            put_str(mut c, "if")
+            put_expr(mut c, cond, exprs)
+            put_expr(mut c, then_e, exprs)
+            put_expr(mut c, else_e, exprs)
+        },
+        .OrElse { opt, fallback } => {
+            put_str(mut c, "or_else")
+            put_expr(mut c, opt, exprs)
+            put_expr(mut c, fallback, exprs)
+        },
+    }
+    finish(c)
+}
+
+priv fn unary_word(op: UnaryOp) -> str {
+    match op { .Not => "not", .Neg => "neg", .IsSome => "is_some", .MakeSome => "make_some" }
+}
+
+priv fn binary_word(op: BinaryOp) -> str {
+    match op {
+        .Add => "add",
+        .Sub => "sub",
+        .Mul => "mul",
+        .Div => "div",
+        .Mod => "mod",
+        .Eq => "eq",
+        .Ne => "ne",
+        .Lt => "lt",
+        .Le => "le",
+        .Gt => "gt",
+        .Ge => "ge",
+        .And => "and",
+        .Or => "or",
+        .Implies => "implies",
+    }
+}
+
+priv fn put_value(mut c: Canon, v: Value) {
+    match v {
+        .VInt(n) => { put_str(mut c, "int"); put_i64(mut c, n) },
+        .VBool(b) => { put_str(mut c, "bool"); put_bool(mut c, b) },
+        .VStr(s) => { put_str(mut c, "str"); put_str(mut c, s) },
+        .VStatus(s) => { put_str(mut c, "status"); put_str(mut c, s) },
+        .VId(s) => { put_str(mut c, "id"); put_str(mut c, s) },
+        .VUser(s) => { put_str(mut c, "user"); put_str(mut c, s) },
+        .VTime(n) => { put_str(mut c, "time"); put_i64(mut c, n) },
+        .VNone => put_str(mut c, "none"),
+        .VSome(held) => { put_str(mut c, "some"); put_value(mut c, held) },
+    }
+}
+
+priv fn put_type(mut c: Canon, ty: FieldType) {
+    match ty {
+        .TInt => put_str(mut c, "int"),
+        .TBool => put_str(mut c, "bool"),
+        .TStr => put_str(mut c, "str"),
+        .TStatus => put_str(mut c, "status"),
+        .TId(record) => { put_str(mut c, "id"); put_str(mut c, record) },
+        .TUser => put_str(mut c, "user"),
+        .TTime => put_str(mut c, "time"),
+        .TMillis => put_str(mut c, "millis"),
+        .TOpt(inner) => { put_str(mut c, "opt"); put_type(mut c, inner) },
+    }
+}
+
+priv fn put_fields(mut c: Canon, fields: Vec<FieldDecl>) {
+    put_named(mut c, [Named { name: f.name.clone(), digest: field_digest(f) } for f in fields])
+}
+
+priv fn field_digest(f: FieldDecl) -> str {
+    let c = canon("field")
+    put_str(mut c, f.name)
+    put_type(mut c, f.ty)
+    finish(c)
+}
+
+priv fn put_assigns(mut c: Canon, assigns: Vec<FieldAssign>, exprs: Vec<str>) {
+    put_named(mut c, [Named { name: a.field.clone(), digest: assign_digest(a, exprs) } for a in assigns])
+}
+
+priv fn assign_digest(a: FieldAssign, exprs: Vec<str>) -> str {
+    let c = canon("assign")
+    put_str(mut c, a.field)
+    put_expr(mut c, a.expr, exprs)
+    finish(c)
+}
+
+priv fn record_digest(r: RecordIr, exprs: Vec<str>) -> str {
+    let c = canon("record")
+    put_str(mut c, r.module_name)
+    put_str(mut c, r.name)
+    put_str(mut c, r.status_field)
+    put_set(mut c, r.statuses)
+    put_fields(mut c, r.fields)
+    put_bool(mut c, r.initial_row.is_some())
+    if r.initial_row is .Some(row) { put_row(mut c, row) }
+    put_named(mut c, [Named { name: m.name.clone(), digest: move_digest(m, exprs) } for m in r.moves])
+    put_named(mut c, [Named { name: p.name.clone(), digest: predicate_digest(p, exprs) } for p in r.predicates])
+    put_named(mut c, [Named { name: u.name.clone(), digest: rule_digest(u, exprs) } for u in r.rules])
+    put_set(mut c, [mark_digest(m) for m in r.marks])
+    put_named(mut c, [Named { name: t.name.clone(), digest: timer_digest(t) } for t in r.timers])
+    put_named(mut c, [Named { name: t.name.clone(), digest: status_timer_digest(t) } for t in r.status_timers])
+    finish(c)
+}
+
+priv fn put_row(mut c: Canon, row: Row) {
+    put_str(mut c, row.status)
+    let fields = row.fields_view()
+    put_u64(mut c, fields.len())
+    for f in fields { put_str(mut c, f.name); put_value(mut c, f.value) }
+}
+
+priv fn move_digest(m: MoveIr, exprs: Vec<str>) -> str {
+    let c = canon("move")
+    put_str(mut c, m.name)
+    match m.from {
+        .FirstMove => put_str(mut c, "first_move"),
+        .Statuses(names) => { put_str(mut c, "statuses"); put_set(mut c, names) },
+    }
+    put_fields(mut c, m.inputs)
+    put_u64(mut c, m.guards.len())
+    for g in m.guards { put_expr(mut c, g.expr, exprs); put_str(mut c, g.message) }
+    put_bool(mut c, m.next_status.is_some())
+    if m.next_status is .Some(next) { put_expr(mut c, next, exprs) }
+    put_assigns(mut c, m.updates, exprs)
+    put_follow(mut c, m.follow, exprs)
+    finish(c)
+}
+
+priv fn put_paths(mut c: Canon, p: EffectPaths) {
+    put_opt_str(mut c, p.applied)
+    put_opt_str(mut c, p.failed)
+    put_opt_str(mut c, p.unknown)
+    put_opt_str(mut c, p.refused)
+}
+
+priv fn put_follow(mut c: Canon, follow: Vec<FollowOn>, exprs: Vec<str>) {
+    put_list(mut c, [follow_digest(f, exprs) for f in follow])
+}
+
+priv fn follow_digest(f: FollowOn, exprs: Vec<str>) -> str {
+    let c = canon("follow")
+    match f {
+        .Intent { move_name, inputs } => {
+            put_str(mut c, "intent")
+            put_str(mut c, move_name)
+            put_assigns(mut c, inputs, exprs)
+        },
+        .ArmTimer { timer_name, delay_ms, inputs } => {
+            put_str(mut c, "arm_timer")
+            put_str(mut c, timer_name)
+            put_u64(mut c, delay_ms)
+            put_assigns(mut c, inputs, exprs)
+        },
+        .CancelTimer { timer_name } => { put_str(mut c, "cancel_timer"); put_str(mut c, timer_name) },
+        .SendToRecord { target_record, target_id_expr, move_name, inputs, paths } => {
+            put_str(mut c, "send_to_record")
+            put_str(mut c, target_record)
+            put_expr(mut c, target_id_expr, exprs)
+            put_str(mut c, move_name)
+            put_assigns(mut c, inputs, exprs)
+            put_paths(mut c, paths)
+        },
+        .SendToApp { alias, target_record, target_id_expr, move_name, inputs, paths } => {
+            put_str(mut c, "send_to_app")
+            put_str(mut c, alias)
+            put_str(mut c, target_record)
+            put_expr(mut c, target_id_expr, exprs)
+            put_str(mut c, move_name)
+            put_assigns(mut c, inputs, exprs)
+            put_paths(mut c, paths)
+        },
+        .CallOutside { destination, inputs, paths } => {
+            put_str(mut c, "call_outside")
+            put_str(mut c, destination)
+            put_assigns(mut c, inputs, exprs)
+            put_paths(mut c, paths)
+        },
+        .RunModule { mod_name, inputs, paths } => {
+            put_str(mut c, "run_module")
+            put_str(mut c, mod_name)
+            put_assigns(mut c, inputs, exprs)
+            put_paths(mut c, paths)
+        },
+        .If { cond, then_f, else_f } => {
+            put_str(mut c, "if")
+            put_expr(mut c, cond, exprs)
+            put_follow(mut c, then_f, exprs)
+            put_follow(mut c, else_f, exprs)
+        },
+    }
+    finish(c)
+}
+
+priv fn predicate_digest(p: PredicateIr, exprs: Vec<str>) -> str {
+    let c = canon("predicate")
+    put_str(mut c, p.name)
+    put_expr(mut c, p.expr, exprs)
+    finish(c)
+}
+
+priv fn rule_digest(r: RuleIr, exprs: Vec<str>) -> str {
+    let c = canon("rule")
+    put_str(mut c, r.name)
+    put_str(mut c, r.sentence)
+    put_str(mut c, r.record_name)
+    put_str(mut c, match r.kind { .Invariant => "invariant", .StepRule => "step_rule" })
+    put_expr(mut c, r.expr, exprs)
+    finish(c)
+}
+
+priv fn mark_digest(m: MarkIr) -> str {
+    let c = canon("mark")
+    match m {
+        .Indexed(field) => { put_str(mut c, "indexed"); put_str(mut c, field) },
+        .StatusSays { status, says } => { put_str(mut c, "status"); put_str(mut c, status); put_str(mut c, says) },
+        .MoveSays { move_name, says } => { put_str(mut c, "move"); put_str(mut c, move_name); put_str(mut c, says) },
+        .FieldSays { field, says } => { put_str(mut c, "field"); put_str(mut c, field); put_str(mut c, says) },
+    }
+    finish(c)
+}
+
+priv fn timer_digest(t: TimerDecl) -> str {
+    let c = canon("timer")
+    put_str(mut c, t.name)
+    put_str(mut c, t.fires)
+    finish(c)
+}
+
+priv fn status_timer_digest(t: StatusTimer) -> str {
+    let c = canon("status_timer")
+    put_str(mut c, t.name)
+    put_str(mut c, t.while_in)
+    put_u64(mut c, t.after_ms)
+    put_str(mut c, t.fires)
+    finish(c)
+}
+
+priv fn import_digest(i: ImportDecl) -> str {
+    let c = canon("import")
+    put_str(mut c, i.alias)
+    put_str(mut c, i.app)
+    put_set(mut c, [imported_move_digest(m) for m in i.moves])
+    finish(c)
+}
+
+priv fn imported_move_digest(m: ImportedMove) -> str {
+    let c = canon("imported_move")
+    put_str(mut c, m.record)
+    put_str(mut c, m.move_name)
+    finish(c)
+}
+
+priv fn module_digest(m: ModuleDecl) -> str {
+    let c = canon("module")
+    put_str(mut c, m.name)
+    put_str(mut c, m.source_hash)
+    match m.form {
+        .Pure => put_str(mut c, "pure"),
+        .Calling(destinations) => { put_str(mut c, "calling"); put_set(mut c, destinations) },
+        .Signing => put_str(mut c, "signing"),
+        .Verifying => put_str(mut c, "verifying"),
+    }
+    finish(c)
+}
+
+priv fn door_digest(d: DoorDecl) -> str {
+    let c = canon("door")
+    match d {
+        .KeyDoor { name } => { put_str(mut c, "key"); put_str(mut c, name) },
+        .DestinationDoor {
+            name,
+            scheme,
+            host,
+            port,
+            path_prefix,
+            deadline_ms,
+            honours_keys,
+            may_carry_personal_data,
+            at_most_once,
+            middleware,
+            keys,
+        } => {
+            put_str(mut c, "destination")
+            put_str(mut c, name)
+            put_str(mut c, scheme)
+            put_str(mut c, host)
+            put_u64(mut c, port.to_u64())
+            put_str(mut c, path_prefix)
+            put_u64(mut c, deadline_ms)
+            put_bool(mut c, honours_keys)
+            put_bool(mut c, may_carry_personal_data)
+            put_bool(mut c, at_most_once)
+            put_opt_str(mut c, middleware)
+            put_set(mut c, keys)
+        },
+        .RouteDoor { name, path, middleware, keys, target_record, target_move } => {
+            put_str(mut c, "route")
+            put_str(mut c, name)
+            put_str(mut c, path)
+            put_str(mut c, middleware)
+            put_set(mut c, keys)
+            put_str(mut c, target_record)
+            put_str(mut c, target_move)
+        },
+    }
+    finish(c)
+}
+
+priv fn statement_digest(s: PolicyStmt) -> str {
+    let c = canon("statement")
+    put_str(mut c, match s.decide { .Permit => "permit", .Forbid => "forbid" })
+    match s.who {
+        .HasRole(role) => { put_str(mut c, "role"); put_str(mut c, role) },
+        .InGroup(group) => { put_str(mut c, "group"); put_str(mut c, group) },
+        .CallerPerson => put_str(mut c, "person"),
+        .CallerAgent => put_str(mut c, "agent"),
+        .CallerAgentOfKind(kind) => { put_str(mut c, "agent_of_kind"); put_str(mut c, kind) },
+        .CallerApp => put_str(mut c, "app"),
+        .CallerPlatform => put_str(mut c, "platform"),
+        .CallerHook => put_str(mut c, "hook"),
+        .CallerAnonymous => put_str(mut c, "anonymous"),
+    }
+    match s.what {
+        .MovesOf { record, moves } => { put_str(mut c, "moves"); put_str(mut c, record); put_set(mut c, moves) },
+        .ReadsOf { record, all_fields, fields } => {
+            put_str(mut c, "reads")
+            put_str(mut c, record)
+            put_bool(mut c, all_fields)
+            if !all_fields { put_set(mut c, fields) }
+        },
+        .ChangesOfApp(kind) => { put_str(mut c, "changes"); put_str(mut c, change_word(kind)) },
+    }
+    match s.when {
+        .Always => put_str(mut c, "always"),
+        .WhenHolds(name) => { put_str(mut c, "when_holds"); put_str(mut c, name) },
+    }
+    finish(c)
+}
+
+priv fn change_word(k: AppChangeKind) -> str {
+    match k {
+        .AppPropose => "propose",
+        .AppDeploy => "deploy",
+        .AppGiveGrant => "give_grant",
+        .AppTakeGrant => "take_grant",
+        .AppReadProposals => "read_proposals",
+        .AppSetApprover => "set_approver",
+        .AppSetEnvelope => "set_envelope",
+        .AppSetStandingPolicy => "set_standing_policy",
+        .AppHold => "hold",
+        .AppRename => "rename",
+        .AppDelete => "delete",
+        .AppWriteVaultKey => "write_vault_key",
+    }
+}
+
+// ---- Evolution
+
+/// Why a proposed version can't replace the current one.
+@derive(Eq, Hash, Show)
+pub enum EvolveError {
+    /// Another version was deployed after the one this proposal was written on.
+    StaleBaseVersion { expected: u64, current: u64 },
+    /// Stored records would be of a type the app no longer declares.
+    RemovedRecord { record: str },
+    RemovedStatus { record: str, status: str },
+    IncompatibleFieldType { record: str, field: str, was: FieldType, now: FieldType },
+    /// Stored records would have no value for the field.
+    MissingInitialForAddedField { record: str, field: str },
+    /// `initial_row` gives the field a value that isn't of its type.
+    WrongInitialForAddedField { record: str, field: str, ty: FieldType },
+}
+
+/// Whether `proposed` may replace `current` with every stored record still valid. All reasons
+/// come back at once, except that a stale base comes back alone: the rest would compare the
+/// proposal with a version its author never saw. An added field needs an initial value even if
+/// its type is optional.
+pub fn check_evolution(
+    current: AppIr, proposed: AppIr, expected_base_version: u64,
+) -> Result<(), Vec<EvolveError>> {
+    if expected_base_version != current.version {
+        return .Err([EvolveError.StaleBaseVersion { expected: expected_base_version, current: current.version }])
+    }
+    let errors: Vec<EvolveError> = []
+    for was in current.records {
+        match proposed.find_record(was.name) {
+            .Some(now) => compare_record(was, now, mut errors),
+            .None => errors.push(.RemovedRecord { record: was.name.clone() }),
+        }
+    }
+    if errors.is_empty() { .Ok(()) } else { .Err(errors) }
+}
+
+priv fn compare_record(was: RecordIr, now: RecordIr, mut errors: Vec<EvolveError>) {
+    for status in was.statuses {
+        if !now.statuses.contains(status) {
+            errors.push(.RemovedStatus { record: was.name.clone(), status: status.clone() })
+        }
+    }
+    for field in now.fields {
+        if was.find_field(field.name) is .Some(old) {
+            if old.ty != field.ty {
+                errors.push(.IncompatibleFieldType {
+                    record: was.name.clone(), field: field.name.clone(), was: old.ty.clone(), now: field.ty.clone(),
+                })
+            }
+        } else {
+            check_initial(now, field, mut errors)
+        }
+    }
+}
+
+priv fn check_initial(r: RecordIr, added: FieldDecl, mut errors: Vec<EvolveError>) {
+    if r.initial_row is .Some(row) && row.get(added.name) is .Some(value) {
+        if !value.fits(added.ty) {
+            errors.push(.WrongInitialForAddedField {
+                record: r.name.clone(), field: added.name.clone(), ty: added.ty.clone(),
+            })
+        }
+        return
+    }
+    errors.push(.MissingInitialForAddedField { record: r.name.clone(), field: added.name.clone() })
+}

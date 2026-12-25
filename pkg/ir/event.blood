@@ -1,0 +1,62 @@
+namespace temper_ir
+
+/// One committed move, as the record's log keeps it and as a wake stream sends it. Each entry
+/// holds the hash of the one before it, so changing or dropping one breaks every later link.
+/// `seq` counts from 1 in its record's log, and the first entry's `prev_hash` is empty.
+/// `from_status` is `.None` for the move that made the record.
+@derive(Eq, Hash, Show)
+pub struct EventEntry {
+    pub seq: u64,
+    pub prev_hash: str,
+    pub event_hash: str,
+    pub app: str,
+    pub record: str,
+    pub record_id: str,
+    pub move_name: str,
+    pub from_status: Option<str>,
+    pub to_status: str,
+    pub cause: Cause,
+    pub now_ms: i64,
+}
+
+/// The hash `e` should carry: of every field but `event_hash`, `prev_hash` included.
+pub fn EventEntry.digest(e: EventEntry) -> str {
+    let c = canon("event")
+    put_u64(mut c, e.seq)
+    put_str(mut c, e.prev_hash)
+    put_str(mut c, e.app)
+    put_str(mut c, e.record)
+    put_str(mut c, e.record_id)
+    put_str(mut c, e.move_name)
+    put_opt_str(mut c, e.from_status)
+    put_str(mut c, e.to_status)
+    put_str(mut c, cause_word(e.cause))
+    put_i64(mut c, e.now_ms)
+    finish(c)
+}
+
+/// `e` with its `event_hash` set.
+pub fn EventEntry.sealed(move e: EventEntry) -> EventEntry {
+    e.event_hash = e.digest()
+    e
+}
+
+/// Whether `e` is intact and comes straight after `prev`, or is a log's first entry.
+pub fn EventEntry.follows(e: EventEntry, prev: Option<view EventEntry>) -> bool {
+    if e.event_hash != e.digest() { return false }
+    match prev {
+        .None => e.seq == 1 && e.prev_hash.is_empty(),
+        .Some(p) => e.seq == p.seq + 1 && e.prev_hash == p.event_hash
+            && e.app == p.app && e.record == p.record && e.record_id == p.record_id,
+    }
+}
+
+priv fn cause_word(c: Cause) -> str {
+    match c {
+        .ByRequest => "request",
+        .ByTimer => "timer",
+        .ByIntent => "intent",
+        .ByMessage => "message",
+        .ByEffectAnswer => "effect_answer",
+    }
+}

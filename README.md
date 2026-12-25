@@ -6,7 +6,7 @@ Separate from `nerdsane/temperd-blood` (the standalone durable actor engine).
 
 ## Packages
 
-- `pkg/ir` — Immutable Temper V2 IR, value model, bundle digest, and optimistic evolution compatibility checks.
+- `pkg/ir` — Immutable Temper IR, value model, bundle digest, and optimistic evolution compatibility checks.
 - `pkg/parse` — Direct Quint (`.qnt`) parser and lowering to IR (no `// temper:generated` text-pasting).
 - `pkg/policy` — Default-deny Cedar-style policy evaluator (`Permit` / `Forbid`) and sealed door non-disclosure boundary.
 - `pkg/step` — Deterministic guard/apply evaluator, follow-ons, and hash-chained per-record event log.

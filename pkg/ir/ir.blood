@@ -1,0 +1,280 @@
+namespace temper_ir
+
+// ---- Follow-ons: what a move sets going once it commits.
+
+/// The move each outcome of an effect goes on to, on the record that sent it. `.None` moves nothing.
+@derive(Eq, Hash, Show)
+pub struct EffectPaths {
+    pub applied: Option<str>,
+    pub failed: Option<str>,
+    pub unknown: Option<str>,
+    pub refused: Option<str>,
+}
+
+pub fn EffectPaths.none() -> EffectPaths {
+    EffectPaths { applied: .None, failed: .None, unknown: .None, refused: .None }
+}
+
+/// `field` takes the value of `expr`, read on the record before the move.
+@derive(Show)
+pub struct FieldAssign { pub field: str, pub expr: ExprId }
+
+/// `inputs` is what the move, the destination or the module is given.
+@derive(Show)
+pub enum FollowOn {
+    /// A later move on this same record.
+    Intent { move_name: str, inputs: Vec<FieldAssign> },
+    ArmTimer { timer_name: str, delay_ms: u64, inputs: Vec<FieldAssign> },
+    CancelTimer { timer_name: str },
+    SendToRecord {
+        target_record: str,
+        target_id_expr: ExprId,
+        move_name: str,
+        inputs: Vec<FieldAssign>,
+        paths: EffectPaths,
+    },
+    /// `alias` names one of the app's `imports`.
+    SendToApp {
+        alias: str,
+        target_record: str,
+        target_id_expr: ExprId,
+        move_name: str,
+        inputs: Vec<FieldAssign>,
+        paths: EffectPaths,
+    },
+    /// `destination` names a `DestinationDoor`.
+    CallOutside { destination: str, inputs: Vec<FieldAssign>, paths: EffectPaths },
+    /// `mod_name` names one of the app's `modules`.
+    RunModule { mod_name: str, inputs: Vec<FieldAssign>, paths: EffectPaths },
+    /// The follow-ons of one side, picked by `cond` on the record before the move.
+    If { cond: ExprId, then_f: Vec<FollowOn>, else_f: Vec<FollowOn> },
+}
+
+// ---- Records and moves
+
+@derive(Eq, Hash, Show)
+pub enum MoveFrom { FirstMove, Statuses(Vec<str>) }
+
+/// One link of a guard. `message` is what a caller it stops is told.
+@derive(Show)
+pub struct GuardCheck { pub expr: ExprId, pub message: str }
+
+/// `next_status` is an expression, so a move can pick its status; `.None` keeps the one it has.
+/// Guards are checked in order. Every update reads the record before the move.
+@derive(Show)
+pub struct MoveIr {
+    pub name: str,
+    pub from: MoveFrom,
+    pub inputs: Vec<FieldDecl>,
+    pub guards: Vec<GuardCheck>,
+    pub next_status: Option<ExprId>,
+    pub updates: Vec<FieldAssign>,
+    pub follow: Vec<FollowOn>,
+}
+
+/// A named condition on one record and the caller, for a statement's `WhenHolds`.
+@derive(Show)
+pub struct PredicateIr { pub name: str, pub expr: ExprId }
+
+/// `Invariant` holds of every row; `StepRule` relates a row before a move to the row after it.
+@derive(Copy, Eq, Hash, Show)
+pub enum RuleKind { Invariant, StepRule }
+
+@derive(Show)
+pub struct RuleIr {
+    pub name: str,
+    pub sentence: str,
+    pub record_name: str,
+    pub kind: RuleKind,
+    pub expr: ExprId,
+}
+
+@derive(Eq, Hash, Show)
+pub enum MarkIr {
+    Indexed(str),
+    StatusSays { status: str, says: str },
+    MoveSays { move_name: str, says: str },
+    FieldSays { field: str, says: str },
+}
+
+/// A timer a move arms by name with `ArmTimer`, which says how long it waits.
+@derive(Eq, Hash, Show)
+pub struct TimerDecl { pub name: str, pub fires: str }
+
+/// Armed when a record enters `while_in` and cancelled when it leaves. A move from that
+/// status back to itself leaves it running.
+@derive(Eq, Hash, Show)
+pub struct StatusTimer { pub name: str, pub while_in: str, pub after_ms: u64, pub fires: str }
+
+/// One record type. `fields` leaves out the status field, which `status_field` names and
+/// `Row.status` holds. `initial_row` gives a record stored before a field was added its value.
+@derive(Show)
+pub struct RecordIr {
+    pub module_name: str,
+    pub name: str,
+    pub status_field: str,
+    pub statuses: Vec<str>,
+    pub fields: Vec<FieldDecl>,
+    pub initial_row: Option<Row>,
+    pub moves: Vec<MoveIr>,
+    pub predicates: Vec<PredicateIr>,
+    pub rules: Vec<RuleIr>,
+    pub marks: Vec<MarkIr>,
+    pub timers: Vec<TimerDecl>,
+    pub status_timers: Vec<StatusTimer>,
+}
+
+pub fn RecordIr.find_move(r: RecordIr, name: str) -> Option<view MoveIr> {
+    for i in 0..r.moves.len() { if r.moves[i].name == name { return .Some(r.moves[i]) } }
+    .None
+}
+
+pub fn RecordIr.find_field(r: RecordIr, name: str) -> Option<view FieldDecl> {
+    for i in 0..r.fields.len() { if r.fields[i].name == name { return .Some(r.fields[i]) } }
+    .None
+}
+
+pub fn RecordIr.find_predicate(r: RecordIr, name: str) -> Option<view PredicateIr> {
+    for i in 0..r.predicates.len() { if r.predicates[i].name == name { return .Some(r.predicates[i]) } }
+    .None
+}
+
+// ---- Doors, modules and imports: an app's edges.
+
+/// Where an app meets the outside. `middleware` and `keys` are names: how a key is placed or a
+/// call is checked is a module's work, not a word of the kernel's.
+@derive(Eq, Hash, Show)
+pub enum DoorDecl {
+    KeyDoor { name: str },
+    DestinationDoor {
+        name: str,
+        scheme: str,
+        host: str,
+        port: u16,
+        path_prefix: str,
+        deadline_ms: u64,
+        honours_keys: bool,
+        may_carry_personal_data: bool,
+        at_most_once: bool,
+        middleware: Option<str>,
+        keys: Vec<str>,
+    },
+    RouteDoor {
+        name: str,
+        path: str,
+        middleware: str,
+        keys: Vec<str>,
+        target_record: str,
+        target_move: str,
+    },
+}
+
+/// What a module may do. `Calling` lists the only destinations it may reach.
+@derive(Eq, Hash, Show)
+pub enum ModuleForm { Pure, Calling(Vec<str>), Signing, Verifying }
+
+/// `source_hash` is the digest of the module's source, so one verified once stays verified.
+@derive(Eq, Hash, Show)
+pub struct ModuleDecl { pub name: str, pub source_hash: str, pub form: ModuleForm }
+
+@derive(Eq, Hash, Show)
+pub struct ImportedMove { pub record: str, pub move_name: str }
+
+/// Another app this one sends to, by a local `alias`, and the only moves of it that may be named.
+@derive(Eq, Hash, Show)
+pub struct ImportDecl { pub alias: str, pub app: str, pub moves: Vec<ImportedMove> }
+
+// ---- Policy
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Decide { Permit, Forbid }
+
+@derive(Eq, Hash, Show)
+pub enum Who {
+    HasRole(str),
+    InGroup(str),
+    CallerPerson,
+    CallerAgent,
+    CallerAgentOfKind(str),
+    CallerApp,
+    CallerPlatform,
+    CallerHook,
+    CallerAnonymous,
+}
+
+/// A change to the app itself.
+@derive(Copy, Eq, Hash, Show)
+pub enum AppChangeKind {
+    AppPropose,
+    AppDeploy,
+    AppGiveGrant,
+    AppTakeGrant,
+    AppReadProposals,
+    AppSetApprover,
+    AppSetEnvelope,
+    AppSetStandingPolicy,
+    AppHold,
+    AppRename,
+    AppDelete,
+    AppWriteVaultKey,
+}
+
+/// `fields` counts only while `all_fields` is false.
+@derive(Eq, Hash, Show)
+pub enum What {
+    MovesOf { record: str, moves: Vec<str> },
+    ReadsOf { record: str, all_fields: bool, fields: Vec<str> },
+    ChangesOfApp(AppChangeKind),
+}
+
+/// `WhenHolds` names a predicate of the statement's record.
+@derive(Eq, Hash, Show)
+pub enum When { Always, WhenHolds(str) }
+
+@derive(Eq, Hash, Show)
+pub struct PolicyStmt { pub decide: Decide, pub who: Who, pub what: What, pub when: When }
+
+// ---- The app
+
+/// One version of an app. Every `ExprId` in it is of `exprs`.
+@derive(Show)
+pub struct AppIr {
+    pub name: str,
+    pub summary: str,
+    pub version: u64,
+    pub records: Vec<RecordIr>,
+    pub roles: Vec<str>,
+    pub groups: Vec<str>,
+    pub agent_kinds: Vec<str>,
+    pub imports: Vec<ImportDecl>,
+    pub modules: Vec<ModuleDecl>,
+    pub doors: Vec<DoorDecl>,
+    pub statements: Vec<PolicyStmt>,
+    pub rules: Vec<RuleIr>,
+    pub exprs: ExprPool,
+}
+
+/// An app with nothing declared yet.
+pub fn AppIr.new(name: str, summary: str, version: u64) -> AppIr {
+    AppIr {
+        name: name.clone(),
+        summary: summary.clone(),
+        version,
+        records: [],
+        roles: [],
+        groups: [],
+        agent_kinds: [],
+        imports: [],
+        modules: [],
+        doors: [],
+        statements: [],
+        rules: [],
+        exprs: ExprPool.new(),
+    }
+}
+
+/// The record type with this wire name.
+pub fn AppIr.find_record(app: AppIr, name: str) -> Option<view RecordIr> {
+    for i in 0..app.records.len() { if app.records[i].name == name { return .Some(app.records[i]) } }
+    .None
+}

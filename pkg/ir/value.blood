@@ -1,0 +1,132 @@
+namespace temper_ir
+
+/// One value a record's field, a move's input or an expression holds.
+/// Times are milliseconds since the epoch.
+@derive(Eq, Hash, Show)
+pub enum Value {
+    VInt(i64),
+    VBool(bool),
+    VStr(str),
+    VStatus(str),
+    VId(str),
+    VUser(str),
+    VTime(i64),
+    VNone,
+    VSome(Value),
+}
+
+/// The type a field or input declares. `TId` names the record type its id is of.
+/// `TMillis` is a length of time, held as `VInt`.
+@derive(Eq, Hash, Show)
+pub enum FieldType {
+    TInt,
+    TBool,
+    TStr,
+    TStatus,
+    TId(str),
+    TUser,
+    TTime,
+    TMillis,
+    TOpt(FieldType),
+}
+
+/// Whether `v` is a value of type `ty`.
+pub fn Value.fits(v: Value, ty: FieldType) -> bool {
+    match ty {
+        .TInt => v is .VInt(_),
+        .TBool => v is .VBool(_),
+        .TStr => v is .VStr(_),
+        .TStatus => v is .VStatus(_),
+        .TId(_) => v is .VId(_),
+        .TUser => v is .VUser(_),
+        .TTime => v is .VTime(_),
+        .TMillis => v is .VInt(_),
+        .TOpt(inner) => match v {
+            .VNone => true,
+            .VSome(held) => held.fits(inner),
+            _ => false,
+        },
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct FieldDecl { pub name: str, pub ty: FieldType }
+
+@derive(Eq, Hash, Show)
+pub struct FieldVal { pub name: str, pub value: Value }
+
+/// One record's state: its status, and its other fields sorted by name with no name twice.
+/// Only `Row.set` writes `fields`, so two rows holding the same values are `==` and hash
+/// alike, whatever order they were set in.
+@derive(Eq, Hash, Show)
+pub struct Row { pub status: str, priv fields: Vec<FieldVal> }
+
+/// A row in `status` with no fields set.
+pub fn Row.new(status: str) -> Row { Row { status: status.clone(), fields: [] } }
+
+/// Where `name` is, or where it would go to keep `fields` sorted.
+priv fn field_slot(fields: [FieldVal], name: str) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = fields.len()) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if fields[mid].name < name { continue(mid + 1, hi) }
+        continue(lo, mid)
+    }
+}
+
+/// The value of field `name`, or `.None` if the row has no such field.
+pub fn Row.get(r: Row, name: str) -> Option<view Value> {
+    let at = field_slot(r.fields, name)
+    if at < r.fields.len() && r.fields[at].name == name { return .Some(r.fields[at].value) }
+    .None
+}
+
+/// Writes field `name`, adding it if the row has none.
+pub fn Row.set(mut r: Row, name: str, move value: Value) {
+    let at = field_slot(r.fields, name)
+    if at < r.fields.len() && r.fields[at].name == name {
+        r.fields[at].value = move value
+        return
+    }
+    r.fields.push(FieldVal { name: name.clone(), value })
+    r.fields.sort_by { a, b => a.name.cmp(b.name) }
+}
+
+/// Every field, sorted by name.
+pub fn Row.fields_view(r: Row) -> [FieldVal] { r.fields.view_of() }
+
+/// Who a move comes from.
+@derive(Eq, Hash, Show)
+pub enum Principal {
+    Person(str),
+    Agent { actor: str, acting_for: str, kind: str },
+    App(str),
+    Platform,
+    Hook(str),
+    Anonymous,
+}
+
+/// The person behind the caller: the person themself, or the one an agent acts for.
+pub fn Principal.acting_for(p: Principal) -> Option<str> {
+    match p {
+        .Person(user) => .Some(user.clone()),
+        .Agent { acting_for, .. } => .Some(acting_for.clone()),
+        _ => .None,
+    }
+}
+
+/// What set a move off. `ByEffectAnswer` is the answer to any follow-on with paths.
+@derive(Copy, Eq, Hash, Show)
+pub enum Cause { ByRequest, ByTimer, ByIntent, ByMessage, ByEffectAnswer }
+
+/// What a guard, an update and a policy read besides the row and the input. `now_ms` is the
+/// commit's own time, and `own_id` the id of the record the move is on.
+@derive(Eq, Hash, Show)
+pub struct Ctx {
+    pub principal: Principal,
+    pub roles: Vec<str>,
+    pub groups: Vec<str>,
+    pub now_ms: i64,
+    pub cause: Cause,
+    pub own_id: str,
+}

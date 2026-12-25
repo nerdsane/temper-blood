@@ -1,0 +1,844 @@
+namespace temper_ir
+
+// ---- Builders
+
+priv fn text(s: str) -> Value { .VStr(s.clone()) }
+
+priv fn lit_int(mut p: ExprPool, n: i64) -> ExprId { p.push(.Lit(.VInt(n))) }
+
+priv fn lit_status(mut p: ExprPool, s: str) -> ExprId { p.push(.Lit(.VStatus(s.clone()))) }
+
+priv fn row_field(mut p: ExprPool, name: str) -> ExprId { p.push(.RowField(name.clone())) }
+
+priv fn input_field(mut p: ExprPool, name: str) -> ExprId { p.push(.InputField(name.clone())) }
+
+priv fn binary(mut p: ExprPool, op: BinaryOp, left: ExprId, right: ExprId) -> ExprId {
+    p.push(.Binary { op, left, right })
+}
+
+priv fn guard(expr: ExprId, message: str) -> GuardCheck { GuardCheck { expr, message: message.clone() } }
+
+priv fn assign(field: str, expr: ExprId) -> FieldAssign { FieldAssign { field: field.clone(), expr } }
+
+priv fn field(name: str, move ty: FieldType) -> FieldDecl { FieldDecl { name: name.clone(), ty } }
+
+priv fn paths(applied: str, failed: str) -> EffectPaths {
+    EffectPaths { applied: .Some(applied.clone()), failed: .Some(failed.clone()), ..EffectPaths.none() }
+}
+
+/// A move from `from` to `next` with nothing else to it.
+priv fn plain_move(name: str, move from: Vec<str>, next: ExprId) -> MoveIr {
+    MoveIr {
+        name: name.clone(),
+        from: .Statuses(from),
+        inputs: [],
+        guards: [],
+        next_status: .Some(next),
+        updates: [],
+        follow: [],
+    }
+}
+
+priv fn permit(move who: Who, move what: What) -> PolicyStmt {
+    PolicyStmt { decide: .Permit, who, what, when: .Always }
+}
+
+priv fn owner_changes(kind: AppChangeKind) -> PolicyStmt { permit(.HasRole("owner"), .ChangesOfApp(kind)) }
+
+/// `fixtures/shows.qnt`, whole.
+priv fn shows_app() -> AppIr {
+    let app = AppIr.new("shows", "Seats for shows.", 7)
+    let p = ExprPool.new()
+    let zero = lit_int(mut p, 0)
+    let capacity = row_field(mut p, "capacity")
+    let sold = row_field(mut p, "sold")
+    let in_capacity = input_field(mut p, "capacity")
+    let seats = input_field(mut p, "seats")
+    let sum = binary(mut p, .Add, sold, seats)
+    let selling = lit_status(mut p, "Selling")
+    let sold_out = lit_status(mut p, "SoldOut")
+    let cancelled = lit_status(mut p, "Cancelled")
+    let has_seat = binary(mut p, .Gt, in_capacity, zero)
+    let some_seats = binary(mut p, .Gt, seats, zero)
+    let fits = binary(mut p, .Le, sum, capacity)
+    let not_over = binary(mut p, .Le, sold, capacity)
+    let not_negative = binary(mut p, .Ge, sold, zero)
+    let open = MoveIr {
+        name: "open",
+        from: .FirstMove,
+        inputs: [field("capacity", .TInt)],
+        guards: [guard(has_seat, "A show has at least one seat.")],
+        next_status: .Some(selling),
+        updates: [assign("capacity", in_capacity), assign("sold", zero)],
+        follow: [],
+    }
+    let sell = MoveIr {
+        name: "sell",
+        from: .Statuses(["Selling"]),
+        inputs: [field("seats", .TInt)],
+        guards: [
+            guard(some_seats, "A sale is of one seat or more.")
+            guard(fits, "A sale fits in the seats left.")
+        ],
+        next_status: .None,
+        updates: [assign("sold", sum)],
+        follow: [],
+    }
+    app.records.push(RecordIr {
+        module_name: "show_record",
+        name: "Show",
+        status_field: "phase",
+        statuses: ["Selling", "SoldOut", "Cancelled"],
+        fields: [field("capacity", .TInt), field("sold", .TInt)],
+        initial_row: .None,
+        moves: [
+            open
+            sell
+            plain_move("close_sales", ["Selling"], sold_out)
+            plain_move("cancel", ["Selling", "SoldOut"], cancelled)
+        ],
+        predicates: [],
+        rules: [
+            RuleIr {
+                name: "never_oversold",
+                sentence: "A show never sells more seats than it has.",
+                record_name: "Show",
+                kind: .Invariant,
+                expr: not_over,
+            }
+            RuleIr {
+                name: "sold_is_never_negative",
+                sentence: "A show's seats sold are never below zero.",
+                record_name: "Show",
+                kind: .Invariant,
+                expr: not_negative,
+            }
+        ],
+        marks: [
+            .MoveSays { move_name: "sell", says: "Sell seats to the show." }
+            .StatusSays { status: "SoldOut", says: "No seats left" }
+            .Indexed("sold")
+        ],
+        timers: [],
+        status_timers: [],
+    })
+    app.roles = ["owner"]
+    app.statements = [
+        owner_changes(.AppPropose)
+        owner_changes(.AppDeploy)
+        owner_changes(.AppGiveGrant)
+        owner_changes(.AppTakeGrant)
+        permit(.CallerPerson, .MovesOf { record: "Show", moves: ["open", "sell", "close_sales", "cancel"] })
+        permit(.CallerPerson, .ReadsOf { record: "Show", all_fields: true, fields: [] })
+    ]
+    app.exprs = move p
+    app
+}
+
+/// An app that wakes itself, runs modules, calls outside and sends to another app: one job that
+/// goes out to be checked, and tries again when no answer comes.
+priv fn automaton_app() -> AppIr {
+    let app = AppIr.new("subject", "Work another app checks.", 1)
+    let p = ExprPool.new()
+    let checking = lit_status(mut p, "Checking")
+    let done = lit_status(mut p, "Done")
+    let own_id = p.push(.CtxOwnId)
+    let me = p.push(.CtxActingFor)
+    let owner = row_field(mut p, "owner")
+    let is_owner = binary(mut p, .Eq, owner, me)
+    let by_timer = p.push(.CtxCauseIs(.ByTimer))
+    let is_judge = p.push(.CtxAgentKindIs("judge"))
+    let old_tries = p.push(.OldField("tries"))
+    let new_tries = p.push(.NewField("tries"))
+    let never_fall = binary(mut p, .Ge, new_tries, old_tries)
+    let verifier = row_field(mut p, "verifier")
+    let submit = MoveIr {
+        name: "submit",
+        from: .Statuses(["Draft"]),
+        inputs: [],
+        guards: [guard(is_owner, "Only its owner submits it.")],
+        next_status: .Some(checking),
+        updates: [],
+        follow: [
+            .Intent { move_name: "note", inputs: [assign("by", me)] }
+            .ArmTimer { timer_name: "nudge", delay_ms: 60000, inputs: [] }
+            .SendToRecord {
+                target_record: "Job",
+                target_id_expr: own_id,
+                move_name: "note",
+                inputs: [],
+                paths: EffectPaths.none(),
+            }
+            .SendToApp {
+                alias: "checker",
+                target_record: "Claim",
+                target_id_expr: verifier,
+                move_name: "check",
+                inputs: [assign("job", own_id)],
+                paths: paths("sent", "retry"),
+            }
+            .CallOutside { destination: "api", inputs: [], paths: paths("answered", "retry") }
+            .RunModule { mod_name: "score", inputs: [], paths: paths("scored", "retry") }
+        ],
+    }
+    let retry = plain_move("retry", ["Checking"], checking)
+    retry.guards.push(guard(by_timer, "Only time says to try again."))
+    let finish_job = plain_move("finish", ["Checking"], done)
+    finish_job.guards.push(guard(is_judge, "A judge finishes it."))
+    finish_job.follow.push(.CancelTimer { timer_name: "nudge" })
+    app.records.push(RecordIr {
+        module_name: "job_record",
+        name: "Job",
+        status_field: "status",
+        statuses: ["Draft", "Checking", "Done"],
+        fields: [field("owner", .TUser), field("tries", .TInt), field("verifier", .TId("Claim"))],
+        initial_row: .None,
+        moves: [submit, retry, finish_job],
+        predicates: [PredicateIr { name: "is_owner", expr: is_owner }],
+        rules: [RuleIr {
+            name: "tries_never_fall",
+            sentence: "A job's tries never fall.",
+            record_name: "Job",
+            kind: .StepRule,
+            expr: never_fall,
+        }],
+        marks: [.FieldSays { field: "owner", says: "Whose it is" }],
+        timers: [TimerDecl { name: "nudge", fires: "retry" }],
+        status_timers: [StatusTimer { name: "stuck", while_in: "Checking", after_ms: 3600000, fires: "retry" }],
+    })
+    app.groups = ["reviewers"]
+    app.agent_kinds = ["judge"]
+    app.imports = [ImportDecl {
+        alias: "checker",
+        app: "verifier",
+        moves: [ImportedMove { record: "Claim", move_name: "check" }],
+    }]
+    app.modules = [
+        ModuleDecl { name: "score", source_hash: "aa11", form: .Pure }
+        ModuleDecl { name: "sign", source_hash: "bb22", form: .Calling(["api"]) }
+    ]
+    app.doors = [
+        .KeyDoor { name: "api_key" }
+        .DestinationDoor {
+            name: "api",
+            scheme: "https",
+            host: "api.example.com",
+            port: 443,
+            path_prefix: "/v1",
+            deadline_ms: 30000,
+            honours_keys: true,
+            may_carry_personal_data: false,
+            at_most_once: false,
+            middleware: .Some("sign"),
+            keys: ["api_key"],
+        }
+        .RouteDoor {
+            name: "answers",
+            path: "/answers",
+            middleware: "sign",
+            keys: ["api_key"],
+            target_record: "Job",
+            target_move: "retry",
+        }
+    ]
+    app.statements = [
+        PolicyStmt {
+            decide: .Permit,
+            who: .CallerPerson,
+            what: .MovesOf { record: "Job", moves: ["submit"] },
+            when: .WhenHolds("is_owner"),
+        }
+        permit(.CallerAgentOfKind("judge"), .ReadsOf { record: "Job", all_fields: false, fields: ["tries", "owner"] })
+        PolicyStmt {
+            decide: .Forbid,
+            who: .CallerAnonymous,
+            what: .MovesOf { record: "Job", moves: ["submit"] },
+            when: .Always,
+        }
+    ]
+    app.exprs = move p
+    app
+}
+
+// ---- Values, rows and callers
+
+test "a row reads back what was set, and the order it was set in doesn't matter" {
+    let one = Row.new("Selling")
+    one.set("sold", .VInt(2))
+    one.set("capacity", .VInt(10))
+    one.set("note", .VSome(text("front row")))
+    one.set("sold", .VInt(3))
+    let other = Row.new("Selling")
+    other.set("note", .VSome(text("front row")))
+    other.set("capacity", .VInt(10))
+    other.set("sold", .VInt(3))
+    assert one == other
+    assert [f.name.clone() for f in one.fields_view()] == ["capacity", "note", "sold"]
+    let .Some(sold) = one.get("sold") else { std.test.fail_msg("sold is set"); return }
+    assert sold == Value.VInt(3)
+    assert one.get("seats").is_none()
+    other.set("sold", .VInt(4))
+    assert one != other
+}
+
+test "a value fits its own type and no other" {
+    let values: Vec<Value> = [
+        .VInt(1), .VBool(true), .VStr("a"), .VStatus("a"), .VId("a"), .VUser("a"), .VTime(1), .VNone
+    ]
+    let types: Vec<FieldType> = [
+        .TInt, .TBool, .TStr, .TStatus, .TId("Show"), .TUser, .TTime, .TOpt(.TInt)
+    ]
+    for i in 0..values.len() {
+        for j in 0..types.len() { assert values[i].fits(types[j]) == (i == j) }
+    }
+    assert Value.VInt(5).fits(.TMillis)
+    assert Value.VSome(.VInt(5)).fits(.TOpt(.TInt))
+    assert !Value.VSome(.VStr("5")).fits(.TOpt(.TInt))
+    assert !Value.VSome(.VInt(5)).fits(.TInt)
+}
+
+test "an agent acts for its person, and an app or a hook for nobody" {
+    let agent = Principal.Agent { actor: "a1", acting_for: "rita", kind: "judge" }
+    assert agent.acting_for() == Option.Some("rita")
+    assert Principal.Person("rita").acting_for() == Option.Some("rita")
+    assert Principal.App("shows").acting_for().is_none()
+    assert Principal.Hook("shows").acting_for().is_none()
+}
+
+// ---- Expressions
+
+test "a pool gives back each node, operands first" {
+    let p = ExprPool.new()
+    let status = p.push(.RowStatus)
+    let shipped = lit_status(mut p, "Shipped")
+    let is_shipped = binary(mut p, .Eq, status, shipped)
+    let reference = row_field(mut p, "repo_ref")
+    let empty = p.push(.Lit(.VStr("")))
+    let has_ref = binary(mut p, .Ne, reference, empty)
+    let rule = binary(mut p, .Implies, is_shipped, has_ref)
+    assert p.len() == 7
+    assert p.node(reference) == ExprNode.RowField("repo_ref")
+    assert p.node(rule) == ExprNode.Binary { op: .Implies, left: is_shipped, right: has_ref }
+    assert rule.index() == 6
+}
+
+/// `check_failed` of `fixtures/watchloop.qnt`: out of retries it halts and stops its timer, and
+/// otherwise it goes idle and arms the timer again.
+test "a move can pick its status, its updates and its follow-ons by one condition" {
+    let p = ExprPool.new()
+    let retries = row_field(mut p, "retries")
+    let max_retries = row_field(mut p, "max_retries")
+    let one = lit_int(mut p, 1)
+    let more = binary(mut p, .Add, retries, one)
+    let spent = binary(mut p, .Ge, more, max_retries)
+    let halted = lit_status(mut p, "Halted")
+    let idle = lit_status(mut p, "Idle")
+    let yes = p.push(.Lit(.VBool(true)))
+    let was = row_field(mut p, "halted")
+    let next_retries = p.push(.If { cond: spent, then_e: max_retries, else_e: more })
+    let next_halted = p.push(.If { cond: spent, then_e: yes, else_e: was })
+    let failed = plain_move("check_failed", ["Checking"], p.push(.If { cond: spent, then_e: halted, else_e: idle }))
+    failed.updates = [assign("retries", next_retries), assign("halted", next_halted)]
+    failed.follow = [.If {
+        cond: spent,
+        then_f: [.CancelTimer { timer_name: "poll_cycle" }],
+        else_f: [.ArmTimer { timer_name: "poll_cycle", delay_ms: 5000, inputs: [] }],
+    }]
+    assert failed.follow[0] is .If { .. }
+    if failed.follow[0] is .If { cond, then_f, else_f } {
+        assert p.node(cond) == ExprNode.Binary { op: .Ge, left: more, right: max_retries }
+        assert then_f[0] is .CancelTimer { .. }
+        assert else_f[0] is .ArmTimer { .. }
+    }
+}
+
+// ---- The digest
+
+/// One app, changed in one place.
+priv struct Edit { priv what: str, priv app: AppIr }
+
+priv fn edit(mut all: Vec<Edit>, what: str, base: AppIr, change: (mut AppIr) -> ()) {
+    let app = base.clone()
+    change(mut app)
+    all.push(Edit { what: what.clone(), app })
+}
+
+/// Every digest differs from the base's and from each other's.
+priv fn assert_all_differ(base: AppIr, edits: Vec<Edit>) needs { std.test.Asserts } {
+    let seen: Map<str, str> = Map.new()
+    seen.insert(bundle_hash(base), "the base")
+    for e in edits {
+        let hash = bundle_hash(e.app)
+        if seen.get_view(hash) is .Some(twin) { std.test.fail_msg("${e.what} has the digest of $twin") }
+        seen.insert(hash, e.what.clone())
+    }
+}
+
+test "the digest is the same on every run" {
+    assert bundle_hash(shows_app()) == bundle_hash(shows_app())
+    assert bundle_hash(shows_app()).len() == 32
+    assert bundle_hash(shows_app()) == "c3b69b642fc00a10a6c66a4754e43847"
+    assert bundle_hash(automaton_app()) == "635f1c6b284c74f99409d83ac7ebbc65"
+}
+
+test "a new version number, another order and other expression ids keep the digest" {
+    let base = shows_app()
+    let same = shows_app()
+    same.version = 8
+    same.records[0].fields.reverse()
+    same.records[0].statuses.reverse()
+    same.records[0].moves.reverse()
+    same.records[0].rules.reverse()
+    same.records[0].marks.reverse()
+    same.statements.reverse()
+    same.statements.push(owner_changes(.AppDeploy))
+    same.records[0].moves[3].updates.reverse()
+    assert bundle_hash(same) == bundle_hash(base)
+
+    let moved = shows_app()
+    let unused = lit_int(mut moved.exprs, 99)
+    let sold = row_field(mut moved.exprs, "sold")
+    let zero = lit_int(mut moved.exprs, 0)
+    moved.records[0].rules[1].expr = binary(mut moved.exprs, .Ge, sold, zero)
+    assert unused.index() < sold.index()
+    assert bundle_hash(moved) == bundle_hash(base)
+}
+
+test "any change to what the shows app says changes the digest" {
+    let base = shows_app()
+    let edits: Vec<Edit> = []
+    edit(mut edits, "app name", base) { mut a => a.name = "plays" }
+    edit(mut edits, "summary", base) { mut a => a.summary = "Other." }
+    edit(mut edits, "role", base) { mut a => a.roles.push("usher") }
+    edit(mut edits, "no record", base) { mut a => a.records.clear() }
+    edit(mut edits, "record name", base) { mut a => a.records[0].name = "Play" }
+    edit(mut edits, "module name", base) { mut a => a.records[0].module_name = "play_record" }
+    edit(mut edits, "status field", base) { mut a => a.records[0].status_field = "status" }
+    edit(mut edits, "status", base) { mut a => a.records[0].statuses.push("Over") }
+    edit(mut edits, "field name", base) { mut a => a.records[0].fields[0].name = "seats" }
+    edit(mut edits, "field type", base) { mut a => a.records[0].fields[0].ty = .TMillis }
+    edit(mut edits, "optional field", base) { mut a => a.records[0].fields[0].ty = .TOpt(.TInt) }
+    edit(mut edits, "initial row", base) { mut a => a.records[0].initial_row = .Some(Row.new("Selling")) }
+    edit(mut edits, "initial value", base) { mut a =>
+        let row = Row.new("Selling")
+        row.set("sold", .VInt(0))
+        a.records[0].initial_row = .Some(row)
+    }
+    edit(mut edits, "move name", base) { mut a => a.records[0].moves[1].name = "sell_seats" }
+    edit(mut edits, "move from", base) { mut a => a.records[0].moves[1].from = .Statuses(["SoldOut"]) }
+    edit(mut edits, "first move", base) { mut a => a.records[0].moves[1].from = .FirstMove }
+    edit(mut edits, "move input", base) { mut a => a.records[0].moves[1].inputs[0].ty = .TStr }
+    edit(mut edits, "guard dropped", base) { mut a => a.records[0].moves[1].guards.truncate(1) }
+    edit(mut edits, "guard order", base) { mut a => a.records[0].moves[1].guards.reverse() }
+    edit(mut edits, "guard message", base) { mut a => a.records[0].moves[1].guards[1].message = "No." }
+    edit(mut edits, "guard expression", base) { mut a =>
+        let sold = row_field(mut a.exprs, "sold")
+        let capacity = row_field(mut a.exprs, "capacity")
+        a.records[0].moves[1].guards[1].expr = binary(mut a.exprs, .Lt, sold, capacity)
+    }
+    edit(mut edits, "next status", base) { mut a => a.records[0].moves[2].next_status = .None }
+    edit(mut edits, "other next status", base) { mut a =>
+        a.records[0].moves[2].next_status = a.records[0].moves[3].next_status
+    }
+    edit(mut edits, "update field", base) { mut a => a.records[0].moves[1].updates[0].field = "capacity" }
+    edit(mut edits, "update expression", base) { mut a =>
+        a.records[0].moves[1].updates[0].expr = lit_int(mut a.exprs, 1)
+    }
+    edit(mut edits, "rule name", base) { mut a => a.records[0].rules[0].name = "fits" }
+    edit(mut edits, "rule sentence", base) { mut a => a.records[0].rules[0].sentence = "Fits." }
+    edit(mut edits, "rule record", base) { mut a => a.records[0].rules[0].record_name = "Play" }
+    edit(mut edits, "rule kind", base) { mut a => a.records[0].rules[0].kind = .StepRule }
+    edit(mut edits, "rule expression", base) { mut a =>
+        a.records[0].rules[0].expr = a.records[0].rules[1].expr
+    }
+    edit(mut edits, "rule moved to the app", base) { mut a =>
+        a.rules = std.mem.take(mut a.records[0].rules)
+    }
+    edit(mut edits, "mark", base) { mut a => a.records[0].marks[2] = .Indexed("capacity") }
+    edit(mut edits, "statement dropped", base) { mut a => a.statements.truncate(5) }
+    edit(mut edits, "statement decides", base) { mut a => a.statements[4].decide = .Forbid }
+    edit(mut edits, "statement who", base) { mut a => a.statements[4].who = .CallerAgent }
+    edit(mut edits, "statement moves", base) { mut a =>
+        a.statements[4].what = .MovesOf { record: "Show", moves: ["open"] }
+    }
+    edit(mut edits, "statement reads", base) { mut a =>
+        a.statements[5].what = .ReadsOf { record: "Show", all_fields: false, fields: ["sold"] }
+    }
+    edit(mut edits, "statement condition", base) { mut a => a.statements[4].when = .WhenHolds("is_owner") }
+    edit(mut edits, "app change", base) { mut a => a.statements[0].what = .ChangesOfApp(.AppDelete) }
+    assert_all_differ(base, edits)
+}
+
+test "any change to an automaton's follow-ons, timers, doors, modules and imports changes the digest" {
+    let base = automaton_app()
+    let edits: Vec<Edit> = []
+    edit(mut edits, "group", base) { mut a => a.groups.clear() }
+    edit(mut edits, "agent kind", base) { mut a => a.agent_kinds.clear() }
+    edit(mut edits, "predicate name", base) { mut a => a.records[0].predicates[0].name = "owns" }
+    edit(mut edits, "timer name", base) { mut a => a.records[0].timers[0].name = "poke" }
+    edit(mut edits, "timer fires", base) { mut a => a.records[0].timers[0].fires = "finish" }
+    edit(mut edits, "status timer name", base) { mut a => a.records[0].status_timers[0].name = "slow" }
+    edit(mut edits, "status timer status", base) { mut a => a.records[0].status_timers[0].while_in = "Draft" }
+    edit(mut edits, "status timer wait", base) { mut a => a.records[0].status_timers[0].after_ms = 1 }
+    edit(mut edits, "status timer fires", base) { mut a => a.records[0].status_timers[0].fires = "finish" }
+    edit(mut edits, "import alias", base) { mut a => a.imports[0].alias = "judge" }
+    edit(mut edits, "import app", base) { mut a => a.imports[0].app = "other" }
+    edit(mut edits, "import record", base) { mut a => a.imports[0].moves[0].record = "Proof" }
+    edit(mut edits, "import move", base) { mut a => a.imports[0].moves[0].move_name = "drop" }
+    edit(mut edits, "module name", base) { mut a => a.modules[0].name = "rate" }
+    edit(mut edits, "module source", base) { mut a => a.modules[0].source_hash = "cc33" }
+    edit(mut edits, "module signs", base) { mut a => a.modules[0].form = .Signing }
+    edit(mut edits, "module verifies", base) { mut a => a.modules[0].form = .Verifying }
+    edit(mut edits, "module reach", base) { mut a => a.modules[1].form = .Calling([]) }
+    edit(mut edits, "key door", base) { mut a => a.doors[0] = .KeyDoor { name: "other_key" } }
+    edit(mut edits, "follow-on order", base) { mut a => a.records[0].moves[0].follow.reverse() }
+    assert_all_differ(base, edits)
+}
+
+test "text can't pass from one name to the next" {
+    assert bundle_hash(AppIr.new("a", "bc", 1)) != bundle_hash(AppIr.new("ab", "c", 1))
+}
+
+test "every follow-on, and each thing it says, has a digest of its own" {
+    let base = automaton_app()
+    let id = ExprId { raw: 2 }
+    let other = ExprId { raw: 3 }
+    let sent = paths("sent", "retry")
+    let none = EffectPaths.none()
+    let given: Vec<FieldAssign> = [assign("a", id)]
+    let follow_ons: Vec<FollowOn> = [
+        .Intent { move_name: "x", inputs: [] }
+        .Intent { move_name: "y", inputs: [] }
+        .Intent { move_name: "x", inputs: given.clone() }
+        .Intent { move_name: "x", inputs: [assign("b", id)] }
+        .Intent { move_name: "x", inputs: [assign("a", other)] }
+        .ArmTimer { timer_name: "x", delay_ms: 1, inputs: [] }
+        .ArmTimer { timer_name: "y", delay_ms: 1, inputs: [] }
+        .ArmTimer { timer_name: "x", delay_ms: 2, inputs: [] }
+        .ArmTimer { timer_name: "x", delay_ms: 1, inputs: given.clone() }
+        .CancelTimer { timer_name: "x" }
+        .CancelTimer { timer_name: "y" }
+        .SendToRecord { target_record: "x", target_id_expr: id, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToRecord { target_record: "y", target_id_expr: id, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToRecord { target_record: "x", target_id_expr: other, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToRecord { target_record: "x", target_id_expr: id, move_name: "y", inputs: [], paths: none.clone() }
+        .SendToRecord { target_record: "x", target_id_expr: id, move_name: "x", inputs: given.clone(), paths: none.clone() }
+        .SendToRecord { target_record: "x", target_id_expr: id, move_name: "x", inputs: [], paths: sent.clone() }
+        .SendToApp { alias: "x", target_record: "x", target_id_expr: id, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "y", target_record: "x", target_id_expr: id, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "x", target_record: "y", target_id_expr: id, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "x", target_record: "x", target_id_expr: other, move_name: "x", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "x", target_record: "x", target_id_expr: id, move_name: "y", inputs: [], paths: none.clone() }
+        .SendToApp { alias: "x", target_record: "x", target_id_expr: id, move_name: "x", inputs: given.clone(), paths: none.clone() }
+        .SendToApp { alias: "x", target_record: "x", target_id_expr: id, move_name: "x", inputs: [], paths: sent.clone() }
+        .CallOutside { destination: "x", inputs: [], paths: none.clone() }
+        .CallOutside { destination: "y", inputs: [], paths: none.clone() }
+        .CallOutside { destination: "x", inputs: given.clone(), paths: none.clone() }
+        .CallOutside { destination: "x", inputs: [], paths: sent.clone() }
+        .RunModule { mod_name: "x", inputs: [], paths: none.clone() }
+        .RunModule { mod_name: "y", inputs: [], paths: none.clone() }
+        .RunModule { mod_name: "x", inputs: given.clone(), paths: none.clone() }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { applied: .Some("x"), ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { failed: .Some("x"), ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { unknown: .Some("x"), ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { refused: .Some("x"), ..none.clone() } }
+        .If { cond: id, then_f: [], else_f: [] }
+        .If { cond: other, then_f: [], else_f: [] }
+        .If { cond: id, then_f: [.CancelTimer { timer_name: "x" }], else_f: [] }
+        .If { cond: id, then_f: [], else_f: [.CancelTimer { timer_name: "x" }] }
+        .If { cond: id, then_f: [.CancelTimer { timer_name: "y" }], else_f: [] }
+    ]
+    let edits: Vec<Edit> = []
+    for f in follow_ons { edit(mut edits, "$f", base) { mut a => a.records[0].moves[0].follow = [f.clone()] } }
+    assert_all_differ(base, edits)
+}
+
+test "every expression, and each part of it, has a digest of its own" {
+    let base = shows_app()
+    let one = ExprId { raw: 0 }
+    let two = ExprId { raw: 1 }
+    let nodes: Vec<ExprNode> = [
+        .Lit(.VInt(1)), .Lit(.VInt(-1)), .Lit(.VTime(1)), .Lit(.VTime(2)), .Lit(.VBool(true)), .Lit(.VBool(false))
+        .Lit(.VStr("1")), .Lit(.VStr("2")), .Lit(.VStatus("1")), .Lit(.VStatus("2")), .Lit(.VId("1")), .Lit(.VId("2"))
+        .Lit(.VUser("1")), .Lit(.VUser("2")), .Lit(.VNone), .Lit(.VSome(.VNone)), .Lit(.VSome(.VInt(1)))
+        .RowField("x"), .RowField("y"), .InputField("x"), .InputField("y"), .OldField("x"), .OldField("y")
+        .NewField("x"), .NewField("y"), .RowStatus, .OldStatus, .NewStatus
+        .CtxActingFor, .CtxNow, .CtxOwnId, .CtxIsPerson, .CtxIsAgent, .CtxAgentKindIs("x"), .CtxAgentKindIs("y")
+        .CtxCauseIs(.ByRequest), .CtxCauseIs(.ByTimer), .CtxCauseIs(.ByIntent), .CtxCauseIs(.ByMessage)
+        .CtxCauseIs(.ByEffectAnswer)
+        .If { cond: one, then_e: one, else_e: one }, .If { cond: two, then_e: one, else_e: one }
+        .If { cond: one, then_e: two, else_e: one }, .If { cond: one, then_e: one, else_e: two }
+        .OrElse { opt: one, fallback: one }, .OrElse { opt: two, fallback: one }, .OrElse { opt: one, fallback: two }
+        .Unary { op: .Not, arg: two }
+    ]
+    let unary: Vec<UnaryOp> = [.Not, .Neg, .IsSome, .MakeSome]
+    for op in unary { nodes.push(.Unary { op, arg: one }) }
+    let binary_ops: Vec<BinaryOp> = [
+        .Add, .Sub, .Mul, .Div, .Mod, .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .And, .Or, .Implies
+    ]
+    for op in binary_ops {
+        nodes.push(.Binary { op, left: one, right: two })
+        nodes.push(.Binary { op, left: two, right: one })
+        nodes.push(.Binary { op, left: one, right: one })
+    }
+    let edits: Vec<Edit> = []
+    for n in nodes {
+        edit(mut edits, "$n", base) { mut a => a.records[0].moves[1].updates[0].expr = a.exprs.push(n.clone()) }
+    }
+    assert_all_differ(base, edits)
+}
+
+test "every type, stored value, mark and rule has a digest of its own" {
+    let base = shows_app()
+    let edits: Vec<Edit> = []
+    let types: Vec<FieldType> = [
+        .TBool, .TStr, .TStatus, .TId("x"), .TId("y"), .TUser, .TTime, .TMillis, .TOpt(.TInt), .TOpt(.TStr)
+        .TOpt(.TOpt(.TInt))
+    ]
+    for ty in types { edit(mut edits, "$ty", base) { mut a => a.records[0].fields[0].ty = ty.clone() } }
+    let rows: Vec<(str, str, i64)> = [("Selling", "x", 1), ("SoldOut", "x", 1), ("Selling", "y", 1), ("Selling", "x", 2)]
+    for r in rows {
+        edit(mut edits, "row ${r.0} ${r.1} ${r.2}", base) { mut a =>
+            let row = Row.new(r.0)
+            row.set(r.1, .VInt(r.2))
+            a.records[0].initial_row = .Some(row)
+        }
+    }
+    let marks: Vec<MarkIr> = [
+        .Indexed("x"), .Indexed("y")
+        .StatusSays { status: "x", says: "x" }, .StatusSays { status: "y", says: "x" }
+        .StatusSays { status: "x", says: "y" }
+        .MoveSays { move_name: "x", says: "x" }, .MoveSays { move_name: "y", says: "x" }
+        .MoveSays { move_name: "x", says: "y" }
+        .FieldSays { field: "x", says: "x" }, .FieldSays { field: "y", says: "x" }, .FieldSays { field: "x", says: "y" }
+    ]
+    for m in marks { edit(mut edits, "$m", base) { mut a => a.records[0].marks = [m.clone()] } }
+    edit(mut edits, "app rule", base) { mut a => a.rules.push(a.records[0].rules[0].clone()) }
+    edit(mut edits, "predicate expression x", base) { mut a =>
+        a.records[0].predicates = [PredicateIr { name: "x", expr: ExprId { raw: 0 } }]
+    }
+    edit(mut edits, "predicate expression y", base) { mut a =>
+        a.records[0].predicates = [PredicateIr { name: "x", expr: ExprId { raw: 1 } }]
+    }
+    assert_all_differ(base, edits)
+}
+
+priv fn api_door(host: str, port: u16, scheme: str, prefix: str, deadline_ms: u64, name: str, key: str) -> DoorDecl {
+    .DestinationDoor {
+        name: name.clone(), scheme: scheme.clone(), host: host.clone(), port, path_prefix: prefix.clone(), deadline_ms,
+        honours_keys: false, may_carry_personal_data: false, at_most_once: false,
+        middleware: .Some("x"), keys: [key.clone()],
+    }
+}
+
+priv fn route_door(name: str, path: str, middleware: str, key: str, record: str, target_move: str) -> DoorDecl {
+    .RouteDoor {
+        name: name.clone(), path: path.clone(), middleware: middleware.clone(), keys: [key.clone()],
+        target_record: record.clone(), target_move: target_move.clone(),
+    }
+}
+
+test "every door, and each thing it says, has a digest of its own" {
+    let base = automaton_app()
+    let doors: Vec<DoorDecl> = [
+        .KeyDoor { name: "x" }, .KeyDoor { name: "y" }
+        api_door("x", 1, "x", "x", 1, "x", "x")
+        api_door("y", 1, "x", "x", 1, "x", "x")
+        api_door("x", 2, "x", "x", 1, "x", "x")
+        api_door("x", 1, "y", "x", 1, "x", "x")
+        api_door("x", 1, "x", "y", 1, "x", "x")
+        api_door("x", 1, "x", "x", 2, "x", "x")
+        api_door("x", 1, "x", "x", 1, "y", "x")
+        api_door("x", 1, "x", "x", 1, "x", "y")
+        .DestinationDoor {
+            name: "x", scheme: "x", host: "x", port: 1, path_prefix: "x", deadline_ms: 1,
+            honours_keys: false, may_carry_personal_data: false, at_most_once: false,
+            middleware: .None, keys: ["x"],
+        }
+        .DestinationDoor {
+            name: "x", scheme: "x", host: "x", port: 1, path_prefix: "x", deadline_ms: 1,
+            honours_keys: true, may_carry_personal_data: false, at_most_once: false,
+            middleware: .Some("x"), keys: ["x"],
+        }
+        .DestinationDoor {
+            name: "x", scheme: "x", host: "x", port: 1, path_prefix: "x", deadline_ms: 1,
+            honours_keys: false, may_carry_personal_data: true, at_most_once: false,
+            middleware: .Some("x"), keys: ["x"],
+        }
+        .DestinationDoor {
+            name: "x", scheme: "x", host: "x", port: 1, path_prefix: "x", deadline_ms: 1,
+            honours_keys: false, may_carry_personal_data: false, at_most_once: true,
+            middleware: .Some("x"), keys: ["x"],
+        }
+        route_door("x", "x", "x", "x", "x", "x")
+        route_door("y", "x", "x", "x", "x", "x")
+        route_door("x", "y", "x", "x", "x", "x")
+        route_door("x", "x", "y", "x", "x", "x")
+        route_door("x", "x", "x", "y", "x", "x")
+        route_door("x", "x", "x", "x", "y", "x")
+        route_door("x", "x", "x", "x", "x", "y")
+    ]
+    let edits: Vec<Edit> = []
+    for d in doors { edit(mut edits, "$d", base) { mut a => a.doors = [d.clone()] } }
+    let forms: Vec<ModuleForm> = [.Signing, .Verifying, .Calling([]), .Calling(["x"]), .Calling(["y"])]
+    for f in forms { edit(mut edits, "$f", base) { mut a => a.modules[0].form = f.clone() } }
+    assert_all_differ(base, edits)
+}
+
+test "every part of a policy statement has a digest of its own" {
+    let base = shows_app()
+    let edits: Vec<Edit> = []
+    let callers: Vec<Who> = [
+        .HasRole("x"), .HasRole("y"), .InGroup("x"), .InGroup("y"), .CallerPerson, .CallerAgent, .CallerAgentOfKind("x")
+        .CallerAgentOfKind("y"), .CallerApp, .CallerPlatform, .CallerHook, .CallerAnonymous
+    ]
+    for w in callers { edit(mut edits, "$w", base) { mut a => a.statements[0].who = w.clone() } }
+    let whats: Vec<What> = [
+        .MovesOf { record: "x", moves: ["x"] }, .MovesOf { record: "y", moves: ["x"] }, .MovesOf { record: "x", moves: ["y"] }
+        .ReadsOf { record: "x", all_fields: true, fields: [] }, .ReadsOf { record: "y", all_fields: true, fields: [] }
+        .ReadsOf { record: "x", all_fields: false, fields: [] }, .ReadsOf { record: "x", all_fields: false, fields: ["x"] }
+        .ReadsOf { record: "x", all_fields: false, fields: ["y"] }
+    ]
+    let changes: Vec<AppChangeKind> = [
+        .AppDeploy, .AppGiveGrant, .AppTakeGrant, .AppReadProposals, .AppSetApprover, .AppSetEnvelope
+        .AppSetStandingPolicy, .AppHold, .AppRename, .AppDelete, .AppWriteVaultKey
+    ]
+    for k in changes { whats.push(.ChangesOfApp(k)) }
+    // Statements are a set, so one that another already says is no change: this leaves one alone.
+    let single = shows_app()
+    single.statements.truncate(1)
+    let alone: Vec<Edit> = []
+    for w in whats { edit(mut alone, "$w", single) { mut a => a.statements[0].what = w.clone() } }
+    edit(mut alone, "when x", single) { mut a => a.statements[0].when = .WhenHolds("x") }
+    edit(mut alone, "when y", single) { mut a => a.statements[0].when = .WhenHolds("y") }
+    assert_all_differ(base, edits)
+    assert_all_differ(single, alone)
+}
+
+// ---- Evolution
+
+priv fn refusals(current: AppIr, proposed: AppIr, base: u64) -> Vec<EvolveError> {
+    match check_evolution(current, proposed, base) {
+        .Ok(_) => [],
+        .Err(errors) => errors.clone(),
+    }
+}
+
+/// The shows app with a new field, and `initial` as its value for shows already stored.
+priv fn with_added_field(move ty: FieldType, move initial: Option<Value>) -> AppIr {
+    let app = shows_app()
+    app.records[0].fields.push(field("price", ty))
+    if initial is .Some(value) {
+        let row = Row.new("Selling")
+        row.set("price", value.clone())
+        app.records[0].initial_row = .Some(row)
+    }
+    app
+}
+
+test "the same app, a new move, a new status and a new record type may replace an app" {
+    let now = shows_app()
+    assert check_evolution(now, shows_app(), 7).is_ok()
+    let next = shows_app()
+    next.records[0].statuses.push("Over")
+    let over = lit_status(mut next.exprs, "Over")
+    next.records[0].moves.push(plain_move("end", ["SoldOut"], over))
+    let venue = next.records[0].clone()
+    venue.name = "Venue"
+    next.records.push(venue)
+    assert refusals(now, next, 7).is_empty()
+}
+
+test "an added field needs an initial value of its type" {
+    let now = shows_app()
+    assert refusals(now, with_added_field(.TInt, .Some(.VInt(0))), 7).is_empty()
+    assert refusals(now, with_added_field(.TOpt(.TInt), .Some(.VNone)), 7).is_empty()
+    assert refusals(now, with_added_field(.TInt, .None), 7)
+        == [EvolveError.MissingInitialForAddedField { record: "Show", field: "price" }]
+    assert refusals(now, with_added_field(.TOpt(.TInt), .None), 7)
+        == [EvolveError.MissingInitialForAddedField { record: "Show", field: "price" }]
+    assert refusals(now, with_added_field(.TInt, .Some(.VStr("0"))), 7)
+        == [EvolveError.WrongInitialForAddedField { record: "Show", field: "price", ty: .TInt }]
+    let other_field = with_added_field(.TInt, .None)
+    let row = Row.new("Selling")
+    row.set("sold", .VInt(0))
+    other_field.records[0].initial_row = .Some(row)
+    assert refusals(now, other_field, 7)
+        == [EvolveError.MissingInitialForAddedField { record: "Show", field: "price" }]
+}
+
+test "a stale base is refused, and alone" {
+    let broken = shows_app()
+    broken.records.clear()
+    assert refusals(shows_app(), broken, 6) == [EvolveError.StaleBaseVersion { expected: 6, current: 7 }]
+    assert refusals(shows_app(), shows_app(), 8) == [EvolveError.StaleBaseVersion { expected: 8, current: 7 }]
+}
+
+test "a changed type, a removed status and a removed record type are refused, all at once" {
+    let now = shows_app()
+    let venue = now.records[0].clone()
+    venue.name = "Venue"
+    now.records.push(venue)
+    let next = shows_app()
+    next.records[0].fields[1].ty = .TOpt(.TInt)
+    next.records[0].statuses = ["Selling", "Cancelled"]
+    assert refusals(now, next, 7) == [
+        EvolveError.RemovedStatus { record: "Show", status: "SoldOut" }
+        EvolveError.IncompatibleFieldType { record: "Show", field: "sold", was: .TInt, now: .TOpt(.TInt) }
+        EvolveError.RemovedRecord { record: "Venue" }
+    ]
+}
+
+// ---- The log
+
+priv fn opened() -> EventEntry {
+    EventEntry {
+        seq: 1,
+        prev_hash: "",
+        event_hash: "",
+        app: "shows",
+        record: "Show",
+        record_id: "s1",
+        move_name: "open",
+        from_status: .None,
+        to_status: "Selling",
+        cause: .ByRequest,
+        now_ms: 1000,
+    }.sealed()
+}
+
+test "entries link into a chain, and any change breaks it" {
+    let first = opened()
+    let second = EventEntry {
+        seq: 2, prev_hash: first.event_hash.clone(), move_name: "close_sales", from_status: .Some("Selling"),
+        to_status: "SoldOut", ..opened()
+    }.sealed()
+    assert first.follows(.None)
+    assert second.follows(.Some(first))
+    assert !second.follows(.None)
+    assert !first.follows(.Some(second))
+    let changed: Vec<EventEntry> = [
+        EventEntry { seq: 3, ..second.clone() }
+        EventEntry { prev_hash: "", ..second.clone() }
+        EventEntry { app: "plays", ..second.clone() }
+        EventEntry { record: "Venue", ..second.clone() }
+        EventEntry { record_id: "s2", ..second.clone() }
+        EventEntry { move_name: "cancel", ..second.clone() }
+        EventEntry { from_status: .None, ..second.clone() }
+        EventEntry { to_status: "Cancelled", ..second.clone() }
+        EventEntry { cause: .ByTimer, ..second.clone() }
+        EventEntry { now_ms: 1001, ..second.clone() }
+    ]
+    for e in changed {
+        assert e.digest() != second.event_hash
+        assert !e.follows(.Some(first))
+    }
+    let misplaced: Vec<EventEntry> = [
+        EventEntry { seq: 3, ..second.clone() }.sealed()
+        EventEntry { prev_hash: second.event_hash.clone(), ..second.clone() }.sealed()
+        EventEntry { app: "plays", ..second.clone() }.sealed()
+        EventEntry { record: "Venue", ..second.clone() }.sealed()
+        EventEntry { record_id: "s2", ..second.clone() }.sealed()
+    ]
+    for e in misplaced { assert !e.follows(.Some(first)) }
+}

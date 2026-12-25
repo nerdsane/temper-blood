@@ -1,0 +1,47 @@
+namespace temper_ir
+
+/// Bytes a digest is taken of. Text goes in with its length and a list with its count, and each
+/// thing opens with a word of its own, so two different things never write the same bytes.
+priv struct Canon { priv bytes: std.bytes.Bytes }
+
+priv fn canon(kind: str) -> Canon {
+    let c = Canon { bytes: std.bytes.Bytes.new() }
+    put_str(mut c, kind)
+    c
+}
+
+priv fn put_u64(mut c: Canon, n: u64) { c.bytes.push_u64_le(n) }
+
+priv fn put_i64(mut c: Canon, n: i64) { put_str(mut c, "$n") }
+
+priv fn put_bool(mut c: Canon, b: bool) { c.bytes.push_byte(if b { 1 } else { 0 }) }
+
+priv fn put_str(mut c: Canon, s: str) {
+    put_u64(mut c, s.len())
+    c.bytes.push_str(s)
+}
+
+priv fn put_opt_str(mut c: Canon, s: Option<str>) {
+    put_bool(mut c, s.is_some())
+    if s is .Some(held) { put_str(mut c, held) }
+}
+
+/// Texts whose order means something.
+priv fn put_list(mut c: Canon, items: Vec<str>) {
+    put_u64(mut c, items.len())
+    for s in items { put_str(mut c, s) }
+}
+
+/// Texts that are a set: neither their order nor a second copy changes the digest.
+priv fn put_set(mut c: Canon, items: Vec<str>) {
+    let sorted = items.clone()
+    sorted.sort()
+    sorted.dedup()
+    put_list(mut c, sorted)
+}
+
+/// 128 bits of BLAKE3, in lower-case hex.
+priv fn finish(c: Canon) -> str {
+    let full = std.hash.blake3(c.bytes.view_of())
+    std.enc.hex_str(full[0..16])
+}

@@ -1,0 +1,73 @@
+namespace temper_ir
+
+/// A node of an `ExprPool`. It means something only with the pool that gave it out.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprId { priv raw: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UnaryOp { Not, Neg, IsSome, MakeSome }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Implies }
+
+/// One step of an expression. `RowField` and `RowStatus` read the record before the move;
+/// `Old*` and `New*` are a step rule's record before and after it.
+@derive(Eq, Hash, Show)
+pub enum ExprNode {
+    Lit(Value),
+    RowField(str),
+    RowStatus,
+    InputField(str),
+    OldField(str),
+    OldStatus,
+    NewField(str),
+    NewStatus,
+    CtxActingFor,
+    CtxNow,
+    CtxOwnId,
+    CtxCauseIs(Cause),
+    CtxIsPerson,
+    CtxIsAgent,
+    CtxAgentKindIs(str),
+    Unary { op: UnaryOp, arg: ExprId },
+    Binary { op: BinaryOp, left: ExprId, right: ExprId },
+    If { cond: ExprId, then_e: ExprId, else_e: ExprId },
+    OrElse { opt: ExprId, fallback: ExprId },
+}
+
+/// Every expression of an app, flat. A node's operands are always pushed before it, so an
+/// expression can't hold a cycle, and one pass from the first node to the last sees operands
+/// before what uses them.
+@derive(Show)
+pub struct ExprPool { priv nodes: Vec<ExprNode> }
+
+pub fn ExprPool.new() -> ExprPool { ExprPool { nodes: [] } }
+
+pub fn ExprPool.len(p: ExprPool) -> u64 { p.nodes.len() }
+
+/// Every node, operands before what uses them. `ExprId.index` is a node's place here.
+pub fn ExprPool.nodes_view(p: ExprPool) -> [ExprNode] { p.nodes.view_of() }
+
+pub fn ExprId.index(id: ExprId) -> u64 { id.raw.to_u64() }
+
+/// The node `id` names. Traps on an id from a longer pool.
+pub fn ExprPool.node(p: ExprPool, id: ExprId) -> view ExprNode { p.nodes[id.index()] }
+
+/// Adds `node` and gives its id. Traps if an operand isn't in this pool yet.
+pub fn ExprPool.push(mut p: ExprPool, move node: ExprNode) -> ExprId
+requires node.operands_below(p.nodes.len())
+{
+    let id = ExprId { raw: p.nodes.len().to_u32() }
+    p.nodes.push(node)
+    id
+}
+
+priv fn ExprNode.operands_below(n: ExprNode, len: u64) -> bool {
+    match n {
+        .Unary { arg, .. } => arg.index() < len,
+        .Binary { left, right, .. } => left.index() < len && right.index() < len,
+        .If { cond, then_e, else_e } => cond.index() < len && then_e.index() < len && else_e.index() < len,
+        .OrElse { opt, fallback } => opt.index() < len && fallback.index() < len,
+        _ => true,
+    }
+}
