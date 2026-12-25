@@ -1,14 +1,14 @@
 namespace temper_parse
 
-/// The rule `d` declares, or `.None` if it declares something else. A rule is one of
+/// The rule `d`, in the module at `home`, declares, or `.None` if it declares something else. A rule is one of
 /// - `val name: bool = rule(every(show_record_rows, show => ..), "sentence")`
 /// - `val name: bool = rule(every_step(show_record_rows, (old, new) => ..), "sentence")`
 /// - `pure def name(old: Row, new: Row): bool = step_rule(.., "sentence")`
 priv fn lower_rule(
-    file: File, app: temper_ir.AppIr, d: Decl, mut pool: temper_ir.ExprPool,
+    file: File, app: temper_ir.AppIr, home: u64, d: Decl, mut b: Build,
 ) -> Option<temper_ir.RuleIr> fails { ParseError } {
     let .Call { name, args } = shape(file, d.body) else { return .None }
-    if name == "step_rule" { return .Some(lower_step_def(file, app, d, args, mut pool)?) }
+    if name == "step_rule" { return .Some(lower_step_def(file, app, home, d, args, mut b)?) }
     if name != "rule" { return .None }
     if args.len() != 2 { fail wrong(d.pos, "`rule` takes a claim and the sentence it makes") }
     let .Call { name: claim, args: over } = shape(file, args[0]) else { fail unsupported_claim(file, args[0]) }
@@ -25,8 +25,10 @@ priv fn lower_rule(
     if params.len() != roles.len() {
         fail wrong(pos_of(file, over[1]), "`$claim` gives what holds ${roles.len()} of the record's rows, not ${params.len()}")
     }
-    let bound = [Binding { name: params[i].clone(), role: roles[i] } for i in 0..roles.len()]
-    let expr = lower_expr(Site { file, app, record, bound, inputs: [] }, mut pool, body)?
+    let site = site_in(file, app, record, home)
+    let place = site.place
+    for i in 0..roles.len() { place = bind(mut b, place, params[i], .Role(roles[i])) }
+    let expr = lower_expr(seeing(site, place), mut b, body)?
     .Some(temper_ir.RuleIr {
         name: d.name.clone(),
         sentence: text_at(file, args[1])?,
@@ -42,18 +44,16 @@ priv fn unsupported_claim(file: File, id: NodeId) -> ParseError {
 
 /// A `step_rule`, which is about the record of the module it stands in.
 priv fn lower_step_def(
-    file: File, app: temper_ir.AppIr, d: Decl, args: Vec<NodeId>, mut pool: temper_ir.ExprPool,
+    file: File, app: temper_ir.AppIr, home: u64, d: Decl, args: Vec<NodeId>, mut b: Build,
 ) -> temper_ir.RuleIr fails { ParseError } {
     let params = params_of(d)
     if args.len() != 2 || params.len() != 2 || !is_name(file, params[0].ty, "Row") || !is_name(file, params[1].ty, "Row") {
         fail wrong(d.pos, "a `step_rule` is `pure def ${d.name}(old: Row, new: Row): bool = step_rule(.., \"why\")`")
     }
     let .Some(record) = record_declaring(file, app, d) else { fail wrong(d.pos, "a `step_rule` goes in its record's module") }
-    let bound: Vec<Binding> = [
-        Binding { name: params[0].name.clone(), role: .Old }
-        Binding { name: params[1].name.clone(), role: .New }
-    ]
-    let expr = lower_expr(Site { file, app, record, bound, inputs: [] }, mut pool, args[0])?
+    let site = site_in(file, app, record, home)
+    let old = bind(mut b, site.place, params[0].name, .Role(.Old))
+    let expr = lower_expr(seeing(site, bind(mut b, old, params[1].name, .Role(.New))), mut b, args[0])?
     temper_ir.RuleIr {
         name: d.name.clone(),
         sentence: text_at(file, args[1])?,

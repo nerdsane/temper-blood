@@ -7,7 +7,7 @@ priv fn is_app_value(name: str) -> bool {
 
 /// The values a record's module declares by name, all read by `declare_record`.
 priv fn is_record_value(name: str) -> bool {
-    name is "record" | "moves" | "timers" | "status_timers" | "marks" | "initial"
+    name is "record" | "moves" | "timers" | "status_timers" | "marks" | "initial" | "wire_names"
 }
 
 priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseError } {
@@ -20,9 +20,10 @@ priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseErro
     app.modules = lower_modules(file, module)?
     let extras: Vec<Extra> = []
     let taken: Vec<str> = []
-    for m in file.modules {
+    for home in 0..file.modules.len() {
+        let m = file.modules[home]
         let .Some(record_decl) = val_of(m, "record") else { continue }
-        let Declared { record, extra } = declare_record(file, m, record_decl)?
+        let Declared { record, extra } = declare_record(file, home, record_decl)?
         claim(mut taken, record.name, m.pos, "record")?
         app.records.push(record)
         extras.push(extra)
@@ -30,23 +31,25 @@ priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseErro
     app.doors = lower_doors(file, module, app)?
     // Every expression is read against the app as declared, and goes into a pool of its own until
     // the end.
-    let pool = temper_ir.ExprPool.new()
+    let b = new_build()
     for r in 0..app.records.len() {
-        let .Some(home) = module_of(file, app.records[r].module_name) else { continue }
-        for d in home.decls { lower_record_decl(file, d, mut app, r, mut pool)? }
+        let .Some(home) = home_of(file, app.records[r].module_name) else { continue }
+        for d in file.modules[home].decls { lower_record_decl(file, home, d, mut app, r, mut b)? }
         for m in 0..app.records[r].moves.len() {
             let record = app.records[r]
-            let lowered = lower_move(file, home, app, record, extras[r], record.moves[m], mut pool)?
+            let lowered = lower_move(file, home, app, record, extras[r], record.moves[m], mut b)?
             app.records[r].moves[m] = lowered
         }
     }
     for id in listed(file, module, "statements")? { app.statements.push(lower_statement(file, app, id)?) }
+    let .Some(home) = home_of(file, app.name) else { fail wrong(module.pos, "the file has no module for the automaton") }
     for d in module.decls {
-        if d.kind is .Type || is_app_value(d.name) { continue }
-        let .Some(rule) = lower_rule(file, app, d, mut pool)? else { fail unplaced(d, "the automaton's module") }
+        if d.kind is .Type || is_app_value(d.name) || is_helper(d) || is_constant(file, home, d) { continue }
+        let .Some(rule) = lower_rule(file, app, home, d, mut b)? else { fail unplaced(d, "the automaton's module") }
         app.rules.push(rule)
     }
-    app.exprs = move pool
+    let Build { pool, .. } = move b
+    app.exprs = pool
     app
 }
 
@@ -78,27 +81,59 @@ priv fn texts_of(file: File, module: Module, name: str) -> Vec<str> fails { Pars
 
 priv fn unplaced(d: Decl, place: str) -> ParseError { wrong(d.pos, "`${d.name}` isn't something $place can declare") }
 
+/// Whether `d` is a definition for others to call. One named as half of a move is that move's, and
+/// is refused where there is no such move.
+priv fn is_helper(d: Decl) -> bool {
+    d.kind is .Def { .. } && !d.name.ends_with("_guard") && !d.name.ends_with("_apply")
+}
+
+/// Whether `d` is a value of a type that a field can have.
+priv fn is_constant(file: File, home: u64, d: Decl) -> bool {
+    d.kind is .Val { ty: .Some(ty) } && (try field_type(file, home, "", ty)).is_ok() && !is_rule(file, d)
+}
+
+/// Whether `d` says that it is a rule, of a kind that is supported or not.
+priv fn is_rule(file: File, d: Decl) -> bool {
+    shape(file, d.body) is .Call { name, .. } && name is "rule" | "step_rule" | "rule_proved" | "leads_to" | "leads_to_by" | "each_leads_to" | "each_leads_to_by"
+}
+
 /// Reads `d` if it is a rule or a predicate. What `declare_record` and `lower_move` read is passed
-/// over, and anything else refused.
+/// over, and so is what they put in place where it is named. Anything else is refused.
 priv fn lower_record_decl(
-    file: File, d: Decl, mut app: temper_ir.AppIr, r: u64, mut pool: temper_ir.ExprPool,
+    file: File, home: u64, d: Decl, mut app: temper_ir.AppIr, r: u64, mut b: Build,
 ) fails { ParseError } {
     let record = app.records[r]
     if d.kind is .Type || is_record_value(d.name) || is_paths(file, d) { return }
     for m in record.moves { if d.name == "${m.name}_guard" || d.name == "${m.name}_apply" { return } }
-    if lower_rule(file, app, d, mut pool)? is .Some(rule) {
+    for t in 0..record.timers.len() {
+        if d.name != "${record.timers[t].name}_wait" { continue }
+        let params = params_of(d)
+        if params.len() != 1 || !is_name(file, params[0].ty, "Row") { fail wrong(d.pos, "`${d.name}` takes (t: Row)") }
+        let site = site_in(file, app, record, home)
+        let place = bind(mut b, site.place, params[0].name, .Role(.Row))
+        let wait = lower_expr(seeing(site, place), mut b, d.body)?
+        app.records[r].timers[t].wait = .Some(wait)
+        return
+    }
+    if lower_rule(file, app, home, d, mut b)? is .Some(rule) {
         if rule.record_name != record.name { fail wrong(d.pos, "a rule about another record goes in the automaton's module") }
         app.records[r].rules.push(rule.clone())
+        return
+    }
+    if is_constant(file, home, d) {
+        // Read here so that one nothing names is right too.
+        let _ = lower_expr(site_in(file, app, record, home), mut b, d.body)?
         return
     }
     let .Def { params, result } = d.kind else { fail unplaced(d, "a record's module") }
     let is_predicate = params.len() == 2 && is_name(file, params[0].ty, "Row") && is_name(file, params[1].ty, "Ctx")
         && result is .Some(ty) && is_name(file, ty, "bool")
-    if !is_predicate { fail unplaced(d, "a record's module") }
-    let bound: Vec<Binding> = [
-        Binding { name: params[0].name.clone(), role: .Row }
-        Binding { name: params[1].name.clone(), role: .Ctx }
-    ]
-    let expr = lower_expr(Site { file, app, record, bound, inputs: [] }, mut pool, d.body)?
+    if !is_predicate {
+        if is_helper(d) { return }
+        fail unplaced(d, "a record's module")
+    }
+    let site = site_in(file, app, record, home)
+    let row = bind(mut b, site.place, params[0].name, .Role(.Row))
+    let expr = lower_expr(seeing(site, bind(mut b, row, params[1].name, .Role(.Ctx))), mut b, d.body)?
     app.records[r].predicates.push(temper_ir.PredicateIr { name: d.name.clone(), expr })
 }

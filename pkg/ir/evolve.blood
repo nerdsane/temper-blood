@@ -64,6 +64,7 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
         .CtxUser => put_str(mut c, "caller_user"),
         .CtxNow => put_str(mut c, "now"),
         .CtxOwnId => put_str(mut c, "own_id"),
+        .CtxSender => put_str(mut c, "sender"),
         .CtxCauseIs(cause) => { put_str(mut c, "cause_is"); put_str(mut c, cause_word(cause)) },
         .CtxIsPerson => put_str(mut c, "is_person"),
         .CtxIsAgent => put_str(mut c, "is_agent"),
@@ -100,8 +101,40 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
         .MapGet { .. } => { put_str(mut c, "get"); put_operands(mut c, n, exprs) },
         .MapRemove { .. } => { put_str(mut c, "map_remove"); put_operands(mut c, n, exprs) },
         .MapKeys(_) => { put_str(mut c, "keys"); put_operands(mut c, n, exprs) },
+        .Unwrap(_) => { put_str(mut c, "unwrap"); put_operands(mut c, n, exprs) },
+        .ListAt { .. } => { put_str(mut c, "nth"); put_operands(mut c, n, exprs) },
+        .ListConcat { .. } => { put_str(mut c, "concat"); put_operands(mut c, n, exprs) },
+        .MakeSum { ty, tag, .. } => {
+            put_str(mut c, "make_sum")
+            put_type(mut c, ty)
+            put_str(mut c, tag)
+            put_operands(mut c, n, exprs)
+        },
+        .SumIs { tag, .. } => { put_str(mut c, "sum_is"); put_str(mut c, tag); put_operands(mut c, n, exprs) },
+        .SumPayload { tag, .. } => { put_str(mut c, "sum_payload"); put_str(mut c, tag); put_operands(mut c, n, exprs) },
+        // What it stands for is said by the node that binds its slot.
+        .Local { slot, .. } => { put_str(mut c, "local"); put_u64(mut c, slot.to_u64()) },
+        .Each { kind, slot, .. } => {
+            put_str(mut c, each_word(kind))
+            put_u64(mut c, slot.to_u64())
+            put_operands(mut c, n, exprs)
+        },
+        .Fold { total, slot, .. } => {
+            put_str(mut c, "fold")
+            put_u64(mut c, total.to_u64())
+            put_u64(mut c, slot.to_u64())
+            put_operands(mut c, n, exprs)
+        },
+        // A name for an expression changes nothing about what it says.
+        .Once { expr, .. } => return exprs[expr.index()].clone(),
+        .Format { template, .. } => { put_str(mut c, "format"); put_str(mut c, template); put_operands(mut c, n, exprs) },
+        .AsText(_) => { put_str(mut c, "as_text"); put_operands(mut c, n, exprs) },
     }
     finish(c)
+}
+
+priv fn each_word(kind: EachKind) -> str {
+    match kind { .All => "forall", .Any => "exists", .Filter => "filter", .Map => "map", .MapBy => "map_by" }
 }
 
 priv fn unary_word(op: UnaryOp) -> str {
@@ -145,6 +178,12 @@ priv fn put_value(mut c: Canon, v: Value) {
             put_u64(mut c, entries.len())
             for e in entries { put_value(mut c, e.0); put_value(mut c, e.1) }
         },
+        .VSum { tag, payload } => {
+            put_str(mut c, "sum")
+            put_str(mut c, tag)
+            put_bool(mut c, payload.is_some())
+            if payload is .Some(held) { put_value(mut c, held) }
+        },
     }
 }
 
@@ -167,7 +206,20 @@ priv fn put_type(mut c: Canon, ty: FieldType) {
         .TList(item) => { put_str(mut c, "list"); put_type(mut c, item) },
         .TSet(item) => { put_str(mut c, "set"); put_type(mut c, item) },
         .TMap(key, val) => { put_str(mut c, "map"); put_type(mut c, key); put_type(mut c, val) },
+        .TSum { name, cases } => {
+            put_str(mut c, "sum")
+            put_str(mut c, name)
+            put_set(mut c, [case_digest(one) for one in cases])
+        },
     }
+}
+
+priv fn case_digest(one: SumCase) -> str {
+    let c = canon("case")
+    put_str(mut c, one.tag)
+    put_bool(mut c, one.payload.is_some())
+    if one.payload is .Some(ty) { put_type(mut c, ty) }
+    finish(c)
 }
 
 priv fn put_fields(mut c: Canon, fields: Vec<FieldDecl>) {
@@ -205,7 +257,7 @@ priv fn record_digest(r: RecordIr, exprs: Vec<str>) -> str {
     put_named(mut c, [Named { name: p.name.clone(), digest: predicate_digest(p, exprs) } for p in r.predicates])
     put_named(mut c, [Named { name: u.name.clone(), digest: rule_digest(u, exprs) } for u in r.rules])
     put_set(mut c, [mark_digest(m) for m in r.marks])
-    put_named(mut c, [Named { name: t.name.clone(), digest: timer_digest(t) } for t in r.timers])
+    put_named(mut c, [Named { name: t.name.clone(), digest: timer_digest(t, exprs) } for t in r.timers])
     put_named(mut c, [Named { name: t.name.clone(), digest: status_timer_digest(t) } for t in r.status_timers])
     finish(c)
 }
@@ -223,6 +275,8 @@ priv fn move_digest(m: MoveIr, exprs: Vec<str>) -> str {
     match m.from {
         .FirstMove => put_str(mut c, "first_move"),
         .Statuses(names) => { put_str(mut c, "statuses"); put_set(mut c, names) },
+        .Opening(names) => { put_str(mut c, "opening"); put_set(mut c, names) },
+        .Imported => put_str(mut c, "imported"),
     }
     put_fields(mut c, m.inputs)
     put_u64(mut c, m.guards.len())
@@ -231,14 +285,20 @@ priv fn move_digest(m: MoveIr, exprs: Vec<str>) -> str {
     if m.next_status is .Some(next) { put_expr(mut c, next, exprs) }
     put_assigns(mut c, m.updates, exprs)
     put_follow(mut c, m.follow, exprs)
+    if m.wire_name is .Some(name) { put_str(mut c, name) }
     finish(c)
 }
 
 priv fn put_paths(mut c: Canon, p: EffectPaths) {
-    put_opt_str(mut c, p.applied)
-    put_opt_str(mut c, p.failed)
-    put_opt_str(mut c, p.unknown)
-    put_opt_str(mut c, p.refused)
+    put_path(mut c, p.applied)
+    put_path(mut c, p.failed)
+    put_path(mut c, p.unknown)
+    put_path(mut c, p.refused)
+}
+
+/// The moves one outcome may go on to, in the order they are tried.
+priv fn put_path(mut c: Canon, moves: Vec<str>) {
+    if moves.len() > 1 { put_list(mut c, moves) } else { put_opt_str(mut c, moves.get_cloned(0)) }
 }
 
 priv fn put_follow(mut c: Canon, follow: Vec<FollowOn>, exprs: Vec<str>) {
@@ -327,10 +387,11 @@ priv fn mark_digest(m: MarkIr) -> str {
     finish(c)
 }
 
-priv fn timer_digest(t: TimerDecl) -> str {
+priv fn timer_digest(t: TimerDecl, exprs: Vec<str>) -> str {
     let c = canon("timer")
     put_str(mut c, t.name)
     put_str(mut c, t.fires)
+    if t.wait is .Some(wait) { put_expr(mut c, wait, exprs) }
     finish(c)
 }
 
@@ -437,12 +498,24 @@ priv fn statement_digest(s: PolicyStmt) -> str {
             if !all_fields { put_set(mut c, fields) }
         },
         .ChangesOfApp(kind) => { put_str(mut c, "changes"); put_str(mut c, change_word(kind)) },
+        .ReadsOfApp(part) => { put_str(mut c, "reads_of_app"); put_str(mut c, part_word(part)) },
     }
     match s.when {
         .Always => put_str(mut c, "always"),
         .WhenHolds(name) => { put_str(mut c, "when_holds"); put_str(mut c, name) },
     }
     finish(c)
+}
+
+priv fn part_word(part: AppPart) -> str {
+    match part {
+        .AppGrants => "grants",
+        .AppEventStream => "event_stream",
+        .AppPendingWork => "pending_work",
+        .AppVaultKeys => "vault_keys",
+        .AppStatus => "status",
+        .AppCommits => "commits",
+    }
 }
 
 priv fn change_word(k: AppChangeKind) -> str {

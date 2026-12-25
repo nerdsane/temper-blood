@@ -12,7 +12,7 @@ priv fn describe(app: temper_ir.AppIr) -> str {
     for m in app.modules { lines.push("module $m") }
     for s in app.statements { lines.push("${s.decide} ${s.who} ${s.what} ${s.when}") }
     let text = std.text.join(lines, "\n")
-    for owner in ["FieldType", "BinaryOp", "UnaryOp", "RuleKind", "MarkIr", "DoorDecl", "ModuleForm", "Decide", "Who", "What", "When", "AppChangeKind", "Cause", "Option"] {
+    for owner in ["FieldType", "BinaryOp", "UnaryOp", "RuleKind", "MarkIr", "DoorDecl", "ModuleForm", "Decide", "Who", "What", "When", "AppChangeKind", "Cause", "EachKind", "AppPart", "Option"] {
         text = text.replace("$owner.", "")
     }
     text
@@ -30,7 +30,12 @@ priv fn describe_record(app: temper_ir.AppIr, r: temper_ir.RecordIr, mut lines: 
 }
 
 priv fn describe_move(app: temper_ir.AppIr, m: temper_ir.MoveIr, mut lines: Vec<str>) {
-    let from = match m.from { .FirstMove => "nothing", .Statuses(s) => "$s" }
+    let from: str = match m.from {
+        .FirstMove => "nothing",
+        .Statuses(s) => "$s",
+        .Opening(s) => "opening $s",
+        .Imported => "elsewhere",
+    }
     lines.push("  move ${m.name} from $from (${fields_text(m.inputs)})")
     for g in m.guards { lines.push("    require ${expr_text(app, g.expr)}: ${g.message}") }
     if m.next_status is .Some(s) { lines.push("    status = ${expr_text(app, s)}") }
@@ -53,8 +58,10 @@ priv fn assigns_text(app: temper_ir.AppIr, assigns: Vec<temper_ir.FieldAssign>) 
 }
 
 priv fn paths_text(p: temper_ir.EffectPaths) -> str {
-    "${p.applied ?? "-"}/${p.failed ?? "-"}/${p.unknown ?? "-"}/${p.refused ?? "-"}"
+    "${path_text(p.applied)}/${path_text(p.failed)}/${path_text(p.unknown)}/${path_text(p.refused)}"
 }
+
+priv fn path_text(moves: Vec<str>) -> str { if moves.is_empty() { "-" } else { std.text.join(moves, "|") } }
 
 priv fn follow_text(app: temper_ir.AppIr, follow: Vec<temper_ir.FollowOn>) -> str {
     let parts = [follow_on_text(app, f) for f in follow]
@@ -119,6 +126,20 @@ priv fn expr_text(app: temper_ir.AppIr, id: temper_ir.ExprId) -> str {
         .MapGet { map, key } => "get(${exprs_text(app, [map, key])})",
         .MapRemove { map, key } => "remove(${exprs_text(app, [map, key])})",
         .MapKeys(map) => "keys(${expr_text(app, map)})",
+        .CtxSender => "sender",
+        .Unwrap(arg) => "${expr_text(app, arg)}!",
+        .ListAt { list, index } => "nth(${exprs_text(app, [list, index])})",
+        .ListConcat { left, right } => "concat(${exprs_text(app, [left, right])})",
+        .MakeSum { tag, payload, .. } => if payload is .Some(held) { "$tag(${expr_text(app, held)})" } else { tag.clone() },
+        .SumIs { val, tag } => "(${expr_text(app, val)} is $tag)",
+        .SumPayload { val, tag } => "${expr_text(app, val)}.$tag",
+        .Local { slot, .. } => "x$slot",
+        .Each { kind, coll, slot, body } => "$kind(x$slot in ${expr_text(app, coll)}: ${expr_text(app, body)})",
+        .Fold { coll, init, total, slot, body } =>
+            "fold(x$total = ${expr_text(app, init)}, x$slot in ${expr_text(app, coll)}: ${expr_text(app, body)})",
+        .Once { expr, .. } => expr_text(app, expr),
+        .Format { template, parts } => "format('$template', ${exprs_text(app, parts)})",
+        .AsText(arg) => "text(${expr_text(app, arg)})",
     }
 }
 

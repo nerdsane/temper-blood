@@ -50,6 +50,21 @@ pub fn Caller.ctx(c: Caller, now_ms: u64, id: str) -> temper_ir.Ctx {
     temper_ir.Ctx { principal: c.principal(), roles: c.roles.clone(), groups: c.groups.clone(), now_ms: now_ms.to_i64(), cause: .ByRequest, own_id: id.clone() }
 }
 
+/// The caller a move was made by, or `.None` if it was an app, a hook or nobody.
+priv fn maker_of(ctx: temper_ir.Ctx) -> Option<Caller> {
+    let c = Caller { roles: ctx.roles.clone(), groups: ctx.groups.clone() }
+    match ctx.principal {
+        .Person(name) => { c.person = .Some(name.clone()) },
+        .Agent { actor, acting_for, kind } => {
+            c.person = .Some(acting_for.clone())
+            c.agent = .Some(actor.clone())
+            c.agent_kind = .Some(kind.clone())
+        },
+        .App(_) | .Platform | .Hook(_) | .Anonymous => return .None,
+    }
+    .Some(c)
+}
+
 /// The roles an app's own work is done with: those that may deploy it. Whoever deploys an app can
 /// give it any rule, so its timers and answers get no more than that.
 pub fn owner_roles(app: temper_ir.AppIr) -> Vec<str> {
@@ -89,7 +104,7 @@ pub enum Command {
     /// What came of effect `n`. `answer` is a JSON object the next move may take its inputs from.
     Settle { n: u64, outcome: Outcome, @std.Json(raw) answer: str },
     /// Effect `n` of the record whose actor is `from` moves this one.
-    Arrive { from: str, n: u64, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str },
+    Arrive { from: str, n: u64, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str, by: Option<Caller> = .None },
     /// Be loaded, and nothing more. Loading puts the record's index right, and stops a retired app's record.
     Wake,
 }
@@ -237,9 +252,10 @@ priv struct Done { @std.Json(raw) asked: str, @std.Json(raw) receipt: str }
 
 // ---- The record row
 
-/// What a timer does when it fires. `inputs` is a JSON object.
+/// What a timer does when it fires, and who the move that armed it was made by, if that was somebody.
+/// `inputs` is a JSON object.
 @derive(Eq, Show, std.Json)
-priv struct Arm { fires: str, @std.Json(raw) inputs: str }
+priv struct Arm { fires: str, @std.Json(raw) inputs: str, by: Option<Caller> = .None }
 
 @derive(std.Json)
 priv struct SavedTimer { name: str, due_ms: u64, attempt: u64, retries: u64, arm: Option<Arm> }
@@ -489,8 +505,8 @@ pub fn handle(mut db: storage.ActorDb, here: Here, work: u64, run: execution.Run
                     if !settle(here, mut held, mut draft, n, outcome, answer)? { return done(work, Answer.refuse(400, "the effect has its answer")) }
                     Answer { status: 200, body: "{}" }
                 },
-                .Arrive { from, n, from_app, move_name, inputs } => {
-                    let answer = arrive(mut db, here, mut held, mut draft, "sent/$from#$n", from_app, move_name, inputs)?
+                .Arrive { from, n, from_app, move_name, inputs, by } => {
+                    let answer = arrive(mut db, here, mut held, mut draft, from, n, from_app, move_name, inputs, by)?
                     if draft.writes.is_empty() { return done(work, answer) }
                     answer
                 },
@@ -558,29 +574,45 @@ priv fn Here.record(here: Here) -> view temper_ir.RecordIr from { here } fails {
     here.app.find_record(here.place.record) ?? fail BadActor { row: "record" }
 }
 
-/// The caller the app's own work is done as.
-priv fn Here.own_ctx(here: Here, cause: temper_ir.Cause) -> temper_ir.Ctx {
-    temper_policy.internal_ctx(here.app.name, owner_roles(here.app), here.now_ms.to_i64(), cause, here.place.id)
+/// The caller the app's own work is done as: whoever set it off, or else the app itself.
+priv fn Here.own_ctx(here: Here, cause: temper_ir.Cause, by: Option<Caller>) -> temper_ir.Ctx {
+    let own = temper_policy.internal_ctx(here.app.name, owner_roles(here.app), here.now_ms.to_i64(), cause, here.place.id)
+    if by is .Some(c) { temper_ir.Ctx { cause, ..c.ctx(here.now_ms, here.place.id) } } else { own }
+}
+
+/// Refuse a move the policy does not let `ctx` make. The app's own work may also be done on the app's
+/// account, with its owner's roles, and a `Forbid` on either stops it.
+priv fn allow(here: Here, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) fails { Refusal } {
+    let decided = temper_policy.decide_move(here.app, record, move_name, ctx, predicates_of(here.app, record, row, ctx)?)
+    if !(ctx.cause is .ByRequest || ctx.principal is .App(_)) {
+        let own = here.own_ctx(ctx.cause, .None)
+        decided = decided.or(temper_policy.decide_move(here.app, record, move_name, own, predicates_of(here.app, record, row, own)?))
+    }
+    if decided is .Deny { reason } { fail Refusal { status: 403, reason: reason.clone(), names: move_name.clone() } }
 }
 
 // ---- Making a move
 
 /// Make a move and put all it leaves into `held` and `draft`: the row, the event, the timers it arms
 /// and cancels, and the effects it asks for. A refusal changes neither.
-priv fn make_move(here: Here, mut held: Held, mut draft: Draft, move_name: str, inputs: str, strict: bool, ctx: temper_ir.Ctx) fails { Refusal, BadActor } {
+///
+/// `called` is the move's name, or the one it has for callers.
+priv fn make_move(here: Here, mut held: Held, mut draft: Draft, called: str, inputs: str, strict: bool, ctx: temper_ir.Ctx) fails { Refusal, BadActor } {
     let app = here.app
     let rec = here.record()?
     let row: Option<temper_ir.Row> = if held.row is .Some(text) { .Some(row_from(rec, text, true)?) } else { .None }
-    let .Some(mv) = rec.find_move(move_name) else { fail Refusal { status: 404, reason: "${rec.name} has no move `$move_name`", names: move_name.clone() } }
-    let holding = predicates_of(app, rec.name, row, ctx)?
-    if temper_policy.decide_move(app, rec.name, move_name, ctx, holding) is .Deny { reason } { fail Refusal { status: 403, reason: reason.clone(), names: move_name.clone() } }
+    let .Some(mv) = rec.find_wire_move(called) else { fail Refusal { status: 404, reason: "${rec.name} has no move `$called`", names: called.clone() } }
+    let move_name = mv.name.clone()
+    // An `Opening` move finds a record that isn't there as its type's `initial`.
+    let before: Option<temper_ir.Row> = if row.is_none() && mv.from is .Opening(_) { rec.initial_row.clone() } else { row.clone() }
+    allow(here, rec.name, move_name, before, ctx)?
     let given = inputs_for(mv, inputs, strict)?
     let made = match move temper_step.step_move(app, rec.name, row, move_name, given, ctx) {
         .Ok(outcome) => outcome,
         .Err(why) => fail step_refusal(rec, move_name, why),
     }
     hold_rules(temper_step.check_invariants(app, rec.name, made.next_row))?
-    if row is .Some(old) { hold_rules(temper_step.check_step_rules(app, rec.name, old, made.next_row, ctx))? }
+    if before is .Some(old) { hold_rules(temper_step.check_step_rules(app, rec.name, old, made.next_row, ctx))? }
 
     let was: Option<str> = if row is .Some(old) { .Some(old.status.clone()) } else { .None }
     let entry = temper_step.event_entry(app.name, held.seq + 1, held.head, rec.name, here.place.id, was, move_name, ctx, made.next_row)
@@ -603,21 +635,30 @@ priv fn make_move(here: Here, mut held: Held, mut draft: Draft, move_name: str, 
     held.row = .Some(text)
     if held.seq == 1 { held.created = here.now_ms }
     held.updated = here.now_ms
+    if mv.from is .Imported {
+        // A record from elsewhere keeps the times it had there.
+        for v in given {
+            let .VTime(at) = v.value else { continue }
+            if v.name == "first_at" { held.created = std.num.max(at, 0).to_u64() }
+            if v.name == "last_at" { held.updated = std.num.max(at, 0).to_u64() }
+        }
+    }
     // This leaves before the move's answer does, so a list asked for after the answer has the move.
     draft.sends.push(execution.Outgoing { to: here.place.actor(), body: std.bytes.of_str(std.json.encode(Parting.Moved { row: index_row(here.place.id, held, move_name)? })) })
 
+    let by = maker_of(ctx)
     for name in made.cancel_status_timers { held.disarm("status/$name") }
     for t in made.arm_status_timers {
-        held.arm("status/${t.name}", std.u64.saturating_add(here.now_ms, t.after_ms), Arm { fires: t.fires.clone(), inputs: "{}" })
+        held.arm("status/${t.name}", std.u64.saturating_add(here.now_ms, t.after_ms), Arm { fires: t.fires.clone(), inputs: "{}", by: by.clone() })
     }
     for f in made.follow {
         match f {
             .ArmTimer { timer_name, delay_ms, fires, inputs: with } => {
-                held.arm("timer/$timer_name", std.u64.saturating_add(here.now_ms, delay_ms), Arm { fires: fires.clone(), inputs: inputs_json(with) })
+                held.arm("timer/$timer_name", std.u64.saturating_add(here.now_ms, delay_ms), Arm { fires: fires.clone(), inputs: inputs_json(with), by: by.clone() })
             },
             .CancelTimer { timer_name } => held.disarm("timer/$timer_name"),
             .Intent { .. } | .SendToRecord { .. } | .SendToApp { .. } | .CallOutside { .. } | .RunModule { .. } => {
-                let .Some(e) = effect_of(app, held.next_effect, f) else { continue }
+                let .Some(e) = effect_of(app, held.next_effect, f, by) else { continue }
                 held.next_effect += 1
                 send(here, mut held, mut draft, e)
                 held.effects.push(e)
@@ -653,10 +694,15 @@ pub fn last_row(mut db: storage.ActorDb, id: str) -> Option<IndexRow> needs { st
     .Some(index_row(id, held, saved_event(mut db, held.seq)?.move_name)?)
 }
 
+/// Those of the predicates the record type's policy rests on that hold of `row`.
+priv fn holding_of(app: temper_ir.AppIr, record: str, row: temper_ir.Row, ctx: temper_ir.Ctx) -> Result<Vec<str>, temper_step.EvalError> {
+    temper_step.holding_predicates(app, record, temper_policy.needed_predicates(app, record), row, ctx)
+}
+
 /// The predicates that hold of the record, for its policy. There is none to ask before it exists.
 priv fn predicates_of(app: temper_ir.AppIr, record: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) -> Vec<str> fails { Refusal } {
     let .Some(r) = row else { return [] }
-    match move temper_step.holding_predicates(app, record, r, ctx) {
+    match move holding_of(app, record, r, ctx) {
         .Ok(names) => names,
         // One that a `Forbid` rests on may be the one that has no value.
         .Err(_) => fail Refusal { status: 403, reason: "a condition of the automaton's policy has no value here" },
@@ -685,13 +731,15 @@ priv fn refusal_text(rec: temper_ir.RecordIr, move_name: str, why: temper_step.S
     match why {
         .GuardFailed { message, .. } => message.clone(),
         .WrongPlace { expected, actual } => match expected {
-            .FirstMove => "this ${rec.name} exists already, and `$move_name` makes a new one",
-            .Statuses(allowed) => {
+            .FirstMove | .Imported => "this ${rec.name} exists already, and `$move_name` makes a new one",
+            .Statuses(allowed) | .Opening(allowed) => {
                 let from = std.text.join(allowed, " or ")
                 if actual is .Some(status) { "`$move_name` starts from $from, and this ${rec.name} is $status" } else { "there is no such ${rec.name} yet" }
             },
         },
         .Eval(.NoCallerUser) => "`$move_name` needs a person behind the call",
+        .Eval(.NoSender) => "`$move_name` needs a record that sends it",
+        .Eval(.NoValue) => "`$move_name` reads something that isn't there",
         other => "`$move_name` can't be made: ${std.text.show(other)}",
     }
 }
@@ -742,48 +790,61 @@ priv fn client_move(
 /// Make a move another record sent, once for each message.
 priv fn arrive(
     mut db: storage.ActorDb, here: Here, mut held: Held, mut draft: Draft,
-    key: str, from_app: Option<str>, move_name: str, inputs: str,
+    from: str, n: u64, from_app: Option<str>, move_name: str, inputs: str, by: Option<Caller>,
 ) -> Answer needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let key = "sent/$from#$n"
     if db.get(key)?.is_some() { return Answer { status: 200, body: "{}" } }
-    let ctx = here.own_ctx(.ByMessage)
+    let ctx = here.own_ctx(.ByMessage, if from_app.is_some() { .None } else { by.clone() })
     // Another app comes as itself, with none of this one's roles.
     if from_app is .Some(name) { ctx.principal = .App(name.clone()); ctx.roles = [] }
+    if Place.of(from) is .Some(place) { ctx.sender = place.id.clone() }
     try { make_move(here, mut held, mut draft, move_name, inputs, true, ctx)? } catch {
         BadActor { row } => fail BadActor { row },
         why => return why.answer(),
     }
-    draft.writes.push(.Put { key: key.clone(), val: [] })
+    draft.writes.push(.Put { key, val: [] })
     Answer { status: 200, body: "{}" }
 }
 
-/// Make a move of the app's own. Nobody waits for it, so a refusal becomes a note.
-priv fn own_move(here: Here, mut held: Held, mut draft: Draft, move_name: str, inputs: str, cause: temper_ir.Cause) fails { BadActor } {
-    try { make_move(here, mut held, mut draft, move_name, inputs, cause is .ByIntent, here.own_ctx(cause))? } catch {
-        Refusal { reason, .. } => draft.notes.push("${here.place.actor()}: `$move_name` by ${cause_text(cause)} was refused: $reason"),
-        BadActor { row } => fail BadActor { row },
+/// Make the first of `moves` that can be made, as the app's own. Nobody waits for it, so if none can
+/// be, a note says why.
+priv fn own_move(here: Here, mut held: Held, mut draft: Draft, moves: Vec<str>, inputs: str, cause: temper_ir.Cause, by: Option<Caller>) fails { BadActor } {
+    let ctx = here.own_ctx(cause, by)
+    let refused: Vec<str> = []
+    for name in moves {
+        try { make_move(here, mut held, mut draft, name, inputs, cause is .ByIntent, ctx)? } catch {
+            Refusal { reason, .. } => { refused.push("${here.place.actor()}: `$name` by ${cause_text(cause)} was refused: $reason"); continue },
+            BadActor { row } => fail BadActor { row },
+        }
+        return
     }
+    for why in refused { draft.notes.push(why.clone()) }
 }
 
 /// Make the move an `Intent` asks for. False if that was done before.
 priv fn carry(here: Here, mut held: Held, mut draft: Draft, n: u64) -> bool fails { BadActor } {
     let .Some(e) = held.take_effect(n) else { return false }
-    if e.work is .Intent { move_name, inputs } { own_move(here, mut held, mut draft, move_name, inputs, .ByIntent)? }
+    if e.work is .Intent { move_name, inputs } { own_move(here, mut held, mut draft, [move_name.clone()], inputs, .ByIntent, e.by)? }
     true
 }
 
-/// Go on to the move that `outcome` of effect `n` leads to. False if the effect had its answer before.
+/// Go on to a move that `outcome` of effect `n` leads to. False if the effect had its answer before.
 priv fn settle(here: Here, mut held: Held, mut draft: Draft, n: u64, outcome: Outcome, answer: str) -> bool fails { BadActor } {
     let .Some(e) = held.take_effect(n) else { return false }
-    let ends = outcome
-    if outcome is .Applied && e.applied is .Some(name) && here.record()?.find_move(name) is .Some(mv) {
-        // An answer without what the next move needs is as good as none.
-        if (try inputs_for(mv, answer, false)) is .Err(Refusal { reason, .. }) {
-            draft.notes.push("${here.place.actor()}: the answer to effect $n does not fit: $reason")
-            ends = .Failed
+    let moves = e.path(outcome)
+    if outcome is .Applied && !moves.is_empty() {
+        let rec = here.record()?
+        let misfits: Vec<str> = []
+        let fitting: Vec<str> = []
+        for name in moves {
+            let .Some(mv) = rec.find_move(name) else { continue }
+            if (try inputs_for(mv, answer, false)) is .Err(Refusal { reason, .. }) { misfits.push(reason) } else { fitting.push(name.clone()) }
         }
+        // An answer without what any next move needs is as good as none.
+        if fitting.is_empty() && !misfits.is_empty() { draft.notes.push("${here.place.actor()}: the answer to effect $n does not fit: ${misfits[0]}") }
+        moves = if fitting.is_empty() { e.path(.Failed) } else { fitting }
     }
-    let .Some(name) = e.path(ends) else { return true }
-    own_move(here, mut held, mut draft, name, answer, .ByEffectAnswer)?
+    own_move(here, mut held, mut draft, moves, answer, .ByEffectAnswer, e.by)?
     true
 }
 
@@ -802,7 +863,7 @@ priv fn fire(here: Here, mut held: Held, mut draft: Draft, name: str) fails { Ba
     }
     let arm = held.arms.lookup(name)
     held.disarm(name)
-    if arm is .Some(a) { own_move(here, mut held, mut draft, a.fires, a.inputs, .ByTimer)? }
+    if arm is .Some(a) { own_move(here, mut held, mut draft, [a.fires.clone()], a.inputs, .ByTimer, a.by)? }
 }
 
 // ---- Reading
@@ -855,7 +916,7 @@ priv fn read(db: storage.ActorDb, here: Here, held: Held, caller: Caller) -> Ans
 /// The fields of an old row that a caller may read both now, which is `allowed`, and as the record was then.
 priv fn seen_then(here: Here, rec: temper_ir.RecordIr, ctx: temper_ir.Ctx, old: temper_ir.Row, allowed: Vec<str>) -> Vec<str> {
     // A condition on a field the record did not have yet has no value then, and hides the row.
-    let .Some(holding) = temper_step.holding_predicates(here.app, rec.name, old, ctx).ok() else { return [] }
+    let .Some(holding) = holding_of(here.app, rec.name, old, ctx).ok() else { return [] }
     [f.clone() for f in temper_policy.allowed_read_fields(here.app, rec.name, ctx, holding) if allowed.contains(f)]
 }
 

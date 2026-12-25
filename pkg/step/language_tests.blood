@@ -1,0 +1,186 @@
+/// Lambdas, sums, named values and what may not be there, worked out from hand-made expressions.
+namespace temper_step
+
+/// `kind` over `items`, asking of each item whether it is above 1.
+priv fn above_one(kind: temper_ir.EachKind, move items: temper_ir.Value) -> Result<temper_ir.Value, EvalError> {
+    let p = temper_ir.ExprPool.new()
+    let coll = p.push(.Lit(items))
+    let item = p.push(.Local { slot: 0, of: .Item(coll) })
+    let one = lit_int(mut p, 1)
+    let body = binary_of(mut p, .Gt, item, one)
+    let e = p.push(.Each { kind, coll, slot: 0, body })
+    eval_expr(p, e, EvalEnv { inputs: [] })
+}
+
+test "each lambda word makes of a list and of a set what it says" {
+    assert above_one(.All, ints([2, 3])) == truth(true) && above_one(.All, ints([2, 1])) == truth(false)
+    assert above_one(.Any, ints([1, 2])) == truth(true) && above_one(.Any, ints([1, 0])) == truth(false)
+    assert above_one(.All, ints([])) == truth(true) && above_one(.Any, ints([])) == truth(false)
+    assert above_one(.Filter, ints([3, 1, 2])) == .Ok(ints([3, 2])) && above_one(.Filter, int_set([3, 1, 2])) == .Ok(int_set([2, 3]))
+    // A set stays one: what is made alike is kept once.
+    assert above_one(.Map, ints([1, 2, 3])) == .Ok(.VList([.VBool(false), .VBool(true), .VBool(true)]))
+    assert above_one(.Map, int_set([1, 2, 3])) == .Ok(.VSet([.VBool(false), .VBool(true)]))
+    assert above_one(.MapBy, int_set([1, 2])) == .Ok(.VMap([(.VInt(1), .VBool(false)), (.VInt(2), .VBool(true))]))
+    assert above_one(.All, .VInt(1)).is_err() && above_one(.Filter, .VList([.VBool(true)])).is_err()
+}
+
+test "a fold goes through its items in order, and one inside a lambda leaves its item alone" {
+    let p = temper_ir.ExprPool.new()
+    // For each list x0 of the outer list: x0's sum, plus x0's length again, which reads x0 after the fold.
+    let outer = p.push(.Lit(.VList([ints([1, 2]), ints([10]), ints([])])))
+    let list = p.push(.Local { slot: 0, of: .Item(outer) })
+    let zero = lit_int(mut p, 0)
+    let total = p.push(.Local { slot: 1, of: .Total(zero) })
+    let item = p.push(.Local { slot: 2, of: .Item(list) })
+    let ten = lit_int(mut p, 10)
+    let shifted = binary_of(mut p, .Mul, total, ten)
+    let digits = binary_of(mut p, .Add, shifted, item)
+    let folded = p.push(.Fold { coll: list, init: zero, total: 1, slot: 2, body: digits })
+    let size = p.push(.CollLen(list))
+    let both = p.push(.MakeList([folded, size]))
+    let all = p.push(.Each { kind: .Map, coll: outer, slot: 0, body: both })
+    assert eval_expr(p, all, EvalEnv { inputs: [] }) == .Ok(.VList([ints([12, 2]), ints([10, 1]), ints([0, 0])]))
+}
+
+test "a named value is worked out again for each item it reads, and kept where it reads none" {
+    let p = temper_ir.ExprPool.new()
+    let coll = p.push(.Lit(ints([1, 2, 3])))
+    let item = p.push(.Local { slot: 0, of: .Item(coll) })
+    let square = binary_of(mut p, .Mul, item, item)
+    let named = p.push(.Once { expr: square, depth: 1 })
+    let five = lit_int(mut p, 5)
+    let fixed = p.push(.Once { expr: five, depth: 0 })
+    let twice = binary_of(mut p, .Add, named, named)
+    let body = binary_of(mut p, .Add, twice, fixed)
+    let e = p.push(.Each { kind: .Map, coll, slot: 0, body })
+    assert eval_expr(p, e, EvalEnv { inputs: [] }) == .Ok(ints([7, 13, 23]))
+}
+
+test "a named value that doubles sixty times is worked out once each time, not 2^60 times" {
+    let p = temper_ir.ExprPool.new()
+    let e = lit_int(mut p, 1)
+    for _ in 0..60 {
+        let sum = binary_of(mut p, .Add, e, e)
+        e = p.push(.Once { expr: sum, depth: 0 })
+    }
+    assert eval_expr(p, e, EvalEnv { inputs: [] }) == int(1_152_921_504_606_846_976)
+}
+
+test "an expression that would go on and on is stopped" {
+    let p = temper_ir.ExprPool.new()
+    let coll = p.push(.Lit(ints([n.to_i64() for n in 0u64..200])))
+    let body = lit_bool(mut p, true)
+    // Four lambdas inside each other over 200 items are 1,600,000,000 steps.
+    for slot in [3u32, 2, 1, 0] { body = p.push(.Each { kind: .All, coll, slot, body }) }
+    assert eval_expr(p, body, EvalEnv { inputs: [] }) == failing(.TooMuchWork)
+    assert !EvalError.TooMuchWork.is_refusal()
+
+    // So is a list that doubles with each item.
+    let q = temper_ir.ExprPool.new()
+    let items = q.push(.Lit(ints([n.to_i64() for n in 0u64..60])))
+    let start = q.push(.Lit(ints([1])))
+    let total = q.push(.Local { slot: 0, of: .Total(start) })
+    let double = q.push(.ListConcat { left: total, right: total })
+    let grown = q.push(.Fold { coll: items, init: start, total: 0, slot: 1, body: double })
+    assert eval_expr(q, grown, EvalEnv { inputs: [] }) == failing(.TooMuchWork)
+}
+
+test "what isn't there has no value, and that turns the move away" {
+    let p = temper_ir.ExprPool.new()
+    let none = p.push(.Lit(.VNone))
+    let some = p.push(.Lit(.VSome(.VInt(4))))
+    let list = p.push(.Lit(ints([7, 8])))
+    let one = lit_int(mut p, 1)
+    let two = lit_int(mut p, 2)
+    let word = lit_str(mut p, "a")
+    let bot = p.push(.Lit(.VSum { tag: "Bot", payload: .None }))
+    let human = p.push(.Lit(.VSum { tag: "Human", payload: .Some(.VUser("kim")) }))
+    let empty = EvalEnv { inputs: [] }
+    let nodes: Vec<(temper_ir.ExprNode, Result<temper_ir.Value, EvalError>)> = [
+        (.Unwrap(some), int(4)), (.Unwrap(none), failing(.NoValue))
+        (.ListAt { list, index: one }, int(8)), (.ListAt { list, index: two }, failing(.NoValue))
+        (.SumIs { val: human, tag: "Human" }, truth(true)), (.SumIs { val: bot, tag: "Human" }, truth(false))
+        (.SumPayload { val: human, tag: "Human" }, .Ok(.VUser("kim"))), (.SumPayload { val: bot, tag: "Human" }, failing(.NoValue))
+        (.ListConcat { left: list, right: list }, .Ok(ints([7, 8, 7, 8])))
+        (.AsText(one), .Ok(.VStr("1"))), (.Format { template: "{}/{}", parts: [word, word] }, .Ok(.VStr("a/a")))
+    ]
+    for (n, want) in nodes {
+        let e = p.push(n.clone())
+        let got = eval_expr(p, e, empty)
+        if got != want { std.test.fail_msg("$n gives $got") }
+    }
+    assert EvalError.NoValue.is_refusal() && EvalError.NoCallerUser.is_refusal()
+}
+
+test "a message says who sent it, and nothing else does" {
+    let ctx = temper_ir.Ctx { sender: "room-1", ..ctx_with(.ByMessage) }
+    assert leaf(.CtxSender, EvalEnv { inputs: [], ctx: .Some(ctx) }) == .Ok(.VId("room-1"))
+    let request = by_request()
+    assert leaf(.CtxSender, EvalEnv { inputs: [], ctx: .Some(request) }) == failing(.NoSender)
+}
+
+// ---- How a move starts
+
+/// A counter that opens itself: `bump` from its initial 5, and `copy`, which makes one in a status it is given.
+priv fn counters() -> temper_ir.AppIr {
+    let app = temper_ir.AppIr.new("counters", "", 1)
+    let p = temper_ir.ExprPool.new()
+    let n = row_field(mut p, "n")
+    let one = lit_int(mut p, 1)
+    let more = binary_of(mut p, .Add, n, one)
+    let shut = input_field(mut p, "shut")
+    let on = lit_status(mut p, "On")
+    let off = lit_status(mut p, "Off")
+    let r = plain_record("Counter", ["On", "Off"], [field("n", .TInt)])
+    let start = temper_ir.Row.new("On")
+    start.set("n", .VInt(5))
+    r.initial_row = .Some(start)
+    let bump = plain_move("bump", .Opening(["On"]), .None)
+    bump.updates = [assign("n", more)]
+    bump.follow = [.ArmTimer { timer_name: "again", delay_ms: 1, inputs: [] }]
+    let copy = plain_move("copy", .Imported, .Some(p.push(.If { cond: shut, then_e: off, else_e: on })))
+    copy.inputs = [field("shut", .TBool)]
+    copy.updates = [assign("n", one)]
+    r.moves = [bump, copy]
+    let thousand = lit_int(mut p, 1_000)
+    let wait = binary_of(mut p, .Mul, n, thousand)
+    r.timers = [temper_ir.TimerDecl { name: "again", fires: "bump", wait: .Some(wait) }]
+    r.status_timers = [temper_ir.StatusTimer { name: "rest", while_in: "On", after_ms: 9, fires: "bump" }]
+    app.records = [r]
+    app.exprs = move p
+    app
+}
+
+test "an Opening move makes a record that isn't there from the initial one, and moves one that is" {
+    let app = counters()
+    let ctx = by_request()
+    let .Ok(made) = step_move(app, "Counter", .None, "bump", [], ctx) else { assert false; return }
+    assert made.next_row.status == "On" && made.next_row.get("n") == .Some(temper_ir.Value.VInt(6))
+    // The record is new, so the timer of its status starts. The other waits as long as the record after the move says.
+    assert [t.name.clone() for t in made.arm_status_timers] == ["rest"]
+    assert made.follow == [.ArmTimer { timer_name: "again", delay_ms: 6_000, fires: "bump", inputs: [] }]
+
+    let .Ok(moved) = step_move(app, "Counter", .Some(made.next_row.clone()), "bump", [], ctx) else { assert false; return }
+    assert moved.next_row.get("n") == .Some(temper_ir.Value.VInt(7)) && moved.arm_status_timers.is_empty()
+    let off = made.next_row.clone()
+    off.status = "Off"
+    assert step_move(app, "Counter", .Some(off), "bump", [], ctx) == .Err(.WrongPlace { expected: .Opening(["On"]), actual: .Some("Off") })
+}
+
+test "an Imported move makes a record in the status it works out, once" {
+    let app = counters()
+    let ctx = by_request()
+    for (shut, status) in [(true, "Off"), (false, "On")] {
+        let .Ok(made) = step_move(app, "Counter", .None, "copy", [given("shut", .VBool(shut))], ctx) else { assert false; return }
+        assert made.next_row.status == status
+        assert step_move(app, "Counter", .Some(made.next_row.clone()), "copy", [given("shut", .VBool(shut))], ctx) is .Err(.WrongPlace { .. })
+    }
+}
+
+test "a wait below nothing has passed" {
+    let app = counters()
+    let row = temper_ir.Row.new("On")
+    row.set("n", .VInt(-9))
+    let .Ok(moved) = step_move(app, "Counter", .Some(row), "bump", [], by_request()) else { assert false; return }
+    assert moved.follow[0] is .ArmTimer { delay_ms: 0, .. }
+}

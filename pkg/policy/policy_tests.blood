@@ -34,12 +34,12 @@ priv fn text_field(name: str) -> temper_ir.FieldDecl { temper_ir.FieldDecl { nam
 
 priv fn paths_to(name: str) -> temper_ir.EffectPaths {
     temper_ir.EffectPaths {
-        applied: .Some(name.clone()), failed: .Some(name.clone()), unknown: .Some(name.clone()), refused: .Some(name.clone()),
+        applied: [name.clone()], failed: [name.clone()], unknown: [name.clone()], refused: [name.clone()],
     }
 }
 
 priv fn paths_applied(name: str) -> temper_ir.EffectPaths {
-    temper_ir.EffectPaths { applied: .Some(name.clone()), ..temper_ir.EffectPaths.none() }
+    temper_ir.EffectPaths { applied: [name.clone()], ..temper_ir.EffectPaths.none() }
 }
 
 /// A door out to `status.example.com`.
@@ -273,6 +273,13 @@ test "changing the app needs its own permit, for that very change" {
     app.statements.push(forbid(.CallerPerson, .ChangesOfApp(.AppDeploy)))
     assert is_forbidden(decide_app_change(app, .AppDeploy, owner()))
     assert decide_app_change(app, .AppPropose, owner()).is_allowed()
+    // To read a part of the automaton is a right of its own.
+    assert is_no_permit(decide_app_read(app, .AppStatus, owner()))
+    app.statements.push(temper_ir.PolicyStmt { decide: .Permit, who: .HasRole("owner"), what: .ReadsOfApp(.AppStatus), when: .Always })
+    assert decide_app_read(app, .AppStatus, owner()).is_allowed()
+    assert is_no_permit(decide_app_read(app, .AppEventStream, owner()))
+    assert is_no_permit(decide_app_read(app, .AppStatus, person()))
+    assert format_policy_sheet(app).contains("can read how the automaton is doing")
 }
 
 test "a conditional permit never lets anyone change the app" {

@@ -3,9 +3,16 @@ namespace temper_admit
 // ---- What an admission is given and gives back
 
 /// How far a record's walk goes. A walk that stops at one of these still admits an app that broke
-/// nothing on the way, but its proof says `exhaustive: false`.
+/// nothing on the way, but its proof says `exhaustive: false`. `max_tries_per_record` counts the moves
+/// and the guards that are worked out, and `max_steps_per_record` the steps their expressions take. A clock
+/// would stop a walk sooner on a slow machine, and with these the same app always gets the same answer.
 @derive(Copy, Eq, Show)
-pub struct AdmitConfig { pub max_states_per_record: u64, pub max_depth: u64 }
+pub struct AdmitConfig {
+    pub max_states_per_record: u64,
+    pub max_depth: u64,
+    pub max_tries_per_record: u64 = 60_000,
+    pub max_steps_per_record: u64 = 50_000_000,
+}
 
 pub fn AdmitConfig.default() -> AdmitConfig { AdmitConfig { max_states_per_record: 4096, max_depth: 12 } }
 
@@ -18,7 +25,8 @@ pub struct TraceStep {
     pub resulting_status: str,
 }
 
-/// A run from no record at all to a broken rule. No shorter run over the same inputs breaks one.
+/// A run from no record at all to a broken rule. No shorter run over the same inputs breaks one,
+/// unless the walk had left its order to look for a status or a move it hadn't reached.
 @derive(Eq, Hash, Show)
 pub struct Counterexample {
     pub record_name: str,

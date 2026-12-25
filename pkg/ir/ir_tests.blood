@@ -23,7 +23,7 @@ priv fn assign(field: str, expr: ExprId) -> FieldAssign { FieldAssign { field: f
 priv fn field(name: str, move ty: FieldType) -> FieldDecl { FieldDecl { name: name.clone(), ty } }
 
 priv fn paths(applied: str, failed: str) -> EffectPaths {
-    EffectPaths { applied: .Some(applied.clone()), failed: .Some(failed.clone()), ..EffectPaths.none() }
+    EffectPaths { applied: [applied.clone()], failed: [failed.clone()], ..EffectPaths.none() }
 }
 
 /// A move from `from` to `next` with nothing else to it.
@@ -419,6 +419,25 @@ test "a move can pick its status, its updates and its follow-ons by one conditio
     }
 }
 
+test "a value of a sum fits the type that has its case, with what that carries" {
+    let shooter: FieldType = .TSum { name: "Shooter", cases: [SumCase { tag: "Human", payload: .Some(.TUser) }, SumCase { tag: "Bot", payload: .None }] }
+    assert Value.VSum { tag: "Bot", payload: .None }.fits(shooter)
+    assert Value.VSum { tag: "Human", payload: .Some(.VUser("kim")) }.fits(shooter)
+    for other in [
+        Value.VSum { tag: "Human", payload: .None }, .VSum { tag: "Human", payload: .Some(.VInt(1)) }
+        .VSum { tag: "Bot", payload: .Some(.VUser("kim")) }, .VSum { tag: "Ghost", payload: .None }, .VStr("Bot")
+    ] { assert !other.fits(shooter) }
+}
+
+test "a move is found by its own name and by the one it has for callers" {
+    let show = shows_app().records[0]
+    let taken = show.moves[0].name
+    show.moves[0].wire_name = .Some("Open Up")
+    assert show.moves[0].wire() == "Open Up" && show.moves[1].wire() == show.moves[1].name
+    assert show.find_move(taken).is_some() && show.find_move("Open Up").is_none()
+    assert show.find_wire_move("Open Up").is_some() && show.find_wire_move(taken).is_some() && show.find_wire_move("up").is_none()
+}
+
 // ---- The digest
 
 /// One app, changed in one place.
@@ -605,10 +624,10 @@ test "every follow-on, and each thing it says, has a digest of its own" {
         .RunModule { mod_name: "x", inputs: [], paths: none.clone() }
         .RunModule { mod_name: "y", inputs: [], paths: none.clone() }
         .RunModule { mod_name: "x", inputs: given.clone(), paths: none.clone() }
-        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { applied: .Some("x"), ..none.clone() } }
-        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { failed: .Some("x"), ..none.clone() } }
-        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { unknown: .Some("x"), ..none.clone() } }
-        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { refused: .Some("x"), ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { applied: ["x"], ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { failed: ["x"], ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { unknown: ["x"], ..none.clone() } }
+        .RunModule { mod_name: "x", inputs: [], paths: EffectPaths { refused: ["x"], ..none.clone() } }
         .If { cond: id, then_f: [], else_f: [] }
         .If { cond: other, then_f: [], else_f: [] }
         .If { cond: id, then_f: [.CancelTimer { timer_name: "x" }], else_f: [] }
@@ -654,6 +673,24 @@ test "every expression, and each part of it, has a digest of its own" {
         .MapPut { map: one, key: one, val: two }
         .MapGet { map: one, key: two }, .MapGet { map: two, key: one }
         .MapRemove { map: one, key: two }, .MapRemove { map: two, key: one }
+        .CtxSender, .Unwrap(one), .Unwrap(two), .AsText(one), .AsText(two)
+        .ListAt { list: one, index: two }, .ListAt { list: two, index: one }
+        .ListConcat { left: one, right: two }, .ListConcat { left: two, right: one }
+        .Lit(.VSum { tag: "x", payload: .None }), .Lit(.VSum { tag: "y", payload: .None })
+        .Lit(.VSum { tag: "x", payload: .Some(.VInt(1)) }), .Lit(.VSum { tag: "x", payload: .Some(.VInt(2)) })
+        .MakeSum { ty: .TInt, tag: "x", payload: .None }, .MakeSum { ty: .TBool, tag: "x", payload: .None }
+        .MakeSum { ty: .TInt, tag: "y", payload: .None }, .MakeSum { ty: .TInt, tag: "x", payload: .Some(one) }
+        .MakeSum { ty: .TInt, tag: "x", payload: .Some(two) }
+        .SumIs { val: one, tag: "x" }, .SumIs { val: two, tag: "x" }, .SumIs { val: one, tag: "y" }
+        .SumPayload { val: one, tag: "x" }, .SumPayload { val: two, tag: "x" }, .SumPayload { val: one, tag: "y" }
+        .Each { kind: .All, coll: one, slot: 0, body: two }, .Each { kind: .Any, coll: one, slot: 0, body: two }
+        .Each { kind: .Filter, coll: one, slot: 0, body: two }, .Each { kind: .Map, coll: one, slot: 0, body: two }
+        .Each { kind: .MapBy, coll: one, slot: 0, body: two }, .Each { kind: .All, coll: two, slot: 0, body: two }
+        .Each { kind: .All, coll: one, slot: 1, body: two }, .Each { kind: .All, coll: one, slot: 0, body: one }
+        .Fold { coll: one, init: one, total: 0, slot: 1, body: one }, .Fold { coll: two, init: one, total: 0, slot: 1, body: one }
+        .Fold { coll: one, init: two, total: 0, slot: 1, body: one }, .Fold { coll: one, init: one, total: 1, slot: 0, body: one }
+        .Fold { coll: one, init: one, total: 0, slot: 1, body: two }
+        .Format { template: "{}", parts: [one] }, .Format { template: "{}", parts: [two] }, .Format { template: "x{}", parts: [one] }
     ]
     let unary: Vec<UnaryOp> = [.Not, .Neg, .IsSome, .MakeSome]
     for op in unary { nodes.push(.Unary { op, arg: one }) }
@@ -679,6 +716,12 @@ test "every type, stored value, mark and rule has a digest of its own" {
         .TBool, .TStr, .TStatus, .TId("x"), .TId("y"), .TUser, .TTime, .TMillis, .TOpt(.TInt), .TOpt(.TStr)
         .TOpt(.TOpt(.TInt)), .TList(.TInt), .TList(.TStr), .TSet(.TInt), .TSet(.TStr), .TMap(.TInt, .TStr)
         .TMap(.TStr, .TInt), .TList(.TList(.TInt))
+        .TSum { name: "x", cases: [] }
+        .TSum { name: "x", cases: [SumCase { tag: "x", payload: .None }] }
+        .TSum { name: "x", cases: [SumCase { tag: "y", payload: .None }] }
+        .TSum { name: "x", cases: [SumCase { tag: "x", payload: .Some(.TInt) }] }
+        .TSum { name: "x", cases: [SumCase { tag: "x", payload: .Some(.TStr) }] }
+        .TSum { name: "x", cases: [SumCase { tag: "x", payload: .None }, SumCase { tag: "y", payload: .None }] }
     ]
     for ty in types { edit(mut edits, "$ty", base) { mut a => a.records[0].fields[0].ty = ty.clone() } }
     let rows: Vec<(str, str, i64)> = [("Selling", "x", 1), ("SoldOut", "x", 1), ("Selling", "y", 1), ("Selling", "x", 2)]
@@ -698,6 +741,10 @@ test "every type, stored value, mark and rule has a digest of its own" {
         .FieldSays { field: "x", says: "x" }, .FieldSays { field: "y", says: "x" }, .FieldSays { field: "x", says: "y" }
     ]
     for m in marks { edit(mut edits, "$m", base) { mut a => a.records[0].marks = [m.clone()] } }
+    let froms: Vec<MoveFrom> = [.FirstMove, .Imported, .Opening(["x"]), .Opening(["y"]), .Statuses(["x"]), .Statuses(["y"])]
+    for f in froms { edit(mut edits, "$f", base) { mut a => a.records[0].moves[2].from = f.clone() } }
+    edit(mut edits, "a name for callers", base) { mut a => a.records[0].moves[0].wire_name = .Some("x") }
+    edit(mut edits, "another name for callers", base) { mut a => a.records[0].moves[0].wire_name = .Some("y") }
     edit(mut edits, "app rule", base) { mut a => a.rules.push(a.records[0].rules[0].clone()) }
     edit(mut edits, "predicate expression x", base) { mut a =>
         a.records[0].predicates = [PredicateIr { name: "x", expr: ExprId { raw: 0 } }]
@@ -783,6 +830,8 @@ test "every part of a policy statement has a digest of its own" {
         .ReadsOf { record: "x", all_fields: true, fields: [] }, .ReadsOf { record: "y", all_fields: true, fields: [] }
         .ReadsOf { record: "x", all_fields: false, fields: [] }, .ReadsOf { record: "x", all_fields: false, fields: ["x"] }
         .ReadsOf { record: "x", all_fields: false, fields: ["y"] }
+        .ReadsOfApp(.AppGrants), .ReadsOfApp(.AppEventStream), .ReadsOfApp(.AppPendingWork), .ReadsOfApp(.AppVaultKeys)
+        .ReadsOfApp(.AppStatus), .ReadsOfApp(.AppCommits)
     ]
     let changes: Vec<AppChangeKind> = [
         .AppDeploy, .AppGiveGrant, .AppTakeGrant, .AppReadProposals, .AppSetApprover, .AppSetEnvelope

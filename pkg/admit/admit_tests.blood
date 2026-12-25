@@ -30,7 +30,7 @@ priv fn assert_breaks(source: str, rule: str, moves: Vec<str>) needs { std.test.
     let row: Option<temper_ir.Row> = .None
     for i in 0..found.trace.len() {
         let step = found.trace[i]
-        let ctx = temper_ir.Ctx { principal: .Person("rita"), roles: [], groups: [], now_ms: 5, cause: step.cause, own_id: "r1" }
+        let ctx = temper_ir.Ctx { principal: .Person("rita"), roles: [], groups: [], now_ms: 5, cause: step.cause, own_id: "r1", sender: "r2" }
         let .Ok(done) = temper_step.step_move(app, found.record_name, row, step.move_name, step.inputs, ctx) else {
             std.test.fail_msg("${step.move_name} is refused")
             return

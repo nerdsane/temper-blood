@@ -51,9 +51,15 @@ priv fn put_diagram(mut out: str, app: temper_ir.AppIr, r: temper_ir.RecordIr) {
     put_line(mut out, "## State diagram of ${r.name}, by ${r.status_field}")
     for mv in r.moves {
         match mv.from {
-            .FirstMove => put_line(mut out, "  [*] --> ${status_after(app, mv, "")}: ${mv.name}"),
-            .Statuses(from) => for s in from { put_line(mut out, "  $s --> ${status_after(app, mv, s)}: ${mv.name}") },
+            .FirstMove | .Imported => put_line(mut out, "  [*] --> ${status_after(app, mv, "")}: ${mv.name}"),
+            // Where there is no record, it moves the one the record type starts from.
+            .Opening(_) => {
+                let start: str = if r.initial_row is .Some(row) { row.status.clone() } else { "" }
+                put_line(mut out, "  [*] --> ${status_after(app, mv, start)}: ${mv.name}")
+            },
+            .Statuses(_) => {},
         }
+        for s in mv.from.statuses() { put_line(mut out, "  $s --> ${status_after(app, mv, s)}: ${mv.name}") }
     }
     put_line(mut out, "")
 }

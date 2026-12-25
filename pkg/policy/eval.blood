@@ -7,6 +7,12 @@ pub enum Decision { Allow, Deny { reason: str } }
 
 pub fn Decision.is_allowed(d: Decision) -> bool { d is .Allow }
 
+/// What two decisions on one request come to: a yes from either will do, unless either is forbidden.
+pub fn Decision.or(a: Decision, b: Decision) -> Decision {
+    if a == forbidden() || b == forbidden() { return forbidden() }
+    if a.is_allowed() { a.clone() } else { b.clone() }
+}
+
 priv fn no_permit() -> Decision { .Deny { reason: "NoMatchingPermit: nothing lets this caller do this." } }
 
 priv fn forbidden() -> Decision { .Deny { reason: "ExplicitForbid: this caller is kept from doing this." } }
@@ -34,7 +40,7 @@ priv fn record_of(what: temper_ir.What) -> Option<view str> {
     match what {
         .MovesOf { record, .. } => .Some(record),
         .ReadsOf { record, .. } => .Some(record),
-        .ChangesOfApp(_) => .None,
+        .ChangesOfApp(_) | .ReadsOfApp(_) => .None,
     }
 }
 
@@ -142,6 +148,14 @@ pub fn allowed_read_fields(
 pub fn decide_app_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx) -> Decision {
     decide(app, ctx, []) { what => match what {
         .ChangesOfApp(kind) => kind == change,
+        _ => false,
+    } }
+}
+
+/// Whether the caller may read this part of the app itself.
+pub fn decide_app_read(app: temper_ir.AppIr, part: temper_ir.AppPart, ctx: temper_ir.Ctx) -> Decision {
+    decide(app, ctx, []) { what => match what {
+        .ReadsOfApp(named) => named == part,
         _ => false,
     } }
 }

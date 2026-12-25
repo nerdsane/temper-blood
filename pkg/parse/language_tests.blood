@@ -1,0 +1,146 @@
+/// Helpers, constants, `val`, `match`, cases that carry something, lambdas and the other words a whole app
+/// uses, from Quint to the IR and through the type check.
+namespace temper_parse
+
+/// `SHELF` with cases of its own, helpers and constants, which the expressions below use.
+priv fn with_words() -> str needs { std.test.Asserts } {
+    let types = shelf("  type SetIn = {", "  type Side = | Left | Right
+  type Holder = Reader(User) | Pile(int) | Nobody
+  type SetIn = { side: Side, held: Holder, best: Opt[int],")
+    let fields = std.text.join(types.split("other: ShelfId,\n  }"), "other: ShelfId, side: Side, held: Holder, seen: User -> int,\n  }")
+    let rows = fields.replace("other: \"\",\n", "other: \"\", side: Left, held: Nobody, seen: Map(),\n").replace("other: own_id(c),\n", "other: own_id(c), side: Right, held: Reader(caller_user(c)), seen: Map(),\n")
+    rows.replace("  pure def mine(", "  pure val LIMIT: int = 2 * 5
+  pure def double(n: int): int = n * 2
+  pure def twice(n: int): int = double(double(n))
+  pure def caller(c: Ctx): User = acting_for(c)
+  pure def raised(counts: a -> int, key: a): a -> int = counts.put(key, (if (counts.keys().contains(key)) counts.get(key) else 0) + 1)
+  pure def is_big(n: int): bool = n > LIMIT
+  pure def mine(")
+}
+
+priv fn in_update(field: str, expr: str) -> str needs { std.test.Asserts } { with_words().replace(UPDATE, "$field: $expr }") }
+
+/// How `expr` reads as what `set` puts in `field`.
+priv fn word_text(field: str, expr: str) -> str needs { std.test.Asserts } {
+    let app = parsed(in_update(field, expr))
+    let .Some(set) = app.records[0].find_move("set") else { std.test.fail_msg("no move for `$expr`"); return "" }
+    let issues = check_types(app)
+    if !issues.is_empty() { std.test.fail_msg("`$expr`: ${issues[0].message}") }
+    bare(expr_text(app, set.updates[0].expr)).replace("EachKind.", "")
+}
+
+/// What is said of `expr`, by the parser or else by the type check.
+priv fn said_of(field: str, expr: str) -> str needs { std.test.Asserts } {
+    match parse_quint(in_update(field, expr), 1) {
+        .Err(e) => e.message.clone(),
+        .Ok(app) => {
+            let issues = check_types(app)
+            if issues.is_empty() { std.test.fail_msg("`$expr` is taken"); "" } else { issues[0].message.clone() }
+        },
+    }
+}
+
+test "a constant and a helper stand for what they are defined as" {
+    assert word_text("count", "LIMIT") == "(2 Mul 5)"
+    assert word_text("count", "double(i.n)") == "(i.n Mul 2)"
+    assert word_text("count", "twice(t.count)") == "((t.count Mul 2) Mul 2)"
+    assert word_text("on", "is_big(i.n)") == "(i.n Gt (2 Mul 5))"
+    assert word_text("on", "i.n.is_big()") == "(i.n Gt (2 Mul 5))"
+    // A type parameter, `a`, is whatever the map given has for keys.
+    assert word_text("seen", "raised(t.seen, caller(c))").contains("put(t.seen")
+    assert word_text("load", "raised(t.load, i.s)").contains("put(t.load, i.s")
+}
+
+test "a case of a sum type is written alone, or around what it carries" {
+    assert word_text("side", "Left") == "Left"
+    assert word_text("held", "Reader(t.owner)") == "Reader(t.owner)"
+    assert word_text("held", "if (i.n > 0) Pile(i.n) else Nobody") == "(if (i.n Gt 0) Pile(i.n) else Nobody)"
+    let shelf = parsed(with_words()).records[0]
+    let .Some(held) = shelf.find_field("held") else { std.test.fail_msg("no field"); return }
+    assert held.ty == .TSum { name: "Holder", cases: [
+        temper_ir.SumCase { tag: "Reader", payload: .Some(.TUser) }
+        temper_ir.SumCase { tag: "Pile", payload: .Some(.TInt) }
+        temper_ir.SumCase { tag: "Nobody", payload: .None }
+    ] }
+    assert shelf.initial_row is .Some(row) && row.get("held") == Option.Some(temper_ir.Value.VSum { tag: "Nobody", payload: .None })
+}
+
+test "a match takes each case of an option and of a sum, a literal, or the rest" {
+    for (field, expr) in [
+        ("count", "match i.best { | Some(x) => x | None => 0 }")
+        ("count", "match i.held { | Pile(n) => n | Reader(u) => 1 | Nobody => 0 }")
+        ("count", "match i.held { | Pile(n) => n | _ => 0 }")
+        ("count", "match i.side { | Left => 1 | Right => 2 }")
+        ("count", "match i.n { | 1 => 10 | 2 => 20 | _ => 0 }")
+        ("count", "match i.s { | \"a\" => 1 | _ => 0 }")
+        ("on", "match i.held { | Reader(u) => u == t.owner | Pile(_) => false | Nobody => true }")
+    ] { assert !word_text(field, expr).is_empty() }
+}
+
+test "a lambda reads the item, what is around it and the lambda it is in" {
+    assert word_text("on", "t.nums.forall(n => n > i.n)") == "All(x0 in t.nums: (x0 Gt i.n))"
+    assert word_text("on", "t.tags.exists(s => s == i.s)") == "Any(x0 in t.tags: (x0 Eq i.s))"
+    assert word_text("tags", "t.tags.filter(s => s != i.s)") == "Filter(x0 in t.tags: (x0 Ne i.s))"
+    assert word_text("names", "t.names.map(s => t.title)") == "Map(x0 in t.names: t.title)"
+    assert word_text("load", "t.tags.mapBy(s => s.length())") == "MapBy(x0 in t.tags: len(x0))"
+    assert word_text("on", "t.tags.forall(s => t.names.exists(n => n == s))") == "All(x0 in t.tags: Any(x1 in t.names: (x1 Eq x0)))"
+    assert word_text("count", "t.nums.foldl(0, (sum, n) => sum + n)").contains("(x0 Add x1)")
+    assert word_text("count", "t.tags.fold(0, (sum, s) => sum + s.length())").contains("(x0 Add len(x1))")
+}
+
+test "what a val names is read in what comes after it, and a val may be read twice" {
+    let named = word_text("count", "{\n val a = i.n + 1\n val b = a * a\n a + b }")
+    assert named.contains("i.n Add 1") && named.contains("Mul")
+    assert said_of("count", "{ val a = b\n val b = 1\n a }").contains("`b`")
+}
+
+test "smaller, larger, time and texts" {
+    assert word_text("count", "smaller(i.n, t.count)").contains("i.n") && word_text("count", "larger(i.n, 0)").contains("0")
+    assert word_text("at", "after(c.now, seconds(2))") == word_text("at", "now(c) + milliseconds(2000)")
+    assert word_text("wait", "between(t.at, c.now)") == "(if (t.at Ge now) (t.at Sub now) else (now Sub t.at))"
+    assert word_text("title", "format(\"{} of {}\", [i.s, as_text(i.n)])").contains("i.n")
+}
+
+test "what can't be meant is refused in words that say so" {
+    for (field, expr, says) in [
+        ("held", "Reader", "carries a value")
+        ("held", "Nobody(1)", "carries no value")
+        ("held", "Reader(i.n)", "`Reader` takes User here")
+        ("count", "match i.held { | Pile(n) => n }", "no arm for")
+        ("count", "match i.side { | Left => 1 | Left => 2 | Right => 3 }", "has an arm already")
+        ("count", "double(1, 2)", "takes 1 values, not 2")
+        ("count", "nowhere(1)", "unknown function `nowhere`")
+        ("on", "t.nums.forall(n => n)", "")
+        ("count", "sender(c)", "should be")
+    ] {
+        let said = said_of(field, expr)
+        if said.is_empty() || !said.contains(says) { std.test.fail_msg("`$expr`: $said") }
+    }
+}
+
+test "a helper that calls itself is refused, and one that doubles again and again too" {
+    let round = with_words().replace("pure def double(n: int): int = n * 2", "pure def double(n: int): int = twice(n)")
+    assert parse_quint(round.replace(UPDATE, "count: twice(i.n) }"), 1).is_err()
+    let defs: Vec<str> = ["  pure def d0(n: int): int = n + n"]
+    for i in 1..40 { defs.push("  pure def d$i(n: int): int = d${i - 1}(d${i - 1}(n))") }
+    let heap = with_words().replace("  pure def mine(", "${std.text.join(defs, "\n")}\n  pure def mine(")
+    assert parse_quint(heap.replace(UPDATE, "count: d39(i.n) }"), 1).is_err()
+}
+
+test "arena.qnt reads in full: how its moves start, their names for callers, cases from another module and its timer" {
+    provide { std.sys.Host } {
+        let app = parsed(std.sys.Fs.read_text("pkg/parse/testdata/arena.qnt")?)
+        assert check_types(app) == []
+        let hall = app.records[0]
+        let game = app.records[1]
+        assert hall.moves[0].from == .Opening(["Counting"]) && hall.initial_row.is_some()
+        let .Some(copied) = game.find_wire_move("Import") else { std.test.fail_msg("no import"); return }
+        assert copied.name == "copy_in" && copied.from is .Imported
+        assert game.find_wire_move("Fire").is_some() && game.find_wire_move("open").is_some()
+        assert game.timers[0].wait.is_some()
+        let .Some(shoot) = game.find_move("shoot") else { std.test.fail_msg("no shot"); return }
+        let .SendToRecord { paths, target_record, .. } = shoot.follow[0] else { std.test.fail_msg("no send"); return }
+        assert target_record == "Hall" && paths.applied == ["win", "pass_turn"] && paths.failed == ["time_out"]
+        assert app.statements.any({ s => s.what == .ReadsOfApp(.AppEventStream) })
+    }
+}

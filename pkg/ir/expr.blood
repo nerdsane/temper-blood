@@ -10,6 +10,26 @@ pub enum UnaryOp { Not, Neg, IsSome, MakeSome }
 @derive(Copy, Eq, Hash, Show)
 pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Implies }
 
+/// What `Each` makes of a list's or a set's items.
+@derive(Copy, Eq, Hash, Show)
+pub enum EachKind {
+    /// Whether `body` holds of every item.
+    All,
+    /// Whether `body` holds of any item.
+    Any,
+    /// The items `body` holds of.
+    Filter,
+    /// What `body` makes of each item.
+    Map,
+    /// The map from each item of a set to what `body` makes of it.
+    MapBy,
+}
+
+/// What a lambda's parameter stands for: an item of the collection `Item`, or what a `Fold` that
+/// began with the expression `Total` has come to.
+@derive(Copy, Eq, Hash, Show)
+pub enum Bound { Item(ExprId), Total(ExprId) }
+
 /// One step of an expression. `RowField` and `RowStatus` read the record before the move;
 /// `Old*` and `New*` are a step rule's record before and after it. `CtxActingFor` is the person
 /// behind the caller if there is one, and `CtxUser` is that person or no value at all.
@@ -27,6 +47,8 @@ pub enum ExprNode {
     CtxUser,
     CtxNow,
     CtxOwnId,
+    /// The id of the record whose message this is. There is none unless a message came.
+    CtxSender,
     CtxCauseIs(Cause),
     CtxIsPerson,
     CtxIsAgent,
@@ -56,6 +78,32 @@ pub enum ExprNode {
     MapRemove { map: ExprId, key: ExprId },
     /// The set of a map's keys.
     MapKeys(ExprId),
+    /// What an option holds. Of `None` there is no value.
+    Unwrap(ExprId),
+    /// The item at a place counted from 0. Past the end there is no value.
+    ListAt { list: ExprId, index: ExprId },
+    ListConcat { left: ExprId, right: ExprId },
+    /// A value of the sum `ty`. `payload` is there if the case `tag` carries one.
+    MakeSum { ty: FieldType, tag: str, payload: Option<ExprId> },
+    /// Whether a sum's value is of the case `tag`.
+    SumIs { val: ExprId, tag: str },
+    /// What a sum's value of the case `tag` carries. Of another case there is no value.
+    SumPayload { val: ExprId, tag: str },
+    /// A lambda's parameter. `slot` counts the lambdas around the one that binds it, and `of` says
+    /// what it stands for, so that its type is known from the node alone.
+    Local { slot: u32, of: Bound },
+    /// `body` for each item of a list or a set, with the item in `slot`.
+    Each { kind: EachKind, coll: ExprId, slot: u32, body: ExprId },
+    /// `init`, then `body` for each item in turn, with what came before in `total` and the item in
+    /// `slot`. A set's items come in order.
+    Fold { coll: ExprId, init: ExprId, total: u32, slot: u32, body: ExprId },
+    /// The value of `expr`, which has a name and may be read many times: it is worked out once.
+    /// `depth` is how many lambda parameters it may read.
+    Once { expr: ExprId, depth: u32 },
+    /// A text, with each `{}` of `template` replaced by the next of `parts`.
+    Format { template: str, parts: Vec<ExprId> },
+    /// A number, an id, a user, a status or a time as text.
+    AsText(ExprId),
 }
 
 /// Every expression of an app, flat. A node's operands are always pushed before it, so an
@@ -89,9 +137,11 @@ pub fn ExprPool.push(mut p: ExprPool, move node: ExprNode) -> ExprId {
 pub fn ExprNode.operands(n: ExprNode) -> Vec<ExprId> {
     match n {
         .Lit(_) | .RowField(_) | .RowStatus | .InputField(_) | .OldField(_) | .OldStatus | .NewField(_) | .NewStatus => [],
-        .CtxActingFor | .CtxUser | .CtxNow | .CtxOwnId | .CtxCauseIs(_) | .CtxIsPerson | .CtxIsAgent | .CtxAgentKindIs(_) => [],
+        .CtxActingFor | .CtxUser | .CtxNow | .CtxOwnId | .CtxSender | .CtxCauseIs(_) | .CtxIsPerson | .CtxIsAgent | .CtxAgentKindIs(_) => [],
+        // What a parameter stands for is an operand of the node that binds it.
+        .Local { .. } => [],
         .Unary { arg, .. } => [arg],
-        .Binary { left, right, .. } | .SetUnion { left, right } | .SetDiff { left, right } => [left, right],
+        .Binary { left, right, .. } | .SetUnion { left, right } | .SetDiff { left, right } | .ListConcat { left, right } => [left, right],
         .If { cond, then_e, else_e } => [cond, then_e, else_e],
         .OrElse { opt, fallback } => [opt, fallback],
         .MakeList(items) | .MakeSet(items) => items.clone(),
@@ -108,5 +158,12 @@ pub fn ExprNode.operands(n: ExprNode) -> Vec<ExprId> {
         .MapPut { map, key, val } => [map, key, val],
         .MapGet { map, key } | .MapRemove { map, key } => [map, key],
         .MapKeys(map) => [map],
+        .Unwrap(arg) | .AsText(arg) | .Once { expr: arg, .. } => [arg],
+        .SumIs { val, .. } | .SumPayload { val, .. } => [val],
+        .ListAt { list, index } => [list, index],
+        .MakeSum { payload, .. } => if payload is .Some(held) { [held] } else { [] },
+        .Each { coll, body, .. } => [coll, body],
+        .Fold { coll, init, body, .. } => [coll, init, body],
+        .Format { parts, .. } => parts.clone(),
     }
 }

@@ -15,23 +15,27 @@ pub fn eval_predicate(
     try {
         let record = known_record(app, record_name)?
         let .Some(p) = record.find_predicate(pred_name) else { fail EvalError.UnknownPredicate("$pred_name") }
-        eval_bool(app.exprs, p.expr, EvalEnv { row: .Some(row), inputs: [], ctx: .Some(ctx) })?
+        eval_bool(app.exprs, p.expr, EvalEnv { row: .Some(row), inputs: [], ctx: .Some(ctx) }, mut new_memo())?
     }
 }
 
-/// The names of the record type's predicates that hold, in the order it declares them. One that
-/// has no value fails them all, so a `Forbid` that rests on it is never lost.
+/// Those of the record type's predicates `wanted` that hold, in that order. One that has no value
+/// fails them all, so a `Forbid` that rests on it is never lost.
 pub fn holding_predicates(
     app: temper_ir.AppIr,
     record_name: str,
+    wanted: [str],
     row: temper_ir.Row,
     ctx: temper_ir.Ctx,
 ) -> Result<Vec<str>, EvalError> {
     try {
         let env = EvalEnv { row: .Some(row), inputs: [], ctx: .Some(ctx) }
         let names: Vec<str> = []
-        for p in known_record(app, record_name)?.predicates {
-            if eval_bool(app.exprs, p.expr, env)? { names.push(p.name.clone()) }
+        let memo = new_memo()
+        let record = known_record(app, record_name)?
+        for name in wanted {
+            let .Some(p) = record.find_predicate(name) else { fail EvalError.UnknownPredicate("$name") }
+            if eval_bool(app.exprs, p.expr, env, mut memo)? { names.push(name.clone()) }
         }
         names
     }
@@ -43,7 +47,14 @@ pub fn check_invariants(
     record_name: str,
     row: temper_ir.Row,
 ) -> Result<Vec<RuleViolation>, EvalError> {
-    try broken_rules(app, record_name, .Invariant, EvalEnv { row: .Some(row), inputs: [] })
+    check_invariants_counted(app, record_name, row, mut 0u64)
+}
+
+/// `check_invariants`, with the steps the rules took added to `spent`.
+pub fn check_invariants_counted(
+    app: temper_ir.AppIr, record_name: str, row: temper_ir.Row, mut spent: u64,
+) -> Result<Vec<RuleViolation>, EvalError> {
+    broken_rules(app, record_name, .Invariant, EvalEnv { row: .Some(row), inputs: [] }, mut spent)
 }
 
 /// The step rules a move from `old_row` to `new_row` breaks, in the order of `check_invariants`.
@@ -54,12 +65,15 @@ pub fn check_step_rules(
     new_row: temper_ir.Row,
     ctx: temper_ir.Ctx,
 ) -> Result<Vec<RuleViolation>, EvalError> {
-    try broken_rules(app, record_name, .StepRule, EvalEnv {
-        old_row: .Some(old_row),
-        new_row: .Some(new_row),
-        inputs: [],
-        ctx: .Some(ctx),
-    })
+    check_step_rules_counted(app, record_name, old_row, new_row, ctx, mut 0u64)
+}
+
+/// `check_step_rules`, with the steps the rules took added to `spent`.
+pub fn check_step_rules_counted(
+    app: temper_ir.AppIr, record_name: str, old_row: temper_ir.Row, new_row: temper_ir.Row, ctx: temper_ir.Ctx, mut spent: u64,
+) -> Result<Vec<RuleViolation>, EvalError> {
+    let env = EvalEnv { old_row: .Some(old_row), new_row: .Some(new_row), inputs: [], ctx: .Some(ctx) }
+    broken_rules(app, record_name, .StepRule, env, mut spent)
 }
 
 priv fn broken_rules(
@@ -67,10 +81,16 @@ priv fn broken_rules(
     record_name: str,
     kind: temper_ir.RuleKind,
     env: EvalEnv,
-) -> Vec<RuleViolation> fails { EvalError } {
-    let broken: Vec<RuleViolation> = []
-    for r in known_record(app, record_name)?.rules { check_rule(app.exprs, r, kind, env, mut broken)? }
-    for r in app.rules { if r.record_name == record_name { check_rule(app.exprs, r, kind, env, mut broken)? } }
+    mut spent: u64,
+) -> Result<Vec<RuleViolation>, EvalError> {
+    let memo = new_memo()
+    let broken = try {
+        let found: Vec<RuleViolation> = []
+        for r in known_record(app, record_name)?.rules { check_rule(app.exprs, r, kind, env, mut memo, mut found)? }
+        for r in app.rules { if r.record_name == record_name { check_rule(app.exprs, r, kind, env, mut memo, mut found)? } }
+        found
+    }
+    spent += memo.work
     broken
 }
 
@@ -79,9 +99,10 @@ priv fn check_rule(
     r: temper_ir.RuleIr,
     kind: temper_ir.RuleKind,
     env: EvalEnv,
+    mut memo: Memo,
     mut broken: Vec<RuleViolation>,
 ) -> () fails { EvalError } {
-    if r.kind != kind || eval_bool(pool, r.expr, env)? { return }
+    if r.kind != kind || eval_bool(pool, r.expr, env, mut memo)? { return }
     broken.push(RuleViolation { rule_name: r.name.clone(), sentence: r.sentence.clone() })
 }
 

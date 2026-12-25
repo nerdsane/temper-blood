@@ -2,17 +2,18 @@ namespace temper_ir
 
 // ---- Follow-ons: what a move sets going once it commits.
 
-/// The move each outcome of an effect goes on to, on the record that sent it. `.None` moves nothing.
+/// The moves each outcome of an effect may go on to, on the record that sent it. The first that the
+/// record can make with the answer is made. With none, nothing moves.
 @derive(Eq, Hash, Show)
 pub struct EffectPaths {
-    pub applied: Option<str>,
-    pub failed: Option<str>,
-    pub unknown: Option<str>,
-    pub refused: Option<str>,
+    pub applied: Vec<str>,
+    pub failed: Vec<str>,
+    pub unknown: Vec<str>,
+    pub refused: Vec<str>,
 }
 
 pub fn EffectPaths.none() -> EffectPaths {
-    EffectPaths { applied: .None, failed: .None, unknown: .None, refused: .None }
+    EffectPaths { applied: [], failed: [], unknown: [], refused: [] }
 }
 
 /// `field` takes the value of `expr`, read on the record before the move.
@@ -24,6 +25,7 @@ pub struct FieldAssign { pub field: str, pub expr: ExprId }
 pub enum FollowOn {
     /// A later move on this same record.
     Intent { move_name: str, inputs: Vec<FieldAssign> },
+    /// `delay_ms` counts only for a timer whose declaration has no `wait`.
     ArmTimer { timer_name: str, delay_ms: u64, inputs: Vec<FieldAssign> },
     CancelTimer { timer_name: str },
     SendToRecord {
@@ -52,8 +54,33 @@ pub enum FollowOn {
 
 // ---- Records and moves
 
+/// Where a move can be made from.
 @derive(Eq, Hash, Show)
-pub enum MoveFrom { FirstMove, Statuses(Vec<str>) }
+pub enum MoveFrom {
+    /// A record that isn't there yet, which it makes.
+    FirstMove,
+    Statuses(Vec<str>),
+    /// A record in one of these statuses, or one that isn't there yet, which it finds as the
+    /// record type's `initial_row`.
+    Opening(Vec<str>),
+    /// A record that isn't there yet, brought in from elsewhere in any status. Its inputs `first_at`
+    /// and `last_at`, if it has them, are when the record was made and last moved there.
+    Imported,
+}
+
+/// Whether the move can make a record that isn't there yet.
+pub fn MoveFrom.starts(f: MoveFrom) -> bool { !(f is .Statuses(_)) }
+
+/// Whether the move reads a record before it: one that was there, or the `initial_row`.
+pub fn MoveFrom.has_row(f: MoveFrom) -> bool { f is .Statuses(_) | .Opening(_) }
+
+/// The statuses of a record that is there already and can make the move.
+pub fn MoveFrom.statuses(f: MoveFrom) -> Vec<str> {
+    match f {
+        .Statuses(names) | .Opening(names) => names.clone(),
+        .FirstMove | .Imported => [],
+    }
+}
 
 /// One link of a guard. `message` is what a caller it stops is told.
 @derive(Show)
@@ -70,7 +97,12 @@ pub struct MoveIr {
     pub next_status: Option<ExprId>,
     pub updates: Vec<FieldAssign>,
     pub follow: Vec<FollowOn>,
+    /// What callers outside the app may also call the move, if that isn't its name.
+    pub wire_name: Option<str> = .None,
 }
+
+/// What callers outside the app call the move.
+pub fn MoveIr.wire(m: MoveIr) -> view str { match m.wire_name { .Some(name) => name, .None => m.name } }
 
 /// A named condition on one record and the caller, for a statement's `WhenHolds`.
 @derive(Show)
@@ -97,9 +129,10 @@ pub enum MarkIr {
     FieldSays { field: str, says: str },
 }
 
-/// A timer a move arms by name with `ArmTimer`, which says how long it waits.
+/// A timer a move arms by name with `ArmTimer`, which says how long it waits. With `wait` the record
+/// says it instead, as the move leaves it: a length of time.
 @derive(Eq, Hash, Show)
-pub struct TimerDecl { pub name: str, pub fires: str }
+pub struct TimerDecl { pub name: str, pub fires: str, pub wait: Option<ExprId> = .None }
 
 /// Armed when a record enters `while_in` and cancelled when it leaves. A move from that
 /// status back to itself leaves it running.
@@ -107,7 +140,8 @@ pub struct TimerDecl { pub name: str, pub fires: str }
 pub struct StatusTimer { pub name: str, pub while_in: str, pub after_ms: u64, pub fires: str }
 
 /// One record type. `fields` leaves out the status field, which `status_field` names and
-/// `Row.status` holds. `initial_row` gives a record stored before a field was added its value.
+/// `Row.status` holds. `initial_row` gives a record stored before a field was added its value,
+/// and is what an `Opening` move finds where there is no record.
 @derive(Show)
 pub struct RecordIr {
     pub module_name: str,
@@ -127,6 +161,12 @@ pub struct RecordIr {
 pub fn RecordIr.find_move(r: RecordIr, name: str) -> Option<view MoveIr> {
     for i in 0..r.moves.len() { if r.moves[i].name == name { return .Some(r.moves[i]) } }
     .None
+}
+
+/// The move with this name, or the one callers outside the app call this.
+pub fn RecordIr.find_wire_move(r: RecordIr, name: str) -> Option<view MoveIr> {
+    for i in 0..r.moves.len() { if r.moves[i].wire() == name { return .Some(r.moves[i]) } }
+    r.find_move(name)
 }
 
 pub fn RecordIr.find_field(r: RecordIr, name: str) -> Option<view FieldDecl> {
@@ -219,12 +259,17 @@ pub enum AppChangeKind {
     AppWriteVaultKey,
 }
 
+/// A part of the app itself that can be read.
+@derive(Copy, Eq, Hash, Show)
+pub enum AppPart { AppGrants, AppEventStream, AppPendingWork, AppVaultKeys, AppStatus, AppCommits }
+
 /// `fields` counts only while `all_fields` is false.
 @derive(Eq, Hash, Show)
 pub enum What {
     MovesOf { record: str, moves: Vec<str> },
     ReadsOf { record: str, all_fields: bool, fields: Vec<str> },
     ChangesOfApp(AppChangeKind),
+    ReadsOfApp(AppPart),
 }
 
 /// `WhenHolds` names a predicate of the statement's record.

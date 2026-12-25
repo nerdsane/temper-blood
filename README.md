@@ -91,6 +91,21 @@ Each word works as a call and after a dot: `append(xs, x)` is `xs.append(x)`. `l
 - **The caller's user.** `acting_for(c)` is an `Option[User]`. `caller_user(c)` is a `User`, for a move that needs one, and refuses the move when no person is behind the call. A predicate or a rule can't use it: there, write `Some(t.owner) == acting_for(c)`.
 - **Types are checked before anything runs.** A text plus a number, a field given another type, a guard that is no `bool` or a comparison of two types is a 422 with the code `TypeErrors` and every place that is wrong.
 
+## The language
+
+`pkg/parse/testdata/arena.qnt` uses what this part describes.
+
+- **How a move starts.** `FirstMove` makes a record, and `Statuses([..])` moves one that is in one of these. `Imported` makes a record out of another place's: `created` and `updated` come from its inputs `first_at` and `last_at`, if it has them. `Opening([..])` moves a record in one of these, or one that isn't there yet, which it finds as the module's `initial`.
+- **Types.** `Opt[T]` is `Option[T]`. A sum may begin with `|`, and each of its cases may carry something: `Human(User) | Bot`. `Millis` is an `int`, and `milliseconds`, `seconds` and `minutes` make one. `other::Name` is a type, a case, a constant or a helper of an imported module.
+- **Expressions.** Constants, `val` in a block, `match`, helpers of your own (with type parameters too), and `map`, `filter`, `exists`, `forall`, `fold` and `mapBy` with a lambda. A helper can't call itself.
+- **Names for callers.** `wire_names` gives a move the name it has over HTTP. `openapi.json` shows that one, and the move's own name works too. The log has the move's own name.
+- **Timers** wait a set time, `WaitFor(seconds(5))`, or one the record gives, `WaitFromRecord` with `<timer>_wait(t)`. There are no cron schedules.
+- **Sums in JSON.** A case that carries nothing is `"Bot"`, and one that carries something is `{"Human":"u1"}`.
+- **What an automaton does by itself** (a timer, a message, the answer to an effect) is done as whoever set it off. The policy has to permit that caller or the automaton itself, and a `Forbid` for either one stops it. If an effect's answer may go on to several moves, the first whose guard holds is made.
+- **The stream** is for anyone, unless a statement names `ReadsOfApp(AppEventStream)`. Then it is for whom the policy permits.
+
+Admission stops at 4,096 states, runs of 12 moves, 60,000 tries or 50,000,000 steps of expressions for each record type, whichever comes first, and the sheet says which. If half of a bound is used up and a status or a move hasn't been reached, the walk goes round the statuses until it has been. One guard or rule that takes more than 10,000,000 steps is a fault, and the automaton is refused.
+
 ## HTTP
 
 | Request | Answer |
@@ -160,16 +175,17 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 
 | What | Result |
 | --- | --- |
-| Admission of `watchloop.qnt` | 564 states, 1,488 transitions, 2.6 to 8.4 ms |
-| Admission of `bloody_temper.qnt` | 471 states and 14,049 transitions over two records, 39 ms |
-| Admission of `dispatch_queue.qnt` | 1,810 states, 6,531 transitions, about 60 ms of CPU. 77 to 850 ms by the clock, with 60 to 110 other jobs waiting for the same cores |
+| Admission of `watchloop.qnt` | 564 states, 1,488 transitions, 3.0 to 3.4 ms |
+| Admission of `bloody_temper.qnt` | 471 states and 18,354 transitions over two records, 40 ms |
+| Admission of `dispatch_queue.qnt` | 1,810 states, 6,531 transitions, 42 ms |
+| Admission of an automaton of 3 record types, 12 statuses and 25 moves in the largest, with 14 invariants and 6 step rules | 2,656 states, 30,575 transitions, 0.64 to 0.78 s. Bounded: it stops at 60,000 tries |
 | Version 2 of `watchloop` in the demo | 1,128 states, 3,672 transitions, 5.5 to 19 ms |
 | `kill -9` to the next node's call to the target | about 5 s with a 1.5 s lease, in 4 of 4 runs. The timer was itself due 5 s after the last check |
 | The whole demo | 31 s |
 | A move with its store in a stand-in for S3 that takes 25 ms to answer | about 0.21 s. A move asks the store 7 times, one after the other |
 | `kill -9` to the next node's answer, in that store | about 16 s with the 15 s lease, and 2 s with one of 2 s |
 | A hook checked by a WebAssembly module | 33 ms with a runner that stays up, 84 ms with a process for each run |
-| `pkg/serve` | 48 tests pass, 0 lint findings, no `unsafe` |
+| `pkg/serve` | 63 tests pass, 0 lint findings, no `unsafe` |
 
 ## Limits
 
@@ -190,7 +206,7 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
 - The event hash covers the move, statuses, cause and time. It does not cover the caller or the row, so a change to those alone is not found.
 - The SMT proof is made by `admit --smt` alone. A node does not ask a solver when an automaton is deployed. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
-- The walk tries small collections as inputs: none, one item and two.
+- The walk tries small collections as inputs: none, one item and two. A record type with many inputs or states is walked in part, and the sheet then says `Bounded`: its rules held on what was reached, which is no proof for the rest.
 - A door may be called more than once for one effect, with the same `Idempotency-Key` each time if it `honours_keys`. A door with `at_most_once` is not called again: the outcome is unknown.
 - An answer that comes late can be taken by a later check that waits for the same move. The automaton has to tell them apart if that matters.
 - Nodes do not pass requests on. The one that lacks the lease answers 503 with the holder's name, and a client has to go there.

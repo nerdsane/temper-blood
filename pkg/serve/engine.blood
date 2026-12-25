@@ -399,6 +399,10 @@ pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> n
     let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return .Some(answer.clone()) }
     let its = e.registry.at(i).app
     if !its.records.any({ r => may_read_some(its, r, caller) }) { return .Some(Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.")) }
+    // An app that says who may watch it is held to that. Any other shows each move to those who may read it.
+    if its.statements.any({ s => s.what == .ReadsOfApp(.AppEventStream) }) && temper_policy.decide_app_read(its, .AppEventStream, caller.ctx(e.now(), "")) is .Deny { reason } {
+        return .Some(Answer.refuse(403, reason))
+    }
     e.look_around(app)
 }
 
@@ -482,6 +486,7 @@ pub fn Engine.dispatch(mut e: Engine) needs { Outside } {
     for (from, effect) in std.mem.replace(mut e.outbox, []) {
         e.tick()
         let n = effect.n
+        let by = effect.by
         match effect.work {
             .Intent { .. } => {
                 let id = e.take_id()
@@ -493,7 +498,7 @@ pub fn Engine.dispatch(mut e: Engine) needs { Outside } {
                     .Ok(actor) => {
                         let id = e.take_id()
                         e.relays.push(Relay { id, from: from.clone(), n })
-                        e.deliver(id, actor, .Arrive { from: from.clone(), n, from_app: from_app.clone(), move_name: move_name.clone(), inputs: inputs.clone() })
+                        e.deliver(id, actor, .Arrive { from: from.clone(), n, from_app: from_app.clone(), move_name: move_name.clone(), inputs: inputs.clone(), by: by.clone() })
                     },
                     .Err(answer) => e.relay_back(from, n, answer),
                 }

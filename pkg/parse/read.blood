@@ -75,27 +75,32 @@ priv fn built_at(file: File, id: NodeId, what: str) -> Built fails { ParseError 
     fail wrong(pos_of(file, id), "expected $what")
 }
 
-/// A length of time in milliseconds: `seconds(5)`, `minutes(5)`, `hours(5)` or `millis(5)`.
-priv fn duration_at(file: File, id: NodeId) -> i64 fails { ParseError } {
-    if duration_of(file, id)? is .Some(ms) { return ms }
-    fail wrong(pos_of(file, id), "expected a length of time: `seconds(n)`, `minutes(n)`, `hours(n)` or `millis(n)`")
+/// How many milliseconds one of the unit `name` is, if it is a unit of time.
+priv fn unit_of(name: str) -> Option<i64> {
+    match name {
+        "millis" | "milliseconds" => .Some(1),
+        "seconds" => .Some(1_000),
+        "minutes" => .Some(60_000),
+        "hours" => .Some(3_600_000),
+        "whole_days" => .Some(86_400_000),
+        _ => .None,
+    }
 }
 
-/// As `duration_at`, with `.None` for what isn't a length of time at all.
-priv fn duration_of(file: File, id: NodeId) -> Option<i64> fails { ParseError } {
-    let .Call { name, args } = shape(file, id) else { return .None }
-    let unit: i64 = match name {
-        "millis" => 1,
-        "seconds" => 1_000,
-        "minutes" => 60_000,
-        "hours" => 3_600_000,
-        _ => return .None,
+/// `n` of a unit of time that is `unit` milliseconds long.
+priv fn length_of_time(n: i64, unit: i64, pos: Pos) -> i64 fails { ParseError } {
+    if n > std.i64.MAX / unit { fail wrong(pos, "this length of time is too long") }
+    n * unit
+}
+
+/// A length of time in milliseconds: `seconds(5)`, `minutes(5)`, `hours(5)` or `milliseconds(5)`.
+priv fn duration_at(file: File, id: NodeId) -> i64 fails { ParseError } {
+    let pos = pos_of(file, id)
+    if shape(file, id) is .Call { name, args } && unit_of(name) is .Some(unit) {
+        if args.len() == 1 && shape(file, args[0]) is .Int(n) { return length_of_time(n, unit, pos)? }
+        fail wrong(pos, "`$name` takes a whole number written out")
     }
-    if args.len() == 1 && shape(file, args[0]) is .Int(n) {
-        if n > std.i64.MAX / unit { fail wrong(pos_of(file, id), "this length of time is too long") }
-        return .Some(n * unit)
-    }
-    fail wrong(pos_of(file, id), "`$name` takes a whole number written out")
+    fail wrong(pos, "expected a length of time: `seconds(n)`, `minutes(n)`, `hours(n)` or `milliseconds(n)`")
 }
 
 priv fn decl_of(module: Module, name: str) -> Option<view Decl> {

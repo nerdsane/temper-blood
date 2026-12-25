@@ -25,11 +25,13 @@ pub enum Work {
 pub struct Effect {
     pub n: u64,
     pub work: Work,
-    /// The move on this record that each outcome goes on to.
-    pub applied: Option<str>,
-    pub failed: Option<str>,
-    pub unknown: Option<str>,
-    pub refused: Option<str>,
+    /// The moves on this record that each outcome may go on to. The first that can be made is.
+    pub applied: Vec<str>,
+    pub failed: Vec<str>,
+    pub unknown: Vec<str>,
+    pub refused: Vec<str>,
+    /// Who the move that asked for this was made by, if that was somebody.
+    pub by: Option<Caller> = .None,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -43,14 +45,14 @@ pub enum Outcome {
     Refused,
 }
 
-/// The move `outcome` goes on to. An app that names none for an unknown or a refused one gets the
-/// move it names for a failure.
-pub fn Effect.path(e: Effect, outcome: Outcome) -> Option<str> {
+/// The moves `outcome` may go on to. An app that names none for an unknown or a refused one gets
+/// those it names for a failure.
+pub fn Effect.path(e: Effect, outcome: Outcome) -> Vec<str> {
     match outcome {
         .Applied => e.applied.clone(),
         .Failed => e.failed.clone(),
-        .Unknown => if e.unknown is .Some(m) { .Some(m.clone()) } else { e.failed.clone() },
-        .Refused => if e.refused is .Some(m) { .Some(m.clone()) } else { e.failed.clone() },
+        .Unknown => if e.unknown.is_empty() { e.failed.clone() } else { e.unknown.clone() },
+        .Refused => if e.refused.is_empty() { e.failed.clone() } else { e.refused.clone() },
     }
 }
 
@@ -65,29 +67,30 @@ priv enum Parting {
 /// How long to wait for an effect's answer before sending it again.
 priv const RESEND_MS: u64 = 1_000
 
-/// `f` as an effect, or `.None` if it is a timer's, which the record keeps itself.
-priv fn effect_of(app: temper_ir.AppIr, n: u64, f: temper_step.EmittedFollowOn) -> Option<Effect> {
+/// `f` as an effect of a move made by `by`, or `.None` if it is a timer's, which the record keeps itself.
+priv fn effect_of(app: temper_ir.AppIr, n: u64, f: temper_step.EmittedFollowOn, by: Option<Caller>) -> Option<Effect> {
     let none = temper_ir.EffectPaths.none()
     match f {
         .ArmTimer { .. } | .CancelTimer { .. } => .None,
-        .Intent { move_name, inputs } => .Some(effect(n, .Intent { move_name: move_name.clone(), inputs: inputs_json(inputs) }, none)),
+        .Intent { move_name, inputs } => .Some(effect(n, .Intent { move_name: move_name.clone(), inputs: inputs_json(inputs) }, none, by)),
         .SendToRecord { target_record, target_id, move_name, inputs, paths } => {
             let to = Place { app: app.name.clone(), record: target_record.clone(), id: target_id.clone() }.actor()
-            .Some(effect(n, .Send { to, from_app: .None, move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths))
+            .Some(effect(n, .Send { to, from_app: .None, move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths, by))
         },
         .SendToApp { alias, target_record, target_id, move_name, inputs, paths } => {
             // Admission refused an alias that no import declares.
             let other: str = alias.clone()
             for i in app.imports { if i.alias == alias { other = i.app.clone() } }
             let to = Place { app: other, record: target_record.clone(), id: target_id.clone() }.actor()
-            .Some(effect(n, .Send { to, from_app: .Some(app.name.clone()), move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths))
+            .Some(effect(n, .Send { to, from_app: .Some(app.name.clone()), move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths, by))
         },
-        .CallOutside { destination, inputs, paths } => .Some(effect(n, .Call { door: destination.clone(), inputs: inputs_json(inputs) }, paths)),
-        .RunModule { mod_name, inputs, paths } => .Some(effect(n, .Module { name: mod_name.clone(), inputs: inputs_json(inputs) }, paths)),
+        .CallOutside { destination, inputs, paths } => .Some(effect(n, .Call { door: destination.clone(), inputs: inputs_json(inputs) }, paths, by)),
+        .RunModule { mod_name, inputs, paths } => .Some(effect(n, .Module { name: mod_name.clone(), inputs: inputs_json(inputs) }, paths, by)),
     }
 }
 
-priv fn effect(n: u64, move work: Work, paths: temper_ir.EffectPaths) -> Effect {
+
+priv fn effect(n: u64, move work: Work, paths: temper_ir.EffectPaths, by: Option<Caller>) -> Effect {
     Effect {
         n,
         work,
@@ -95,6 +98,7 @@ priv fn effect(n: u64, move work: Work, paths: temper_ir.EffectPaths) -> Effect 
         failed: paths.failed.clone(),
         unknown: paths.unknown.clone(),
         refused: paths.refused.clone(),
+        by: by.clone(),
     }
 }
 

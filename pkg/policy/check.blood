@@ -33,9 +33,9 @@ pub fn check_policy(app: temper_ir.AppIr) -> Vec<PolicyIssue> {
 priv fn check_statement(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, s: temper_ir.PolicyStmt) {
     check_who(mut out, app, s.who)
     let record = match s.what {
-        .ChangesOfApp(_) => {
+        .ChangesOfApp(_) | .ReadsOfApp(_) => {
             if s.when is .WhenHolds(name) {
-                report(mut out, "ConditionalAppChange", "A statement about changing the automaton waits on `$name`, but there is no record to check it on. Use Always.")
+                report(mut out, "ConditionalAppChange", "A statement about the automaton itself waits on `$name`, but there is no record to check it on. Use Always.")
             }
             return
         },
@@ -64,7 +64,7 @@ priv fn check_statement(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr, s: temp
                 }
             }
         },
-        .ChangesOfApp(_) => {},
+        .ChangesOfApp(_) | .ReadsOfApp(_) => {},
     }
 }
 
@@ -245,10 +245,10 @@ priv fn check_timer(mut out: Vec<PolicyIssue>, r: temper_ir.RecordIr, name: str,
 
 /// Answers come back to the record that sent, so each path is a move of `r`.
 priv fn check_paths(mut out: Vec<PolicyIssue>, r: temper_ir.RecordIr, p: temper_ir.EffectPaths, user: str) {
-    if p.applied is .Some(m) { check_move(mut out, r, m, "$user, once applied,") }
-    if p.failed is .Some(m) { check_move(mut out, r, m, "$user, once failed,") }
-    if p.unknown is .Some(m) { check_move(mut out, r, m, "$user, once unknown,") }
-    if p.refused is .Some(m) { check_move(mut out, r, m, "$user, once refused,") }
+    for m in p.applied { check_move(mut out, r, m, "$user, once applied,") }
+    for m in p.failed { check_move(mut out, r, m, "$user, once failed,") }
+    for m in p.unknown { check_move(mut out, r, m, "$user, once unknown,") }
+    for m in p.refused { check_move(mut out, r, m, "$user, once refused,") }
 }
 
 priv fn check_import(

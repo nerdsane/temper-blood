@@ -23,6 +23,7 @@ priv struct Reads {
     priv agent_kinds: Vec<str>,
     priv caller_type: bool,
     priv caller_person: bool,
+    priv sender: bool,
     priv clock: bool,
 }
 
@@ -37,6 +38,7 @@ priv fn no_reads() -> Reads {
         agent_kinds: [],
         caller_type: false,
         caller_person: false,
+        sender: false,
         clock: false,
     }
 }
@@ -55,11 +57,13 @@ priv fn add_reads(pool: temper_ir.ExprPool, id: temper_ir.ExprId, mut reads: Rea
             .InputField(name) => { reads.inputs.insert(name.clone()) },
             .RowStatus | .OldStatus | .NewStatus | .CtxOwnId => {},
             .CtxActingFor | .CtxUser => { reads.caller_person = true },
+            .CtxSender => { reads.sender = true },
             .CtxNow => { reads.clock = true },
             .CtxCauseIs(cause) => reads.causes.push(cause),
             .CtxIsPerson | .CtxIsAgent => { reads.caller_type = true },
             .CtxAgentKindIs(kind) => reads.agent_kinds.push(kind.clone()),
             .Unary { .. } | .Binary { .. } | .If { .. } | .OrElse { .. } => {},
+            .Once { .. } | .Unwrap(_) | .MakeSum { .. } | .SumIs { .. } | .SumPayload { .. } | .Format { .. } | .AsText(_) | .Local { .. } => {},
             _ => for part in operands { if pool.node(part) is .InputField(name) { reads.items.insert(name.clone()) } },
         }
         todo.append_copy(operands)
@@ -76,16 +80,34 @@ priv fn add_spans(pool: temper_ir.ExprPool, rec: temper_ir.RecordIr, reads: Read
         match pool.node(at) {
             .CtxNow => { timed.insert(at) },
             .RowField(name) | .OldField(name) | .NewField(name) => {
-                if rec.find_field(name) is .Some(f) && f.ty is .TTime { timed.insert(at) }
+                if rec.find_field(name) is .Some(f) && f.ty is .TTime | .TOpt(.TTime) { timed.insert(at) }
             },
             .Binary { op, left, right } => {
                 if timed.contains(left) {
-                    if pool.node(right) is .Lit(.VInt(_)) { spans.insert(right) }
+                    add_lengths(pool, right, mut spans)
                     if op is .Add | .Sub { timed.insert(at) }
-                } else if timed.contains(right) && pool.node(left) is .Lit(.VInt(_)) {
-                    spans.insert(left)
+                } else if timed.contains(right) {
+                    add_lengths(pool, left, mut spans)
                 }
             },
+            .Once { expr, .. } | .Unwrap(expr) => if timed.contains(expr) { timed.insert(at) },
+            .If { then_e, else_e, .. } => if timed.contains(then_e) || timed.contains(else_e) { timed.insert(at) },
+            .OrElse { opt, fallback } => if timed.contains(opt) || timed.contains(fallback) { timed.insert(at) },
+            _ => {},
+        }
+    }
+}
+
+/// Adds the lengths of time that `id` can come to and that are written out in it.
+priv fn add_lengths(pool: temper_ir.ExprPool, id: temper_ir.ExprId, mut spans: Set<temper_ir.ExprId>) {
+    let todo: Vec<temper_ir.ExprId> = [id]
+    let seen = Set.new<temper_ir.ExprId>()
+    while todo.try_pop() is .Some(at) {
+        if !seen.insert(at) { continue }
+        match pool.node(at) {
+            .Lit(.VInt(_)) => { spans.insert(at) },
+            .Once { expr, .. } => todo.push(expr),
+            .If { then_e, else_e, .. } => { todo.push(then_e); todo.push(else_e) },
             _ => {},
         }
     }
@@ -134,6 +156,31 @@ priv struct MovePlan {
     priv timeless: bool,
     priv inputs: Vec<Vec<temper_ir.FieldVal>>,
     priv sampled: bool,
+    /// The values of each input, as `inputs` mixes them.
+    priv domains: Vec<Vec<temper_ir.Value>>,
+    /// Every part that all of the guards together need to hold, in the order they are read.
+    priv conds: Vec<temper_ir.ExprId>,
+    /// The inputs each of `conds` reads, as places in the move's own list.
+    priv cond_inputs: Vec<Vec<u64>>,
+    /// One input and one of its values, for all but each input's first.
+    priv changes: Vec<(u64, u64)>,
+}
+
+/// The parts of the guards of `mv` that `and` joins. A guard that asks for ten things says only that
+/// one of them is wrong, and its parts say which.
+priv fn parts_of_guards(pool: temper_ir.ExprPool, mv: temper_ir.MoveIr) -> Vec<temper_ir.ExprId> {
+    let parts: Vec<temper_ir.ExprId> = []
+    for g in mv.guards {
+        let todo: Vec<temper_ir.ExprId> = [g.expr]
+        while todo.try_pop() is .Some(at) {
+            match pool.node(at) {
+                .Binary { op: .And, left, right } => { todo.push(right); todo.push(left) },
+                .Once { expr, depth } if depth == 0 => todo.push(expr),
+                _ => parts.push(at),
+            }
+        }
+    }
+    parts
 }
 
 /// Caller `c` of the plan, for a record whose last move was at `now_ms`, or none if that caller's time
@@ -174,7 +221,8 @@ priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<MovePla
     clocks.sort()
     let plans: Vec<MovePlan> = []
     for i in 0..rec.moves.len() {
-        let callers = callers_for(reads[i], rules, clocks)
+        let mv = rec.moves[i]
+        let callers = [c.clone() for c in callers_for(reads[i], rules, clocks) if !turned_away(app.exprs, mv, c)]
         let plan = plan_inputs(app.exprs, rec, rec.moves[i], reads[i], literals, callers)
         plan.timeless = !reads[i].clock && !rules.clock
         plans.push(plan)
@@ -208,6 +256,7 @@ priv fn callers_for(reads: Reads, rules: Reads, times: Vec<i64>) -> Vec<temper_i
     let by_person = reads.caller_person || rules.caller_person
     let by_type = by_person || reads.caller_type || rules.caller_type || !kinds.is_empty()
     kinds.push(unlike("other", kinds))
+    let senders: Vec<str> = if reads.sender || rules.sender { ["id1", "id2"] } else { ["id2"] }
     let users: Vec<str> = ["u1"]
     if by_person { users.push("u2") }
     let clocks: Vec<i64> = if reads.clock || rules.clock { times.clone() } else { [NOW_MS] }
@@ -229,7 +278,9 @@ priv fn callers_for(reads: Reads, rules: Reads, times: Vec<i64>) -> Vec<temper_i
         if by_type && !(cause is .ByRequest) { principals.push(.Platform) }
         for now_ms in clocks {
             for p in principals {
-                out.push(temper_ir.Ctx { principal: p.clone(), roles: [], groups: [], now_ms, cause, own_id: "id1" })
+                let ctx = temper_ir.Ctx { principal: p.clone(), roles: [], groups: [], now_ms, cause, own_id: "id1" }
+                if !(cause is .ByMessage) { out.push(ctx); continue }
+                for sender in senders { out.push(temper_ir.Ctx { sender: sender.clone(), ..ctx.clone() }) }
             }
         }
     }
@@ -277,7 +328,80 @@ priv fn plan_inputs(
             for i in 0..domains.len()
         ])
     }
-    MovePlan { callers, timeless: false, inputs, sampled: mixes.cut }
+    let conds = parts_of_guards(pool, mv)
+    let cond_inputs: Vec<Vec<u64>> = []
+    for c in conds {
+        let read = no_reads()
+        add_reads(pool, c, mut read)
+        cond_inputs.push([i for i in 0..mv.inputs.len() if read.inputs.contains(mv.inputs[i].name)])
+    }
+    let most: u64 = 0
+    for d in domains { most = std.num.max(most, d.len()) }
+    let changes: Vec<(u64, u64)> = []
+    for v in 1..std.num.max(most, 1) { for i in varied { if v < domains[i].len() { changes.push((i, v)) } } }
+    MovePlan { callers, timeless: false, inputs, sampled: mixes.cut, domains, conds, cond_inputs, changes }
+}
+
+/// Whether a guard that reads nothing but the caller turns this one away.
+priv fn turned_away(pool: temper_ir.ExprPool, mv: temper_ir.MoveIr, ctx: temper_ir.Ctx) -> bool {
+    for g in mv.guards {
+        match temper_step.eval_expr(pool, g.expr, temper_step.EvalEnv { inputs: [], ctx: .Some(ctx) }) {
+            .Ok(.VBool(false)) => return true,
+            // What comes after a fault is never asked.
+            .Err(_) => if divides(pool, g.expr) { return false },
+            .Ok(_) => {},
+        }
+    }
+    false
+}
+
+// ---- Inputs a guard lets through
+
+/// The input of `mv` that starts from `from` and changes what its guards need, one input at a time,
+/// until they all hold, or none if that leads nowhere. The input at `keep` stays as it is.
+/// `cost` counts what is worked out.
+priv fn mended(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, mv: temper_ir.MoveIr, plan: MovePlan, row: Option<temper_ir.Row>,
+    ctx: temper_ir.Ctx, from: Vec<temper_ir.FieldVal>, keep: Option<u64>, mut cost: Cost,
+) -> Option<Vec<temper_ir.FieldVal>> {
+    let input = from.clone()
+    let failing = fails_at(app, plan, row, ctx, input, mut cost)
+    loop {
+        let .Some(at) = failing else { return .Some(input) }
+        let better: Option<u64> = .Some(at)
+        for i in plan.cond_inputs[at] {
+            if keep == Option.Some(i) { continue }
+            let was = input[i].value.clone()
+            for v in candidates(rec, row, mv.inputs[i].ty, plan.domains[i]) {
+                if v == was { continue }
+                input[i].value = v.clone()
+                better = fails_at(app, plan, row, ctx, input, mut cost)
+                if better.is_none() || (better ?? 0) > at { break }
+                better = .Some(at)
+            }
+            if better != Option.Some(at) { break }
+            input[i].value = was
+        }
+        if better == Option.Some(at) { return .None }
+        failing = better
+    }
+}
+
+priv fn fails_at(app: temper_ir.AppIr, plan: MovePlan, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, mut cost: Cost) -> Option<u64> {
+    cost.tries += 1
+    let env = temper_step.EvalEnv { row: match row { .Some(r) => .Some(r), .None => .None }, inputs: input, ctx: .Some(ctx) }
+    temper_step.first_failing(app.exprs, plan.conds, env, mut cost.steps)
+}
+
+/// The values to try for an input of type `ty`: those of its domain, and what the record holds of the
+/// same type, since a guard may ask that they agree.
+priv fn candidates(
+    rec: temper_ir.RecordIr, row: Option<temper_ir.Row>, ty: temper_ir.FieldType, domain: Vec<temper_ir.Value>,
+) -> Vec<temper_ir.Value> {
+    let out = domain.clone()
+    let .Some(r) = row else { return out }
+    for f in rec.fields { if f.ty == ty && r.get(f.name) is .Some(v) { add_value(mut out, v.to_owned()) } }
+    out
 }
 
 /// Whether a guard turns `value` away whatever the record, the caller and the other inputs are. A
@@ -343,6 +467,16 @@ priv fn values_of(
             let vals = values_of(val, statuses, literals)
             let entries = [(keys[i].clone(), vals[i].clone()) for i in 0..std.num.min(2, std.num.min(keys.len(), vals.len()))]
             [.VMap([]), temper_ir.Value.map(entries.slice(0, 1)), temper_ir.Value.map(entries)]
+        },
+        .TSum { cases, .. } => {
+            let all: Vec<temper_ir.Value> = []
+            for c in cases {
+                let .Some(held) = c.payload else { all.push(.VSum { tag: c.tag.clone(), payload: .None }); continue }
+                let carried = values_of(held, statuses, literals)
+                carried.truncate(2)
+                for v in carried { all.push(.VSum { tag: c.tag.clone(), payload: .Some(v.clone()) }) }
+            }
+            return all
         },
     }
     for v in literals {

@@ -75,12 +75,12 @@ priv fn put_paths(mut paths: Vec<(str, str)>, app: temper_ir.AppIr, r: temper_ir
     for mv in r.moves {
         let input = object([("required", "${mv.inputs.any { d => !(d.ty is .TOpt(_)) }}"), ("content", json_content(input_schema(r, mv)))])
         let make = object([
-            ("operationId", quoted("${app.name}.${r.name}.${mv.name}")),
+            ("operationId", quoted("${app.name}.${r.name}.${mv.wire()}")),
             ("parameters", array([parameter("Idempotency-Key", "header", typed("string"))])),
             ("requestBody", input),
             ("responses", answers("The record as the move left it", one)),
         ])
-        paths.push(("$at('{id}')/App.${mv.name}", path_item(server, "post", true, make)))
+        paths.push(("$at('{id}')/App.${mv.wire()}", path_item(server, "post", true, make)))
     }
 }
 
@@ -148,11 +148,30 @@ priv fn schema_of(r: temper_ir.RecordIr, ty: temper_ir.FieldType) -> str {
         .TOpt(inner) => object([("anyOf", array([schema_of(r, inner), typed("null")]))]),
         .TList(item) => object([("type", quoted("array")), ("items", schema_of(r, item))]),
         .TSet(item) => object([("type", quoted("array")), ("items", schema_of(r, item)), ("uniqueItems", "true")]),
-        .TMap(key, val) => if key is .TStr | .TStatus | .TId(_) | .TUser {
-            object([("type", quoted("object")), ("additionalProperties", schema_of(r, val))])
-        } else {
+        .TMap(key, val) => {
+            let by_name = object([("type", quoted("object")), ("additionalProperties", schema_of(r, val))])
             let pair = object([("type", quoted("array")), ("prefixItems", array([schema_of(r, key), schema_of(r, val)])), ("minItems", "2"), ("maxItems", "2")])
-            object([("type", quoted("array")), ("items", pair)])
+            let in_pairs = object([("type", quoted("array")), ("items", pair)])
+            match key {
+                .TStr | .TStatus | .TId(_) | .TUser => by_name,
+                // The map is an object as long as no key in it carries anything.
+                .TSum { cases, .. } => if cases.all({ c => c.payload.is_none() }) { by_name } else { object([("anyOf", array([by_name, in_pairs]))]) },
+                _ => in_pairs,
+            }
+        },
+        .TSum { cases, .. } => {
+            let bare = [quoted(c.tag) for c in cases if c.payload.is_none()]
+            let ways: Vec<str> = if bare.is_empty() { [] } else { [object([("type", quoted("string")), ("enum", array(bare))])] }
+            for c in cases {
+                let .Some(inner) = c.payload else { continue }
+                ways.push(object([
+                    ("type", quoted("object")),
+                    ("properties", object([(c.tag.clone(), schema_of(r, inner))])),
+                    ("required", array([quoted(c.tag)])),
+                    ("additionalProperties", "false"),
+                ]))
+            }
+            if ways.len() == 1 { ways[0].clone() } else { object([("oneOf", array(ways))]) }
         },
     }
 }

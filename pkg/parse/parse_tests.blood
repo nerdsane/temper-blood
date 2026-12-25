@@ -305,7 +305,8 @@ test "broken syntax is refused where it breaks" {
     assert_refused(LAMP, "[Indexed(\"level\")]", "[Indexed(\"level\"]", "]\n  pure val tell", "expected `,` or `)`, found `]`")
     assert_refused(LAMP, "l.level + 0", "l.level @ 0", "@ 0", "unexpected character `@`")
     assert_refused(LAMP, "l.level + 0", "l.level é 0", "é 0", "unexpected character `é`")
-    assert_refused(LAMP, "l.level + 0", "match", "match >=", "`match` isn't supported")
+    assert_refused(LAMP, "l.level + 0", "match ,", ", >= 0", "expected an expression")
+    assert_refused(LAMP, "l.level + 0", "assume(0)", "assume(0)", "`assume` isn't")
     assert_refused(LAMP, "level: i.level },\n    follow", "level: i.level, level: 1 },\n    follow", "level: 1 }", "`level` is given twice")
     assert_refused(LAMP, "pure def make_guard", "var make_guard", "var make_guard", "expected `import`, `type`, `val`, `def` or `}`")
     assert_refused(LAMP, "l.level + 0", "99999999999999999999", "99999999999999999999", "too large")
@@ -362,7 +363,7 @@ test "a timer that doesn't wait a set time is refused, never dropped" {
     let timer = "WaitFor(seconds(5))"
     assert_refused(LAMP, timer, "WaitFromRecord", "WaitFromRecord", "the timer `dim` can only wait a set time")
     assert_refused(LAMP, timer, "CronAt({ schedule: \"0 0 * * *\", zone: \"UTC\" })", "CronAt", "the timer `dim` can only wait a set time")
-    assert_refused(LAMP, timer, "WaitFor(whole_days(1))", "whole_days", "expected a length of time")
+    assert_refused(LAMP, timer, "WaitFor(fortnights(1))", "fortnights", "expected a length of time")
     assert_refused(LAMP, timer, "WaitFor(seconds(t.level))", "seconds(t.level)", "a whole number written out")
     assert_refused(LAMP, timer, "WaitFor(hours(9223372036854775807))", "hours", "too long")
 }
@@ -396,8 +397,7 @@ test "`integrations` is `doors` by another name" {
 
 test "what a module can't declare is refused, never dropped" {
     let val = "  val not_negative"
-    assert_refused(LAMP, val, "  pure val most: int = 5\n$val", "most: int", "`most` isn't something a record's module can declare")
-    assert_refused(LAMP, val, "  pure def twice(n: int): int = n * 2\n$val", "twice(", "`twice` isn't something")
+    assert_refused(LAMP, val, "  pure val most: Limit = 5\n$val", "most: Limit", "`most` isn't something a record's module can declare")
     assert_refused(LAMP, val, "  pure def gone_guard(t: Row, i: NoInput, c: Ctx): bool = true\n$val", "gone_guard", "`gone_guard` isn't something")
     assert_refused(LAMP, "  pure val roles", "  pure val limits: List[LimitDecl] = []\n  pure val roles", "limits:", "`limits` isn't something the automaton's module can declare")
     assert_refused(LAMP, "Indexed(\"level\")", "ServerDerived(\"level\")", "ServerDerived", "the mark `ServerDerived` isn't supported")
@@ -418,7 +418,7 @@ test "a guard, an apply and a message that aren't written out are refused" {
     assert_refused(LAMP, "ArmTimer({ timer: \"dim\", input: DoSet({ level: 0 }) })",
         "SendToRecord({ to: i.level, msg: DoMake(Nothing), paths: no_paths })", "i.level, msg", "say whose id this is")
     assert_refused(DESK, "to: i.other, record: \"Ticket\"", "to: i.claim, record: \"Ticket\"", "i.claim, record: \"Ticket\"", "an id of `Claim`, not of `Ticket`")
-    assert_refused(DESK, "applied: [\"close\"], failed", "applied: [\"close\", \"keep\"], failed", "[\"close\", \"keep\"], failed", "not a choice of them")
+    assert_refused(DESK, "applied: [\"close\"], failed", "applied: [\"close\", \"kept\"], failed", "\"kept\"", "no move `kept`")
 }
 
 test "removing any one line of a fixture is refused or changes the app" {

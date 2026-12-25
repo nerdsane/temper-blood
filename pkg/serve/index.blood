@@ -263,7 +263,7 @@ pub fn row_seen(app: temper_ir.AppIr, rec: temper_ir.RecordIr, row: IndexRow, ca
     let text = std.json.encode(SavedRow { status: row.status.clone(), fields: row.fields.clone() })
     let r = (try row_from(rec, text, true)).ok()?
     // A policy that can't be worked out shows nothing.
-    let holding = temper_step.holding_predicates(app, rec.name, r, ctx).ok()?
+    let holding = holding_of(app, rec.name, r, ctx).ok()?
     let allowed = temper_policy.allowed_read_fields(app, rec.name, ctx, holding)
     if allowed.is_empty() { return .None }
     let fields = with_times(shown_row(rec, r, allowed), row.created, row.updated)

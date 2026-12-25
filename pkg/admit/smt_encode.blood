@@ -55,7 +55,7 @@ pub fn encode_base_case_smt(
     rule: temper_ir.RuleIr,
 ) -> Result<SmtObligation, SmtEncodeError> {
     try {
-        if !(mv.from is .FirstMove) { fail SmtEncodeError.Malformed("${mv.name} is not a first move") }
+        if mv.from.has_row() { fail SmtEncodeError.Malformed("${mv.name} is not a first move") }
         if rule.kind is .StepRule { fail SmtEncodeError.Malformed("a first move has no row before it for ${rule.name} to read") }
         obligation(app, rec, mv, rule, [])?
     }
@@ -69,7 +69,7 @@ pub fn encode_inductive_step_smt(
     rule: temper_ir.RuleIr,
 ) -> Result<SmtObligation, SmtEncodeError> {
     try {
-        if mv.from is .FirstMove { fail SmtEncodeError.Malformed("${mv.name} is a first move, with no row before it") }
+        if !mv.from.has_row() { fail SmtEncodeError.Malformed("${mv.name} is a first move, with no row before it") }
         obligation(app, rec, mv, rule, invariants_of(app, rec))?
     }
 }
@@ -86,7 +86,7 @@ priv fn obligations(
 ) -> Vec<SmtObligation> fails { SmtEncodeError } {
     let out: Vec<SmtObligation> = []
     for mv in rec.moves {
-        if mv.from is .FirstMove && rule.kind is .StepRule { continue }
+        if !mv.from.has_row() && rule.kind is .StepRule { continue }
         out.push(obligation(app, rec, mv, rule, assumed)?)
     }
     out
@@ -103,16 +103,23 @@ priv fn obligation(
     let s = Script { text: "(set-option :produce-models true)\n(set-logic ALL)\n", named: 0, vars: [], untold: [] }
     for d in mv.inputs { declare_field(mut s, "in", "input", rec, d)? }
     declare_ctx(mut s)
-    let before = match mv.from {
-        .FirstMove => "",
-        .Statuses(allowed) => {
-            declare_row(mut s, rec, allowed)?
-            for r in assumed {
-                let held = try encode_rule(app, rec, r, mut s)
-                s.assume(held)?
-            }
-            "cur"
-        },
+    let before: str = if mv.from.has_row() { "cur" } else { "" }
+    if mv.from.has_row() {
+        let allowed = mv.from.statuses()
+        let sound = true
+        if mv.from is .Opening(_) && rec.initial_row is .Some(row) {
+            // The row may be the one the record type starts from. No move made that one, so whether it
+            // keeps the rules is looked up and not assumed.
+            allowed.push(row.status.clone())
+            sound = temper_step.check_invariants(app, rec.name, row) is .Ok(broken) && broken.is_empty()
+        }
+        declare_row(mut s, rec, allowed)?
+        if !sound { s.leave_out("the rules, which the row `${mv.name}` starts from breaks") }
+        for r in assumed {
+            if !sound { break }
+            let held = try encode_rule(app, rec, r, mut s)
+            s.assume(held)?
+        }
     }
     let scope = Scope { row: before, inputs: mv.inputs.clone(), ctx: true, ..no_scope() }
     for g in mv.guards {
@@ -171,7 +178,7 @@ priv fn declare_row(mut s: Script, rec: temper_ir.RecordIr, allowed: Vec<str>) f
 priv fn define_next_row(
     app: temper_ir.AppIr, rec: temper_ir.RecordIr, mv: temper_ir.MoveIr, scope: Scope, mut s: Script,
 ) fails { SmtEncodeError } {
-    let first = mv.from is .FirstMove
+    let first = !mv.from.has_row()
     let status = "cur_status"
     if mv.next_status is .Some(id) {
         match move (try encode_expr(app, rec, scope, id, mut s)) {
@@ -384,6 +391,7 @@ priv fn sort_of(ty: temper_ir.FieldType) -> Sort fails { SmtEncodeError } {
         .TList(_) => fail .Unsupported("a list"),
         .TSet(_) => fail .Unsupported("a set"),
         .TMap(_, _) => fail .Unsupported("a map"),
+        .TSum { .. } => fail .Unsupported("a type with cases"),
     }
 }
 
@@ -436,6 +444,7 @@ priv fn literal(rec: temper_ir.RecordIr, v: temper_ir.Value) -> Term fails { Smt
         .VList(_) => fail .Unsupported("a list"),
         .VSet(_) => fail .Unsupported("a set"),
         .VMap(_) => fail .Unsupported("a map"),
+        .VSum { .. } => fail .Unsupported("a type with cases"),
     }
 }
 
@@ -562,6 +571,18 @@ priv fn encode_node(
         .MakeSet(_) | .SetUnion { .. } | .SetDiff { .. } | .SetAdd { .. } => fail .Unsupported("a set"),
         .MakeMap(_) | .MapPut { .. } | .MapGet { .. } | .MapRemove { .. } | .MapKeys(_) => fail .Unsupported("a map"),
         .CollContains { .. } => fail .Unsupported("what a collection holds"),
+        .Once { expr, .. } => term_of(done, expr)?.to_owned(),
+        .Unwrap(arg) => {
+            let t = term_of(done, arg)?
+            let .Opt(held) = t.kind else { fail .Malformed("expected an option and got ${t.kind.word()}") }
+            let .Some(sort) = held else { fail .Unsupported("what `None` holds") }
+            Term { ok: both(t.ok, t.some), ..plain(sort, t.val) }
+        },
+        .CtxSender => fail .Unsupported("the sender of a message"),
+        .ListAt { .. } | .ListConcat { .. } => fail .Unsupported("a list"),
+        .MakeSum { .. } | .SumIs { .. } | .SumPayload { .. } => fail .Unsupported("a type with cases"),
+        .Local { .. } | .Each { .. } | .Fold { .. } => fail .Unsupported("each item of a collection"),
+        .Format { .. } | .AsText(_) => fail .Unsupported("a text made from values"),
     }
 }
 

@@ -9,8 +9,20 @@ priv struct NodeId { priv raw: u64 }
 /// One `name: value` of a record, or `name: type` of a record type.
 priv struct Entry { priv name: str, priv pos: Pos, priv value: NodeId }
 
-/// One case of a sum type.
-priv struct Case { priv name: str, priv pos: Pos, priv has_payload: bool }
+/// One case of a sum type, and the type of what it carries.
+priv struct Case { priv name: str, priv pos: Pos, priv payload: Option<NodeId> }
+
+/// One arm of a `match`: `| Human(u) => ..`. `binds` names what the case carries.
+priv struct Arm { priv pos: Pos, priv pattern: Pattern, priv binds: Option<str>, priv body: NodeId }
+
+priv enum Pattern {
+    /// A case by its name, as `Some`, `None` or `Human`.
+    Tag(str),
+    /// A number, a text or a bool written out.
+    Written(NodeId),
+    /// `_`, which takes whatever is left.
+    Rest,
+}
 
 priv enum Shape {
     Int(i64),
@@ -29,12 +41,18 @@ priv enum Shape {
     Chain { op: temper_ir.BinaryOp, links: Vec<NodeId> },
     If { cond: NodeId, yes: NodeId, no: NodeId },
     Lambda { params: Vec<str>, body: NodeId },
+    /// `{ val a = ..  val b = ..  body }`. A value can read those before it.
+    Block { vals: Vec<Local>, body: NodeId },
+    Match { of: NodeId, arms: Vec<Arm> },
     /// A type given types: `Option[int]`.
     Applied { name: str, args: Vec<NodeId> },
     Sum(Vec<Case>),
     /// The type `key -> value`, or one entry of a map written out.
     Mapping { key: NodeId, value: NodeId },
 }
+
+/// A `val` of a block.
+priv struct Local { priv name: str, priv pos: Pos, priv ty: Option<NodeId>, priv value: NodeId }
 
 priv struct Node { priv pos: Pos, priv depth: u64, priv shape: Shape }
 
@@ -67,7 +85,7 @@ priv fn pos_of(file: File, id: NodeId) -> Pos { file.nodes[id.raw].pos }
 const MAX_DEPTH: u64 = 200
 
 /// Quint's words that no expression here can hold.
-const UNSUPPORTED: [str; 9] = ["match", "all", "any", "nondet", "val", "def", "pure", "assume", "temporal"]
+const UNSUPPORTED: [str; 8] = ["all", "any", "nondet", "val", "def", "pure", "assume", "temporal"]
 
 priv struct Parser { priv tokens: Vec<Token>, priv at: u64, priv depth: u64, priv nodes: Vec<Node> }
 
@@ -155,7 +173,22 @@ priv fn too_deep(pos: Pos) -> ParseError { wrong(pos, "this nests more than $MAX
 /// The depth of the deepest node `shape` holds.
 priv fn depth_below(nodes: Vec<Node>, shape: Shape) -> u64 {
     match shape {
-        .Int(_) | .Bool(_) | .Text(_) | .Name(_) | .Sum(_) => 0,
+        .Int(_) | .Bool(_) | .Text(_) | .Name(_) => 0,
+        .Sum(cases) => {
+            let depth: u64 = 0
+            for c in cases { if c.payload is .Some(ty) { depth = std.num.max(depth, nodes[ty.raw].depth) } }
+            depth
+        },
+        .Block { vals, body } => {
+            let depth = nodes[body.raw].depth
+            for v in vals { depth = std.num.max(depth, nodes[v.value.raw].depth) }
+            depth
+        },
+        .Match { of, arms } => {
+            let depth = nodes[of.raw].depth
+            for a in arms { depth = std.num.max(depth, nodes[a.body.raw].depth) }
+            depth
+        },
         .Dot { of, .. } => nodes[of.raw].depth,
         .Negative(arg) => nodes[arg.raw].depth,
         .Lambda { body, .. } => nodes[body.raw].depth,
@@ -311,12 +344,12 @@ priv fn parse_sum(mut p: Parser) -> NodeId fails { ParseError } {
         let pos = peek(p).pos
         let name = expect_word(mut p, "a case's name")?
         for c in cases { if c.name == name { fail wrong(pos, "a second case is named `$name`") } }
-        let has_payload = take(mut p, "(")
-        if has_payload {
-            let _ = parse_type(mut p)?
+        let payload: Option<NodeId> = .None
+        if take(mut p, "(") {
+            payload = .Some(parse_type(mut p)?)
             expect(mut p, ")")?
         }
-        cases.push(Case { name, pos, has_payload })
+        cases.push(Case { name, pos, payload })
         if !take(mut p, "|") { break }
     }
     add(mut p, sum_pos, .Sum(cases))?
@@ -419,7 +452,7 @@ priv fn parse_primary(mut p: Parser) -> NodeId fails { ParseError } {
     }
 }
 
-/// An expression that opens with a word: a literal, a name, a call, a lambda, `if`, `and` or `or`.
+/// An expression that opens with a word: a literal, a name, a call, a lambda, `if`, `match`, `and` or `or`.
 priv fn parse_word(mut p: Parser) -> NodeId fails { ParseError } {
     let pos = peek(p).pos
     let word = expect_word(mut p, "an expression")?
@@ -440,6 +473,7 @@ priv fn parse_word(mut p: Parser) -> NodeId fails { ParseError } {
         if links.is_empty() { fail wrong(pos, "`$word` joins nothing") }
         return add(mut p, pos, .Chain { op: if word == "and" { .And } else { .Or }, links })?
     }
+    if word == "match" { return parse_match(mut p, pos)? }
     for u in UNSUPPORTED { if word == u { fail wrong(pos, "`$word` isn't supported in an expression") } }
     if take(mut p, "(") {
         let args = parse_items(mut p, ")")?
@@ -468,9 +502,56 @@ priv fn parse_group(mut p: Parser) -> NodeId fails { ParseError } {
     }
     if !take(mut p, "{") { fail expected(p, "an expression") }
     if says(peek(p), "...") || says(peek(p), "}") || says(peek_at(p, 1), ":") { return parse_record(mut p, pos)? }
+    if says(peek(p), "val") || says(peek(p), "pure") && says(peek_at(p, 1), "val") { return parse_block(mut p, pos)? }
     let inner = parse_expr(mut p)?
     expect(mut p, "}")?
     inner
+}
+
+/// A block whose `{` is behind, from its first `val`.
+priv fn parse_block(mut p: Parser, pos: Pos) -> NodeId fails { ParseError } {
+    let vals: Vec<Local> = []
+    loop {
+        let pure = take(mut p, "pure")
+        if !take(mut p, "val") {
+            if pure { fail expected(p, "`val`") }
+            break
+        }
+        let name_pos = peek(p).pos
+        let name = expect_word(mut p, "a value's name")?
+        let ty: Option<NodeId> = if take(mut p, ":") { .Some(parse_type(mut p)?) } else { .None }
+        expect(mut p, "=")?
+        vals.push(Local { name, pos: name_pos, ty, value: parse_expr(mut p)? })
+    }
+    let body = parse_expr(mut p)?
+    expect(mut p, "}")?
+    add(mut p, pos, .Block { vals, body })?
+}
+
+/// `match of { | Some(x) => .. | None => .. }`, whose `match` is behind.
+priv fn parse_match(mut p: Parser, pos: Pos) -> NodeId fails { ParseError } {
+    let of = parse_expr(mut p)?
+    expect(mut p, "{")?
+    let arms: Vec<Arm> = []
+    while !take(mut p, "}") {
+        let _ = take(mut p, "|")
+        let arm_pos = peek(p).pos
+        let binds: Option<str> = .None
+        let pattern: Pattern = if peek(p).kind is .Word && !(peek(p).text is "true" | "false") {
+            let tag = expect_word(mut p, "a case's name")?
+            if take(mut p, "(") {
+                binds = .Some(expect_word(mut p, "a name for what the case carries")?)
+                expect(mut p, ")")?
+            }
+            if tag == "_" { .Rest } else { .Tag(tag) }
+        } else {
+            .Written(parse_operand(mut p)?)
+        }
+        expect(mut p, "=>")?
+        arms.push(Arm { pos: arm_pos, pattern, binds, body: parse_expr(mut p)? })
+    }
+    if arms.is_empty() { fail wrong(pos, "a `match` needs an arm for each case") }
+    add(mut p, pos, .Match { of, arms })?
 }
 
 /// Whether what follows an open parenthesis is `a, b) =>`.

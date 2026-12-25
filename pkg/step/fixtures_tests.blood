@@ -147,10 +147,10 @@ priv fn shows_app() -> temper_ir.AppIr {
 
 priv fn probe_paths() -> temper_ir.EffectPaths {
     temper_ir.EffectPaths {
-        applied: .Some("check_ok"),
-        failed: .Some("check_failed"),
-        unknown: .Some("check_failed"),
-        refused: .Some("check_failed"),
+        applied: ["check_ok"],
+        failed: ["check_failed"],
+        unknown: ["check_failed"],
+        refused: ["check_failed"],
     }
 }
 

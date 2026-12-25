@@ -114,6 +114,7 @@ priv fn right_words(s: temper_ir.PolicyStmt) -> str {
         .ReadsOf { record, all_fields, fields } =>
             if all_fields { "read every field of $record" } else { "read these fields of $record: ${listed(fields)}" },
         .ChangesOfApp(kind) => change_words(kind),
+        .ReadsOfApp(part) => part_words(part),
     }
     match s.when {
         .Always => what,
@@ -149,6 +150,17 @@ priv fn change_words(kind: temper_ir.AppChangeKind) -> str {
         .AppRename => "rename the automaton",
         .AppDelete => "delete the automaton",
         .AppWriteVaultKey => "write a sealed key (never read one)",
+    }
+}
+
+priv fn part_words(part: temper_ir.AppPart) -> str {
+    match part {
+        .AppGrants => "read who holds which grants",
+        .AppEventStream => "read the stream of events",
+        .AppPendingWork => "read the work still to be done",
+        .AppVaultKeys => "read the names of the sealed keys (never their values)",
+        .AppStatus => "read how the automaton is doing",
+        .AppCommits => "read the automaton's history",
     }
 }
 

@@ -1,7 +1,8 @@
 namespace temper_step
 
 /// Why an expression has no value. An app whose types were checked only meets `DivByZero`,
-/// `IntOverflow` and `NoCallerUser`; the rest say the app, or what it was given to read, is wrong.
+/// `IntOverflow`, `NoCallerUser`, `NoSender` and `NoValue`; the rest say the app, or what it was
+/// given to read, is wrong.
 @derive(Eq, Hash, Show)
 pub enum EvalError {
     BadExprId,
@@ -16,6 +17,13 @@ pub enum EvalError {
     IntOverflow,
     /// `CtxUser` was read for a caller with no person behind them.
     NoCallerUser,
+    /// `CtxSender` was read for a move that no message set off.
+    NoSender,
+    /// Something was read that isn't there: what `None` holds, a key a map hasn't got, a place past
+    /// a list's end, or what a case of a sum carries when the value is of another.
+    NoValue,
+    /// The expression goes on past `MAX_WORK`.
+    TooMuchWork,
     /// A predicate or a rule was asked for on a record type the app doesn't have.
     UnknownRecord(str),
     UnknownPredicate(str),
@@ -34,7 +42,73 @@ pub struct EvalEnv {
 /// The value of expression `id`. It never traps: what has no value is an `EvalError`.
 /// `And`, `Or`, `Implies`, `If` and `OrElse` read only the operands they need.
 pub fn eval_expr(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> Result<temper_ir.Value, EvalError> {
-    try eval(pool, id, env)
+    try eval(pool, id, env, mut new_memo())
+}
+
+/// Where the first of `conds` that turns a move away is, or `.None` if none does. One whose value isn't
+/// there, or too big, turns it away. One that is a fault does not: the move is what should say so.
+/// The steps it took are added to `spent`.
+pub fn first_failing(pool: temper_ir.ExprPool, conds: [temper_ir.ExprId], env: EvalEnv, mut spent: u64) -> Option<u64> {
+    let memo = new_memo()
+    let failing: Option<u64> = .None
+    for i in 0..conds.len() {
+        match (try eval_bool(pool, conds[i], env, mut memo)) {
+            .Ok(true) => continue,
+            .Err(e) if !(e.is_refusal() || e is .IntOverflow) => {},
+            _ => { failing = .Some(i) },
+        }
+        break
+    }
+    spent += memo.work
+    failing
+}
+
+/// Whether this says that the caller or the record isn't as the expression needs, rather than that
+/// the app is wrong.
+pub fn EvalError.is_refusal(e: EvalError) -> bool { e is .NoCallerUser | .NoSender | .NoValue }
+
+/// What evaluation has worked out so far, for expressions that read the same env.
+priv struct Memo {
+    /// The lambda parameters, by slot.
+    priv locals: Vec<temper_ir.Value>,
+    /// The `Once` nodes that read no lambda parameter.
+    priv kept: Map<temper_ir.ExprId, temper_ir.Value>,
+    /// The ones that do. They stand until a parameter they may read changes.
+    priv passing: Vec<Passing>,
+    /// How many steps were taken, with one more for each item a list or a set was made to hold.
+    priv work: u64,
+}
+
+/// How much one move, or one rule, may take to work out. Lambdas inside lambdas multiply, and a
+/// `fold` can double a list at each item, so a short source could otherwise hold a node's thread and
+/// fill its memory. This many steps take about a second.
+const MAX_WORK: u64 = 10_000_000
+
+priv struct Passing { priv at: temper_ir.ExprId, priv depth: u32, priv value: temper_ir.Value }
+
+priv fn new_memo() -> Memo { Memo { locals: [], kept: Map.new<temper_ir.ExprId, temper_ir.Value>(), passing: [], work: 0 } }
+
+/// Gives the parameter in `slot` a value, and returns the one it had.
+priv fn Memo.bind(mut m: Memo, slot: u32, move value: temper_ir.Value) -> temper_ir.Value {
+    let at = slot.to_u64()
+    for _ in m.locals.len()..at + 1 { m.locals.push(.VNone) }
+    let was = m.locals[at].clone()
+    m.locals[at] = value
+    m.passing.retain { p => p.depth <= slot }
+    was
+}
+
+/// A lambda being worked out for each of `items`. `was_item` and `was_total` are what its slots
+/// held before it, for the lambda around it that may use the same ones.
+priv struct Turn {
+    priv items: Vec<temper_ir.Value>,
+    priv next: u64,
+    priv of_set: bool,
+    priv out: Vec<temper_ir.Value>,
+    priv entries: Vec<(temper_ir.Value, temper_ir.Value)>,
+    priv total: temper_ir.Value,
+    priv was_item: temper_ir.Value,
+    priv was_total: temper_ir.Value,
 }
 
 /// What is left to do. All but `Read` start from the last value made.
@@ -51,15 +125,26 @@ priv enum Task {
     Fallback(temper_ir.ExprId),
     /// The node's operands all have their values, which are the last ones made.
     Apply(temper_ir.ExprId),
+    /// Remember the last value as this `Once`'s.
+    Keep { at: temper_ir.ExprId, depth: u32 },
+    /// The collection of this `Each` or `Fold` is known, and what a `Fold` starts from.
+    Begin(temper_ir.ExprId),
+    /// Go on to its next item, or end it.
+    Go(temper_ir.ExprId),
+    /// Its body has its value for the item.
+    Took(temper_ir.ExprId),
 }
 
 /// Keeps its own list of what is left to do instead of calling itself, because an app writes its
 /// own expressions: a sum of ten thousand terms would otherwise run the process out of stack.
-priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> temper_ir.Value fails { EvalError } {
+priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv, mut memo: Memo) -> temper_ir.Value fails { EvalError } {
     let todo: Vec<Task> = [.Read(id)]
     let vals: Vec<temper_ir.Value> = []
+    let turns: Vec<Turn> = []
     loop {
         let task = try { todo.pop()? } catch { std.NotFound { .. } => break }
+        memo.work += 1
+        if memo.work > MAX_WORK { fail .TooMuchWork }
         match task {
             .Read(at) => {
                 if at.index() >= pool.len() { fail .BadExprId }
@@ -76,6 +161,16 @@ priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> te
                     },
                     .If { cond, then_e, else_e } => { todo.push(.Choose { then_e, else_e }); todo.push(.Read(cond)) },
                     .OrElse { opt, fallback } => { todo.push(.Fallback(fallback)); todo.push(.Read(opt)) },
+                    .Once { expr, depth } => match known(memo, at, depth) {
+                        .Some(v) => vals.push(v),
+                        .None => { todo.push(.Keep { at, depth }); todo.push(.Read(expr)) },
+                    },
+                    .Local { slot, .. } => {
+                        if slot.to_u64() >= memo.locals.len() { fail .BadExprId }
+                        vals.push(memo.locals[slot.to_u64()].clone())
+                    },
+                    .Each { coll, .. } => { todo.push(.Begin(at)); todo.push(.Read(coll)) },
+                    .Fold { coll, init, .. } => { todo.push(.Begin(at)); todo.push(.Read(coll)); todo.push(.Read(init)) },
                     other => {
                         let parts = other.operands()
                         if parts.is_empty() {
@@ -116,11 +211,131 @@ priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> te
                 let from = vals.len() - count
                 let parts = vals.slice(from, vals.len())
                 vals.truncate(from)
-                vals.push(collection(node, parts)?)
+                let made = collection(node, parts)?
+                memo.work += match made { .VList(items) | .VSet(items) => items.len(), _ => 0 }
+                vals.push(made)
+            },
+            .Keep { at, depth } => {
+                let v = last(mut vals)?
+                if depth == 0 { memo.kept.insert(at, v.clone()) } else { memo.passing.push(Passing { at, depth, value: v.clone() }) }
+                vals.push(v)
+            },
+            .Begin(at) => {
+                let of = last(mut vals)?
+                let is_fold = pool.node(at) is .Fold { .. }
+                let total: temper_ir.Value = if is_fold { last(mut vals)? } else { .VNone }
+                turns.push(begin(pool.node(at), of, total, mut memo)?)
+                todo.push(.Go(at))
+            },
+            .Go(at) => {
+                if turns.is_empty() { fail .BadExprId }
+                let t = turns.len() - 1
+                if turns[t].next == turns[t].items.len() {
+                    vals.push(end(pool.node(at), mut turns, mut memo)?)
+                    continue
+                }
+                let item = turns[t].items[turns[t].next].clone()
+                let _ = match pool.node(at) {
+                    .Each { slot, body, .. } => {
+                        todo.push(.Took(at))
+                        todo.push(.Read(body))
+                        memo.bind(slot, item)
+                    },
+                    .Fold { total, slot, body, .. } => {
+                        todo.push(.Took(at))
+                        todo.push(.Read(body))
+                        let _ = memo.bind(total, turns[t].total.clone())
+                        memo.bind(slot, item)
+                    },
+                    _ => fail .BadExprId,
+                }
+            },
+            .Took(at) => {
+                let v = last(mut vals)?
+                if turns.is_empty() { fail .BadExprId }
+                took(pool.node(at), mut turns, v)?
+                todo.push(.Go(at))
             },
         }
     }
     last(mut vals)?
+}
+
+/// The value a `Once` has already.
+priv fn known(memo: Memo, at: temper_ir.ExprId, depth: u32) -> Option<temper_ir.Value> {
+    if depth == 0 { return memo.kept.get_cloned(at) }
+    for p in memo.passing { if p.at == at { return .Some(p.value.clone()) } }
+    .None
+}
+
+priv fn begin(
+    n: temper_ir.ExprNode, of: temper_ir.Value, move total: temper_ir.Value, mut memo: Memo,
+) -> Turn fails { EvalError } {
+    let items: Vec<temper_ir.Value> = match of {
+        .VList(items) | .VSet(items) => items.clone(),
+        _ => fail mismatch("list or set", of),
+    }
+    let (slot, total_slot) = match n {
+        .Each { slot, .. } => (slot, slot),
+        .Fold { total: total_slot, slot, .. } => (slot, total_slot),
+        _ => fail .BadExprId,
+    }
+    Turn {
+        items, next: 0, of_set: of is .VSet(_), out: [], entries: [], total,
+        was_total: memo.bind(total_slot, .VNone),
+        was_item: memo.bind(slot, .VNone),
+    }
+}
+
+/// Takes what the body came to for one item. `forall` and `exists` stop at the item that decides.
+priv fn took(n: temper_ir.ExprNode, mut turns: Vec<Turn>, move v: temper_ir.Value) fails { EvalError } {
+    let t = turns.len() - 1
+    let i = turns[t].next
+    turns[t].next = i + 1
+    match n {
+        .Each { kind, .. } => match kind {
+            .All | .Any => if bool_of(v)? == (kind is .Any) {
+                turns[t].next = turns[t].items.len()
+                turns[t].out.push(v)
+            },
+            .Filter => if bool_of(v)? {
+                let item = turns[t].items[i].clone()
+                turns[t].out.push(item)
+            },
+            .Map => turns[t].out.push(v),
+            .MapBy => {
+                let item = turns[t].items[i].clone()
+                turns[t].entries.push((item, v))
+            },
+        },
+        _ => { turns[t].total = v },
+    }
+}
+
+/// What the last of `turns` came to, with the slots as they were before it.
+priv fn end(n: temper_ir.ExprNode, mut turns: Vec<Turn>, mut memo: Memo) -> temper_ir.Value fails { EvalError } {
+    let t = try { turns.pop()? } catch { std.NotFound { .. } => fail .BadExprId }
+    let Turn { of_set, out, entries, total, was_item, was_total, .. } = move t
+    match n {
+        .Each { kind, slot, .. } => {
+            // Both hold the one slot of an `Each`, and `was_total` was taken first.
+            let _ = memo.bind(slot, was_total)
+            match kind {
+                .All => .VBool(out.is_empty()),
+                .Any => .VBool(!out.is_empty()),
+                // The items of a set, or some of them, are in order still.
+                .Filter => if of_set { .VSet(out) } else { .VList(out) },
+                .Map => if of_set { temper_ir.Value.set(out) } else { .VList(out) },
+                .MapBy => temper_ir.Value.map(entries),
+            }
+        },
+        .Fold { total: total_slot, slot, .. } => {
+            let _ = memo.bind(slot, was_item)
+            let _ = memo.bind(total_slot, was_total)
+            total
+        },
+        _ => fail .BadExprId,
+    }
 }
 
 /// Takes the last value made. Each task follows the ones that make its values, so there is one.
@@ -150,6 +365,11 @@ priv fn read(n: temper_ir.ExprNode, env: EvalEnv) -> temper_ir.Value fails { Eva
         },
         .CtxNow => .VTime(ctx_of(env)?.now_ms),
         .CtxOwnId => .VId(ctx_of(env)?.own_id.clone()),
+        .CtxSender => {
+            let ctx = ctx_of(env)?
+            if ctx.sender.is_empty() { fail .NoSender }
+            .VId(ctx.sender.clone())
+        },
         .CtxCauseIs(cause) => .VBool(ctx_of(env)?.cause == cause),
         .CtxIsPerson => .VBool(ctx_of(env)?.principal is .Person(_)),
         .CtxIsAgent => .VBool(ctx_of(env)?.principal is .Agent { .. }),
@@ -210,7 +430,51 @@ priv fn collection(n: temper_ir.ExprNode, move parts: Vec<temper_ir.Value>) -> t
         },
         .MapRemove { .. } => .VMap([e.clone() for e in map_of(parts[0])?.view_of() if e.0 != parts[1]]),
         .MapKeys(_) => .VSet([e.0.clone() for e in map_of(parts[0])?.view_of()]),
+        .Unwrap(_) => match parts[0] {
+            .VSome(held) => held.clone(),
+            .VNone => fail .NoValue,
+            other => fail mismatch("option", other),
+        },
+        .ListAt { .. } => {
+            let at = int_of(parts[1])?
+            if at < 0 { fail .NoValue }
+            list_of(parts[0])?.get_cloned(at.to_u64()) ?? fail .NoValue
+        },
+        .ListConcat { .. } => {
+            let items = list_of(parts[0])?.to_owned()
+            items.append_cloned(list_of(parts[1])?)
+            .VList(items)
+        },
+        .MakeSum { tag, .. } => .VSum { tag: tag.clone(), payload: parts.get_cloned(0) },
+        .SumIs { tag, .. } => match parts[0] {
+            .VSum { tag: is, .. } => .VBool(is == tag),
+            other => fail mismatch("a case of a sum", other),
+        },
+        .SumPayload { tag, .. } => match parts[0] {
+            .VSum { tag: is, payload } => if is == tag && payload is .Some(held) { held.clone() } else { fail .NoValue },
+            other => fail mismatch("a case of a sum", other),
+        },
+        .Format { template, .. } => {
+            let around = template.split("{}")
+            let text = around[0].clone()
+            for i in 0..std.num.min(parts.len(), around.len() - 1) {
+                text.push(text_of(parts[i])?)
+                text.push(around[i + 1])
+            }
+            .VStr(text)
+        },
+        .AsText(_) => .VStr(text_of(parts[0])?),
         _ => fail .BadExprId,
+    }
+}
+
+/// A plain value as text.
+priv fn text_of(v: temper_ir.Value) -> str fails { EvalError } {
+    match v {
+        .VStr(s) | .VId(s) | .VUser(s) | .VStatus(s) => s.clone(),
+        .VInt(n) | .VTime(n) => "$n",
+        .VBool(b) => "$b",
+        _ => fail mismatch("a plain value", v),
     }
 }
 
@@ -246,8 +510,8 @@ priv fn map_of(v: temper_ir.Value) -> view Vec<(temper_ir.Value, temper_ir.Value
 }
 
 /// The value of a condition.
-priv fn eval_bool(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> bool fails { EvalError } {
-    bool_of(eval(pool, id, env)?)?
+priv fn eval_bool(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv, mut memo: Memo) -> bool fails { EvalError } {
+    bool_of(eval(pool, id, env, mut memo)?)?
 }
 
 priv fn bool_of(v: temper_ir.Value) -> bool fails { EvalError } {
@@ -373,5 +637,6 @@ priv fn type_word(v: temper_ir.Value) -> str {
         .VList(_) => "list",
         .VSet(_) => "set",
         .VMap(_) => "map",
+        .VSum { tag, .. } => tag.clone(),
     }
 }

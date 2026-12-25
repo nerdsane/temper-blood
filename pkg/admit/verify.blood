@@ -5,14 +5,52 @@ namespace temper_admit
 @derive(Eq, Hash)
 priv struct State { priv row: Option<temper_ir.Row>, priv now_ms: i64 }
 
-/// The move a state was first reached by, as places in the list of nodes and the move's plan.
+/// The move a state was first reached by, as places in the list of nodes and the move's plan. An
+/// `input_at` past the plan's own inputs is one of the walk's.
 @derive(Copy)
 priv struct Arrival { priv from: u64, priv move_at: u64, priv caller_at: u64, priv input_at: u64 }
 
-priv struct Node { priv state: State, priv arrival: Option<Arrival>, priv depth: u64 }
+/// `fresh` is set if it was the first in its status to hold some field in the way it does.
+priv struct Node { priv state: State, priv arrival: Option<Arrival>, priv depth: u64, priv done: bool, priv fresh: bool }
+
+/// What a walk has worked out so far: the moves and guards, and the steps their expressions took.
+@derive(Copy)
+priv struct Cost { priv tries: u64 = 0, priv steps: u64 = 0 }
+
+priv struct Seed { priv status: str, priv input: Vec<temper_ir.FieldVal> }
+
+/// How far a walk has come.
+priv struct Walk {
+    priv nodes: Vec<Node>,
+    priv seen: Set<State>,
+    /// Each way a field was held in a status.
+    priv ways: Set<str>,
+    /// Inputs found for a record as it was, and not in any plan.
+    priv found: Vec<Vec<temper_ir.FieldVal>>,
+    priv made: Vec<bool>,
+    /// The statuses reached, and how often a record in each was moved on.
+    priv reached: Map<str, u64>,
+    /// How many of its plan's changes each move has had its turn with.
+    priv turns: Vec<u64>,
+    /// For each move, an input that led to each status it has led to. The changes are made to these in turn.
+    priv seeds: Vec<Vec<Seed>>,
+    priv seed_turns: Vec<u64>,
+    priv transitions: u64,
+    priv from_a_row: u64,
+    priv cost: Cost,
+    priv full: bool,
+}
+
+/// How many of its plan's changes a move with more mixes than can be tried gets for one record and one
+/// caller. The next record goes on where this one stopped.
+priv const CHANGES_PER_TURN: u64 = 48
 
 /// Makes every planned move from every state reached, nearest states first, and checks the rules
 /// on each. So the first broken rule comes with a shortest run to it.
+///
+/// A record type with many states would keep that up to the end of its bounds without getting past
+/// its first few moves. So once half of a bound is used up and some status or move isn't reached yet,
+/// each status gets its turn, and the walk goes back to its order when nothing is missing.
 priv fn prove_record(
     app: temper_ir.AppIr,
     rec: temper_ir.RecordIr,
@@ -20,70 +58,50 @@ priv fn prove_record(
     mut advisories: Vec<str>,
 ) -> RecordProof fails { AdmitError } {
     let plans = plan_moves(app, rec)
-    let nodes: Vec<Node> = [Node { state: State { row: .None, now_ms: 0 }, arrival: .None, depth: 0 }]
-    let seen = Set.new<State>()
-    let made = [false for _ in rec.moves]
-    let transitions: u64 = 0
-    let from_a_row: u64 = 0
-    let full = false
-    let deep = false
-    let at: u64 = 0
-    while at < nodes.len() {
-        let depth = nodes[at].depth
-        if depth >= config.max_depth { deep = true; break }
-        let old = nodes[at].state.clone()
-        for m in 0..rec.moves.len() {
-            let mv = rec.moves[m]
-            if !starts_from(mv.from, old.row) { continue }
-            for c in 0..plans[m].callers.len() {
-                let .Some(ctx) = caller_at(plans[m], c, old.now_ms) else { continue }
-                for i in 0..plans[m].inputs.len() {
-                    let next = match move temper_step.step_move(app, rec.name, old.row, mv.name, plans[m].inputs[i], ctx) {
-                        .Ok(done) => done.next_row,
-                        .Err(why) => {
-                            if is_refusal(why) { continue }
-                            fail eval_error(rec.name, mv.name, std.text.show(why))
-                        },
-                    }
-                    transitions = transitions + 1
-                    made[m] = true
-                    let arrival = Arrival { from: at, move_at: m, caller_at: c, input_at: i }
-                    if old.row is .Some(old_row) {
-                        from_a_row = from_a_row + 1
-                        let broken = temper_step.check_step_rules(app, rec.name, old_row, next, ctx)
-                        fail_if_broken(broken, rec, plans, nodes, arrival, next.status)?
-                    }
-                    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms }
-                    if seen.contains(state) { continue }
-                    fail_if_broken(temper_step.check_invariants(app, rec.name, next), rec, plans, nodes, arrival, next.status)?
-                    if seen.len() >= config.max_states_per_record { full = true; continue }
-                    seen.insert(state.clone())
-                    nodes.push(Node { state, arrival: .Some(arrival), depth: depth + 1 })
-                }
-            }
-        }
-        at = at + 1
+    let w = Walk {
+        nodes: [Node { state: State { row: .None, now_ms: 0 }, arrival: .None, depth: 0, done: false, fresh: true }],
+        seen: Set.new<State>(),
+        ways: Set.new<str>(),
+        found: [],
+        made: [false for _ in rec.moves],
+        reached: Map.new<str, u64>(),
+        turns: [0u64 for _ in rec.moves],
+        seeds: [Vec.new<Seed>() for _ in rec.moves],
+        seed_turns: [0u64 for _ in rec.moves],
+        transitions: 0,
+        from_a_row: 0,
+        cost: Cost {},
+        full: false,
     }
+    let out_of_tries = false
+    let next: u64 = 0
+    loop {
+        while next < w.nodes.len() && (w.nodes[next].done || w.nodes[next].depth >= config.max_depth) { next += 1 }
+        if next == w.nodes.len() { break }
+        if w.cost.tries >= config.max_tries_per_record || w.cost.steps >= config.max_steps_per_record { out_of_tries = true; break }
+        let halfway = w.nodes.len() > config.max_states_per_record / 2 || w.cost.tries >= config.max_tries_per_record / 2 || w.cost.steps >= config.max_steps_per_record / 2
+        let missing = w.reached.len() < rec.statuses.len() || w.made.contains(false)
+        expand(app, rec, plans, config, if halfway && missing { least_tried(w, next, config.max_depth) } else { next }, mut w)?
+    }
+    let deep = w.nodes.any { n => !n.done && n.depth >= config.max_depth }
     let sampled = [rec.moves[m].name.clone() for m in 0..plans.len() if plans[m].sampled]
-    let exhaustive = !full && !deep && sampled.is_empty()
-    let statuses = Set.new<str>()
-    for s in seen.items_view() { if s.row is .Some(row) { statuses.insert(row.status.clone()) } }
+    let exhaustive = !w.full && !deep && !out_of_tries && sampled.is_empty()
     let proof = RecordProof {
         record_name: rec.name.clone(),
-        states_explored: seen.len(),
-        transitions_explored: transitions,
+        states_explored: w.seen.len(),
+        transitions_explored: w.transitions,
         exhaustive,
-        reachable_statuses: [s.clone() for s in rec.statuses if statuses.contains(s)],
-        unreachable_statuses: [s.clone() for s in rec.statuses if !statuses.contains(s)],
-        reachable_moves: [rec.moves[m].name.clone() for m in 0..made.len() if made[m]],
-        unreachable_moves: [rec.moves[m].name.clone() for m in 0..made.len() if !made[m]],
+        reachable_statuses: [s.clone() for s in rec.statuses if w.reached.contains(s)],
+        unreachable_statuses: [s.clone() for s in rec.statuses if !w.reached.contains(s)],
+        reachable_moves: [rec.moves[m].name.clone() for m in 0..w.made.len() if w.made[m]],
+        unreachable_moves: [rec.moves[m].name.clone() for m in 0..w.made.len() if !w.made[m]],
         rules: [
             RuleVerdict {
                 name: r.name.clone(),
                 kind: r.kind,
                 sentence: r.sentence.clone(),
-                checked_states: if r.kind is .Invariant { seen.len() } else { 0 },
-                checked_transitions: if r.kind is .StepRule { from_a_row } else { 0 },
+                checked_states: if r.kind is .Invariant { w.seen.len() } else { 0 },
+                checked_transitions: if r.kind is .StepRule { w.from_a_row } else { 0 },
                 exhaustive,
             }
             for r in rules_of(app, rec)
@@ -92,73 +110,207 @@ priv fn prove_record(
     for s in proof.unreachable_statuses { advisories.push("${rec.name}: no run reached the status $s.") }
     for m in proof.unreachable_moves { advisories.push("${rec.name}: no run could make the move $m.") }
     for m in sampled { advisories.push("${rec.name}: $m takes more mixes of input values than were tried.") }
-    if full { advisories.push("${rec.name}: the walk stopped at ${config.max_states_per_record} states.") }
+    if w.full { advisories.push("${rec.name}: the walk stopped at ${config.max_states_per_record} states.") }
     if deep { advisories.push("${rec.name}: the walk stopped at runs of ${config.max_depth} moves.") }
+    if w.cost.steps >= config.max_steps_per_record {
+        advisories.push("${rec.name}: the walk stopped after ${config.max_steps_per_record} steps of its expressions.")
+    } else if out_of_tries {
+        advisories.push("${rec.name}: the walk stopped after ${config.max_tries_per_record} tries.")
+    }
     proof
 }
 
-priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> bool {
-    match from {
-        .FirstMove => row is .None,
-        .Statuses(allowed) => match row { .Some(r) => allowed.contains(r.status), .None => false },
+/// A node still to do, from `from` on, of the status that has had the fewest turns. It is a fresh one
+/// if there is any, since what no run has done yet may need a field to be as no record had it before.
+priv fn least_tried(w: Walk, from: u64, max_depth: u64) -> u64 {
+    let best = from
+    let fewest = std.u64.MAX
+    for i in from..w.nodes.len() {
+        let n = w.nodes[i]
+        if n.done || n.depth >= max_depth { continue }
+        let turns: u64 = if n.state.row is .Some(row) { w.reached.get_cloned(row.status) ?? 0 } else { 0 }
+        if turns < fewest || turns == fewest && n.fresh && !w.nodes[best].fresh { best = i; fewest = turns }
     }
+    best
+}
+
+/// Notes how each field of `row` is held, and says whether its status had none so before.
+priv fn holds_anew(mut w: Walk, row: temper_ir.Row) -> bool {
+    let anew = false
+    for f in row.fields_view() {
+        let way = way_of(f.value)
+        if !way.is_empty() && w.ways.insert("${row.status} ${f.name} $way") { anew = true }
+    }
+    anew
+}
+
+/// The kind of value this is, where a type has few: a case, a bool, whether there is one, whether it is empty.
+priv fn way_of(v: temper_ir.Value) -> str {
+    match v {
+        .VBool(b) => "$b",
+        .VStatus(s) => s.clone(),
+        .VSum { tag, .. } => tag.clone(),
+        .VNone => "none",
+        .VSome(held) => "some ${way_of(held)}",
+        .VList(items) | .VSet(items) => "${items.is_empty()}",
+        .VMap(entries) => "${entries.is_empty()}",
+        .VInt(_) | .VStr(_) | .VId(_) | .VUser(_) | .VTime(_) => "",
+    }
+}
+
+/// Makes every move the plans have for the state of node `at`.
+priv fn expand(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, at: u64, mut w: Walk,
+) fails { AdmitError } {
+    let old = w.nodes[at].state.clone()
+    w.nodes[at].done = true
+    if old.row is .Some(row) { w.reached.insert(row.status.clone(), (w.reached.get_cloned(row.status) ?? 0) + 1) }
+    for m in 0..rec.moves.len() {
+        let mv = rec.moves[m]
+        if !starts_from(mv.from, old.row) { continue }
+        let plan = plans[m]
+        for c in 0..plan.callers.len() {
+            let .Some(ctx) = caller_at(plan, c, old.now_ms) else { continue }
+            let arrival = Arrival { from: at, move_at: m, caller_at: c, input_at: 0 }
+            // Where the plan holds every mix there is, or its first one goes through, its own are tried.
+            let open = !plan.sampled || fails_at(app, plan, old.row, ctx, plan.inputs[0], mut w.cost).is_none()
+            if open {
+                for i in 0..plan.inputs.len() {
+                    make(app, rec, plans, config, old, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], mut w)?
+                }
+            }
+            if !plan.sampled { continue }
+            let of = w.seed_turns[m]
+            w.seed_turns[m] += 1
+            let seed = seed_of(plan, w.seeds[m], of)
+            let .Some(base) = mended(app, rec, mv, plan, old.row, ctx, seed, .None, mut w.cost) else { continue }
+            let past = plan.inputs.len()
+            if !open { make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, base, mut w)? }
+            for _ in 0..std.num.min(CHANGES_PER_TURN, plan.changes.len()) {
+                let (i, v) = plan.changes[w.turns[m] % plan.changes.len()]
+                w.turns[m] += 1
+                let input = base.clone()
+                input[i].value = plan.domains[i][v].clone()
+                let .Some(whole) = mended(app, rec, mv, plan, old.row, ctx, input, .Some(i), mut w.cost) else { continue }
+                make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, whole, mut w)?
+            }
+        }
+    }
+}
+
+/// The input whose changes are tried on this turn: the seeds take turns, and the plan's first input
+/// stands in until there is one.
+priv fn seed_of(plan: MovePlan, seeds: Vec<Seed>, turn: u64) -> Vec<temper_ir.FieldVal> {
+    if seeds.is_empty() { plan.inputs[0].clone() } else { seeds[turn % seeds.len()].input.clone() }
+}
+
+/// Makes one move from `old`, and keeps the state it leads to if it is new.
+priv fn make(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, old: State,
+    move arrival: Arrival, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, mut w: Walk,
+) fails { AdmitError } {
+    let mv = rec.moves[arrival.move_at]
+    w.cost.tries += 1
+    let next = match move temper_step.step_move_counted(app, rec.name, old.row, mv.name, input, ctx, mut w.cost.steps) {
+        .Ok(done) => done.next_row,
+        .Err(why) => {
+            if is_refusal(why) { return }
+            fail eval_error(rec.name, mv.name, std.text.show(why))
+        },
+    }
+    w.transitions += 1
+    w.made[arrival.move_at] = true
+    if plans[arrival.move_at].sampled && !w.seeds[arrival.move_at].any({ s => s.status == next.status }) {
+        w.seeds[arrival.move_at].push(Seed { status: next.status.clone(), input: input.clone() })
+    }
+    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms }
+    let is_new = !w.seen.contains(state)
+    // An opening move of a record that isn't there goes from the one its type starts from.
+    let before: Option<temper_ir.Row> = if old.row.is_none() && mv.from.has_row() { rec.initial_row.clone() } else { old.row.clone() }
+    let last = Last { arrival, input: input.clone(), status: next.status.clone() }
+    if before is .Some(old_row) {
+        w.from_a_row += 1
+        let broken = temper_step.check_step_rules_counted(app, rec.name, old_row, next, ctx, mut w.cost.steps)
+        fail_if_broken(broken, rec, plans, w, last)?
+    }
+    if !is_new { return }
+    let broken = temper_step.check_invariants_counted(app, rec.name, next, mut w.cost.steps)
+    fail_if_broken(broken, rec, plans, w, last)?
+    if w.seen.len() >= config.max_states_per_record { w.full = true; return }
+    if arrival.input_at == plans[arrival.move_at].inputs.len() {
+        arrival.input_at += w.found.len()
+        w.found.push(input.clone())
+    }
+    if !w.reached.contains(next.status) { w.reached.insert(next.status.clone(), 0) }
+    w.seen.insert(state.clone())
+    let depth = w.nodes[arrival.from].depth + 1
+    let fresh = holds_anew(mut w, next)
+    w.nodes.push(Node { state, arrival: .Some(arrival), depth, done: false, fresh })
+}
+
+priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> bool {
+    match row { .Some(r) => from.statuses().contains(r.status), .None => from.starts() }
 }
 
 /// Whether the app means to turn this move away. A number too big to hold counts too: the move is
 /// refused and the record stays as it was, and only the huge numbers a walk may try get there. So
-/// does a move that asks for the caller's user when there is no person behind the call.
+/// does a move that asks for the caller's user when there is no person behind the call, for the sender
+/// when no message came, or for something that isn't there.
 priv fn is_refusal(why: temper_step.StepRefusal) -> bool {
-    why is .GuardFailed { .. } | .WrongPlace { .. } | .Eval(.IntOverflow) | .Eval(.NoCallerUser)
+    match why {
+        .GuardFailed { .. } | .WrongPlace { .. } | .Eval(.IntOverflow) => true,
+        .Eval(e) => e.is_refusal(),
+        _ => false,
+    }
 }
 
 priv fn eval_error(record_name: str, move_name: str, detail: str) -> AdmitError {
     .StepEvalError { record_name: record_name.clone(), move_name: move_name.clone(), detail: detail.clone() }
 }
 
+/// The move a run ends with, which may not be in the walk.
+priv struct Last { priv arrival: Arrival, priv input: Vec<temper_ir.FieldVal>, priv status: str }
+
 /// Fails with the run that ends in `last` if a rule is broken after it.
 priv fn fail_if_broken(
     broken: Result<Vec<temper_step.RuleViolation>, temper_step.EvalError>,
     rec: temper_ir.RecordIr,
     plans: Vec<MovePlan>,
-    nodes: Vec<Node>,
-    last: Arrival,
-    status: str,
+    w: Walk,
+    last: Last,
 ) -> () fails { AdmitError } {
     match broken {
-        .Err(e) => fail eval_error(rec.name, rec.moves[last.move_at].name, "a rule: ${std.text.show(e)}"),
+        .Err(e) => fail eval_error(rec.name, rec.moves[last.arrival.move_at].name, "a rule: ${std.text.show(e)}"),
         .Ok(rules) => {
             if rules.is_empty() { return }
             fail .RuleViolated(Counterexample {
                 record_name: rec.name.clone(),
                 rule_name: rules[0].rule_name.clone(),
                 sentence: rules[0].sentence.clone(),
-                trace: trace_to(rec, plans, nodes, last, status),
+                trace: trace_to(rec, plans, w, last),
             })
         },
     }
 }
 
-/// The run from no record through `last`, which left the record in `status`.
-priv fn trace_to(
-    rec: temper_ir.RecordIr,
-    plans: Vec<MovePlan>,
-    nodes: Vec<Node>,
-    last: Arrival,
-    status: str,
-) -> Vec<TraceStep> {
+/// The run from no record through `last`.
+priv fn trace_to(rec: temper_ir.RecordIr, plans: Vec<MovePlan>, w: Walk, last: Last) -> Vec<TraceStep> {
     let steps: Vec<TraceStep> = []
-    let step = last
-    let left_in = status.clone()
+    let step = last.arrival
+    let input = last.input.clone()
+    let left_in = last.status.clone()
     loop {
         steps.push(TraceStep {
             move_name: rec.moves[step.move_at].name.clone(),
             cause: plans[step.move_at].callers[step.caller_at].cause,
-            inputs: plans[step.move_at].inputs[step.input_at].clone(),
+            inputs: input.clone(),
             resulting_status: left_in.clone(),
         })
-        let before = nodes[step.from]
+        let before = w.nodes[step.from]
         let .Some(earlier) = before.arrival else { break }
         if before.state.row is .Some(row) { left_in = row.status.clone() }
+        let own = plans[earlier.move_at].inputs
+        input = if earlier.input_at < own.len() { own[earlier.input_at].clone() } else { w.found[earlier.input_at - own.len()].clone() }
         step = earlier
     }
     steps.reverse()

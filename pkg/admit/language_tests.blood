@@ -1,0 +1,73 @@
+/// `pkg/parse/testdata/arena.qnt`, whose moves open records by themselves, copy them in and answer each other.
+namespace temper_admit
+
+priv fn arena() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("pkg/parse/testdata/arena.qnt")? }
+
+test "arena.qnt is admitted with every status and move reached, whichever way a record starts" {
+    provide { std.sys.Host } {
+        let .Some(a) = admitted(arena()?) else { return }
+        assert [p.record_name.clone() for p in a.proofs] == ["Hall", "Match"]
+        for p in a.proofs {
+            assert p.unreachable_moves == [] && p.unreachable_statuses == []
+            assert p.rules.all { r => r.checked_states + r.checked_transitions > 100 }
+            // More matches could be told of than any walk can tell, and the sheet says so.
+            assert !p.exhaustive
+        }
+        let sheet = format_admit_sheet(a)
+        for line in ["  [*] --> Counting: report", "  [*] --> computed_by_the_move: copy_in", "    can read the stream of events"] {
+            if !has_line(sheet, line) { std.test.fail_msg("no line `$line`") }
+        }
+    }
+}
+
+test "a rule that a record opening itself breaks is found by that one move" {
+    provide { std.sys.Host } {
+        assert_breaks(changed(arena()?, "counts.get(key) else 0) + 1)", "counts.get(key) else 0) + 2)"), "wins_are_told", ["report"])
+        assert_breaks(changed(arena()?, "wins: Map(), told: 0 }", "wins: Map(), told: -1 }"), "wins_are_told", ["report"])
+    }
+}
+
+test "a rule that only an answered shot breaks is found" {
+    provide { std.sys.Host } {
+        let source = changed(arena()?, "status: Done, winner: winner", "winner: winner")
+        let .Err(.RuleViolated(found)) = admit_quint(source, 1, AdmitConfig.default()) else { std.test.fail_msg("not found"); return }
+        assert found.rule_name == "a_winner_ends_it"
+        let last = found.trace[found.trace.len() - 1]
+        assert last.move_name == "win" && last.cause is .ByEffectAnswer
+        assert found.trace.any { s => s.move_name == "shoot" }
+    }
+}
+
+test "a step rule is asked of an opening move too, from the record it opens with" {
+    provide { std.sys.Host } {
+        let source = changed(arena()?, "  val wins_are_told", "  pure def told_once(old: Row, new: Row): bool = step_rule(new.told <= old.told, \"Told of nothing.\")\n\n  val wins_are_told")
+        let .Err(.RuleViolated(found)) = admit_quint(source, 1, AdmitConfig.default()) else { std.test.fail_msg("not found"); return }
+        assert found.rule_name == "told_once" && found.trace.len() == 1
+    }
+}
+
+test "a walk keeps to the tries it is given, and says when they ran out" {
+    provide { std.sys.Host } {
+        let .Ok(a) = admit_quint(arena()?, 1, AdmitConfig { max_tries_per_record: 500, ..AdmitConfig.default() }) else { std.test.fail_msg("refused"); return }
+        assert a.advisories.any { line => line == "Match: the walk stopped after 500 tries." }
+        assert a.proofs.all { p => !p.exhaustive && p.transitions_explored < 5_000 }
+    }
+}
+
+test "a walk over guards that take long stops by the steps they take, and one that would never end is a fault" {
+    provide { std.sys.Host } {
+        let n = std.text.join(["$i" for i in 0u64..40], ", ")
+        let slow = "  pure val N: List[int] = [$n]\n  pure def slow(): bool = N.forall(a => N.forall(b => N.forall(d => a + b + d >= 0)))\n"
+        let source = changed(arena()?, "  pure def is_in(", "$slow  pure def is_in(")
+        let guarded = changed(source, "require(i.name != \"\", ", "require(slow() and i.name != \"\", ")
+        let few = AdmitConfig { max_steps_per_record: 5_000_000, ..AdmitConfig.default() }
+        let stopped = "Match: the walk stopped after 5000000 steps of its expressions."
+        let .Ok(quick) = admit_quint(arena()?, 1, few) else { std.test.fail_msg("refused"); return }
+        assert !quick.advisories.contains(stopped)
+        let .Ok(a) = admit_quint(guarded, 1, few) else { std.test.fail_msg("refused"); return }
+        assert a.advisories.contains(stopped)
+
+        let endless = changed(guarded, "a + b + d >= 0", "N.forall(e => N.forall(f => a + b + d + e + f >= 0))")
+        assert admit_quint(endless, 1, AdmitConfig.default()) is .Err(.StepEvalError { move_name, .. }) && move_name == "open"
+    }
+}

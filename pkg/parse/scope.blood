@@ -1,0 +1,249 @@
+namespace temper_parse
+
+// What a name means where it is read. A definition is put in place of each call to it, so the IR
+// holds no calls: a parameter stands for the argument, and a `val` for its expression.
+
+/// What a move's own parameter, or a rule's, stands for.
+@derive(Copy, Eq)
+priv enum Role { Row, Input, Ctx, Old, New }
+
+/// What a reader makes of an expression that two dialects read in two ways. `get` and `head` give
+/// an option to a reader that wants one, and the value itself to any other. `acting_for(c)` gives
+/// the user to a reader that wants one, and an option to any other.
+@derive(Copy, Eq)
+priv enum Want { Plain, Option, User }
+
+/// Where a node is read: in which module, which names it can see, and how many lambda parameters
+/// are bound around it. `scope` counts from 1 in `Build.scopes`, and 0 sees no names.
+@derive(Copy)
+priv struct Place { priv home: u64, priv scope: u64, priv depth: u32 }
+
+@derive(Copy)
+priv enum Means {
+    Role(Role),
+    Expr(temper_ir.ExprId),
+    /// An argument or a `val`, read where it was written once something asks for it.
+    Later { node: NodeId, place: Place, want: Want },
+}
+
+/// One name, and the scope it was added to.
+priv struct Scope { priv name: str, priv means: Means, priv outer: u64 }
+
+/// What lowering builds up.
+priv struct Build {
+    priv pool: temper_ir.ExprPool,
+    priv scopes: Vec<Scope>,
+    /// The inputs of the move being read.
+    priv inputs: Vec<temper_ir.FieldDecl>,
+}
+
+/// What an expression is about, and where it is read. `level` counts the expressions around it.
+@derive(Copy)
+priv struct Site {
+    priv file: view File,
+    priv app: view temper_ir.AppIr,
+    priv record: view temper_ir.RecordIr,
+    priv place: Place,
+    priv want: Want,
+    priv level: u64,
+}
+
+/// How deep an expression may nest once every definition is in its place. Reading a level takes
+/// stack, and a definition that calls itself would never end.
+const MAX_LEVEL: u64 = 600
+
+/// How many nodes one app's expressions may come to. A definition that calls another twice doubles
+/// what it holds, so a short source could otherwise fill this process's memory.
+const MAX_NODES: u64 = 2_000_000
+
+priv fn new_build() -> Build { Build { pool: temper_ir.ExprPool.new(), scopes: [], inputs: [] } }
+
+/// A site in the module `home`, seeing no names yet.
+priv fn site_in(file: File, app: temper_ir.AppIr, record: temper_ir.RecordIr, home: u64) -> Site {
+    Site { file, app, record, place: Place { home, scope: 0, depth: 0 }, want: .Plain, level: 0 }
+}
+
+priv fn seeing(s: Site, place: Place) -> Site { Site { place, ..s } }
+
+priv fn wanting(s: Site, want: Want) -> Site { Site { want, ..s } }
+
+/// `place`, seeing `name` too.
+priv fn bind(mut b: Build, place: Place, name: str, means: Means) -> Place {
+    b.scopes.push(Scope { name: name.clone(), means, outer: place.scope })
+    Place { scope: b.scopes.len(), ..place }
+}
+
+/// Where the nearest `name` that `place` sees is in `scopes`.
+priv fn seen(b: Build, place: Place, name: str) -> Option<u64> {
+    loop (at: u64 = place.scope) {
+        if at == 0 { return .None }
+        if b.scopes[at - 1].name == name { return .Some(at - 1) }
+        continue(b.scopes[at - 1].outer)
+    }
+}
+
+/// `place`, seeing the values of a block. Each sees those before it.
+priv fn bind_vals(mut b: Build, file: File, place: Place, vals: Vec<Local>) -> Place {
+    let inner = place
+    for v in vals {
+        let want: Want = if v.ty is .Some(ty) { want_of(file, ty) } else { .Plain }
+        inner = bind(mut b, inner, v.name, .Later { node: v.value, place: inner, want })
+    }
+    inner
+}
+
+/// What a reader that takes the type at `ty` wants.
+priv fn want_of(file: File, ty: NodeId) -> Want {
+    match shape(file, ty) {
+        .Name(name) if name == "User" => .User,
+        .Applied { name, .. } if name == "Option" || name == "Opt" => .Option,
+        _ => .Plain,
+    }
+}
+
+// ---- Declarations by name
+
+/// A declaration, and the module it is in.
+@derive(Copy)
+priv struct Found { priv home: u64, priv at: u64 }
+
+priv fn found_decl(file: File, f: Found) -> view Decl from { file } {
+    let home = file.modules[f.home]
+    return home.decls[f.at]
+}
+
+priv fn home_of(file: File, name: str) -> Option<u64> { file.modules.find_index { m => m.name == name } }
+
+/// What `name` declares, read in the module `home`: there, or in a module it imports.
+/// `lobby_record::PhaseLobby` says which.
+priv fn find_decl(file: File, home: u64, name: str) -> Option<Found> {
+    let bare = bare_name(name)
+    if bare != name {
+        let there = home_of(file, name[0..name.len() - bare.len() - 2].clone())?
+        return .Some(Found { home: there, at: file.modules[there].decls.find_index({ d => d.name == bare })? })
+    }
+    if file.modules[home].decls.find_index({ d => d.name == name }) is .Some(at) { return .Some(Found { home, at }) }
+    for i in file.modules[home].imports {
+        if home_of(file, i.name) is .Some(there) && file.modules[there].decls.find_index({ d => d.name == name }) is .Some(at) {
+            return .Some(Found { home: there, at })
+        }
+    }
+    .None
+}
+
+/// The definition `name(..)` calls, if the source has one.
+priv fn find_def(file: File, home: u64, name: str) -> Option<Found> {
+    let f = find_decl(file, home, name)?
+    if found_decl(file, f).kind is .Def { .. } { .Some(f) } else { .None }
+}
+
+/// The constant `pure val name` declares, if the source has one.
+priv fn find_constant(file: File, home: u64, name: str) -> Option<Found> {
+    let f = find_decl(file, home, name)?
+    if found_decl(file, f).kind is .Val { .. } { .Some(f) } else { .None }
+}
+
+/// A case of a sum type, and the type it is a case of.
+@derive(Copy)
+priv struct FoundCase { priv ty: Found, priv case: u64 }
+
+/// The case `name` of a type read in the module `home`, or in a module it imports.
+priv fn find_case(file: File, home: u64, name: str) -> Option<FoundCase> {
+    let bare = bare_name(name)
+    if bare != name { return case_in(file, home_of(file, name[0..name.len() - bare.len() - 2].clone())?, bare) }
+    if case_in(file, home, name) is .Some(found) { return .Some(found) }
+    for i in file.modules[home].imports {
+        if home_of(file, i.name) is .Some(there) && case_in(file, there, name) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn case_in(file: File, home: u64, name: str) -> Option<FoundCase> {
+    let decls = file.modules[home].decls
+    for at in 0..decls.len() {
+        if !(decls[at].kind is .Type) { continue }
+        let cases = cases_of(file, decls[at])
+        if cases.find_index({ c => c.name == name }) is .Some(case) { return .Some(FoundCase { ty: Found { home, at }, case }) }
+    }
+    .None
+}
+
+/// The cases of the sum type `d` declares, or none if it declares something else.
+priv fn cases_of(file: File, d: Decl) -> Vec<Case> {
+    if shape(file, d.body) is .Sum(cases) { cases.clone() } else { [] }
+}
+
+/// Whether the type at `f` is the one that says where `record` is.
+priv fn is_status_type(file: File, record: temper_ir.RecordIr, f: Found) -> bool {
+    if file.modules[f.home].name != record.module_name { return false }
+    let cases = cases_of(file, found_decl(file, f))
+    cases.len() == record.statuses.len() && !cases.is_empty() && cases[0].name == record.statuses[0]
+}
+
+// ---- What a node comes to
+
+/// A node, and where it is read.
+@derive(Copy)
+priv struct Spot { priv place: Place, priv node: NodeId }
+
+/// What the node at `id` comes to once names, blocks and calls of the source's own definitions are
+/// followed. It ends at anything else: a literal, a record, a list, an `if` or a name with a role.
+priv fn resolve(site: Site, mut b: Build, id: NodeId) -> Spot fails { ParseError } {
+    let at = Spot { place: site.place, node: id }
+    for _ in 0..MAX_LEVEL {
+        match shape(site.file, at.node) {
+            .Name(name) => {
+                if seen(b, at.place, name) is .Some(i) {
+                    let .Later { node, place, .. } = b.scopes[i].means else { return at }
+                    at = Spot { place, node }
+                } else if find_constant(site.file, at.place.home, name) is .Some(f) {
+                    at = Spot { place: Place { home: f.home, scope: 0, depth: 0 }, node: found_decl(site.file, f).body }
+                } else {
+                    return at
+                }
+            },
+            .Block { vals, body } => { at = Spot { place: bind_vals(mut b, site.file, at.place, vals), node: body } },
+            .Call { name, args } => {
+                let .Some(f) = find_def(site.file, at.place.home, name) else { return at }
+                let place = put_in_place(seeing(site, at.place), mut b, f, args, pos_of(site.file, at.node))?
+                at = Spot { place, node: found_decl(site.file, f).body }
+            },
+            _ => return at,
+        }
+    }
+    fail too_far(pos_of(site.file, id))
+}
+
+priv fn too_far(pos: Pos) -> ParseError {
+    wrong(pos, "this nests more than $MAX_LEVEL deep once its definitions are in place: a definition can't call itself")
+}
+
+/// Where the body of the definition at `f` is read when it is called with `args` from `site`.
+priv fn put_in_place(site: Site, mut b: Build, f: Found, args: Vec<NodeId>, pos: Pos) -> Place fails { ParseError } {
+    let d = found_decl(site.file, f)
+    let params = params_of(d)
+    if args.len() != params.len() { fail wrong(pos, "`${d.name}` takes ${params.len()} values, not ${args.len()}") }
+    let place = Place { home: f.home, scope: 0, depth: site.place.depth }
+    for i in 0..params.len() {
+        let means: Means = match role_at(site, mut b, args[i])? {
+            .Some(role) => .Role(role),
+            .None => .Later { node: args[i], place: site.place, want: want_of(site.file, params[i].ty) },
+        }
+        place = bind(mut b, place, params[i].name, means)
+    }
+    place
+}
+
+/// What the node at `id` stands for, if it comes to one of the parameters of a move or a rule.
+priv fn role_at(site: Site, mut b: Build, id: NodeId) -> Option<Role> fails { ParseError } {
+    if !(shape(site.file, id) is .Name(_)) { return .None }
+    let at = resolve(site, mut b, id)?
+    if shape(site.file, at.node) is .Name(name) && seen(b, at.place, name) is .Some(i) {
+        if b.scopes[i].means is .Role(role) { return .Some(role) }
+    }
+    .None
+}
+
+priv fn is_role(site: Site, mut b: Build, id: NodeId, role: Role) -> bool fails { ParseError } {
+    role_at(site, mut b, id)? is .Some(r) && r == role
+}

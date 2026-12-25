@@ -16,6 +16,12 @@ pub fn check_types(app: temper_ir.AppIr) -> Vec<TypeIssue> {
     let issues: Vec<TypeIssue> = []
     for rec in app.records {
         if rec.initial_row is .Some(row) { check_initial(rec, row, mut issues) }
+        for t in rec.timers {
+            if t.wait is .Some(wait) {
+                let known = Known.new(app, rec, .Holds)
+                known.expect(.One(.TInt), wait, "timer `${t.name}`", "how long it waits", mut issues)
+            }
+        }
         for p in rec.predicates {
             let known = Known.new(app, rec, .Asks)
             known.expect(.One(.TBool), p.expr, "predicate `${p.name}`", "a predicate", mut issues)
@@ -43,7 +49,7 @@ priv fn check_rule(app: temper_ir.AppIr, rec: temper_ir.RecordIr, r: temper_ir.R
 }
 
 priv fn check_move(app: temper_ir.AppIr, rec: temper_ir.RecordIr, m: temper_ir.MoveIr, mut issues: Vec<TypeIssue>) {
-    let known = Known.new(app, rec, if m.from is .FirstMove { .Starts } else { .Moves })
+    let known = Known.new(app, rec, if m.from.has_row() { .Moves } else { .Starts })
     known.inputs = m.inputs.clone()
     for i in 0..m.guards.len() {
         known.expect(.One(.TBool), m.guards[i].expr, "guard ${i + 1} of `${m.name}`", "a guard", mut issues)
@@ -116,6 +122,8 @@ priv fn value_type(v: temper_ir.Value) -> Option<Ty> {
         .VId(_) => .Some(.One(.TId(""))),
         .VUser(_) => .Some(.One(.TUser)),
         .VTime(_) => .Some(.One(.TTime)),
+        // A case is written as `MakeSum`, which says its type. The value alone doesn't.
+        .VSum { .. } => .Some(.Open),
         .VNone => .Some(.Opt(.Open)),
         .VSome(held) => .Some(.Opt(value_type(held)?)),
         .VList(items) => .Some(.List(shared_type(items)?)),
@@ -167,6 +175,7 @@ priv fn Ty.word(t: Ty) -> str {
             .TId(record) => "${record}Id",
             .TUser => "User",
             .TTime => "Time",
+            .TSum { name, .. } => name.clone(),
             _ => "$ty",
         },
         .Opt(held) => "Option[${held.word()}]",
@@ -288,6 +297,7 @@ priv fn said(known: Known, id: temper_ir.ExprId) -> str {
         .CtxUser => "`caller_user(c)`",
         .CtxNow => "`now(c)`",
         .CtxOwnId => "`own_id(c)`",
+        .Once { expr, .. } => return said(known, expr),
         .Lit(.VInt(n)) => "`$n`",
         .Lit(.VStr(s)) => "`\"$s\"`",
         .Lit(.VStatus(s)) => "`$s`",
@@ -324,6 +334,10 @@ priv fn node_type(known: Known, node: temper_ir.ExprNode) -> Ty fails { Clash } 
         .CtxActingFor => { reads_caller(known)?; .Opt(.One(.TUser)) },
         .CtxNow => { reads_caller(known)?; .One(.TTime) },
         .CtxOwnId => { reads_caller(known)?; .One(.TId(known.rec.name.clone())) },
+        .CtxSender => {
+            reads_caller(known)?
+            .One(.TId(""))
+        },
         .CtxCauseIs(_) | .CtxIsPerson | .CtxIsAgent | .CtxAgentKindIs(_) => { reads_caller(known)?; .One(.TBool) },
         .Unary { op, arg } => match op {
             .Not => { known.takes("not", .One(.TBool), arg)?; .One(.TBool) },
@@ -396,7 +410,99 @@ priv fn node_type(known: Known, node: temper_ir.ExprNode) -> Ty fails { Clash } 
             let .Map(k, _) = known.takes("keys", .Map(.Open, .Open), map)? else { return .Open }
             .Set(k)
         },
+        .Unwrap(arg) => {
+            let .Opt(held) = known.takes("the value of an option", .Opt(.Open), arg)? else { return .Open }
+            held
+        },
+        .ListAt { list, index } => {
+            let _ = known.takes("nth", .One(.TInt), index)?
+            held_in(known.takes("nth", .List(.Open), list)?)
+        },
+        .ListConcat { left, right } => {
+            let ty = known.takes("concat", .List(.Open), left)?
+            known.takes("concat", ty, right)?
+        },
+        .MakeSum { ty, tag, payload } => {
+            if payload is .Some(held) && case_type(ty, tag) is .Some(want) {
+                let _ = known.takes(tag, want, held)?
+            }
+            .One(ty.clone())
+        },
+        .SumIs { val, tag } => {
+            let _ = sum_case(known, val, tag)?
+            .One(.TBool)
+        },
+        .SumPayload { val, tag } => sum_case(known, val, tag)?,
+        .Local { of, .. } => match of {
+            .Item(coll) => held_in(known.typed(coll)),
+            .Total(init) => known.typed(init),
+        },
+        .Each { kind, coll, body, .. } => each_type(known, kind, coll, body)?,
+        .Fold { coll, init, body, .. } => {
+            items_of(known, "fold", coll)?
+            same(known, "what a `fold` starts with and what it makes of an item are", init, body)?
+        },
+        .Once { expr, .. } => known.typed(expr),
+        .Format { parts, .. } => {
+            for p in parts { text_of(known, p)? }
+            .One(.TStr)
+        },
+        .AsText(arg) => {
+            text_of(known, arg)?
+            .One(.TStr)
+        },
     }
+}
+
+/// What the case `tag` of the sum `ty` carries, if it carries something.
+priv fn case_type(ty: temper_ir.FieldType, tag: str) -> Option<Ty> {
+    let .TSum { cases, .. } = ty else { return .None }
+    for c in cases { if c.tag == tag && c.payload is .Some(held) { return .Some(ty_of(held)) } }
+    .None
+}
+
+/// What the case `tag` of the sum at `val` carries. Refuses a value that has no such case.
+priv fn sum_case(known: Known, val: temper_ir.ExprId, tag: str) -> Ty fails { Clash } {
+    let got = known.typed(val)
+    if got is .Open { return .Open }
+    if got is .One(ty) && ty is .TSum { cases, .. } && cases.any({ c => c.tag == tag }) { return case_type(ty, tag) ?? .Open }
+    fail clash("`match` looks for `$tag`, and gets ${said(known, val)}")
+}
+
+priv fn items_of(known: Known, who: str, coll: temper_ir.ExprId) fails { Clash } {
+    if known.typed(coll) is .Open | .List(_) | .Set(_) { return }
+    fail clash("`$who` takes a list or a set, and gets ${said(known, coll)}")
+}
+
+priv fn each_type(
+    known: Known, kind: temper_ir.EachKind, coll: temper_ir.ExprId, body: temper_ir.ExprId,
+) -> Ty fails { Clash } {
+    let who: str = match kind { .All => "forall", .Any => "exists", .Filter => "filter", .Map => "map", .MapBy => "mapBy" }
+    items_of(known, who, coll)?
+    let whole = known.typed(coll)
+    match kind {
+        .All | .Any => known.takes(who, .One(.TBool), body)?,
+        .Filter => {
+            let _ = known.takes(who, .One(.TBool), body)?
+            whole
+        },
+        .Map => match whole {
+            .List(_) => .List(known.typed(body)),
+            .Set(_) => .Set(known.typed(body)),
+            _ => .Open,
+        },
+        .MapBy => {
+            if whole is .List(_) { fail clash("`mapBy` takes a set, and gets ${said(known, coll)}") }
+            .Map(held_in(whole), known.typed(body))
+        },
+    }
+}
+
+/// Refuses what has no text of its own: a list, a set, a map, an option or a case.
+priv fn text_of(known: Known, id: temper_ir.ExprId) fails { Clash } {
+    let got = known.typed(id)
+    if got is .Open || got is .One(ty) && !(ty is .TSum { .. }) { return }
+    fail clash("only a number, an id, a user, a status, a time or a text can be put in a text, not ${said(known, id)}")
 }
 
 priv fn clash(message: str) -> Clash { Clash { message: message.clone() } }

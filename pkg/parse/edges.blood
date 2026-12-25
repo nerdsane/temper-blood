@@ -243,6 +243,7 @@ priv fn lower_what(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.Wh
             .ReadsOf { record: record.name.clone(), all_fields: false, fields }
         },
         "ChangesOfApp" => .ChangesOfApp(app_change(file, at)?),
+        "ReadsOfApp" => .ReadsOfApp(app_part(file, at)?),
         _ => fail wrong(pos_of(file, id), "a statement about `${built.name}` isn't supported"),
     }
 }
@@ -265,6 +266,18 @@ priv fn app_change(file: File, id: NodeId) -> temper_ir.AppChangeKind fails { Pa
     }
 }
 
+priv fn app_part(file: File, id: NodeId) -> temper_ir.AppPart fails { ParseError } {
+    match name_at(file, id, "a part of the automaton")? {
+        "AppGrants" => .AppGrants,
+        "AppEventStream" => .AppEventStream,
+        "AppPendingWork" => .AppPendingWork,
+        "AppVaultKeys" => .AppVaultKeys,
+        "AppStatus" => .AppStatus,
+        "AppCommits" => .AppCommits,
+        _ => fail wrong(pos_of(file, id), "unknown part of the automaton"),
+    }
+}
+
 /// `WhenHolds` names a predicate of the record the statement is about.
 priv fn lower_when(
     file: File, app: temper_ir.AppIr, what: temper_ir.What, id: NodeId,
@@ -276,7 +289,7 @@ priv fn lower_when(
     let name = text_at(file, named)?
     let about = match what {
         .MovesOf { record, .. } | .ReadsOf { record, .. } => record.clone(),
-        .ChangesOfApp(_) => fail wrong(pos_of(file, id), "a change of the automaton has no record for a condition to read"),
+        .ChangesOfApp(_) | .ReadsOfApp(_) => fail wrong(pos_of(file, id), "the automaton itself has no record for a condition to read"),
     }
     if app.find_record(about) is .Some(r) && r.find_predicate(name).is_some() { return .WhenHolds(name) }
     fail wrong(pos_of(file, named), "`$about` has no predicate `$name`")

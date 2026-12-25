@@ -59,8 +59,9 @@ pub enum StepRefusal {
     Eval(EvalError),
 }
 
-/// Makes move `move_name` on `current_row`, or on nothing if it is a record's first move. Every
-/// expression reads the record before the move. The same arguments always give the same answer.
+/// Makes move `move_name` on `current_row`, or on nothing if it makes the record. Every expression
+/// reads the record before the move, which for an `Opening` move of a record that isn't there is the
+/// record type's `initial_row`. The same arguments always give the same answer.
 ///
 /// It asks neither the app's policy nor its rules: `check_invariants` and `check_step_rules` do
 /// the second.
@@ -72,7 +73,23 @@ pub fn step_move(
     inputs: Vec<temper_ir.FieldVal>,
     ctx: temper_ir.Ctx,
 ) -> Result<StepOutcome, StepRefusal> {
-    try step(app, record_name, current_row, move_name, inputs, ctx)
+    step_move_counted(app, record_name, current_row, move_name, inputs, ctx, mut 0u64)
+}
+
+/// `step_move`, with the steps its expressions took added to `spent`.
+pub fn step_move_counted(
+    app: temper_ir.AppIr,
+    record_name: str,
+    current_row: Option<temper_ir.Row>,
+    move_name: str,
+    inputs: Vec<temper_ir.FieldVal>,
+    ctx: temper_ir.Ctx,
+    mut spent: u64,
+) -> Result<StepOutcome, StepRefusal> {
+    let memo = new_memo()
+    let made = try step(app, record_name, current_row, move_name, inputs, ctx, mut memo)
+    spent += memo.work
+    made
 }
 
 priv fn step(
@@ -82,24 +99,27 @@ priv fn step(
     move_name: str,
     inputs: Vec<temper_ir.FieldVal>,
     ctx: temper_ir.Ctx,
+    mut memo: Memo,
 ) -> StepOutcome fails { StepRefusal } {
     let .Some(record) = app.find_record(record_name) else { fail .UnknownRecord("$record_name") }
     let .Some(mv) = record.find_move(move_name) else { fail .UnknownMove("$move_name") }
     check_place(mv.from, current_row)?
+    let row: Option<temper_ir.Row> = if mv.from is .Opening(_) && current_row.is_none() { record.initial_row.clone() } else { current_row.clone() }
+    if mv.from is .Opening(_) && row.is_none() { fail .IncompleteRow(record.status_field.clone()) }
     check_inputs(mv.inputs, inputs)?
     let env = EvalEnv {
-        row: match current_row { .Some(r) => .Some(r), .None => .None },
+        row: match row { .Some(r) => .Some(r), .None => .None },
         inputs,
         ctx: .Some(ctx),
     }
     for i in 0..mv.guards.len() {
-        if !holds(app.exprs, mv.guards[i].expr, env)? {
+        if !holds(app.exprs, mv.guards[i].expr, env, mut memo)? {
             fail .GuardFailed { guard_index: i, message: mv.guards[i].message.clone() }
         }
     }
-    let next_row = next_row_of(app.exprs, record, mv, current_row, env)?
+    let next_row = next_row_of(app.exprs, record, mv, row, env, mut memo)?
     let follow: Vec<EmittedFollowOn> = []
-    emit_all(app.exprs, record, mv.follow, env, mut follow)?
+    emit_all(app.exprs, record, mv.follow, next_row, env, mut memo, mut follow)?
     let old_status: Option<str> = match current_row { .Some(r) => .Some(r.status.clone()), .None => .None }
     let moved = old_status != Option.Some(next_row.status.clone())
     let arm_status_timers: Vec<temper_ir.StatusTimer> = []
@@ -115,8 +135,8 @@ priv fn step(
 
 priv fn check_place(from: temper_ir.MoveFrom, current_row: Option<temper_ir.Row>) -> () fails { StepRefusal } {
     let ok = match current_row {
-        .None => from is .FirstMove,
-        .Some(r) => match from { .FirstMove => false, .Statuses(allowed) => allowed.contains(r.status) },
+        .None => from.starts(),
+        .Some(r) => from.statuses().contains(r.status),
     }
     if ok { return }
     let actual: Option<str> = match current_row { .Some(r) => .Some(r.status.clone()), .None => .None }
@@ -143,10 +163,11 @@ priv fn next_row_of(
     mv: temper_ir.MoveIr,
     current_row: Option<temper_ir.Row>,
     env: EvalEnv,
+    mut memo: Memo,
 ) -> temper_ir.Row fails { StepRefusal } {
     let next = match current_row { .Some(r) => r.clone(), .None => temper_ir.Row.new("") }
     if mv.next_status is .Some(id) {
-        match value_of(pool, id, env)? {
+        match value_of(pool, id, env, mut memo)? {
             .VStatus(s) => next.status = s.clone(),
             other => fail .Eval(mismatch("status", other)),
         }
@@ -156,7 +177,7 @@ priv fn next_row_of(
     }
     for u in mv.updates {
         if record.find_field(u.field) is .None { fail .UnknownField(u.field.clone()) }
-        next.set(u.field, value_of(pool, u.expr, env)?)
+        next.set(u.field, value_of(pool, u.expr, env, mut memo)?)
     }
     for f in record.fields {
         let .Some(v) = next.get(f.name) else { fail .IncompleteRow(f.name.clone()) }
@@ -165,56 +186,58 @@ priv fn next_row_of(
     next
 }
 
-/// Adds what `follow` starts to `out`, in order.
+/// Adds what `follow` starts to `out`, in order. `after` is the record as the move leaves it.
 priv fn emit_all(
     pool: temper_ir.ExprPool,
     record: temper_ir.RecordIr,
     follow: Vec<temper_ir.FollowOn>,
+    after: temper_ir.Row,
     env: EvalEnv,
+    mut memo: Memo,
     mut out: Vec<EmittedFollowOn>,
 ) -> () fails { StepRefusal } {
     for f in follow {
         match f {
             .Intent { move_name, inputs } => out.push(.Intent {
                 move_name: move_name.clone(),
-                inputs: assigned(pool, inputs, env)?,
+                inputs: assigned(pool, inputs, env, mut memo)?,
             }),
             .ArmTimer { timer_name, delay_ms, inputs } => out.push(.ArmTimer {
                 timer_name: timer_name.clone(),
-                delay_ms,
+                delay_ms: wait_of(pool, record, timer_name, delay_ms, after, mut memo)?,
                 fires: fires_of(record, timer_name)?,
-                inputs: assigned(pool, inputs, env)?,
+                inputs: assigned(pool, inputs, env, mut memo)?,
             }),
             .CancelTimer { timer_name } => out.push(.CancelTimer { timer_name: timer_name.clone() }),
             .SendToRecord { target_record, target_id_expr, move_name, inputs, paths } => out.push(.SendToRecord {
                 target_record: target_record.clone(),
-                target_id: id_of(pool, target_id_expr, env)?,
+                target_id: id_of(pool, target_id_expr, env, mut memo)?,
                 move_name: move_name.clone(),
-                inputs: assigned(pool, inputs, env)?,
+                inputs: assigned(pool, inputs, env, mut memo)?,
                 paths: paths.clone(),
             }),
             .SendToApp { alias, target_record, target_id_expr, move_name, inputs, paths } => out.push(.SendToApp {
                 alias: alias.clone(),
                 target_record: target_record.clone(),
-                target_id: id_of(pool, target_id_expr, env)?,
+                target_id: id_of(pool, target_id_expr, env, mut memo)?,
                 move_name: move_name.clone(),
-                inputs: assigned(pool, inputs, env)?,
+                inputs: assigned(pool, inputs, env, mut memo)?,
                 paths: paths.clone(),
             }),
             .CallOutside { destination, inputs, paths } => out.push(.CallOutside {
                 destination: destination.clone(),
-                inputs: assigned(pool, inputs, env)?,
+                inputs: assigned(pool, inputs, env, mut memo)?,
                 paths: paths.clone(),
             }),
             .RunModule { mod_name, inputs, paths } => out.push(.RunModule {
                 mod_name: mod_name.clone(),
-                inputs: assigned(pool, inputs, env)?,
+                inputs: assigned(pool, inputs, env, mut memo)?,
                 paths: paths.clone(),
             }),
-            .If { cond, then_f, else_f } => if holds(pool, cond, env)? {
-                emit_all(pool, record, then_f, env, mut out)?
+            .If { cond, then_f, else_f } => if holds(pool, cond, env, mut memo)? {
+                emit_all(pool, record, then_f, after, env, mut memo, mut out)?
             } else {
-                emit_all(pool, record, else_f, env, mut out)?
+                emit_all(pool, record, else_f, after, env, mut memo, mut out)?
             },
         }
     }
@@ -224,10 +247,11 @@ priv fn assigned(
     pool: temper_ir.ExprPool,
     assigns: Vec<temper_ir.FieldAssign>,
     env: EvalEnv,
+    mut memo: Memo,
 ) -> Vec<temper_ir.FieldVal> fails { StepRefusal } {
     let vals: Vec<temper_ir.FieldVal> = []
     for a in assigns {
-        vals.push(temper_ir.FieldVal { name: a.field.clone(), value: value_of(pool, a.expr, env)? })
+        vals.push(temper_ir.FieldVal { name: a.field.clone(), value: value_of(pool, a.expr, env, mut memo)? })
     }
     vals
 }
@@ -237,8 +261,29 @@ priv fn fires_of(record: temper_ir.RecordIr, timer_name: str) -> str fails { Ste
     fail .UnknownTimer("$timer_name")
 }
 
-priv fn id_of(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> str fails { StepRefusal } {
-    match value_of(pool, id, env)? {
+/// How long the timer waits: what its declaration reads in the record after the move, or else
+/// `delay_ms`. A length below zero has passed already.
+priv fn wait_of(
+    pool: temper_ir.ExprPool, record: temper_ir.RecordIr, timer_name: str, delay_ms: u64, after: temper_ir.Row, mut memo: Memo,
+) -> u64 fails { StepRefusal } {
+    for t in record.timers {
+        if t.name != timer_name || t.wait.is_none() { continue }
+        let .Some(wait) = t.wait else { continue }
+        // What `memo` keeps is of the record before the move, so only its count goes on.
+        let own = new_memo()
+        own.work = memo.work
+        let waited = try value_of(pool, wait, EvalEnv { row: .Some(after), inputs: [] }, mut own)
+        memo.work = own.work
+        return match waited? {
+            .VInt(ms) => std.num.max(ms, 0).to_u64(),
+            other => fail .Eval(mismatch("int", other)),
+        }
+    }
+    delay_ms
+}
+
+priv fn id_of(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv, mut memo: Memo) -> str fails { StepRefusal } {
+    match value_of(pool, id, env, mut memo)? {
         .VId(s) => s.clone(),
         other => fail .Eval(mismatch("id", other)),
     }
@@ -248,12 +293,13 @@ priv fn value_of(
     pool: temper_ir.ExprPool,
     id: temper_ir.ExprId,
     env: EvalEnv,
+    mut memo: Memo,
 ) -> temper_ir.Value fails { StepRefusal } {
-    match move eval_expr(pool, id, env) { .Ok(v) => v, .Err(e) => fail .Eval(e) }
+    match move (try eval(pool, id, env, mut memo)) { .Ok(v) => v, .Err(e) => fail .Eval(e) }
 }
 
-priv fn holds(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv) -> bool fails { StepRefusal } {
-    match value_of(pool, id, env)? {
+priv fn holds(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv, mut memo: Memo) -> bool fails { StepRefusal } {
+    match value_of(pool, id, env, mut memo)? {
         .VBool(b) => b,
         other => fail .Eval(mismatch("bool", other)),
     }

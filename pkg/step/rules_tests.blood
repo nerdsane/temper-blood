@@ -1,5 +1,7 @@
 namespace temper_step
 
+priv fn both() -> Vec<str> { ["is_full", "asked_by_person"] }
+
 test "a predicate holds or doesn't, for this row and this caller" {
     let app = shows_app()
     let full = show_row("Selling", 10, 10)
@@ -8,9 +10,9 @@ test "a predicate holds or doesn't, for this row and this caller" {
     let hook = temper_ir.Ctx { principal: .Hook("mail"), ..by_request() }
     assert eval_predicate(app, "Show", "is_full", full, ctx) == Result.Ok(true)
     assert eval_predicate(app, "Show", "is_full", half, ctx) == Result.Ok(false)
-    assert holding_predicates(app, "Show", full, ctx) == Result.Ok(["is_full", "asked_by_person"])
-    assert holding_predicates(app, "Show", half, ctx) == Result.Ok(["asked_by_person"])
-    assert holding_predicates(app, "Show", half, hook) == Result.Ok(Vec.new<str>())
+    assert holding_predicates(app, "Show", both(), full, ctx) == Result.Ok(["is_full", "asked_by_person"])
+    assert holding_predicates(app, "Show", both(), half, ctx) == Result.Ok(["asked_by_person"])
+    assert holding_predicates(app, "Show", both(), half, hook) == Result.Ok(Vec.new<str>())
 }
 
 test "a name the app doesn't have is an error, and never a pass" {
@@ -19,7 +21,7 @@ test "a name the app doesn't have is an error, and never a pass" {
     let ctx = by_request()
     assert eval_predicate(app, "Show", "is_new", row, ctx) == Result.Err(EvalError.UnknownPredicate("is_new"))
     assert eval_predicate(app, "Play", "is_full", row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
-    assert holding_predicates(app, "Play", row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
+    assert holding_predicates(app, "Play", both(), row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
     assert check_invariants(app, "Play", row) == Result.Err(EvalError.UnknownRecord("Play"))
     assert check_step_rules(app, "Play", row, row, ctx) == Result.Err(EvalError.UnknownRecord("Play"))
 }
@@ -27,7 +29,7 @@ test "a name the app doesn't have is an error, and never a pass" {
 test "a predicate or a rule with no value is an error" {
     let app = shows_app()
     let bare = temper_ir.Row.new("Selling")
-    assert holding_predicates(app, "Show", bare, by_request()) == Result.Err(EvalError.MissingField("sold"))
+    assert holding_predicates(app, "Show", both(), bare, by_request()) == Result.Err(EvalError.MissingField("sold"))
     assert check_invariants(app, "Show", bare) == Result.Err(EvalError.MissingField("sold"))
 }
 

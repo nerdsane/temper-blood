@@ -1,0 +1,138 @@
+/// `pkg/parse/testdata/arena.qnt` on a whole node: records that open themselves and that are copied in, work done as
+/// whoever set it off, names for callers, and cases that carry something as JSON.
+namespace temper_serve
+
+priv fn arena() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("pkg/parse/testdata/arena.qnt")? }
+
+priv fn game(id: str) -> Place { Place { app: "arena", record: "Match", id: id.clone() } }
+
+priv fn hall() -> Place { Place { app: "arena", record: "Hall", id: "main" } }
+
+/// `name`, asked for by `person`, who holds no role.
+priv fn play(mut e: Engine, place: Place, person: str, name: str, inputs: str) -> Answer needs { Outside, std.sys.Clock.TestControl } {
+    ask(mut e, place, .Move { caller: Caller { person: .Some(person.clone()) }, move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
+}
+
+test "a match opens the hall by telling it, is played by its people, and goes on as them by itself" {
+    let source = provide { std.sys.Host } { arena()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        assert play(mut a, game("g"), "kim", "open", "{\"name\":\"Final\",\"hall\":\"main\"}").status == 200
+        pass(mut a, 200)
+        // Nobody made the hall. The match's message did, and it knows which match spoke.
+        assert has(look(mut a, hall()), ["\"status\":\"Counting\"", "\"stages\":{\"g\":\"Waiting\"}", "\"told\":1"])
+
+        assert play(mut a, game("g"), "kim", "join", "{}").status == 400
+        assert play(mut a, game("g"), "lee", "join", "{}").status == 200
+        assert play(mut a, game("g"), "lee", "start", "{}").status == 400
+        let started = play(mut a, game("g"), "kim", "start", "{}")
+        assert has(started.body, ["\"turn\":{\"Human\":\"kim\"}", "\"opened_by\":\"kim\""])
+
+        // Callers call this move `Fire`. The answer to a shot that misses goes past `win` to `pass_turn`.
+        assert play(mut a, game("g"), "lee", "Fire", "{\"power\":9}").status == 400
+        assert has(play(mut a, game("g"), "kim", "Fire", "{\"power\":3}").body, ["\"move\":\"Fire\""])
+        pass(mut a, 500)
+        assert has(look(mut a, game("g")), ["\"turn\":\"Bot\"", "\"shots\":[3]", "\"winner\":null"])
+        // The record says a turn is two seconds. Then its timer fires, as the person whose move armed it.
+        pass(mut a, 1_000)
+        assert has(look(mut a, game("g")), ["\"turn\":\"Bot\""])
+        pass(mut a, 1_000)
+        assert has(look(mut a, game("g")), ["\"turn\":{\"Human\":\"kim\"}"])
+        let log = ask(mut a, game("g"), .Events { caller: owner() }).body
+        assert has(log, ["\"move\":\"shoot\"", "\"move\":\"time_out\"", "\"principal\":\"person:kim\"", "\"cause\":\"timer\"", "\"chain_valid\":true"])
+
+        assert play(mut a, game("g"), "kim", "shoot", "{\"power\":9}").status == 200
+        pass(mut a, 500)
+        assert has(look(mut a, game("g")), ["\"status\":\"Done\"", "\"winner\":\"kim\"", "\"turn\":\"Nobody\"", "\"pending_effects\":0", "\"pending_timers\":0"])
+        assert has(look(mut a, hall()), ["\"g\":\"Over\"", "\"wins\":{\"kim\":1}"])
+        assert a.take_troubles() == []
+    }
+}
+
+test "a record copied in keeps its times, its status and its case, and is made once" {
+    let source = provide { std.sys.Host } { arena()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        let old = "{\"first_at\":1000,\"last_at\":5000,\"entered_at\":2000,\"place\":\"Live\",\"name\":\"Old\",\"hall\":\"main\",\"turn\":{\"Human\":\"ann\"}}"
+        let made = play(mut a, game("old"), "kim", "Import", old)
+        assert made.status == 200 && has(made.body, ["\"status\":\"Live\"", "\"created\":1000,\"updated\":5000", "\"turn\":{\"Human\":\"ann\"}"])
+        let again = play(mut a, game("old"), "kim", "Import", old)
+        assert again.status == 400 && has(again.body, ["exists already", "PlaceRefused"])
+        // What it does next is of now.
+        assert play(mut a, game("old"), "ann", "Fire", "{\"power\":1}").status == 200
+        assert has(look(mut a, game("old")), ["\"created\":1000,"]) && !look(mut a, game("old")).contains("\"updated\":5000")
+
+        for bad in ["\"Human\"", "{\"Human\":1}", "{\"Bot\":null}", "\"Ghost\"", "{\"Human\":\"a\",\"Bot\":\"b\"}", "7"] {
+            let answer = play(mut a, game("new"), "kim", "Import", old.replace("{\"Human\":\"ann\"}", bad))
+            assert answer.status == 400 && has(answer.body, ["`turn` should be one of", "InputRefused"])
+        }
+    }
+}
+
+test "a move by itself is made as whoever set it off, or on the app's account, and a Forbid on either stops it" {
+    let source = provide { std.sys.Host } { arena()? }
+    let line = "    { decide: Permit, who: CallerPerson, what: MovesOf({ record: \"Hall\", moves: [\"report\", \"tidy\"] }), when: Always },"
+    for (rule, told) in [
+        ("{ decide: Permit, who: HasRole(\"owner\"), what: MovesOf({ record: \"Hall\", moves: [\"report\"] }), when: Always },", true)
+        ("{ decide: Permit, who: CallerAgent, what: MovesOf({ record: \"Hall\", moves: [\"report\"] }), when: Always },", false)
+        ("$line { decide: Forbid, who: CallerApp, what: MovesOf({ record: \"Hall\", moves: [\"report\"] }), when: Always },", false)
+        ("$line { decide: Forbid, who: CallerPerson, what: MovesOf({ record: \"Hall\", moves: [\"report\"] }), when: Always },", false)
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+            set_clock()
+            let a = engine("a")?
+            defer Engine.close(move a)
+            let admitted = a.admit(edited(source, line, rule))
+            if admitted.status != 200 { std.test.fail_msg(admitted.body) }
+            assert play(mut a, game("g"), "kim", "open", "{\"name\":\"Final\",\"hall\":\"main\"}").status == 200
+            pass(mut a, 200)
+            assert ask(mut a, hall(), .Read { caller: owner() }).status == (if told { 200 } else { 404 })
+        }
+    }
+}
+
+test "the stream is for those an app names, if it names any" {
+    let source = provide { std.sys.Host } { arena()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        assert a.watch("arena", owner()).is_none()
+        let turned = a.watch("arena", Caller { person: .Some("kim") })
+        assert turned is .Some(answer) && answer.status == 403
+    }
+}
+
+test "an app's document has the names callers use and a schema for each case" {
+    let source = provide { std.sys.Host } { arena()? }
+    let .Ok(app) = temper_parse.parse_quint(source, 1) else { std.test.fail_msg("refused"); return }
+    let text = api_document(app)
+    assert has(text, ["/apps/arena/Match('{id}')/App.Fire\"", "/tdata/Match('{id}')/App.Import\"", "/App.open\""])
+    assert !text.contains("App.shoot") && !text.contains("App.copy_in")
+    assert has(text, [
+        "\"turn\":{\"oneOf\":[{\"type\":\"string\",\"enum\":[\"Bot\",\"Nobody\"]},{\"type\":\"object\",\"properties\":{\"Human\":",
+        "\"stages\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\",\"enum\":[\"Waiting\",\"Playing\",\"Over\"]}}",
+    ])
+}
+
+test "a map whose keys are cases is an object where none carries anything, and pairs where one does" {
+    let side: temper_ir.FieldType = .TSum { name: "Side", cases: [temper_ir.SumCase { tag: "Left", payload: .None }, temper_ir.SumCase { tag: "At", payload: .Some(.TInt) }] }
+    let ty: temper_ir.FieldType = .TMap(side, .TInt)
+    let left = temper_ir.Value.VSum { tag: "Left", payload: .None }
+    let at = temper_ir.Value.VSum { tag: "At", payload: .Some(.VInt(2)) }
+    for (value, text) in [
+        (temper_ir.Value.map([(left.clone(), .VInt(1))]), "{\"Left\":1}")
+        (temper_ir.Value.map([(left.clone(), .VInt(1)), (at, .VInt(3))]), "[[{\"At\":2},3],[\"Left\",1]]")
+    ] {
+        std.test.assert_eq("as JSON", value_json(value), text)
+        let doc = std.json.Doc.parse(text)?
+        assert value_from(doc.root(), ty) == .Some(value.clone())
+    }
+}

@@ -1,99 +1,155 @@
 namespace temper_parse
 
-/// What a parameter stands for in the expression it is read in.
-@derive(Copy, Eq)
-priv enum Role { Row, Input, Ctx, Old, New }
-
-priv struct Binding { priv name: str, priv role: Role }
-
-/// What an expression can name: the record it is about, its parameters, and a move's inputs.
-priv struct Site {
-    priv file: view File,
-    priv app: view temper_ir.AppIr,
-    priv record: view temper_ir.RecordIr,
-    priv bound: Vec<Binding>,
-    priv inputs: Vec<temper_ir.FieldDecl>,
-}
-
-/// What the name at `id` stands for, if it is a parameter.
-priv fn role_at(site: Site, id: NodeId) -> Option<Role> {
-    if shape(site.file, id) is .Name(name) {
-        for b in site.bound { if b.name == name { return .Some(b.role) } }
-    }
-    .None
-}
-
-priv fn is_role(site: Site, id: NodeId, role: Role) -> bool { role_at(site, id) is .Some(r) && r == role }
-
-priv fn lower_expr(site: Site, mut pool: temper_ir.ExprPool, id: NodeId) -> temper_ir.ExprId fails { ParseError } {
+priv fn lower_expr(site: Site, mut b: Build, id: NodeId) -> temper_ir.ExprId fails { ParseError } {
     let pos = pos_of(site.file, id)
+    if site.level > MAX_LEVEL { fail too_far(pos) }
+    if b.pool.len() > MAX_NODES { fail wrong(pos, "the automaton's expressions come to more than $MAX_NODES parts once every definition is in its place") }
+    // What takes this expression's place gives its reader what the reader wants. The rest is read plain.
+    let through = Site { level: site.level + 1, ..site }
+    let plain = wanting(through, .Plain)
     match shape(site.file, id) {
-        .Int(n) => pool.push(.Lit(.VInt(n))),
-        .Bool(b) => pool.push(.Lit(.VBool(b))),
-        .Text(s) => pool.push(.Lit(.VStr(s.clone()))),
-        .Name(name) => {
-            if role_at(site, id) is .Some(_) { fail wrong(pos, "`$name` can't stand alone: read one of its fields") }
-            pool.push(.Lit(named_value(site, name, pos)?))
-        },
-        .Dot { of, field } => pool.push(field_read(site, of, field, pos)?),
-        .Call { name, args } => lower_call(site, mut pool, id, name, args)?,
+        .Int(n) => b.pool.push(.Lit(.VInt(n))),
+        .Bool(t) => b.pool.push(.Lit(.VBool(t))),
+        .Text(s) => b.pool.push(.Lit(.VStr(s.clone()))),
+        .Name(name) => lower_name(plain, mut b, name, pos)?,
+        .Dot { of, field } => read_field(plain, mut b, of, field, pos)?,
+        .Call { name, args } => lower_call(through, mut b, id, name, args)?,
         .Negative(arg) => {
-            let arg_e = lower_expr(site, mut pool, arg)?
-            pool.push(.Unary { op: .Neg, arg: arg_e })
+            let arg_e = lower_expr(plain, mut b, arg)?
+            b.pool.push(.Unary { op: .Neg, arg: arg_e })
         },
         .Infix { op, left, right } => {
-            let left_e = lower_expr(site, mut pool, left)?
-            let right_e = lower_expr(site, mut pool, right)?
-            pool.push(.Binary { op, left: left_e, right: right_e })
+            let equal = op is .Eq | .Ne
+            let left_e = lower_expr(wanting(plain, if equal && is_option(site.file, right) { .Option } else { .Plain }), mut b, left)?
+            let right_e = lower_expr(wanting(plain, if equal && is_option(site.file, left) { .Option } else { .Plain }), mut b, right)?
+            b.pool.push(.Binary { op, left: left_e, right: right_e })
         },
         .Chain { op, links } => {
-            let all = lower_expr(site, mut pool, links[0])?
+            let all = lower_expr(plain, mut b, links[0])?
             for i in 1..links.len() {
-                let next = lower_expr(site, mut pool, links[i])?
-                all = pool.push(.Binary { op, left: all, right: next })
+                let next = lower_expr(plain, mut b, links[i])?
+                all = b.pool.push(.Binary { op, left: all, right: next })
             }
             all
         },
         .If { cond, yes, no } => {
-            let cond_e = lower_expr(site, mut pool, cond)?
-            let then_e = lower_expr(site, mut pool, yes)?
-            let else_e = lower_expr(site, mut pool, no)?
-            pool.push(.If { cond: cond_e, then_e, else_e })
+            let cond_e = lower_expr(plain, mut b, cond)?
+            let then_e = lower_expr(through, mut b, yes)?
+            let else_e = lower_expr(through, mut b, no)?
+            b.pool.push(.If { cond: cond_e, then_e, else_e })
         },
-        .List(items) => pool.push(.MakeList(lower_all(site, mut pool, items)?)),
+        .Block { vals, body } => {
+            let place = bind_vals(mut b, site.file, site.place, vals)
+            lower_expr(seeing(through, place), mut b, body)?
+        },
+        .Match { of, arms } => {
+            let taken = match_arms(plain, mut b, of, arms, pos)?
+            let last = taken[taken.len() - 1]
+            let all = lower_expr(seeing(through, last.spot.place), mut b, last.spot.node)?
+            for i in 1..taken.len() {
+                let arm = taken[taken.len() - 1 - i]
+                let then_e = lower_expr(seeing(through, arm.spot.place), mut b, arm.spot.node)?
+                all = b.pool.push(.If { cond: arm.cond, then_e, else_e: all })
+            }
+            all
+        },
+        .List(items) => {
+            let all = lower_all(plain, mut b, items)?
+            b.pool.push(.MakeList(all))
+        },
         .Record { .. } | .Lambda { .. } | .Applied { .. } | .Sum(_) | .Mapping { .. } =>
             fail wrong(pos, "expected a value: a number, a text, a bool, a status, an id, an option, a list, a set or a map"),
     }
 }
 
-priv fn lower_all(
-    site: Site, mut pool: temper_ir.ExprPool, ids: Vec<NodeId>,
-) -> Vec<temper_ir.ExprId> fails { ParseError } {
+priv fn lower_all(site: Site, mut b: Build, ids: Vec<NodeId>) -> Vec<temper_ir.ExprId> fails { ParseError } {
     let all: Vec<temper_ir.ExprId> = Vec.with_capacity(ids.len())
-    for id in ids { all.push(lower_expr(site, mut pool, id)?) }
+    for id in ids { all.push(lower_expr(site, mut b, id)?) }
     all
 }
 
-/// `None`, or a status of the record.
-priv fn named_value(site: Site, name: str, pos: Pos) -> temper_ir.Value fails { ParseError } {
-    if name == "None" { return .VNone }
-    let status = bare_name(name)
-    if status != name && name != "${site.record.module_name}::$status" { fail wrong(pos, "unknown name `$name`") }
-    if !site.record.statuses.contains(status) { fail wrong(pos, "unknown name `$name`") }
-    .VStatus(status)
+/// Whether the node at `id` is an option written out.
+priv fn is_option(file: File, id: NodeId) -> bool { is_name(file, id, "None") || arg_of(file, id, "Some").is_some() }
+
+/// `e`, worked out once however often it is read. What reads nothing costs nothing to repeat.
+priv fn once(mut b: Build, e: temper_ir.ExprId, depth: u32) -> temper_ir.ExprId {
+    if b.pool.node(e).operands().is_empty() || b.pool.node(e) is .Once { .. } { return e }
+    b.pool.push(.Once { expr: e, depth })
 }
 
-/// `t.sold`, `i.seats`, `c.now`, `old.sold` or `new.sold`.
-priv fn field_read(site: Site, of: NodeId, field: str, pos: Pos) -> temper_ir.ExprNode fails { ParseError } {
-    let .Some(role) = role_at(site, of) else { fail wrong(pos, "nothing here has a field `$field`") }
+// ---- Names
+
+/// A parameter, a `val`, a constant, `None`, a status of the record or a case of a sum type.
+priv fn lower_name(site: Site, mut b: Build, name: str, pos: Pos) -> temper_ir.ExprId fails { ParseError } {
+    if seen(b, site.place, name) is .Some(i) {
+        match b.scopes[i].means {
+            .Role(_) => fail wrong(pos, "`$name` can't stand alone: read one of its fields"),
+            .Expr(e) => return e,
+            .Later { node, place, want } => {
+                let e = lower_expr(wanting(seeing(site, place), want), mut b, node)?
+                let kept = once(mut b, e, place.depth)
+                b.scopes[i].means = .Expr(kept)
+                return kept
+            },
+        }
+    }
+    if name == "None" { return b.pool.push(.Lit(.VNone)) }
+    if status_named(site, name) is .Some(status) { return b.pool.push(.Lit(.VStatus(status.clone()))) }
+    if find_constant(site.file, site.place.home, name) is .Some(f) {
+        return lower_expr(seeing(site, Place { home: f.home, scope: 0, depth: 0 }), mut b, found_decl(site.file, f).body)?
+    }
+    let .Some(found) = find_case(site.file, site.place.home, name) else { fail wrong(pos, "unknown name `$name`") }
+    make_case(site, mut b, found, .None, pos)?
+}
+
+/// The status of the record that `name` is where it is read. The automaton's module can name one bare.
+priv fn status_named(site: Site, name: str) -> Option<str> {
+    let bare = bare_name(name)
+    if !site.record.statuses.contains(bare) { return .None }
+    let here = site.file.modules[site.place.home]
+    let ours = name == "${site.record.module_name}::$bare"
+        || bare == name && (here.name == site.record.module_name || val_of(here, "record").is_none())
+    if ours { .Some(bare) } else { .None }
+}
+
+/// A value of the case at `found`, carrying `payload`.
+priv fn make_case(
+    site: Site, mut b: Build, found: FoundCase, payload: Option<NodeId>, pos: Pos,
+) -> temper_ir.ExprId fails { ParseError } {
+    let case = cases_of(site.file, found_decl(site.file, found.ty))[found.case]
+    if is_status_type(site.file, site.record, found.ty) { return b.pool.push(.Lit(.VStatus(case.name.clone()))) }
+    let held: Option<temper_ir.ExprId> = .None
+    match payload {
+        .Some(node) => {
+            let .Some(ty) = case.payload else { fail wrong(pos, "`${case.name}` carries no value") }
+            held = .Some(lower_expr(wanting(site, want_of(site.file, ty)), mut b, node)?)
+        },
+        .None => if case.payload.is_some() { fail wrong(pos, "`${case.name}` carries a value, as `${case.name}(..)`") },
+    }
+    let ty = sum_type(site.file, found.ty)?
+    b.pool.push(.MakeSum { ty, tag: case.name.clone(), payload: held })
+}
+
+/// `t.sold`, `i.seats`, `c.now`, `old.sold` or `new.sold`, or a field of a record written out.
+priv fn read_field(site: Site, mut b: Build, of: NodeId, field: str, pos: Pos) -> temper_ir.ExprId fails { ParseError } {
+    if role_at(site, mut b, of)? is .Some(role) { return b.pool.push(field_node(site, b, role, field, pos)?) }
+    let at = resolve(site, mut b, of)?
+    let .Record { base, entries } = shape(site.file, at.node) else { fail wrong(pos, "nothing here has a field `$field`") }
+    if setting(entries.view_of(), field) is .Some(value) { return lower_expr(seeing(site, at.place), mut b, value)? }
+    let .Some(from) = base else { fail wrong(pos, "nothing here has a field `$field`") }
+    read_field(Site { level: site.level + 1, ..seeing(site, at.place) }, mut b, from, field, pos)?
+}
+
+priv fn field_node(site: Site, b: Build, role: Role, field: str, pos: Pos) -> temper_ir.ExprNode fails { ParseError } {
     match role {
         .Input => {
-            for f in site.inputs { if f.name == field { return .InputField(field.clone()) } }
+            for f in b.inputs { if f.name == field { return .InputField(field.clone()) } }
             fail wrong(pos, "this move's input has no field `$field`")
         },
-        .Ctx => {
-            if field != "now" { fail wrong(pos, "the context has no field `$field` here") }
-            .CtxNow
+        .Ctx => match field {
+            "now" => .CtxNow,
+            "own_id" => .CtxOwnId,
+            _ => fail wrong(pos, "the context has no field `$field` here"),
         },
         .Row => if field == site.record.status_field { .RowStatus } else { .RowField(row_field(site, field, pos)?) },
         .Old => if field == site.record.status_field { .OldStatus } else { .OldField(row_field(site, field, pos)?) },
@@ -106,104 +162,372 @@ priv fn row_field(site: Site, field: str, pos: Pos) -> str fails { ParseError } 
     field.clone()
 }
 
+// ---- Matches
+
+/// One arm of a match: it is taken where `cond` holds and no arm before it was. The last one's
+/// `cond` is never read.
+@derive(Copy)
+priv struct TakenArm { priv cond: temper_ir.ExprId, priv spot: Spot }
+
+/// The arms of a match in order. They cover every case, so the last is what is left.
+priv fn match_arms(site: Site, mut b: Build, of: NodeId, arms: Vec<Arm>, pos: Pos) -> Vec<TakenArm> fails { ParseError } {
+    let file = site.file
+    let optional = arms.any { a => a.pattern is .Tag(name) && (name == "Some" || name == "None") }
+    let whole = lower_expr(wanting(site, if optional { .Option } else { .Plain }), mut b, of)?
+    let subject = once(mut b, whole, site.place.depth)
+    let taken: Vec<TakenArm> = []
+    // The cases that no arm has taken yet, once one says which type this is.
+    let left: Option<Vec<str>> = if optional { .Some(["Some", "None"]) } else { .None }
+    let rest = false
+    for arm in arms {
+        if rest { fail wrong(arm.pos, "nothing is left for this arm: `_` before it takes everything") }
+        let cond = subject
+        let carried: Option<temper_ir.ExprNode> = .None
+        match arm.pattern {
+            .Rest => { rest = true },
+            .Written(node) => {
+                let value = lower_expr(site, mut b, node)?
+                cond = b.pool.push(.Binary { op: .Eq, left: subject, right: value })
+            },
+            .Tag(name) => {
+                let tag = bare_name(name)
+                if optional {
+                    if tag != "Some" && tag != "None" { fail wrong(arm.pos, "`$name` isn't a case of an option") }
+                    cond = b.pool.push(.Unary { op: .IsSome, arg: subject })
+                    if tag == "Some" { carried = .Some(.Unwrap(subject)) } else { cond = b.pool.push(.Unary { op: .Not, arg: cond }) }
+                } else {
+                    let .Some(found) = find_case(file, site.place.home, name) else { fail wrong(arm.pos, "unknown name `$name`") }
+                    let cases = cases_of(file, found_decl(file, found.ty))
+                    if left.is_none() { left = .Some([c.name.clone() for c in cases]) }
+                    if is_status_type(file, site.record, found.ty) {
+                        let status = b.pool.push(.Lit(.VStatus(tag.clone())))
+                        cond = b.pool.push(.Binary { op: .Eq, left: subject, right: status })
+                    } else {
+                        cond = b.pool.push(.SumIs { val: subject, tag: tag.clone() })
+                    }
+                    if cases[found.case].payload.is_some() { carried = .Some(.SumPayload { val: subject, tag: tag.clone() }) }
+                }
+                let waiting = left ?? []
+                if !waiting.contains(tag) {
+                    fail wrong(arm.pos, "`$name` has an arm already, or is of another type than the arms before it")
+                }
+                waiting.retain { w => w != tag }
+                left = .Some(waiting)
+            },
+        }
+        let place = site.place
+        match arm.binds {
+            .Some(name) => {
+                let .Some(node) = carried else { fail wrong(arm.pos, "this case carries no value to call `$name`") }
+                if name != "_" {
+                    let held = b.pool.push(node.clone())
+                    place = bind(mut b, place, name, .Expr(held))
+                }
+            },
+            .None => if carried.is_some() { fail wrong(arm.pos, "this case carries a value: name it, or write `_` for it") },
+        }
+        taken.push(TakenArm { cond, spot: Spot { place, node: arm.body } })
+    }
+    if !rest {
+        let .Some(waiting) = left else { fail wrong(pos, "a `match` on a value written out needs an arm `_` for the rest") }
+        if !waiting.is_empty() { fail wrong(pos, "this `match` has no arm for `${waiting[0]}`") }
+    }
+    taken
+}
+
+// ---- Calls
+
 priv fn lower_call(
-    site: Site, mut pool: temper_ir.ExprPool, id: NodeId, name: str, args: Vec<NodeId>,
+    site: Site, mut b: Build, id: NodeId, name: str, args: Vec<NodeId>,
 ) -> temper_ir.ExprId fails { ParseError } {
     let pos = pos_of(site.file, id)
+    let plain = wanting(site, .Plain)
     if about_caller(name) is .Some(node) {
-        if args.len() != 1 || !is_role(site, args[0], .Ctx) { fail wrong(pos, "`$name` takes the context alone") }
-        return pool.push(node.clone())
+        if args.len() != 1 || !is_role(site, mut b, args[0], .Ctx)? { fail wrong(pos, "`$name` takes the context alone") }
+        if name == "acting_for" && site.want is .User { return b.pool.push(.CtxUser) }
+        return b.pool.push(node.clone())
+    }
+    if name == "person_of" {
+        if args.len() == 1 && shape(site.file, args[0]) is .Dot { of, field } && field == "principal" && is_role(site, mut b, of, .Ctx)? {
+            return b.pool.push(.CtxUser)
+        }
+        fail wrong(pos, "`person_of` takes the caller, as `person_of(c.principal)`")
     }
     if name == "agent_kind" || name == "agent_kind_is" {
-        if args.len() != 2 || !is_role(site, args[0], .Ctx) { fail wrong(pos, "`$name` takes the context and a kind") }
-        return pool.push(.CtxAgentKindIs(listed_text(site.file, site.app.agent_kinds, args[1], "agent_kinds")?))
+        if args.len() != 2 || !is_role(site, mut b, args[0], .Ctx)? { fail wrong(pos, "`$name` takes the context and a kind") }
+        return b.pool.push(.CtxAgentKindIs(listed_text(site.file, site.app.agent_kinds, args[1], "agent_kinds")?))
     }
-    let unary: Option<temper_ir.UnaryOp> = match name {
-        "not" => .Some(.Not),
-        "is_some" => .Some(.IsSome),
-        "Some" => .Some(.MakeSome),
+    let unary: Option<(temper_ir.UnaryOp, Want)> = match name {
+        "not" => .Some((.Not, .Plain)),
+        "is_some" => .Some((.IsSome, .Option)),
+        // An option of an option is never what is meant.
+        "Some" => .Some((.MakeSome, .User)),
         _ => .None,
     }
-    if unary is .Some(op) {
+    if unary is .Some((op, want)) {
         if args.len() != 1 { fail wrong(pos, "`$name` takes one value") }
-        let arg = lower_expr(site, mut pool, args[0])?
-        return pool.push(.Unary { op, arg })
+        let arg = lower_expr(wanting(site, want), mut b, args[0])?
+        return b.pool.push(.Unary { op, arg })
     }
     if name == "or_else" {
         if args.len() != 2 { fail wrong(pos, "`or_else` takes an option and what stands in for `None`") }
-        let opt = lower_expr(site, mut pool, args[0])?
-        let fallback = lower_expr(site, mut pool, args[1])?
-        return pool.push(.OrElse { opt, fallback })
+        let opt = lower_expr(wanting(site, .Option), mut b, args[0])?
+        let fallback = lower_expr(plain, mut b, args[1])?
+        return b.pool.push(.OrElse { opt, fallback })
     }
-    if duration_of(site.file, id)? is .Some(ms) { return pool.push(.Lit(.VInt(ms))) }
-    if site.record.find_predicate(name) is .Some(predicate) {
-        if args.len() != 2 || !is_role(site, args[0], .Row) || !is_role(site, args[1], .Ctx) {
-            fail wrong(pos, "`$name` takes this move's record and context")
-        }
-        return predicate.expr
+    if site.record.find_predicate(name) is .Some(predicate) && args.len() == 2 {
+        // The record's own condition, read already.
+        if is_role(site, mut b, args[0], .Row)? && is_role(site, mut b, args[1], .Ctx)? { return predicate.expr }
     }
-    lower_collection(site, mut pool, pos, name, args)?
+    if find_def(site.file, site.place.home, name) is .Some(f) {
+        let d = found_decl(site.file, f)
+        let place = put_in_place(site, mut b, f, args, pos)?
+        let want: Want = if d.kind is .Def { result: .Some(ty), .. } { want_of(site.file, ty) } else { site.want }
+        return lower_expr(wanting(seeing(site, place), want), mut b, d.body)?
+    }
+    if lower_number(plain, mut b, pos, name, args)? is .Some(e) { return e }
+    if lower_lambda_call(plain, mut b, pos, name, args)? is .Some(e) { return e }
+    if !is_function(name) && find_case(site.file, site.place.home, name) is .Some(found) {
+        if args.len() != 1 { fail wrong(pos, "`$name` carries one value") }
+        return make_case(plain, mut b, found, .Some(args[0]), pos)?
+    }
+    lower_collection(site, mut b, pos, name, args)?
 }
 
-/// What each function on a list, a set or a map takes. A record's own predicate of the same name
-/// comes before one of these.
+/// The library's functions on numbers, times and text, or `.None` for any other.
+priv fn lower_number(
+    site: Site, mut b: Build, pos: Pos, name: str, args: Vec<NodeId>,
+) -> Option<temper_ir.ExprId> fails { ParseError } {
+    if unit_of(name) is .Some(unit) {
+        if args.len() != 1 { fail wrong(pos, "`$name` takes one number") }
+        if shape(site.file, args[0]) is .Int(n) { return .Some(b.pool.push(.Lit(.VInt(length_of_time(n, unit, pos)?)))) }
+        let count = lower_expr(site, mut b, args[0])?
+        let ms = b.pool.push(.Lit(.VInt(unit)))
+        return .Some(b.pool.push(.Binary { op: .Mul, left: count, right: ms }))
+    }
+    if name == "as_text" {
+        if args.len() != 1 { fail wrong(pos, "`as_text` takes one value") }
+        let arg = lower_expr(wanting(site, .User), mut b, args[0])?
+        return .Some(b.pool.push(.AsText(arg)))
+    }
+    if name == "format" {
+        if args.len() != 2 { fail wrong(pos, "`format` takes a text and a list of texts") }
+        let template = text_at(site.file, args[0])?
+        let parts = lower_all(site, mut b, list_at(site.file, args[1])?.to_vec())?
+        let holes = template.split("{}").len() - 1
+        if holes != parts.len() { fail wrong(pos, "`format` has $holes places to fill and ${parts.len()} texts") }
+        return .Some(b.pool.push(.Format { template, parts }))
+    }
+    if !(name is "after" | "between" | "larger" | "smaller" | "minus_stop_at_zero") { return .None }
+    if args.len() != 2 { fail wrong(pos, "`$name` takes two values") }
+    let first = lower_expr(site, mut b, args[0])?
+    let second = lower_expr(site, mut b, args[1])?
+    if name == "after" { return .Some(b.pool.push(.Binary { op: .Add, left: first, right: second })) }
+    let left = once(mut b, first, site.place.depth)
+    let right = once(mut b, second, site.place.depth)
+    let more = b.pool.push(.Binary { op: .Ge, left, right })
+    let (then_e, else_e) = match name {
+        "larger" => (left, right),
+        "smaller" => (right, left),
+        _ => {
+            let ahead = b.pool.push(.Binary { op: .Sub, left, right })
+            let behind = if name == "between" { b.pool.push(.Binary { op: .Sub, left: right, right: left }) } else { b.pool.push(.Lit(.VInt(0))) }
+            (ahead, behind)
+        },
+    }
+    .Some(b.pool.push(.If { cond: more, then_e, else_e }))
+}
+
+/// What each function on a list, a set or a map takes. A definition of the source's own of the same
+/// name comes before one of these.
 priv fn collection_takes(name: str) -> Option<(u64, str)> {
     match name {
         "length" | "size" => .Some((1, "a list, a set, a map or a text")),
         "head" | "tail" => .Some((1, "a list")),
         "keys" => .Some((1, "a map")),
         "append" => .Some((2, "a list and an item")),
+        "concat" => .Some((2, "two lists")),
+        "nth" => .Some((2, "a list and a place in it")),
         "contains" => .Some((2, "a list, a set or a map, and an item or a key")),
         "in" => .Some((2, "an item and a set or a list")),
-        "union" | "exclude" => .Some((2, "two sets")),
+        "union" | "exclude" | "intersect" | "subseteq" => .Some((2, "two sets")),
         "add" => .Some((2, "a set and an item")),
         "has" | "get" | "remove" => .Some((2, "a map and a key")),
-        "put" => .Some((3, "a map, a key and a value")),
+        "put" | "set" => .Some((3, "a map, a key and a value")),
         _ => .None,
     }
 }
 
+priv fn is_function(name: str) -> bool { name is "Set" | "List" | "Map" || collection_takes(name).is_some() }
+
 /// `Set(..)`, `List(..)` or `Map(..)`, or a function on one.
 priv fn lower_collection(
-    site: Site, mut pool: temper_ir.ExprPool, pos: Pos, name: str, args: Vec<NodeId>,
+    site: Site, mut b: Build, pos: Pos, name: str, args: Vec<NodeId>,
 ) -> temper_ir.ExprId fails { ParseError } {
+    let plain = wanting(site, .Plain)
+    let user = wanting(site, .User)
     if name == "Map" {
         let entries: Vec<(temper_ir.ExprId, temper_ir.ExprId)> = []
         for a in args {
             let (key, value) = map_entry(site.file, a)?
-            let key_e = lower_expr(site, mut pool, key)?
-            entries.push((key_e, lower_expr(site, mut pool, value)?))
+            let key_e = lower_expr(user, mut b, key)?
+            entries.push((key_e, lower_expr(plain, mut b, value)?))
         }
-        return pool.push(.MakeMap(entries))
+        return b.pool.push(.MakeMap(entries))
     }
     if name == "Set" || name == "List" {
-        let items = lower_all(site, mut pool, args)?
-        return pool.push(if name == "Set" { .MakeSet(items) } else { .MakeList(items) })
+        let items = lower_all(user, mut b, args)?
+        return b.pool.push(if name == "Set" { .MakeSet(items) } else { .MakeList(items) })
     }
     let .Some((count, takes)) = collection_takes(name) else { fail wrong(pos, "unknown function `$name`") }
     if args.len() != count { fail wrong(pos, "`$name` takes $takes") }
-    let a = lower_all(site, mut pool, args)?
-    pool.push(match name {
-        "length" | "size" => .CollLen(a[0]),
-        "head" => .ListHead(a[0]),
-        "tail" => .ListTail(a[0]),
-        "keys" => .MapKeys(a[0]),
-        "append" => .ListAppend { list: a[0], item: a[1] },
-        "contains" | "has" => .CollContains { coll: a[0], item: a[1] },
-        "in" => .CollContains { coll: a[1], item: a[0] },
-        "union" => .SetUnion { left: a[0], right: a[1] },
-        "exclude" => .SetDiff { left: a[0], right: a[1] },
-        "add" => .SetAdd { set: a[0], item: a[1] },
-        "get" => .MapGet { map: a[0], key: a[1] },
-        "remove" => .MapRemove { map: a[0], key: a[1] },
-        _ => .MapPut { map: a[0], key: a[1], val: a[2] },
-    })
+    let a: Vec<temper_ir.ExprId> = []
+    for i in 0..args.len() { a.push(lower_expr(if i == 0 && name != "in" { plain } else { user }, mut b, args[i])?) }
+    match name {
+        "get" => {
+            let found = b.pool.push(.MapGet { map: a[0], key: a[1] })
+            as_wanted(site, mut b, found, a[0])
+        },
+        "head" => {
+            let found = b.pool.push(.ListHead(a[0]))
+            as_wanted(site, mut b, found, a[0])
+        },
+        // Quint's `set` changes a key the map has, and says nothing of one it hasn't.
+        "set" => {
+            for i in 0..2 { a[i] = once(mut b, a[i], site.place.depth) }
+            let has = b.pool.push(.CollContains { coll: a[0], item: a[1] })
+            let nothing = b.pool.push(.Lit(.VNone))
+            let missing = b.pool.push(.Unwrap(nothing))
+            let val = b.pool.push(.If { cond: has, then_e: a[2], else_e: missing })
+            b.pool.push(.MapPut { map: a[0], key: a[1], val })
+        },
+        // The items of the first that the second has, and whether that is all of them.
+        "intersect" | "subseteq" => {
+            let slot = site.place.depth
+            let item = b.pool.push(.Local { slot, of: .Item(a[0]) })
+            let body = b.pool.push(.CollContains { coll: a[1], item })
+            b.pool.push(.Each { kind: if name == "intersect" { .Filter } else { .All }, coll: a[0], slot, body })
+        },
+        "length" | "size" => b.pool.push(.CollLen(a[0])),
+        "tail" => b.pool.push(.ListTail(a[0])),
+        "keys" => b.pool.push(.MapKeys(a[0])),
+        "append" => b.pool.push(.ListAppend { list: a[0], item: a[1] }),
+        "concat" => b.pool.push(.ListConcat { left: a[0], right: a[1] }),
+        "nth" => b.pool.push(.ListAt { list: a[0], index: a[1] }),
+        "contains" | "has" => b.pool.push(.CollContains { coll: a[0], item: a[1] }),
+        "in" => b.pool.push(.CollContains { coll: a[1], item: a[0] }),
+        "union" => b.pool.push(.SetUnion { left: a[0], right: a[1] }),
+        "exclude" => b.pool.push(.SetDiff { left: a[0], right: a[1] }),
+        "add" => b.pool.push(.SetAdd { set: a[0], item: a[1] }),
+        "remove" => b.pool.push(.MapRemove { map: a[0], key: a[1] }),
+        _ => b.pool.push(.MapPut { map: a[0], key: a[1], val: a[2] }),
+    }
+}
+
+/// `found`, an option of what the collection `coll` holds, as the reader wants it. Where `coll`
+/// holds options, the value itself is one.
+priv fn as_wanted(site: Site, mut b: Build, found: temper_ir.ExprId, coll: temper_ir.ExprId) -> temper_ir.ExprId {
+    if site.want is .Option && !holds_options(site, b, coll) { return found }
+    b.pool.push(.Unwrap(found))
+}
+
+/// Whether the list or the map `coll` is known to hold options.
+priv fn holds_options(site: Site, b: Build, coll: temper_ir.ExprId) -> bool {
+    match type_of_field(site, b, coll) {
+        .Some(.TMap(_, .TOpt(_))) | .Some(.TList(.TOpt(_))) => true,
+        _ => false,
+    }
+}
+
+/// The type `e` is declared with, if it reads a field or an input.
+priv fn type_of_field(site: Site, b: Build, e: temper_ir.ExprId) -> Option<temper_ir.FieldType> {
+    match b.pool.node(e) {
+        .Once { expr, .. } => type_of_field(site, b, expr),
+        .RowField(name) | .OldField(name) | .NewField(name) => .Some(site.record.find_field(name)?.ty.clone()),
+        .InputField(name) => {
+            for f in b.inputs { if f.name == name { return .Some(f.ty.clone()) } }
+            .None
+        },
+        .CtxOwnId => .Some(.TId(site.record.name.clone())),
+        _ => .None,
+    }
 }
 
 /// The two sides of `key -> value`.
 priv fn map_entry(file: File, id: NodeId) -> (NodeId, NodeId) fails { ParseError } {
     if shape(file, id) is .Mapping { key, value } { return (key, value) }
     fail wrong(pos_of(file, id), "a map is written `Map(key -> value)`")
+}
+
+// ---- Lambdas
+
+/// What is worked out for each item: `body`, with a name for each of `params`.
+priv struct Body { priv place: Place, priv params: Vec<str>, priv body: NodeId }
+
+/// The lambda at `id` of `count` parameters, or the definition it names.
+priv fn body_at(site: Site, id: NodeId, count: u64, what: str) -> Body fails { ParseError } {
+    let pos = pos_of(site.file, id)
+    let found = match shape(site.file, id) {
+        .Lambda { params, body } => Body { place: site.place, params: params.clone(), body },
+        .Name(name) => {
+            let f = find_def(site.file, site.place.home, name) ?? fail wrong(pos, "no definition is named `$name`")
+            let d = found_decl(site.file, f)
+            Body { place: Place { home: f.home, scope: 0, depth: site.place.depth }, params: [p.name.clone() for p in params_of(d)], body: d.body }
+        },
+        _ => fail wrong(pos, "`$what` takes what to do with each item, as `x => x > 0`"),
+    }
+    if found.params.len() != count { fail wrong(pos, "`$what` gives $count values here, not ${found.params.len()}") }
+    found
+}
+
+/// `forall`, `filter`, `fold` and the like, or `.None` for any other function.
+priv fn lower_lambda_call(
+    site: Site, mut b: Build, pos: Pos, name: str, args: Vec<NodeId>,
+) -> Option<temper_ir.ExprId> fails { ParseError } {
+    let slot = site.place.depth
+    let kind: Option<temper_ir.EachKind> = match name {
+        "forall" => .Some(.All),
+        "exists" => .Some(.Any),
+        "filter" | "select" => .Some(.Filter),
+        "map" => .Some(.Map),
+        "mapBy" => .Some(.MapBy),
+        _ => .None,
+    }
+    if kind is .Some(k) {
+        if args.len() != 2 { fail wrong(pos, "`$name` takes a set or a list, and what to do with each item") }
+        let coll = lower_expr(site, mut b, args[0])?
+        let each = body_at(site, args[1], 1, name)?
+        let item = b.pool.push(.Local { slot, of: .Item(coll) })
+        let place = bind(mut b, each.place, each.params[0], .Expr(item))
+        let body = lower_expr(seeing(site, Place { depth: slot + 1, ..place }), mut b, each.body)?
+        return .Some(b.pool.push(.Each { kind: k, coll, slot, body }))
+    }
+    if name == "fold" || name == "foldl" {
+        if args.len() != 3 { fail wrong(pos, "`$name` takes a set or a list, where to begin, and what to do with each item") }
+        let coll = lower_expr(site, mut b, args[0])?
+        let init = lower_expr(site, mut b, args[1])?
+        let each = body_at(site, args[2], 2, name)?
+        let total = b.pool.push(.Local { slot, of: .Total(init) })
+        let item = b.pool.push(.Local { slot: slot + 1, of: .Item(coll) })
+        let outer = bind(mut b, each.place, each.params[0], .Expr(total))
+        let place = bind(mut b, outer, each.params[1], .Expr(item))
+        let body = lower_expr(seeing(site, Place { depth: slot + 2, ..place }), mut b, each.body)?
+        return .Some(b.pool.push(.Fold { coll, init, total: slot, slot: slot + 1, body }))
+    }
+    if name == "setBy" {
+        if args.len() != 3 { fail wrong(pos, "`setBy` takes a map, a key, and what to do with its value") }
+        let whole = lower_expr(site, mut b, args[0])?
+        let map = once(mut b, whole, slot)
+        let at = lower_expr(wanting(site, .User), mut b, args[1])?
+        let key = once(mut b, at, slot)
+        let each = body_at(site, args[2], 1, name)?
+        let found = b.pool.push(.MapGet { map, key })
+        let old = b.pool.push(.Unwrap(found))
+        let place = bind(mut b, each.place, each.params[0], .Expr(old))
+        let val = lower_expr(seeing(site, place), mut b, each.body)?
+        return .Some(b.pool.push(.MapPut { map, key, val }))
+    }
+    .None
 }
 
 /// What a function of the context alone reads. A module's answer has the cause of every other
@@ -214,13 +538,14 @@ priv fn about_caller(name: str) -> Option<temper_ir.ExprNode> {
         "by_timer" => .Some(.CtxCauseIs(.ByTimer)),
         "by_intent" => .Some(.CtxCauseIs(.ByIntent)),
         "by_message" => .Some(.CtxCauseIs(.ByMessage)),
-        "by_effect_answer" | "by_module_answer" => .Some(.CtxCauseIs(.ByEffectAnswer)),
+        "by_effect_answer" | "by_module_answer" | "by_effect" => .Some(.CtxCauseIs(.ByEffectAnswer)),
         "is_person" => .Some(.CtxIsPerson),
         "is_agent" => .Some(.CtxIsAgent),
         "acting_for" => .Some(.CtxActingFor),
-        "caller_user" => .Some(.CtxUser),
+        "caller_user" | "set_by" => .Some(.CtxUser),
         "now" => .Some(.CtxNow),
         "own_id" => .Some(.CtxOwnId),
+        "sender" => .Some(.CtxSender),
         _ => .None,
     }
 }

@@ -191,7 +191,7 @@ test "a field given another type is refused" {
     assert_update_issue("nums", "t.nums.append(i.s)", "`append` takes int here, and gets the input `s` (str)")
     assert_update_issue("tags", "t.names", "the field `tags` should be Set[str], and is the field `names` (List[str])")
     assert_update_issue("load", "t.load.put(i.s, i.s)", "`put` takes int here, and gets the input `s` (str)")
-    assert_update_issue("count", "t.load.get(i.s)", "the field `count` should be int, and is a value (Option[int])")
+    assert_update_issue("title", "t.load.get(i.s)", "the field `title` should be str, and is a value (int)")
     assert_update_issue("at", "i.n", "the field `at` should be Time, and is the input `n` (int)")
     assert issues_with("title: \"\", count: 0, on: false, at: now(c)", "title: 5, count: 0, on: false, at: now(c)")
         == ["`make`: the field `title` should be str, and is `5` (int)"]

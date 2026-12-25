@@ -3,7 +3,7 @@ namespace temper_parse
 // What a record module declares, before any expression in it is read. Every record is declared
 // before the first move is lowered, so a move can name a record of a later module.
 
-/// How long a timer waits. The IR keeps it on each `ArmTimer`.
+/// How long a timer waits. The IR keeps it on each `ArmTimer`. One whose record says it waits 0 here.
 priv struct Wait { priv timer: str, priv ms: u64 }
 
 priv struct NamedPaths { priv name: str, priv paths: temper_ir.EffectPaths }
@@ -14,7 +14,8 @@ priv struct Extra { priv waits: Vec<Wait>, priv paths: Vec<NamedPaths> }
 priv struct Declared { priv record: temper_ir.RecordIr, priv extra: Extra }
 
 /// The record type of `module`, its moves with no guard, update or follow-on yet.
-priv fn declare_record(file: File, module: Module, record_decl: NodeId) -> Declared fails { ParseError } {
+priv fn declare_record(file: File, home: u64, record_decl: NodeId) -> Declared fails { ParseError } {
+    let module = file.modules[home]
     let named = settings(file, record_decl, "a record", ["name", "status"])?
     let status_node = need(file, record_decl, named, "status")?
     let row = row_type(file, module)?
@@ -26,7 +27,7 @@ priv fn declare_record(file: File, module: Module, record_decl: NodeId) -> Decla
     let fields: Vec<temper_ir.FieldDecl> = []
     for e in row {
         if e.name == status_field { continue }
-        fields.push(temper_ir.FieldDecl { name: e.name.clone(), ty: field_type(file, module, status_name, e.value)? })
+        fields.push(temper_ir.FieldDecl { name: e.name.clone(), ty: field_type(file, home, status_name, e.value)? })
     }
     let record = temper_ir.RecordIr {
         module_name: module.name.clone(),
@@ -42,8 +43,14 @@ priv fn declare_record(file: File, module: Module, record_decl: NodeId) -> Decla
         timers: [],
         status_timers: [],
     }
-    declare_moves(file, module, status_name, mut record)?
-    if val_of(module, "initial") is .Some(id) { record.initial_row = .Some(initial_row(file, record, id)?) }
+    declare_moves(file, home, status_name, mut record)?
+    for id in listed(file, module, "wire_names")? { name_for_callers(file, mut record, id)? }
+    let opens = record.moves.any { m => m.from is .Opening(_) }
+    if val_of(module, "initial") is .Some(id) {
+        record.initial_row = .Some(initial_row(file, home, record, opens, id)?)
+    } else if opens {
+        fail wrong(module.pos, "a move from `Opening([..])` needs `pure val initial: Row`, the record it finds where there is none")
+    }
     let waits = declare_timers(file, module, mut record)?
     for id in listed(file, module, "marks")? { record.marks.push(lower_mark(file, record, id)?) }
     let paths: Vec<NamedPaths> = []
@@ -62,32 +69,46 @@ priv fn row_type(file: File, module: Module) -> [Entry] from { file } fails { Pa
 
 priv fn statuses_of(file: File, module: Module, name: str, used: NodeId) -> Vec<str> fails { ParseError } {
     if decl_of(module, name) is .Some(d) && shape(file, d.body) is .Sum(cases) {
-        for c in cases { if c.has_payload { fail wrong(c.pos, "the status `${c.name}` can't carry a value") } }
+        for c in cases { if c.payload.is_some() { fail wrong(c.pos, "the status `${c.name}` can't carry a value") } }
         return [c.name.clone() for c in cases]
     }
     fail wrong(pos_of(file, used), "`$name` needs its statuses, as `type $name = Open | Closed`, or `| Open` for one")
 }
 
-/// The type at `id` of a field or an input of `module`. A bare `Id` gives `.TId("")`, since it
-/// doesn't say what record it is of.
-priv fn field_type(file: File, module: Module, status_name: str, id: NodeId) -> temper_ir.FieldType fails { ParseError } {
+/// The type at `id` of a field or an input, read in the module at `home`. `status_name` is that
+/// module's status type, if it is a record's own. A bare `Id` gives `.TId("")`, since it doesn't say
+/// what record it is of.
+priv fn field_type(file: File, home: u64, status_name: str, id: NodeId) -> temper_ir.FieldType fails { ParseError } {
+    type_inside(file, home, status_name, id, 0)?
+}
+
+/// The sum type declared at `f`, with what each case carries.
+priv fn sum_type(file: File, f: Found) -> temper_ir.FieldType fails { ParseError } { sum_inside(file, f, 0)? }
+
+/// As `field_type`, inside `level` other types.
+priv fn type_inside(
+    file: File, home: u64, status_name: str, id: NodeId, level: u64,
+) -> temper_ir.FieldType fails { ParseError } {
+    let pos = pos_of(file, id)
+    // A type written out can't nest this deep, so one of these is named inside itself.
+    if level > 2 * MAX_DEPTH { fail wrong(pos, "this type holds itself") }
+    let inner = level + 1
     if shape(file, id) is .Applied { name, args } && (name == "Option" || name == "Opt") && args.len() == 1 {
-        return .TOpt(field_type(file, module, status_name, args[0])?)
+        return .TOpt(type_inside(file, home, status_name, args[0], inner)?)
     }
     if shape(file, id) is .Applied { name, args } {
-        if name == "List" && args.len() == 1 { return .TList(field_type(file, module, status_name, args[0])?) }
-        if name == "Set" && args.len() == 1 { return .TSet(field_type(file, module, status_name, args[0])?) }
+        if name == "List" && args.len() == 1 { return .TList(type_inside(file, home, status_name, args[0], inner)?) }
+        if name == "Set" && args.len() == 1 { return .TSet(type_inside(file, home, status_name, args[0], inner)?) }
         if name == "Map" && args.len() == 2 {
-            let key = field_type(file, module, status_name, args[0])?
-            return .TMap(key, field_type(file, module, status_name, args[1])?)
+            let key = type_inside(file, home, status_name, args[0], inner)?
+            return .TMap(key, type_inside(file, home, status_name, args[1], inner)?)
         }
     }
     // Quint's own way to write `Map[key, value]`.
     if shape(file, id) is .Mapping { key, value } {
-        let key_ty = field_type(file, module, status_name, key)?
-        return .TMap(key_ty, field_type(file, module, status_name, value)?)
+        let key_ty = type_inside(file, home, status_name, key, inner)?
+        return .TMap(key_ty, type_inside(file, home, status_name, value, inner)?)
     }
-    let pos = pos_of(file, id)
     let name = name_at(file, id, "a type a field can have")?
     match name {
         "int" => .TInt,
@@ -98,26 +119,28 @@ priv fn field_type(file: File, module: Module, status_name: str, id: NodeId) -> 
         "Millis" => .TMillis,
         "Id" => .TId(""),
         _ if name == status_name => .TStatus,
-        _ => .TId(id_target(file, module, name) ?? fail wrong(pos, "unknown type `$name`")),
+        _ => {
+            let .Some(f) = find_decl(file, home, name) else { fail wrong(pos, "unknown type `$name`") }
+            let d = found_decl(file, f)
+            if !(d.kind is .Type) { fail wrong(pos, "unknown type `$name`") }
+            // `type ShowId = Id` is an id of a `Show`.
+            if is_name(file, d.body, "Id") && d.name.ends_with("Id") { return .TId(d.name[0..d.name.len() - 2].clone()) }
+            if shape(file, d.body) is .Record { .. } { fail wrong(pos, "a field can't hold a record, and `$name` is one") }
+            if shape(file, d.body) is .Sum(_) { return sum_inside(file, f, inner)? }
+            type_inside(file, f.home, "", d.body, inner)?
+        },
     }
 }
 
-/// The record `Show` that `ShowId` names, if `module` or one it imports has `type ShowId = Id`.
-priv fn id_target(file: File, module: Module, name: str) -> Option<str> {
-    let bare = bare_name(name)
-    if !bare.ends_with("Id") { return .None }
-    let target = bare[0..bare.len() - 2].clone()
-    if bare == name && declares_id(file, module, name) { return .Some(target) }
-    for i in module.imports {
-        if bare != name && !name.starts_with("${i.name}::") { continue }
-        if module_of(file, i.name) is .Some(m) && declares_id(file, m, bare) { return .Some(target) }
+priv fn sum_inside(file: File, f: Found, level: u64) -> temper_ir.FieldType fails { ParseError } {
+    let d = found_decl(file, f)
+    let cases: Vec<temper_ir.SumCase> = []
+    for c in cases_of(file, d) {
+        let payload: Option<temper_ir.FieldType> = .None
+        if c.payload is .Some(ty) { payload = .Some(type_inside(file, f.home, "", ty, level + 1)?) }
+        cases.push(temper_ir.SumCase { tag: c.name.clone(), payload })
     }
-    .None
-}
-
-priv fn declares_id(file: File, module: Module, name: str) -> bool {
-    if decl_of(module, name) is .Some(d) { return d.kind is .Type && is_name(file, d.body, "Id") }
-    false
+    .TSum { name: d.name.clone(), cases }
 }
 
 /// `Selling` of `show_record::Selling`.
@@ -128,7 +151,8 @@ priv fn bare_name(name: str) -> str {
 
 // ---- Moves
 
-priv fn declare_moves(file: File, module: Module, status_name: str, mut record: temper_ir.RecordIr) fails { ParseError } {
+priv fn declare_moves(file: File, home: u64, status_name: str, mut record: temper_ir.RecordIr) fails { ParseError } {
+    let module = file.modules[home]
     if val_of(module, "moves") is .None { fail wrong(module.pos, "`${module.name}` needs `pure val moves`") }
     let taken: Vec<str> = []
     for id in listed(file, module, "moves")? {
@@ -137,19 +161,37 @@ priv fn declare_moves(file: File, module: Module, status_name: str, mut record: 
         let name = text_at(file, name_node)?
         claim(mut taken, name, pos_of(file, name_node), "move")?
         let from = move_from(file, record, need(file, id, entries, "from")?)?
-        let inputs = move_inputs(file, module, status_name, name, from is .FirstMove, pos_of(file, name_node))?
+        let inputs = move_inputs(file, home, status_name, name, !from.has_row(), pos_of(file, name_node))?
         record.moves.push(temper_ir.MoveIr { name, from, inputs, guards: [], next_status: .None, updates: [], follow: [] })
     }
 }
 
 priv fn move_from(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.MoveFrom fails { ParseError } {
     if is_name(file, id, "FirstMove") { return .FirstMove }
-    let .Some(list) = arg_of(file, id, "Statuses") else {
-        fail wrong(pos_of(file, id), "a move is from `FirstMove` or `Statuses([..])`")
-    }
+    if is_name(file, id, "Imported") { return .Imported }
+    if arg_of(file, id, "Statuses") is .Some(list) { return .Statuses(statuses_at(file, record, list)?) }
+    if arg_of(file, id, "Opening") is .Some(list) { return .Opening(statuses_at(file, record, list)?) }
+    fail wrong(pos_of(file, id), "a move is from `FirstMove`, `Statuses([..])`, `Opening([..])` or `Imported`")
+}
+
+priv fn statuses_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> Vec<str> fails { ParseError } {
     let statuses: Vec<str> = []
-    for s in list_at(file, list)? { statuses.push(status_at(file, record, s)?) }
-    .Statuses(statuses)
+    for s in list_at(file, id)? { statuses.push(status_at(file, record, s)?) }
+    statuses
+}
+
+/// Reads `{ quint: "add", wire: "Add" }`: what callers outside the app call the move `add`.
+priv fn name_for_callers(file: File, mut record: temper_ir.RecordIr, id: NodeId) fails { ParseError } {
+    let entries = settings(file, id, "a wire name", ["quint", "wire"])?
+    let name = move_at(file, record, need(file, id, entries, "quint")?)?
+    let wire_node = need(file, id, entries, "wire")?
+    let wire = text_at(file, wire_node)?
+    for m in record.moves {
+        if m.name != name && (m.name == wire || m.wire() == wire) { fail wrong(pos_of(file, wire_node), "the move `${m.name}` is called `$wire` already") }
+    }
+    let .Some(at) = record.moves.find_index({ m => m.name == name }) else { return }
+    if record.moves[at].wire_name.is_some() { fail wrong(pos_of(file, id), "the move `$name` has a wire name already") }
+    if wire != name { record.moves[at].wire_name = .Some(wire) }
 }
 
 /// The status named at `id`, written as a name.
@@ -161,8 +203,9 @@ priv fn status_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> str fai
 
 /// What `<move>_guard` and `<move>_apply` take, which they must agree on.
 priv fn move_inputs(
-    file: File, module: Module, status_name: str, move_name: str, first: bool, pos: Pos,
+    file: File, home: u64, status_name: str, move_name: str, first: bool, pos: Pos,
 ) -> Vec<temper_ir.FieldDecl> fails { ParseError } {
+    let module = file.modules[home]
     let guard_type = input_type(file, move_part(module, "${move_name}_guard", pos)?, first)?
     let apply = move_part(module, "${move_name}_apply", pos)?
     let apply_type = input_type(file, apply, first)?
@@ -174,7 +217,7 @@ priv fn move_inputs(
     if decl_of(module, name) is .Some(d) && shape(file, d.body) is .Record { entries, .. } {
         let inputs: Vec<temper_ir.FieldDecl> = []
         for e in entries {
-            inputs.push(temper_ir.FieldDecl { name: e.name.clone(), ty: field_type(file, module, status_name, e.value)? })
+            inputs.push(temper_ir.FieldDecl { name: e.name.clone(), ty: field_type(file, home, status_name, e.value)? })
         }
         return inputs
     }
@@ -214,10 +257,14 @@ priv fn declare_timers(file: File, module: Module, mut record: temper_ir.RecordI
         let name = text_at(file, need(file, id, entries, "name")?)?
         claim(mut taken, name, pos_of(file, id), "timer")?
         let when = need(file, id, entries, "when")?
-        let .Some(length) = arg_of(file, when, "WaitFor") else {
-            fail wrong(pos_of(file, when), "the timer `$name` can only wait a set time, as `WaitFor(seconds(5))`")
+        let ms: u64 = if arg_of(file, when, "WaitFor") is .Some(length) {
+            duration_at(file, length)?.to_u64()
+        } else if is_name(file, when, "WaitFromRecord") && decl_of(module, "${name}_wait").is_some() {
+            0
+        } else {
+            fail wrong(pos_of(file, when), "the timer `$name` can only wait a set time, as `WaitFor(seconds(5))`, or with `pure def ${name}_wait(t: Row): Millis` a time its record gives, as `WaitFromRecord`")
         }
-        waits.push(Wait { timer: name.clone(), ms: duration_at(file, length)?.to_u64() })
+        waits.push(Wait { timer: name.clone(), ms })
         record.timers.push(temper_ir.TimerDecl { name, fires: move_at(file, record, need(file, id, entries, "fires")?)? })
     }
     for id in listed(file, module, "status_timers")? {
@@ -295,66 +342,95 @@ priv fn paths_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_i
     }
 }
 
-/// `Some("move")` or `None`, or a `ModulePaths` list of one move or none.
-priv fn outcome_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> Option<str> fails { ParseError } {
-    let named: Option<NodeId> = if shape(file, id) is .List(moves) {
-        if moves.len() > 1 { fail wrong(pos_of(file, id), "an outcome can go on to one move, not a choice of them") }
-        moves.get_cloned(0)
-    } else {
-        option_at(file, id)?
+/// `Some("move")` or `None`, or a `ModulePaths` list of the moves to try in order.
+priv fn outcome_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> Vec<str> fails { ParseError } {
+    let moves: Vec<str> = []
+    if shape(file, id) is .List(named) {
+        for n in named { claim(mut moves, move_at(file, record, n)?, pos_of(file, n), "move to try")? }
+    } else if option_at(file, id)? is .Some(n) {
+        moves.push(move_at(file, record, n)?)
     }
-    if named is .Some(move_node) { return .Some(move_at(file, record, move_node)?) }
-    .None
+    moves
 }
 
-// ---- The row a record stored before a field was added gets
+// ---- The row a record stored before a field was added gets, and one that a move opens starts from
 
-priv fn initial_row(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.Row fails { ParseError } {
+/// `whole` says that every field needs a value, as a record that starts here does.
+priv fn initial_row(
+    file: File, home: u64, record: temper_ir.RecordIr, whole: bool, id: NodeId,
+) -> temper_ir.Row fails { ParseError } {
     let known = [f.name.clone() for f in record.fields]
     known.push(record.status_field.clone())
     let entries = settings(file, id, "`initial`", known)?
-    let row = temper_ir.Row.new(status_at(file, record, need(file, id, entries, record.status_field)?)?)
-    for f in record.fields { row.set(f.name, constant(file, record, f.ty, need(file, id, entries, f.name)?)?) }
+    let status = setting(entries, record.status_field)
+    if whole { let _ = need(file, id, entries, record.status_field)? }
+    // Only a move that opens reads the status: a record that was stored has one of its own.
+    let row = temper_ir.Row.new(if status is .Some(s) { status_at(file, record, s)? } else { "" })
+    for f in record.fields {
+        if !whole && setting(entries, f.name).is_none() { continue }
+        row.set(f.name, constant(Constants { file, record, home }, f.ty, need(file, id, entries, f.name)?)?)
+    }
     row
 }
 
-/// A value of type `ty` written out.
-priv fn constant(
-    file: File, record: temper_ir.RecordIr, ty: temper_ir.FieldType, id: NodeId,
-) -> temper_ir.Value fails { ParseError } {
+/// Where a value written out is read.
+@derive(Copy)
+priv struct Constants { priv file: view File, priv record: view temper_ir.RecordIr, priv home: u64 }
+
+/// A value of type `ty` written out, or a constant that names one.
+priv fn constant(at: Constants, ty: temper_ir.FieldType, id: NodeId) -> temper_ir.Value fails { ParseError } {
+    let file = at.file
     let pos = pos_of(file, id)
+    if shape(file, id) is .Name(name) && !(ty is .TStatus) && find_constant(file, at.home, name) is .Some(f) {
+        let body = found_decl(file, f).body
+        if shape(file, body) is .Name(other) && find_constant(file, f.home, other).is_some() { fail wrong(pos, "`$name` is written out where it is declared, not as `$other`") }
+        return constant(Constants { home: f.home, ..at }, ty, body)?
+    }
     match ty {
         .TOpt(inner) => match option_at(file, id)? {
             .None => .VNone,
-            .Some(held) => .VSome(constant(file, record, inner, held)?),
+            .Some(held) => .VSome(constant(at, inner, held)?),
         },
         .TBool => .VBool(bool_at(file, id)?),
         .TStr => .VStr(text_at(file, id)?),
         .TId(_) => .VId(text_at(file, id)?),
         .TUser => .VUser(text_at(file, id)?),
-        .TStatus => .VStatus(status_at(file, record, id)?),
+        .TStatus => .VStatus(status_at(file, at.record, id)?),
         .TTime => .VTime(whole_number(file, id) ?? fail wrong(pos, "expected a time in milliseconds")),
         .TInt => .VInt(whole_number(file, id) ?? fail wrong(pos, "expected a whole number")),
         .TMillis => .VInt(whole_number(file, id) ?? duration_at(file, id)?),
-        .TList(item) => .VList(constants(file, record, item, list_at(file, id)?)?),
-        .TSet(item) => temper_ir.Value.set(constants(file, record, item, args_of(file, id, "Set")?)?),
+        .TList(item) => .VList(constants(at, item, list_at(file, id)?)?),
+        .TSet(item) => temper_ir.Value.set(constants(at, item, args_of(file, id, "Set")?)?),
         .TMap(key, val) => {
             let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
             for e in args_of(file, id, "Map")? {
                 let (key_node, value_node) = map_entry(file, e)?
-                let key_v = constant(file, record, key, key_node)?
-                entries.push((key_v, constant(file, record, val, value_node)?))
+                let key_v = constant(at, key, key_node)?
+                entries.push((key_v, constant(at, val, value_node)?))
             }
             temper_ir.Value.map(entries)
+        },
+        .TSum { name: sum, cases } => {
+            let (tag, given): (str, Option<NodeId>) = match shape(file, id) {
+                .Name(n) => (bare_name(n), .None),
+                .Call { name, args } if args.len() == 1 => (bare_name(name), .Some(args[0])),
+                _ => fail wrong(pos, "expected a `$sum`"),
+            }
+            for c in cases {
+                if c.tag != tag { continue }
+                match given {
+                    .None => if c.payload.is_none() { return .VSum { tag, payload: .None } },
+                    .Some(node) => if c.payload is .Some(held) { return .VSum { tag, payload: .Some(constant(at, held, node)?) } },
+                }
+            }
+            fail wrong(pos, "expected a `$sum`")
         },
     }
 }
 
-priv fn constants(
-    file: File, record: temper_ir.RecordIr, ty: temper_ir.FieldType, ids: [NodeId],
-) -> Vec<temper_ir.Value> fails { ParseError } {
+priv fn constants(at: Constants, ty: temper_ir.FieldType, ids: [NodeId]) -> Vec<temper_ir.Value> fails { ParseError } {
     let values: Vec<temper_ir.Value> = []
-    for id in ids { values.push(constant(file, record, ty, id)?) }
+    for id in ids { values.push(constant(at, ty, id)?) }
     values
 }
 
