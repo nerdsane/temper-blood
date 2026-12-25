@@ -66,8 +66,15 @@ priv fn module_form(file: File, id: NodeId) -> temper_ir.ModuleForm fails { Pars
 
 // ---- Doors
 
+/// The doors, which a module declares as `doors` or as `integrations`. The two names mean the same.
+priv fn door_nodes(file: File, module: Module) -> Vec<NodeId> fails { ParseError } {
+    let .Some(other) = decl_of(module, "integrations") else { return listed(file, module, "doors")? }
+    if decl_of(module, "doors").is_some() { fail wrong(other.pos, "`integrations` is another name for `doors`, and a module declares only one of them") }
+    listed(file, module, "integrations")?
+}
+
 priv fn lower_doors(file: File, module: Module, app: temper_ir.AppIr) -> Vec<temper_ir.DoorDecl> fails { ParseError } {
-    let nodes = listed(file, module, "doors")?
+    let nodes = door_nodes(file, module)?
     let taken: Vec<str> = []
     let doors: Vec<temper_ir.DoorDecl> = []
     let key_doors: Vec<str> = []

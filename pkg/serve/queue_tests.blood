@@ -8,7 +8,7 @@ priv fn queue(id: str) -> Place { Place { app: "dispatch_queue", record: "Queue"
 /// A worker acting for Rita.
 priv fn worker() -> Caller { Caller { person: .Some("rita"), agent: .Some("w1"), agent_kind: .Some("worker") } }
 
-priv fn work(mut e: Engine, id: str, name: str, inputs: str) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+priv fn work(mut e: Engine, id: str, name: str, inputs: str) -> Answer needs { Outside, std.sys.Clock.TestControl } {
     ask(mut e, queue(id), .Move { caller: worker(), move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
 }
 
@@ -53,7 +53,7 @@ test "a set and a map come in in any order, and nothing else passes for one" {
 
 test "a queue keeps its list, set and map on disk, and another node goes on with them" {
     let source = provide { std.sys.Host } { dispatch_queue()? }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -85,7 +85,7 @@ test "a queue keeps its list, set and map on disk, and another node goes on with
 
 test "a queue shows a worker its own fields, and is closed by its owner alone" {
     let source = provide { std.sys.Host } { dispatch_queue()? }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -101,7 +101,7 @@ test "a queue shows a worker its own fields, and is closed by its owner alone" {
 
 test "a move that needs a person says so to an agent that acts for none" {
     let source = provide { std.sys.Host } { dispatch_queue()? }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -115,7 +115,7 @@ test "a move that needs a person says so to an agent that acts for none" {
 
 test "an automaton whose types are wrong is answered with every one of them" {
     let source = provide { std.sys.Host } { dispatch_queue()? }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         let a = engine("a")?
         defer Engine.close(move a)
         let once = edited(source, "queued: t.queued + 1", "queued: t.title + 1")

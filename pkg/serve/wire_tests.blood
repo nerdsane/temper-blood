@@ -77,7 +77,7 @@ priv fn sent(line: str, headers: str, body: str) -> str {
 }
 
 /// What a node answers to these bytes: everything the server does but the sockets.
-priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.test.Asserts } {
+priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
     let bytes = bytes(text)
     let .Whole { request, .. } = parse_request(bytes) else { std.test.fail_msg("not a request: $text"); return Answer.refuse(500, "") }
     let admitted = match gate.check(request, wall_ms()) { .Ok(a) => a.clone(), .Err(answer) => return answer.clone() }
@@ -89,7 +89,10 @@ priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { std.sys.Cloc
         .Retire { app, caller } => e.retire(app, caller),
         .List { app, record, ask, caller } => e.list(app, record, ask, caller),
         .Knock { knock } => match e.hear(knock) {
-            .Ok((actor, command)) => ask(mut e, Place.of(actor) ?? parcel("?"), command),
+            .Ok(check) => match e.heard(check, .Ok(temper_modules.verify_builtin(check.request, check.keys))) {
+                .Ok((actor, command)) => ask(mut e, Place.of(actor) ?? parcel("?"), command),
+                .Err(answer) => answer.clone(),
+            },
             .Err(answer) => answer.clone(),
         },
         .Tell { place, command, unikon } => {
@@ -103,7 +106,7 @@ priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { std.sys.Cloc
 priv fn parcel(id: str) -> Place { Place { app: "inbox", record: "Parcel", id: id.clone() } }
 
 /// File a parcel by UniKon's path, and let a little time pass.
-priv fn file(mut e: Engine, id: str, label: str, weight: u64) needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.test.Asserts } {
+priv fn file(mut e: Engine, id: str, label: str, weight: u64) needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
     let body = "{\"label\":\"$label\",\"weight\":$weight,\"tags\":[\"b\",\"a\"],\"secret\":\"s-$id\"}"
     let answer = web(mut e, Gate {}, sent("POST /apps/inbox/Parcel('$id')/App.file", STAFF, body))
     std.test.assert_eq("filing $id: ${answer.body}", answer.status, 200)
@@ -111,7 +114,7 @@ priv fn file(mut e: Engine, id: str, label: str, weight: u64) needs { std.sys.Cl
 }
 
 /// The list a query gives, as the ids in it.
-priv fn ids_of(mut e: Engine, headers: str, query: str) -> Vec<str> needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.test.Asserts } {
+priv fn ids_of(mut e: Engine, headers: str, query: str) -> Vec<str> needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
     let answer = web(mut e, Gate {}, sent("GET /apps/inbox/Parcel$query", headers, ""))
     if answer.status != 200 { return ["${answer.status}"] }
     let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return ["not JSON"] }
@@ -144,7 +147,7 @@ priv fn under(text: str, names: Vec<str>) -> str {
 // ---- Descriptions
 
 test "openapi.json describes every record, move and key in the shape UniKon reads" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -176,7 +179,7 @@ test "openapi.json describes every record, move and key in the shape UniKon read
 }
 
 test "the sheet has a state diagram, as text and as lines" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -192,7 +195,7 @@ test "the sheet has a state diagram, as text and as lines" {
 // ---- Lists
 
 test "a list is a page of the rows, in the order and with the fields that were asked for" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -225,7 +228,7 @@ test "a list is a page of the rows, in the order and with the fields that were a
 }
 
 test "a list shows what its caller may read, and a filter tells them no more" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -248,7 +251,7 @@ test "a list shows what its caller may read, and a filter tells them no more" {
 }
 
 test "a record whose node died before its move was in the index is put right by another node" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -278,7 +281,7 @@ test "a record whose node died before its move was in the index is put right by 
 // ---- Records and moves
 
 test "a record and its moves by UniKon's paths" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -371,7 +374,7 @@ test "a token that says or proves anything less is refused" {
 }
 
 test "with a token secret, the headers say nothing and the token says it all" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -456,10 +459,7 @@ test "a vault file is read if only its owner can, and nobody hears its keys" {
 priv fn signed(key: str, body: str) -> str { "X-Signature-256: sha256=${std.enc.hex_str(std.crypto.hmac_sha256(bytes(key), bytes(body)))}" }
 
 test "a signed hook makes its door's move, and no other does" {
-    // The example GitHub gives for this header.
-    let github = Knock { app: "w", route: "r", signature: .Some("sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"), event: .None, body: bytes("Hello, World!") }
-    assert is_signed("It's a Secret to Everybody", github) && !is_signed("It's a secret to everybody", github)
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -499,18 +499,19 @@ test "a signed hook makes its door's move, and no other does" {
             assert answer.status == 200 && has(answer.body, ["\"duplicate\":$duplicate"])
         }
         assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", bare), bare)).status == 400
-        for odd in ["[]", "{", "{\"id\":[]}"] { assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", odd), odd)).status == 400 }
+        // A module that finds no object in the body does not vouch for it.
+        for (odd, status) in [("[]", 401u64), ("{", 401), ("{\"id\":[]}", 400)] { assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", odd), odd)).status == status }
         // The sender is told why the app turned it down.
         assert has(web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).body, ["\"code\":\"PlaceRefused\"", "\"statuses\":[\"Waiting\"]"])
     }
 }
 
-priv fn look_as_staff(mut e: Engine, id: str) -> str needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } { ask(mut e, parcel(id), .Read { caller: Caller { groups: ["staff"] } }).body }
+priv fn look_as_staff(mut e: Engine, id: str) -> str needs { Outside, std.sys.Clock.TestControl } { ask(mut e, parcel(id), .Read { caller: Caller { groups: ["staff"] } }).body }
 
 // ---- Retiring an app
 
 test "a retired app is gone on every node, and its timers end" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -553,7 +554,7 @@ test "a retired app is gone on every node, and its timers end" {
 }
 
 /// The files the store has of these parcels. Every commit adds one.
-priv fn files_of(e: Engine, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn files_of(e: Engine, ids: Vec<str>) -> Vec<str> needs { Outside } fails { StoreError } {
     let keys: Vec<str> = []
     for id in ids { for key in e.bucket.list(storage.list_prefix("inbox:Parcel:$id"), .None, std.u64.MAX)?.keys { keys.push(key.clone()) } }
     keys
@@ -561,7 +562,7 @@ priv fn files_of(e: Engine, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } fail
 
 test "a retired app's calls are dropped, and those on the way out are not sent again" {
     let source = provide { std.sys.Host } { watchloop()? }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
@@ -582,12 +583,12 @@ test "a retired app's calls are dropped, and those on the way out are not sent a
 // ---- The stream
 
 /// Bytes that a client has read, and everything the server did until it had them.
-priv fn open_stream(mut s: Server, headers: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.test.Asserts } fails { std.sys.IoError } {
+priv fn open_stream(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, headers: str) -> std.os.Fd needs { Outside, std.test.Asserts } fails { std.sys.IoError } {
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()?), .None)?
     errdefer std.sys.Net.close_quiet(move client)
     std.sys.Net.set_nonblocking(client, true)?
     send_text(client, sent("GET /apps/inbox/stream", headers, ""))?
-    assert has(hear(mut s, client, ": connected\n\n")?, ["HTTP/1.1 200 OK\r\n", "\r\nContent-Type: text/event-stream\r\n", "\r\nCache-Control: no-cache\r\n"])
+    assert has(hear(mut s, jobs, done, client, ": connected\n\n")?, ["HTTP/1.1 200 OK\r\n", "\r\nContent-Type: text/event-stream\r\n", "\r\nCache-Control: no-cache\r\n"])
     client
 }
 
@@ -595,50 +596,55 @@ test "a stream tells each watcher the moves they may hear of, from this node and
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-stream")?
         defer std.r#test.TempDir.close(move dir)?
-        let engine = Engine.open("a", dir.join("store")?, dir.join("a")?, 2_000, Edges.none())?
+        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
         let server = Server.open(move engine, 0)?
         defer Server.close(move server)
-        let other = Engine.open("b", dir.join("store")?, dir.join("b")?, 2_000, Edges.none())?
+        // Nobody takes these jobs, and these streams ask for none.
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        let other = Engine.open("b", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("b")?, 2_000, Edges.none())?
         defer Engine.close(move other)
         assert server.engine.admit(INBOX).status == 200
-        let staff = open_stream(mut server, STAFF)?
+        let staff = open_stream(mut server, jobs, done, STAFF)?
         defer std.sys.Net.close_quiet(move staff)
-        let agent = open_stream(mut server, "X-Caller-Agent: j")?
+        let agent = open_stream(mut server, jobs, done, "X-Caller-Agent: j")?
         defer std.sys.Net.close_quiet(move agent)
         let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
         defer std.sys.Net.close_quiet(move client)
         std.sys.Net.set_nonblocking(client, true)?
         send_text(client, sent("GET /apps/inbox/stream", "", ""))?
-        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 403 "])
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 403 "])
 
         // Two streams are open, and requests are answered all the same.
         let body = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}"
         send_text(client, sent("POST /apps/inbox/Parcel('p')/App.file", STAFF, body))?
-        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 200 OK"])
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK"])
         let filed = "event: move\ndata: {\"app\":\"inbox\",\"record\":\"Parcel\",\"id\":\"p\",\"move\":\"file\",\"status\":\"Waiting\",\"seq\":1}\n\n"
-        assert hear(mut server, staff, "\n\n")? == filed
+        assert hear(mut server, jobs, done, staff, "\n\n")? == filed
         // The timer's own move comes as well.
-        assert has(hear(mut server, staff, "\n\n")?, ["\"move\":\"beat\"", "\"seq\":2"])
+        assert has(hear(mut server, jobs, done, staff, "\n\n")?, ["\"move\":\"beat\"", "\"seq\":2"])
 
         // A move made on another node, by the store.
         let id = other.tell("inbox:Parcel:q", .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: body })
         let answered = false
         while !answered { other.tick(); for (at, answer) in other.take_answers() { answered = at == id && answer.status == 200 } }
-        assert has(hear(mut server, staff, "\"id\":\"q\"")?, ["\"move\":\"file\""])
+        assert has(hear(mut server, jobs, done, staff, "\"id\":\"q\"")?, ["\"move\":\"file\""])
 
         // An agent hears of a parcel once it is held, and is not told a status they may not read.
         send_text(client, sent("POST /apps/inbox/Parcel('p')/App.release", STAFF, "{}"))?
-        assert has(hear(mut server, client, "}\n")?, ["HTTP/1.1 400 "])
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 400 "])
         let actor = "inbox:Parcel:p"
         let _ = server.engine.tell(actor, .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" })
-        let heard = hear(mut server, agent, "\n\n")?
+        let heard = hear(mut server, jobs, done, agent, "\n\n")?
         assert has(heard, ["\"id\":\"p\",\"move\":\"arrived\",\"status\":null"]) && heard.split("event: move").len() == 2
 
         // Retiring the app ends its streams.
         send_text(client, sent("DELETE /apps/inbox", OWNER, ""))?
-        assert has(hear(mut server, client, "}\n")?, ["\"retired\":true"])
-        let _ = hear(mut server, staff, "no such text")?
-        for _ in 0..5 { server.turn(1)? }
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["\"retired\":true"])
+        let _ = hear(mut server, jobs, done, staff, "no such text")?
+        for _ in 0..5 { server.turn(jobs, done, 1)? }
         assert server.conns.len_linear() == 1
     }
 }
@@ -647,23 +653,28 @@ test "a stream ends with the token it came with, and one that nobody reads is cu
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-stream-end")?
         defer std.r#test.TempDir.close(move dir)?
-        let engine = Engine.open("a", dir.join("store")?, dir.join("a")?, 2_000, Edges.none())?
+        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
         let server = Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, 0, Gate { jwt_secret: .Some("k") })?
         defer Server.close(move server)
+        // Nobody takes these jobs, and these streams ask for none.
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
         assert server.engine.admit(INBOX).status == 200
         let jwt = token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 2}}", "k")
-        let client = open_stream(mut server, "Authorization: Bearer $jwt")?
+        let client = open_stream(mut server, jobs, done, "Authorization: Bearer $jwt")?
         defer std.sys.Net.close_quiet(move client)
         assert server.conns.len_linear() == 1
         let start = elapsed_ms()
-        while server.conns.len_linear() > 0 && elapsed_ms() < start + 5_000 { server.turn(TICK_MS)? }
+        while server.conns.len_linear() > 0 && elapsed_ms() < start + 5_000 { server.turn(jobs, done, TICK_MS)? }
         assert server.conns.is_empty_linear()
 
         let long = token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 600}}", "k")
-        let deaf = open_stream(mut server, "Authorization: Bearer $long")?
+        let deaf = open_stream(mut server, jobs, done, "Authorization: Bearer $long")?
         defer std.sys.Net.close_quiet(move deaf)
         for _ in 0..BACKLOG_MAX + 1 { server.conns[0].sending.push_str("x") }
-        server.turn(1)?
+        server.turn(jobs, done, 1)?
         assert server.conns.is_empty_linear()
     }
 }

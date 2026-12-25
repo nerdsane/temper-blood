@@ -155,6 +155,7 @@ priv fn status_code(status: u64) -> str {
         405 => "MethodNotAllowed",
         409 => "Conflict",
         410 => "Gone",
+        502 => "BadGateway",
         _ => "InputRefused",
     }
 }

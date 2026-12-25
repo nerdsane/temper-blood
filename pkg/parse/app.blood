@@ -2,7 +2,7 @@ namespace temper_parse
 
 /// The values an app's module declares by name, all read by `lower_app`.
 priv fn is_app_value(name: str) -> bool {
-    name is "roles" | "groups" | "agent_kinds" | "imports" | "modules" | "doors" | "statements"
+    name is "roles" | "groups" | "agent_kinds" | "imports" | "modules" | "doors" | "integrations" | "statements"
 }
 
 /// The values a record's module declares by name, all read by `declare_record`.

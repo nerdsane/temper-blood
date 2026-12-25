@@ -378,6 +378,22 @@ test "a door's settings the IR can't hold are refused, never dropped" {
     assert_refused(LAMP, "ReachEndpoint(", "ReachService(", "ReachService", "nothing else is supported")
 }
 
+test "`integrations` is `doors` by another name" {
+    provide { std.sys.Host } {
+        let watchloop = std.sys.Fs.read_text("fixtures/watchloop.qnt")?
+        for source in [LAMP.clone(), DESK.clone(), watchloop] {
+            let other = source.replace("pure val doors: List[DoorDecl]", "pure val integrations: List[IntegrationDecl]")
+            assert other != source
+            let (one, two) = (parsed(source), parsed(other))
+            assert !two.doors.is_empty() && describe(two) == describe(one)
+            assert temper_ir.bundle_hash(two) == temper_ir.bundle_hash(one)
+        }
+    }
+    // Neither is dropped for the other.
+    let roles = "  pure val roles"
+    assert_refused(LAMP, roles, "  pure val integrations: List[DoorDecl] = []\n$roles", "integrations:", "`integrations` is another name for `doors`")
+}
+
 test "what a module can't declare is refused, never dropped" {
     let val = "  val not_negative"
     assert_refused(LAMP, val, "  pure val most: int = 5\n$val", "most: int", "`most` isn't something a record's module can declare")

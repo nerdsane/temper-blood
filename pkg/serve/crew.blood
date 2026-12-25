@@ -1,0 +1,197 @@
+/// The workers that wait for the world outside, so that the loop in `server.blood` never does.
+///
+/// The loop hands a worker one job at a time, and the worker's answer wakes the loop. Only the loop
+/// touches the engine. A worker holds no lease and writes no record, so one that hangs costs the node a
+/// worker and nothing else. Jobs that no worker is free for wait in the loop, where they can still be
+/// dropped.
+///
+/// The channels between the two are the caller's, because a task may look at a channel and not at what
+/// holds one.
+namespace temper_serve
+
+/// How many requests through doors, and how many modules, one node has under way at most. Each has its
+/// own share of the workers, so that slow doors never keep a webhook from being checked.
+priv const CALLERS: u64 = 16
+priv const RUNNERS: u64 = 4
+
+/// What a worker is asked to do. It may hold keys, so it has no `Show`.
+pub enum Job {
+    Call { call: Outbound },
+    Run { run: ModuleRun },
+    /// Check a request that the connection waiting on `id` has brought.
+    Verify { id: u64, check: Check },
+}
+
+/// A job, and when its time is up by the clock that only goes forward.
+pub struct Order { pub job: Job, pub until_ms: u64 }
+
+pub enum Finished {
+    /// What came of effect `n` of `actor`, for `Engine.settle`.
+    Settled { actor: str, n: u64, outcome: Outcome, answer: str, trouble: Option<str> },
+    Verified { id: u64, check: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError> },
+}
+
+/// What a worker's job needs from the system.
+pub bundle Abroad = { Outside, std.sys.Process, std.sys.TlsRoots }
+
+/// Be all the workers there are, until `jobs` is closed and every job in it is done. `bell` wakes the loop
+/// that reads `done`.
+pub fn do_jobs(jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, bell: std.sys.Waker, runner: temper_modules.RunnerConfig) needs { Abroad, std.tasks.Tasks } {
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CALLERS + RUNNERS { hands.push_linear(fork { take_jobs(jobs, done, bell, runner) }) }
+        Vec.drain_with(move hands) { move hand => std.tasks.Task.join_ok(move hand) }
+    }
+}
+
+priv fn take_jobs(jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, bell: std.sys.Waker, runner: temper_modules.RunnerConfig) needs { Abroad } {
+    loop {
+        let order = jobs.recv() catch { std.sync.ChannelClosed => return }
+        // It has room for any number, and it is open until every worker has gone.
+        let _ = done.send(carry_out(runner, order)).is_ok()
+        bell.wake()
+    }
+}
+
+/// Do one job, in the time it has left.
+priv fn carry_out(runner: temper_modules.RunnerConfig, order: Order) -> Finished needs { Abroad } {
+    match order.job {
+        .Call { call } => make_call(runner, call, order.until_ms),
+        .Run { run } => {
+            let made = try temper_modules.run_pure(within(runner, left_ms(order.until_ms)), run.decl, run.inputs)
+            match made {
+                .Ok(out) => .Settled { actor: run.actor.clone(), n: run.n, outcome: .Applied, answer: out.output_json.clone(), trouble: .None },
+                .Err(e) => .Settled { actor: run.actor.clone(), n: run.n, outcome: .Failed, answer: "{}", trouble: .Some("${run.actor}: ${e.message()}") },
+            }
+        },
+        .Verify { id, check } => {
+            let verdict = try temper_modules.run_verifying(within(runner, left_ms(order.until_ms)), check.decl, check.request, check.keys)
+            .Verified { id, check: check.clone(), verdict }
+        },
+    }
+}
+
+priv fn left_ms(until_ms: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_sub(until_ms, elapsed_ms()) }
+
+/// The runner with no more time than this.
+priv fn within(runner: temper_modules.RunnerConfig, ms: u64) -> temper_modules.RunnerConfig {
+    match runner {
+        .Disabled => .Disabled,
+        .Process { cmd, wasm_dir, timeout_ms, max_output_bytes } => .Process { cmd: cmd.clone(), wasm_dir: wasm_dir.clone(), timeout_ms: std.num.min(timeout_ms, ms), max_output_bytes },
+        .Http { host, port, path, timeout_ms, max_output_bytes } => .Http { host: host.clone(), port, path: path.clone(), timeout_ms: std.num.min(timeout_ms, ms), max_output_bytes },
+    }
+}
+
+/// Have the request signed if its door wants that, send it, and say what came of it.
+priv fn make_call(runner: temper_modules.RunnerConfig, call: Outbound, until_ms: u64) -> Finished needs { Abroad } {
+    let request = call.request.clone()
+    if call.signer is .Some(signer) {
+        let signed = temper_modules.run_signing(within(runner, left_ms(until_ms)), signer.decl, call.request, signer.keys) catch { e =>
+            // Nothing has been sent.
+            return ended(call, .Failed, "{}", .Some(e.message()))
+        }
+        // The path is the module's now, and a module may not lead a key out of its door.
+        if !stays_under(signed.path, call.prefix) { return ended(call, .Refused, "{}", .Some("the module `${signer.decl.name}` gave a path the door does not allow")) }
+        request = temper_modules.WireRequest { method: signed.method, path: signed.path, headers: signed.headers, body: signed.body }
+    }
+    let time = left_ms(until_ms)
+    if time == 0 { return ended(call, .Failed, "{}", .Some("there was no time left to send it")) }
+    let answer = temper_remote.send_http(temper_remote.HttpRequest {
+        method: request.method.clone(),
+        url: "${call.site}${request.path}",
+        // The host is the door's and the connection is this server's, whatever a module says of them.
+        headers: [temper_remote.Header { name: h.name.clone(), value: h.value.clone() } for h in request.headers if !is_header(h.name, "Host") && !is_header(h.name, "Connection")],
+        body: std.bytes.of_str(request.body),
+        timeout_ms: time,
+        max_response_bytes: BODY_MAX,
+    }) catch { e => return ended(call, if e.may_have_happened() { .Unknown } else { .Failed }, "{}", .Some("$e")) }
+    // Any other status is the door's word that it did not do what was asked.
+    if answer.status < 200 || answer.status >= 300 { return ended(call, .Failed, "{}", .None) }
+    ended(call, .Applied, answer_members(answer.body), .None)
+}
+
+priv fn ended(call: Outbound, outcome: Outcome, answer: str, why: Option<str>) -> Finished {
+    let trouble: Option<str> = if why is .Some(text) { .Some("${call.actor}: the call through `${call.door}` failed: $text") } else { .None }
+    .Settled { actor: call.actor.clone(), n: call.n, outcome, answer: answer.clone(), trouble }
+}
+
+/// An answer's body, if it is the JSON object a move can take its inputs from.
+priv fn answer_members(body: Vec<u8>) -> str {
+    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return "{}" }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "{}" }
+    if doc.root().is_object() { doc.root().encode() } else { "{}" }
+}
+
+// ---- Waiting for a worker
+
+/// The jobs of one loop: those that wait for a worker, and those that a worker has.
+pub struct Backlog { priv waiting: Vec<Order>, priv busy: Vec<Tag> }
+
+/// Which job a worker has.
+@derive(Eq)
+priv enum Tag { Effect { actor: str, n: u64, is_call: bool }, Knocked { id: u64 } }
+
+priv fn Job.tag(j: Job) -> Tag {
+    match j {
+        .Call { call } => .Effect { actor: call.actor.clone(), n: call.n, is_call: true },
+        .Run { run } => .Effect { actor: run.actor.clone(), n: run.n, is_call: false },
+        .Verify { id, .. } => .Knocked { id },
+    }
+}
+
+priv fn Tag.is_call(t: Tag) -> bool { t is .Effect { is_call: true, .. } }
+
+pub fn Backlog.new() -> Backlog { Backlog { waiting: [], busy: [] } }
+
+pub fn Backlog.is_empty(b: Backlog) -> bool { b.waiting.is_empty() && b.busy.is_empty() }
+
+/// Add a job that may take `ms` from now, its wait for a worker included. An effect that is sent again
+/// while it is still under way is not done twice.
+pub fn Backlog.add(mut b: Backlog, move job: Job, ms: u64) needs { std.sys.Clock } {
+    let tag = job.tag()
+    if b.busy.contains(tag) || b.waiting.any({ o => o.job.tag() == tag }) { return }
+    b.waiting.push(Order { job, until_ms: std.u64.saturating_add(elapsed_ms(), ms) })
+}
+
+/// Drop the jobs of an app that is retired. Those that a worker has go on, and nobody hears their end.
+pub fn Backlog.drop_app(mut b: Backlog, app: str) {
+    b.waiting.retain { o => match o.job {
+        .Call { call } => !is_of(app, call.actor),
+        .Run { run } => !is_of(app, run.actor),
+        // Its connection still waits to hear that the app is gone.
+        .Verify { .. } => true,
+    } }
+}
+
+/// Give a job to each worker that is free, first come first served, and hand back the jobs whose time ran out.
+pub fn Backlog.hand_out(mut b: Backlog, jobs: std.sync.Channel<Order>) -> Vec<Order> needs { std.sys.Clock } {
+    let now = elapsed_ms()
+    let late: Vec<Order> = []
+    let calls = b.busy.filter({ t => t.is_call() }).len()
+    let modules = b.busy.len() - calls
+    for order in move std.mem.replace(mut b.waiting, []) {
+        let tag = order.job.tag()
+        let is_call = tag.is_call()
+        if now >= order.until_ms { late.push(order); continue }
+        if if is_call { calls >= CALLERS } else { modules >= RUNNERS } { b.waiting.push(order); continue }
+        if is_call { calls += 1 } else { modules += 1 }
+        b.busy.push(tag)
+        // It has room for any number, and it is open for as long as the loop runs.
+        let _ = jobs.send(order).is_ok()
+    }
+    late
+}
+
+/// What the workers have finished.
+pub fn Backlog.collect(mut b: Backlog, finished: std.sync.Channel<Finished>) -> Vec<Finished> {
+    let all: Vec<Finished> = []
+    while finished.try_recv() is .Ok(done) {
+        b.busy.retain { t => match (t, done) {
+            (.Effect { actor, n, .. }, .Settled { actor: its, n: m, .. }) => !(actor == its && n == m),
+            (.Knocked { id }, .Verified { id: its, .. }) => id != its,
+            _ => true,
+        } }
+        all.push(done)
+    }
+    all
+}

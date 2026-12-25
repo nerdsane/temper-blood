@@ -4,16 +4,31 @@ namespace temper_serve
 priv const HELP: str = """
 temper-blood: runs automatons written in Quint
 
-  temper-blood admit <automaton.qnt>
+  temper-blood admit [--smt] <automaton.qnt>
       Check an automaton. Prints its policy and what was proved of it, or the run that breaks a rule.
+      --smt also has cvc5 or z3, whichever is first on the PATH, look for any value at all that breaks
+      a rule.
 
-  temper-blood serve --node <name> --port <port> --store <dir> --data <dir> [--lease-ms 2000]
-                     [--door-override <door>=http://<host>:<port>] [--vault-key <key>=<value>]
-                     [--vault-file <path>]
-      Run one node, serving HTTP on 127.0.0.1. Nodes given the same --store share their automatons
-      and records: when one dies, another takes its records over once their leases end. Each node needs a
-      name and a --data directory of its own, and all of them the same --lease-ms, doors, keys and
-      tokens. --door-override and --vault-key may be given more than once.
+  temper-blood serve --node <name> --port <port> --data <dir>
+                     (--store <dir> | --s3-endpoint <url> --s3-bucket <name> [--s3-region us-east-1]
+                      [--s3-prefix <prefix>] [--s3-path-style])
+                     [--bind 127.0.0.1] [--lease-ms 2000]
+                     [--egress-override <destination>=http[s]://<host>:<port>]
+                     [--vault-key <key>=<value>] [--vault-file <path>]
+                     [--wasm-dir <dir>] [--module-runner-cmd <path>] [--module-runner-url <url>]
+      Run one node, serving HTTP. Nodes given the same store share their automatons and records: when one
+      dies, another takes its records over once their leases end. Each node needs a name and a --data
+      directory of its own, and all of them the same --lease-ms, overrides, keys, modules and tokens.
+      --egress-override (or --door-override) and --vault-key may be given more than once.
+
+      A store in S3 is asked over the network, so its leases are 15000 ms long unless --lease-ms says
+      otherwise. The keys to it are read from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+      AWS_SESSION_TOKEN, and never from a flag.
+
+      Without a module runner this node signs and checks requests by itself, and runs no other module.
+      --wasm-dir runs the modules in <dir>/<name>.wasm, each call in a new process:
+      `node tools/wasm_runner.mjs`, or the command --module-runner-cmd names. --module-runner-url asks a
+      runner that stays up on this machine, at an address such as http://127.0.0.1:8099/run.
 
       --vault-file (or TEMPER_VAULT_FILE) names a file of KEY=VALUE lines that only its owner can read.
       A --vault-key is used in place of the file's key of that name.
@@ -30,22 +45,32 @@ priv struct Serve {
     bind: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
     port: u16 = 0,
     store: str = "",
+    s3: S3Flags = S3Flags {},
     data: str = "",
-    lease_ms: u64 = 2_000,
+    lease_ms: Option<u64> = .None,
     edges: Edges = Edges.none(),
     vault_file: Option<str> = .None,
+    wasm_dir: str = "",
+    runner_cmd: str = "",
+    runner_url: Option<temper_modules.RunnerConfig> = .None,
 }
+
+/// Where the bucket is. The keys to it come from the environment.
+@derive(Eq, Show)
+priv struct S3Flags { endpoint: str = "", bucket: str = "", r#region: str = "us-east-1", prefix: str = "", path_style: bool = false }
 
 @derive(Eq, Show)
 priv struct BadArgs { why: str }
 
-/// Read `serve`'s flags, each `--name value`. What is wrong with a key is said without its value.
+/// Read `serve`'s flags. Each is `--name value` but for `--s3-path-style`, which has no value. What is wrong
+/// with a key is said without its value.
 priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
     let s = Serve {}
     let has_port = false
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
+        if flag == "--s3-path-style" { s.s3.path_style = true; i += 1; continue }
         if i + 1 == args.len() { fail BadArgs { why: "$flag needs a value" } }
         let value: str = args[i + 1].clone()
         let number = (try std.num.parse_u64(value)).ok()
@@ -55,6 +80,20 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
                 s.bind = std.sys.Ipv4Addr.parse(value) catch { std.Malformed { .. } => fail BadArgs { why: "--bind should be an IPv4 address like 127.0.0.1 or 0.0.0.0" } }
             },
             "--store" => { s.store = value },
+            "--s3-endpoint" => {
+                if Origin.parse(value).is_none() { fail BadArgs { why: "--s3-endpoint should be http[s]://<host>[:<port>]" } }
+                s.s3.endpoint = value
+            },
+            "--s3-bucket" => { s.s3.bucket = value },
+            "--s3-region" => { s.s3.r#region = value },
+            // Without a slash the store of `prod` would be mixed with that of `prod2`.
+            "--s3-prefix" => { s.s3.prefix = if value.is_empty() || value.ends_with("/") { value } else { "$value/" } },
+            "--wasm-dir" => { s.wasm_dir = value },
+            "--module-runner-cmd" => { s.runner_cmd = value },
+            "--module-runner-url" => {
+                let .Some(runner) = runner_at(value) else { fail BadArgs { why: "--module-runner-url should be on this machine, like http://127.0.0.1:8099/run" } }
+                s.runner_url = .Some(runner)
+            },
             "--data" => { s.data = value },
             "--port" => {
                 if (number ?? 65_536) > 65_535 { fail BadArgs { why: "--port should be a number up to 65535" } }
@@ -63,11 +102,11 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
             },
             "--lease-ms" => {
                 let .Some(n) = number else { fail BadArgs { why: "--lease-ms should be a number" } }
-                s.lease_ms = n
+                s.lease_ms = .Some(n)
             },
-            "--door-override" => {
-                let .Some((door, address)) = name_and_value(value) else { fail BadArgs { why: "--door-override should be <door>=http://<host>:<port>" } }
-                let .Some(origin) = Origin.parse(address) else { fail BadArgs { why: "--door-override $door should lead to http://<host>:<port>" } }
+            "--door-override" | "--egress-override" => {
+                let .Some((door, address)) = name_and_value(value) else { fail BadArgs { why: "$flag should be <destination>=http[s]://<host>:<port>" } }
+                let .Some(origin) = Origin.parse(address) else { fail BadArgs { why: "$flag $door should lead to http[s]://<host>:<port>" } }
                 s.edges.overrides.insert(door, origin)
             },
             "--vault-key" => {
@@ -80,8 +119,23 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
         }
         i += 2
     }
-    if s.node.is_empty() || s.store.is_empty() || s.data.is_empty() || !has_port { fail BadArgs { why: "serve needs --node, --port, --store and --data" } }
+    if s.node.is_empty() || s.data.is_empty() || !has_port { fail BadArgs { why: "serve needs --node, --port and --data, and a store" } }
+    let in_s3 = s.s3 != S3Flags {}
+    if s.store.is_empty() != in_s3 { fail BadArgs { why: "serve needs one store: --store, or --s3-endpoint and --s3-bucket" } }
+    if in_s3 && (s.s3.endpoint.is_empty() || s.s3.bucket.is_empty()) { fail BadArgs { why: "a store in S3 needs --s3-endpoint and --s3-bucket" } }
+    if s.runner_url.is_some() && !(s.wasm_dir.is_empty() && s.runner_cmd.is_empty()) { fail BadArgs { why: "--module-runner-url takes no --wasm-dir and no --module-runner-cmd" } }
     s
+}
+
+/// The runner at `http://<this machine>:<port>/<path>`.
+priv fn runner_at(url: str) -> Option<temper_modules.RunnerConfig> {
+    let parts = url.split("/")
+    if parts.len() < 4 { return .None }
+    let origin = Origin.parse(std.text.join(parts.slice(0, 3), "/"))?
+    if origin.scheme != "http" || !(origin.host is "127.0.0.1" | "localhost") { return .None }
+    let path = "/${std.text.join(parts.slice(3, parts.len()), "/")}"
+    if !is_plain_path(path) { return .None }
+    .Some(.Http { host: origin.host, port: origin.port, path, timeout_ms: MODULE_MS, max_output_bytes: BODY_MAX })
 }
 
 /// A key's value goes in a header, which a line break would end.
@@ -130,8 +184,9 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-/// Check the app in one file, and say what was proved or what is wrong.
-priv fn admit(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Check the app in one file, and say what was proved or what is wrong. With `smt` a solver has its say too,
+/// and one that finds a broken rule, or can't be asked, makes this fail.
+priv fn admit(path: str, smt: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let source = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return complain("cannot read $path as text") }
     let start = std.sys.Clock.now()
     let admitted = temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default())
@@ -139,7 +194,7 @@ priv fn admit(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
     match admitted {
         .Ok(a) => {
             std.sys.Stdio.write_out("${temper_admit.format_admit_sheet(a)}\nadmitted in $took ms\n") ?? ()
-            0
+            if smt { prove(a.app) } else { 0 }
         },
         .Err(e) => {
             std.sys.Stdio.write_out("NOT ADMITTED: ${admit_error_text(e)}\nrefused in $took ms\n") ?? ()
@@ -148,44 +203,123 @@ priv fn admit(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
     }
 }
 
+/// Print what a solver proves of an app that is admitted.
+priv fn prove(app: temper_ir.AppIr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(solver) = find_solver() else { return complain("--smt needs cvc5 or z3 on the PATH") }
+    let proofs = match move temper_admit.verify_smt(app, solver) { .Ok(all) => all, .Err(e) => return complain("$solver could not be asked: $e") }
+    std.sys.Stdio.write_out("\n${temper_admit.format_smt_section(proofs)}") ?? ()
+    let broken = proofs.any { p => p.rules.any { r => r.verdict is .Counterexample { .. } } }
+    if broken { 1 } else { 0 }
+}
+
+/// The first `cvc5` on the PATH, or else the first `z3`.
+priv fn find_solver() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = (std.sys.Env.var_non_empty("PATH") ?? "").split(":")
+    for name in ["cvc5", "z3"] {
+        for dir in dirs { if !dir.is_empty() && (std.sys.Fs.exists("$dir/$name") ?? false) { return .Some("$dir/$name") } }
+    }
+    .None
+}
+
+/// The store that the flags name, or what keeps it from being used.
+priv fn open_store(s: Serve) -> Bucket needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { BadArgs } {
+    if !s.store.is_empty() {
+        let at = FsBucket.open(s.store) catch { std.sys.IoError { path, .. } => fail BadArgs { why: "cannot use $path" } }
+        return .Fs(at)
+    }
+    let .Some(access_key) = std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") else { fail BadArgs { why: "a store in S3 needs AWS_ACCESS_KEY_ID in the environment" } }
+    let .Some(secret_key) = std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") else { fail BadArgs { why: "a store in S3 needs AWS_SECRET_ACCESS_KEY in the environment" } }
+    let at = temper_remote.S3Bucket.open(temper_remote.S3Config {
+        endpoint: s.s3.endpoint.clone(),
+        bucket: s.s3.bucket.clone(),
+        r#region: s.s3.r#region.clone(),
+        prefix: s.s3.prefix.clone(),
+        access_key,
+        secret_key,
+        session_token: std.sys.Env.var_non_empty("AWS_SESSION_TOKEN"),
+        path_style: s.s3.path_style,
+        timeout_ms: request_ms(lease_of(s)),
+    }) catch { e => fail BadArgs { why: "cannot use the store in S3: $e" } }
+    .S3(at)
+}
+
+/// A write to S3 takes ten times as long as one to a disk, and a lease has to outlast a slow one.
+priv fn lease_of(s: Serve) -> u64 { s.lease_ms ?? (if s.store.is_empty() { 15_000 } else { 2_000 }) }
+
+/// What runs this node's modules, or why nothing can.
+priv fn Serve.runner(s: Serve) -> temper_modules.RunnerConfig needs { std.sys.Fs } fails { BadArgs } {
+    if s.runner_url is .Some(at) { return at.clone() }
+    if s.wasm_dir.is_empty() && s.runner_cmd.is_empty() { return .Disabled }
+    if !s.wasm_dir.is_empty() && !(std.sys.Fs.exists(s.wasm_dir) ?? false) { fail BadArgs { why: "there is no --wasm-dir ${s.wasm_dir}" } }
+    let cmd: Vec<str> = if s.runner_cmd.is_empty() { ["node", RUNNER] } else { [s.runner_cmd.clone()] }
+    if !(std.sys.Fs.exists(cmd[cmd.len() - 1]) ?? false) { fail BadArgs { why: "there is no module runner at ${cmd[cmd.len() - 1]}. Name one with --module-runner-cmd" } }
+    .Process { cmd, wasm_dir: s.wasm_dir.clone(), timeout_ms: MODULE_MS, max_output_bytes: BODY_MAX }
+}
+
+priv const RUNNER: str = "tools/wasm_runner.mjs"
+
 /// Run a node until the process is killed. There is nothing to do on the way out: what was
 /// acknowledged is stored, and the next owner needs nothing from this one.
-priv fn serve(move s: Serve) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let Serve { node, bind, port, store, data, lease_ms, edges, vault_file } = move s
-    let path: Option<str> = if vault_file.is_some() { vault_file } else { std.sys.Env.var_non_empty("TEMPER_VAULT_FILE") }
-    if path is .Some(p) {
-        let keys = read_vault(p) catch { BadArgs { why } => return complain(why) }
-        for (key, secret) in keys { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
-    }
+priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let lease_ms = lease_of(s)
+    let runner = s.runner() catch { BadArgs { why } => return complain(why) }
+    let path: Option<str> = if s.vault_file.is_some() { s.vault_file.clone() } else { std.sys.Env.var_non_empty("TEMPER_VAULT_FILE") }
+    let from_file: Vec<(str, str)> = []
+    if path is .Some(p) { from_file = read_vault(p) catch { BadArgs { why } => return complain(why) } }
     let gate = Gate {
         token: std.sys.Env.var_non_empty("TEMPER_AUTH_TOKEN"),
         jwt_secret: std.sys.Env.var_non_empty("TEMPER_JWT_SECRET"),
         audience: std.sys.Env.var_non_empty("TEMPER_JWT_AUDIENCE"),
     }
     if gate.audience.is_some() && gate.jwt_secret.is_none() { return complain("TEMPER_JWT_AUDIENCE does nothing without TEMPER_JWT_SECRET") }
-    let engine = Engine.open(node, store, data, lease_ms, move edges) catch {
+    let bucket = open_store(s) catch { BadArgs { why } => return complain(why) }
+    let Serve { node, bind, port, store, s3, data, edges, .. } = move s
+    for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
+    let place = if store.is_empty() { "${s3.endpoint} ${s3.bucket}/${s3.prefix}" } else { store }
+    let engine = Engine.open(node, move bucket, data, lease_ms, move edges) catch {
         StartError.LeaseTooShort => return complain("--lease-ms $lease_ms is too short to renew a lease in"),
-        StartError.BadRegistry => return complain("$store/$NODES_KEY does not read back"),
+        StartError.BadRegistry => return complain("$NODES_KEY in $place does not read back"),
+        StoreError { key, why, .. } => return complain("cannot use $key in $place: $why"),
         std.sys.IoError { path, .. } => return complain("cannot use $path"),
     }
     let server = Server.open_bound(move engine, bind, port, move gate) catch { std.sys.IoError { .. } => return complain("cannot listen on ${bind.text()}:$port") }
     defer Server.close(move server)
     let bound = server.port() ?? port
-    std.sys.Stdio.eprintln("temper-blood: node $node serves http://${bind.text()}:$bound from $store")
+    let bell = server.bell() catch { std.sys.IoError { .. } => return complain("cannot wait for the workers") }
+    defer std.sys.Waker.release(move bell)
+    let jobs = std.sync.Channel.unbounded<Order>()
+    defer std.sync.Channel.release(move jobs)
+    let done = std.sync.Channel.unbounded<Finished>()
+    defer std.sync.Channel.release(move done)
+    std.sys.Stdio.eprintln("temper-blood: node $node serves http://${bind.text()}:$bound from $place")
+    scope {
+        let crew = fork { do_jobs(jobs, done, bell, runner) }
+        let end = run(mut server, jobs, done)
+        jobs.close()
+        std.tasks.Task.join_ok(move crew)
+        end
+    }
+}
+
+priv fn run(mut server: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>) -> u8 needs { Outside, std.sys.Stdio } {
     loop {
-        server.turn(TICK_MS) catch { std.sys.IoError { .. } => return complain("cannot wait for the network") }
+        server.turn(jobs, done, TICK_MS) catch { std.sys.IoError { .. } => return complain("cannot wait for the network") }
         for trouble in server.take_troubles() { std.sys.Stdio.eprintln("temper-blood: $trouble") }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+pub fn main() -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
     match args[0] {
-        "admit" => if args.len() == 2 { admit(args[1]) } else { complain("admit takes one file") },
+        "admit" => {
+            let files = [a.clone() for a in args.slice(1, args.len()) if a != "--smt"]
+            if files.len() != 1 || files[0].starts_with("--") { return complain("admit takes one file, and may take --smt") }
+            admit(files[0], args.contains("--smt"))
+        },
         "serve" => {
             let s = read_flags(args.slice(1, args.len())) catch { BadArgs { why } => return complain(why) }
-            serve(move s)
+            provide { std.tasks.PoolTasks } { serve(move s) }
         },
         "--help" | "-h" | "help" => {
             std.sys.Stdio.write_out("$HELP\n") ?? ()

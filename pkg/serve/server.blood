@@ -1,8 +1,9 @@
 /// The HTTP side of a node: which request means what, and one loop that serves connections and drives
 /// the engine.
 ///
-/// Everything runs in one thread. The loop waits for the network at most `TICK_MS`, so timers fire and
-/// leases are renewed whether or not anyone is connected.
+/// The loop runs in one thread. It waits for the network at most `TICK_MS`, so timers fire and leases are
+/// renewed whether or not anyone is connected. What has to wait for a door or a module goes to the workers
+/// in `crew.blood`.
 namespace temper_serve
 
 /// How long a request may wait for its answer. Long enough for an actor to load and for a store that
@@ -12,8 +13,9 @@ priv const ANSWER_MS: u64 = 10_000
 /// How long a connection may stay open with nothing to do.
 priv const QUIET_MS: u64 = 30_000
 
-/// The token of the listener. Connections count up from 1.
+/// The tokens of the listener and of the workers' bell. Connections count up from the next one.
 priv const LISTENER: u64 = 0
+priv const BELL: u64 = 1
 
 priv const INDEX_HTML: str = """
 <!doctype html>
@@ -207,7 +209,7 @@ priv fn knock_in(r: Request, parts: Vec<str>) -> Result<Call, Answer> {
     if r.method != "POST" { return .Err(wrong_method("POST")) }
     if !is_name(parts[2]) { return .Err(Answer.refuse(404, "there is no automaton `${parts[2]}`")) }
     let route = std.text.join(parts.slice(3, parts.len()), "/")
-    .Ok(.Knock { knock: Knock { app: parts[2].clone(), route, signature: r.header("X-Signature-256"), event: r.header("X-Event-Id"), body: r.body.clone() } })
+    .Ok(.Knock { knock: Knock { app: parts[2].clone(), route, path: r.path.clone(), headers: r.headers.clone(), body: r.body.clone() } })
 }
 
 /// The paths UniKon calls: `<Record>`, `<Record>('<id>')` and `<Record>('<id>')/App.<move>`, under the
@@ -350,27 +352,13 @@ priv linear struct Conn {
     broken: bool,
 }
 
-/// A request through a door, on its way out or waiting for its answer.
-priv linear struct Reach {
-    fd: std.os.Fd,
-    token: u64,
-    call: Outbound,
-    /// The connection stands.
-    open: bool = false,
-    /// Bytes of the request that have left.
-    sent: u64 = 0,
-    received: std.bytes.Bytes,
-    since_ms: u64,
-    /// What came of it, once that is known.
-    end: Option<(Outcome, str)> = .None,
-}
-
 pub linear struct Server {
     priv engine: Engine,
     priv listener: std.os.Fd,
     priv poller: std.sys.Poller,
     priv conns: Vec<Conn>,
-    priv reaches: Vec<Reach>,
+    /// What the workers have to do.
+    priv backlog: Backlog,
     priv next_token: u64,
     priv gate: Gate,
     /// When to look for the moves of other nodes next.
@@ -396,13 +384,12 @@ pub fn Server.open_bound(
     let poller = std.sys.Poll.open()?
     errdefer close_poller(mut poller)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), reaches: Vec.new_linear<Reach>(), next_token: LISTENER + 1, gate, look_ms: 0 }
+    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), backlog: Backlog.new(), next_token: BELL + 1, gate, look_ms: 0 }
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let Server { engine, listener, poller, conns, reaches, .. } = move s
+    let Server { engine, listener, poller, conns, .. } = move s
     Vec.drain_with(move conns) { move c => Conn.close(move c) }
-    Vec.drain_with(move reaches) { move c => Reach.close(move c) }
     close_poller(mut poller)
     std.sys.Net.close_quiet(move listener)
     Engine.close(move engine)
@@ -420,11 +407,15 @@ priv fn Conn.close(move c: Conn) needs { std.sys.Net } {
 
 pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(s.listener)? }
 
+/// What wakes this server's `turn`, for the workers it is given. There is one for each server.
+pub fn Server.bell(mut s: Server) -> std.sys.Waker fails { std.sys.IoError } { s.poller.waker(std.sys.Token { raw: BELL })? }
+
 /// What went wrong since the last call.
 pub fn Server.take_troubles(mut s: Server) -> Vec<str> { s.engine.take_troubles() }
 
-/// Wait for the network for at most `wait_ms`, then do all there is to do.
-pub fn Server.turn(mut s: Server, wait_ms: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+/// Wait for the network for at most `wait_ms`, then do all there is to do. Workers take from `jobs` and put
+/// what they have done in `done`.
+pub fn Server.turn(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, wait_ms: u64) needs { Outside } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let patience = if s.engine.has_work() { 0 } else { wait_ms * 1_000_000 }
     let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(patience))?
@@ -434,14 +425,12 @@ pub fn Server.turn(mut s: Server, wait_ms: u64) needs { std.sys.Clock, std.sys.F
         } else if s.conns.find_index({ c => c.token == event.token.raw }) is .Some(i) {
             s.conns[i].receive()
             s.answer_requests(i)
-        } else if s.reaches.find_index({ c => c.token == event.token.raw }) is .Some(i) {
-            s.go_on(i, event)
         }
     }
     s.engine.tick()
     s.engine.dispatch()
-    s.reach_out()
-    s.bring_back()
+    s.bring_back(done)
+    s.reach_out(jobs)
     s.hand_out()
     s.tell_watchers()
     for i in 0..s.conns.len_linear() {
@@ -497,7 +486,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 }
 
 /// Start on the requests a connection has sent, one at a time and in order.
-priv fn Server.answer_requests(mut s: Server, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Server.answer_requests(mut s: Server, i: u64) needs { Outside } {
     // A watcher's connection takes no more requests.
     if s.conns[i].watcher.is_some() { s.conns[i].received.clear(); return }
     while s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && !s.conns[i].last && !s.conns[i].broken {
@@ -524,7 +513,7 @@ priv fn Server.answer_requests(mut s: Server, i: u64) needs { std.sys.Clock, std
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
 
 /// Do what connection `i` asks for: answer it, or have it wait for its answer.
-priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, until_ms: Option<u64>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, until_ms: Option<u64>) needs { Outside } {
     let answer = match call {
         .Index => Answer { status: 200, body: INDEX_HTML.clone(), html: true },
         .Health => Answer { status: 200, body: std.json.encode(s.engine.health()) },
@@ -543,7 +532,12 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
             },
         },
         .Knock { knock } => match s.engine.hear(knock) {
-            .Ok((actor, command)) => { s.conns[i].wait_for(s.engine.tell(actor, command), keep_alive, false); return },
+            .Ok(check) => {
+                let id = s.engine.take_id()
+                s.conns[i].wait_for(id, keep_alive, false)
+                s.backlog.add(.Verify { id, check }, std.num.min(MODULE_MS, ANSWER_MS))
+                return
+            },
             .Err(answer) => answer.clone(),
         },
         .Tell { place, command, unikon } => match s.engine.actor_of(place) {
@@ -554,14 +548,11 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
     s.conns[i].answer(answer, keep_alive)
 }
 
-/// Retire an app, and hang up on its doors and its watchers.
-priv fn Server.retire(mut s: Server, app: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+/// Retire an app, drop the work it asked for, and hang up on its watchers.
+priv fn Server.retire(mut s: Server, app: str, caller: Caller) -> Answer needs { Outside } {
     let answer = s.engine.retire(app, caller)
     if answer.status != 200 { return answer }
-    for i in 0..s.reaches.len_linear() {
-        // Nobody is told what comes of it: the record takes no more moves.
-        if is_of(app, s.reaches[i].call.actor) && s.reaches[i].end.is_none() { s.reaches[i].cut_off() }
-    }
+    s.backlog.drop_app(app)
     for i in 0..s.conns.len_linear() { if s.conns[i].watcher is .Some(w) && w.app == app { s.conns[i].last = true } }
     answer
 }
@@ -584,7 +575,7 @@ priv fn Server.hand_out(mut s: Server) {
 }
 
 /// Send each watcher the moves it may hear of, and let go of those whose token or app has ended.
-priv fn Server.tell_watchers(mut s: Server) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Server.tell_watchers(mut s: Server) needs { Outside } {
     let now = elapsed_ms()
     let apps: Vec<str> = []
     for i in 0..s.conns.len_linear() { if s.conns[i].watcher is .Some(w) && !apps.contains(w.app) { apps.push(w.app.clone()) } }
@@ -656,102 +647,46 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
     }
 }
 
-// ---- Doors ----
+// ---- Doors and modules ----
 
-/// Start on the calls that records have asked for. Connecting does not wait, so a door that is slow
-/// to answer costs this node nothing.
-priv fn Server.reach_out(mut s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+/// Give the workers what records have asked for.
+priv fn Server.reach_out(mut s: Server, jobs: std.sync.Channel<Order>) needs { Outside } {
     for call in move s.engine.take_calls() {
-        let started = std.sys.Net.connect_start(call.address) catch { std.sys.IoError { .. } => {
-            s.engine.settle(call.actor, call.n, .Failed, "{}")
-            continue
-        } }
-        let (fd, open) = match move started { .Connected { fd } => (move fd, true), .InProgress { fd } => (move fd, false) }
-        let token = s.next_token
-        s.next_token += 1
-        let interest = std.sys.Interest.of(.Readable).with(.Writable)
-        let watched = (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token }, interest)).is_ok()
-        s.reaches.push_linear(Reach {
-            fd,
-            token,
-            call,
-            open,
-            received: std.bytes.Bytes.new(),
-            since_ms: elapsed_ms(),
-            end: if watched { .None } else { .Some((.Failed, "{}")) },
-        })
+        let ms = call.deadline_ms
+        s.backlog.add(.Call { call }, ms)
+    }
+    for run in move s.engine.take_runs() { s.backlog.add(.Run { run }, MODULE_MS) }
+    for order in s.backlog.hand_out(jobs) {
+        let busy = "every worker was busy until its time was up"
+        match order.job {
+            .Call { call } => s.finish(ended(call, .Failed, "{}", .Some(busy))),
+            .Run { run } => s.finish(.Settled { actor: run.actor.clone(), n: run.n, outcome: .Failed, answer: "{}", trouble: .Some("${run.actor}: `${run.decl.name}` did not run: $busy") }),
+            .Verify { id, check } => s.finish(.Verified { id, check: check.clone(), verdict: .Err(.Timeout { module: check.decl.name.clone(), after_ms: MODULE_MS }) }),
+        }
     }
 }
 
-/// Do what a call is ready for: finish connecting, send, or read the answer.
-priv fn Server.go_on(mut s: Server, i: u64, event: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
-    if s.reaches[i].end.is_some() { return }
-    if !s.reaches[i].open {
-        if (try std.sys.Net.connect_finish(s.reaches[i].fd)).is_err() { s.reaches[i].cut_off(); return }
-        s.reaches[i].open = true
-    }
-    if event.writable && s.reaches[i].send() {
-        // With nothing left to send, only the answer is worth waking for.
-        let token = std.sys.Token { raw: s.reaches[i].token }
-        if (try std.sys.Poll.modify_fd(mut s.poller, s.reaches[i].fd.borrow(), token, std.sys.Interest.of(.Readable))).is_err() { s.reaches[i].cut_off() }
-    }
-    if event.readable { s.reaches[i].receive() }
+/// Take what the workers have finished to the records and connections that wait for it.
+priv fn Server.bring_back(mut s: Server, done: std.sync.Channel<Finished>) needs { Outside } {
+    for one in s.backlog.collect(done) { s.finish(one) }
 }
 
-/// Send what the door takes now. True once the whole request has left.
-priv fn Reach.send(mut c: Reach) -> bool needs { std.sys.Net } {
-    while c.end.is_none() && c.sent < c.call.request.len() {
-        let n = std.sys.Net.send_from(c.fd, c.call.request, c.sent) catch { e => {
-            if !would_block(e) { c.cut_off() }
-            return false
-        } }
-        c.sent += n
-    }
-    c.end.is_none()
-}
-
-/// Read what has come of the answer, and see whether it is whole.
-priv fn Reach.receive(mut c: Reach) needs { std.sys.Net } {
-    if c.end.is_some() { return }
-    let n = std.sys.Net.recv_upto(c.fd, mut c.received, 65_536) catch { e => {
-        if !would_block(e) { c.cut_off() }
-        return
-    } }
-    match parse_reply(c.received.view_of(), n == 0) {
-        .Partial => {},
-        .Broken => c.cut_off(),
-        // Any other status is the door's word that it did not do what was asked.
-        .Whole { status, body } => c.end = .Some(if status >= 200 && status < 300 { (.Applied, answer_members(body)) } else { (.Failed, "{}") }),
-    }
-}
-
-/// An answer's body, if it is the JSON object a move can take its inputs from.
-priv fn answer_members(body: Vec<u8>) -> str {
-    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return "{}" }
-    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "{}" }
-    if doc.root().is_object() { doc.root().encode() } else { "{}" }
-}
-
-priv fn Reach.close(move c: Reach) needs { std.sys.Net } {
-    let Reach { fd, .. } = move c
-    std.sys.Net.close_quiet(move fd)
-}
-
-/// It did not happen if the door never got the whole request, and otherwise nobody knows.
-priv fn Reach.cut_off(mut c: Reach) {
-    c.end = .Some((if c.sent < c.call.request.len() { .Failed } else { .Unknown }, "{}"))
-}
-
-/// Tell the records whose calls have ended, or have taken as long as their door allows.
-priv fn Server.bring_back(mut s: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    let now = elapsed_ms()
-    let i: u64 = 0
-    while i < s.reaches.len_linear() {
-        if s.reaches[i].end.is_none() && now >= s.reaches[i].since_ms + s.reaches[i].call.deadline_ms { s.reaches[i].cut_off() }
-        let .Some((outcome, answer)) = s.reaches[i].end.clone() else { i += 1; continue }
-        let actor: str = s.reaches[i].call.actor.clone()
-        let n = s.reaches[i].call.n
-        if s.reaches.try_remove(i) is .Some(c) { Reach.close(move c) }
-        s.engine.settle(actor, n, outcome, answer)
+priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
+    match done {
+        .Settled { actor, n, outcome, answer, trouble } => {
+            if trouble is .Some(why) { s.engine.report(why) }
+            s.engine.settle(actor, n, outcome, answer)
+        },
+        .Verified { id, check, verdict } => {
+            // A client that has gone away is not heard.
+            let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(w) && w.id == id }) else { return }
+            match s.engine.heard(check, verdict) {
+                .Ok((actor, command)) => {
+                    let next = s.engine.tell(actor, command)
+                    if s.conns[i].waiting.take() is .Some(w) { s.conns[i].waiting = .Some(Waiting { id: next, ..w }) }
+                },
+                .Err(answer) => if s.conns[i].waiting.take() is .Some(w) { s.conns[i].answer(answer, w.keep_alive) },
+            }
+        },
     }
 }

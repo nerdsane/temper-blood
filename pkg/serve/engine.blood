@@ -21,9 +21,6 @@ priv const LIST_PAGE: u64 = 1_000
 /// How often the cores are told the time.
 pub const TICK_MS: u64 = 25
 
-/// Milliseconds one lease renewal may take. It was 5 to 9 on an Apple laptop's disk.
-priv const RENEWAL_MS: u64 = 10
-
 @derive(Copy)
 priv enum Leaving {
     No,
@@ -57,7 +54,7 @@ priv enum NodeEvent {
 pub linear struct Engine {
     priv name: str,
     priv id: ownership.NodeId,
-    priv bucket: FsBucket,
+    priv bucket: Bucket,
     /// How far apart two nodes' clocks may be.
     priv skew_ms: u64,
     /// The directory of this node's SQLite files.
@@ -82,8 +79,9 @@ pub linear struct Engine {
     priv edges: Edges,
     /// Effects that may leave, each with the actor it comes from.
     priv outbox: Vec<(str, Effect)>,
-    /// Requests for the server to make.
+    /// Requests for the server to make, and modules for it to run.
     priv calls: Vec<Outbound>,
+    priv runs: Vec<ModuleRun>,
     /// Messages between records whose answers go back to their senders.
     priv relays: Vec<Relay>,
     /// What those answers were, to be told to the senders.
@@ -128,26 +126,28 @@ pub enum StartError {
 @derive(Eq, Show, std.Json)
 pub struct Health { ok: bool = true, node: str, boot: u64, is_scanner: bool, actors: u64, apps: Vec<str> }
 
-/// Join the store at `root` as `name`, and keep SQLite files under `data`.
+/// How long the store may take over one request, so that a lease can still be renewed after a slow one.
+pub fn request_ms(lease_ms: u64) -> u64 { std.num.min(lease_ms / 4, 2_000) }
+
+/// Join the store as `name`, and keep SQLite files under `data`.
 ///
 /// Every node of one store has to be given the same `lease_ms`.
-pub fn Engine.open(name: str, root: str, data: str, lease_ms: u64, move edges: Edges) -> Engine needs { std.sys.Clock, std.sys.Fs } fails { StartError, std.sys.IoError } {
+pub fn Engine.open(name: str, move bucket: Bucket, data: str, lease_ms: u64, move edges: Edges) -> Engine needs { Outside } fails { StartError, StoreError, std.sys.IoError } {
     let timing = ownership.Timing {
         lease_ms,
         renew_before_ms: lease_ms * 2 / 3,
-        request_ms: std.num.min(lease_ms / 4, 2_000),
+        request_ms: request_ms(lease_ms),
         retry_ms: lease_ms / 40,
         skew_ms: lease_ms / 10,
     }
     // A bad time is refused before the store hears of this node.
     let _ = ownership.Ownership.new(ownership.NodeId { node: 0, boot: 1 }, timing) catch { ownership.BadTiming { .. } => fail StartError.LeaseTooShort }
     std.sys.Fs.make_dir_all(data)?
-    let bucket = FsBucket.open(root)?
     let (id, nodes) = register(bucket, name)?
     let own = ownership.Ownership.new(id, timing) catch { ownership.BadTiming { .. } => fail StartError.LeaseTooShort }
-    // Each loaded actor renews its lease with a write that reaches the disk, three times a lease. This
-    // many keep the disk busy half the time.
-    let places = std.num.max(lease_ms / 3 / RENEWAL_MS / 2, 1)
+    // Each loaded actor renews its lease with a write to the store, three times a lease, and this node
+    // makes one write at a time. This many keep it busy half the time.
+    let places = std.num.max(lease_ms / 3 / bucket.renewal_ms() / 2, 1)
     let e = Engine {
         name: name.clone(),
         id,
@@ -181,6 +181,7 @@ pub fn Engine.open(name: str, root: str, data: str, lease_ms: u64, move edges: E
         edges,
         outbox: [],
         calls: [],
+        runs: [],
         relays: [],
         outcomes: [],
         troubles: [],
@@ -206,7 +207,7 @@ priv fn OpenDb.close(move x: OpenDb) needs { std.sys.Fs } {
 }
 
 /// Count this start under the node's name. A name keeps its number, and no two starts share a boot.
-priv fn register(bucket: FsBucket, name: str) -> (ownership.NodeId, Vec<str>) needs { std.sys.Fs } fails { StartError, std.sys.IoError } {
+priv fn register(bucket: Bucket, name: str) -> (ownership.NodeId, Vec<str>) needs { Outside } fails { StartError, StoreError } {
     loop {
         let found = bucket.get(NODES_KEY)?
         let known: Vec<NodeRecord> = if found is .Some(object) { read_nodes(object.body)? } else { [] }
@@ -227,7 +228,7 @@ priv fn read_nodes(body: Vec<u8>) -> Vec<NodeRecord> fails { StartError } {
 }
 
 /// The name behind a node's number. A node that joined later than this one is looked up once.
-priv fn Engine.node_name(mut e: Engine, node: u64) -> str needs { std.sys.Fs } {
+priv fn Engine.node_name(mut e: Engine, node: u64) -> str needs { Outside } {
     if node >= e.nodes.len() {
         let found = (try e.bucket.get(NODES_KEY)).ok() ?? .None
         if found is .Some(object) && (try read_nodes(object.body)) is .Ok(known) { e.nodes = [r.name.clone() for r in known] }
@@ -248,7 +249,7 @@ pub fn actor_id(name: str) -> Option<ownership.ActorId> {
 
 /// Send a command to an actor that `actor_id` accepts, and load it here if nobody has it. The answer
 /// comes from `take_answers` under the number this returns.
-pub fn Engine.tell(mut e: Engine, actor: str, command: Command) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.tell(mut e: Engine, actor: str, command: Command) -> u64 needs { Outside } {
     // A long queue of requests must not keep leases from being renewed.
     e.tick()
     let id = e.take_id()
@@ -257,7 +258,7 @@ pub fn Engine.tell(mut e: Engine, actor: str, command: Command) -> u64 needs { s
 }
 
 /// The actor of a record, or the answer to a request for one that no app has.
-pub fn Engine.actor_of(mut e: Engine, place: Place) -> Result<str, Answer> needs { std.sys.Fs } {
+pub fn Engine.actor_of(mut e: Engine, place: Place) -> Result<str, Answer> needs { Outside } {
     let i = match e.app(place.app) { .Ok(at) => at, .Err(answer) => return .Err(answer.clone()) }
     if e.registry.at(i).app.find_record(place.record).is_none() { return .Err(Answer.refuse(404, "${place.app} has no record type `${place.record}`")) }
     let actor = place.actor()
@@ -266,10 +267,10 @@ pub fn Engine.actor_of(mut e: Engine, place: Place) -> Result<str, Answer> needs
 }
 
 /// Where the registry has the current version of an app, or why there is none.
-priv fn Engine.app(mut e: Engine, name: str) -> Result<u64, Answer> needs { std.sys.Fs } {
+priv fn Engine.app(mut e: Engine, name: str) -> Result<u64, Answer> needs { Outside } {
     let found = e.registry.find(e.bucket, name) catch {
         BadApp { app, why, retired } => return .Err(bad_app(app, why, retired)),
-        std.sys.IoError { .. } => return .Err(unclear()),
+        StoreError { maybe, .. } => return .Err(unclear(maybe)),
     }
     match found { .Some(i) => .Ok(i), .None => .Err(Answer.refuse(404, "there is no automaton `$name`")) }
 }
@@ -278,42 +279,46 @@ priv fn bad_app(app: str, why: str, retired: bool) -> Answer {
     if retired { Answer.refuse(410, "the automaton `$app` is retired") } else { Answer.retry("the automaton $app can't be loaded: $why") }
 }
 
-priv fn unclear() -> Answer { Answer.retry("the store gave no clear answer") }
+/// `maybe` says that what was asked may have been done all the same.
+priv fn unclear(maybe: bool) -> Answer {
+    Answer.retry(if maybe { "the store gave no clear answer, and the request may have taken effect" } else { "the store could not be asked" })
+}
 
 /// Deploy an app that is new to the store.
-pub fn Engine.admit(mut e: Engine, source: str) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.admit(mut e: Engine, source: str) -> Answer needs { Outside } {
     e.registry.admit(e.bucket, source) catch {
         BadApp { app: name, why, retired } => bad_app(name, why, retired),
-        std.sys.IoError { .. } => unclear(),
+        StoreError { maybe, .. } => unclear(maybe),
     }
 }
 
 /// Deploy the version of an app that comes after `base`.
-pub fn Engine.evolve(mut e: Engine, app: str, base: u64, source: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.evolve(mut e: Engine, app: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } {
     e.registry.evolve(e.bucket, app, base, source, caller) catch {
         BadApp { app: name, why, retired } => bad_app(name, why, retired),
-        std.sys.IoError { .. } => unclear(),
+        StoreError { maybe, .. } => unclear(maybe),
     }
 }
 
 /// Retire an app. No node makes a move of it after this, whatever it has loaded: each asks the registry
 /// before every run. Here its records are also told at once, so that their timers and effects end now.
-pub fn Engine.retire(mut e: Engine, app: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.retire(mut e: Engine, app: str, caller: Caller) -> Answer needs { Outside } {
     let records: Vec<str> = match e.app(app) {
         .Ok(i) => [r.name.clone() for r in e.registry.at(i).app.records],
         .Err(answer) => return answer.clone(),
     }
     let answer = e.registry.retire(e.bucket, app, caller) catch {
         BadApp { app: name, why, retired } => bad_app(name, why, retired),
-        std.sys.IoError { .. } => unclear(),
+        StoreError { maybe, .. } => unclear(maybe),
     }
     if answer.status != 200 { return answer }
     e.outbox.retain { x => !is_of(app, x.0) }
     e.outcomes.retain { x => !is_of(app, x.0) }
     e.calls.retain { x => !is_of(app, x.actor) }
+    e.runs.retain { x => !is_of(app, x.actor) }
     for actor in [d.actor.clone() for d in e.desks if is_of(app, d.actor) && e.exec.stage(d.actor) != .Unloaded] { e.wake(actor) }
     // A list of a retired app is refused, so an index that stays does no harm.
-    e.shelf.drop_app(e.bucket, app, records) catch { std.sys.IoError { path, .. } => e.troubles.push("could not delete $path") }
+    e.shelf.drop_app(e.bucket, app, records) catch { StoreError { key, why, .. } => e.troubles.push("could not delete $key: $why") }
     answer
 }
 
@@ -321,7 +326,7 @@ pub fn Engine.retire(mut e: Engine, app: str, caller: Caller) -> Answer needs { 
 pub fn is_of(app: str, actor: str) -> bool { actor.starts_with("$app:") }
 
 /// Load an actor for no more than loading does, and then unload it.
-priv fn Engine.wake(mut e: Engine, actor: str) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.wake(mut e: Engine, actor: str) needs { Outside } {
     let id = e.take_id()
     e.relays.push(Relay { id, from: "", n: 0 })
     e.deliver(id, actor, .Wake)
@@ -329,18 +334,18 @@ priv fn Engine.wake(mut e: Engine, actor: str) needs { std.sys.Clock, std.sys.Fs
 }
 
 /// The records of one type that this caller may see.
-pub fn Engine.list(mut e: Engine, app: str, record: str, ask: ListAsk, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.list(mut e: Engine, app: str, record: str, ask: ListAsk, caller: Caller) -> Answer needs { Outside } {
     let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return answer.clone() }
     if e.registry.at(i).app.find_record(record).is_none() { return Answer.refuse(404, "$app has no record type `$record`") }
     let now = e.now()
-    let at = e.shelf.load(e.bucket, app, record) catch { std.sys.IoError { .. } => return unclear() }
+    let at = e.shelf.load(e.bucket, app, record) catch { StoreError { maybe, .. } => return unclear(maybe) }
     let its = e.registry.at(i).app
-    let .Some(rec) = its.find_record(record) else { return unclear() }
+    let .Some(rec) = its.find_record(record) else { return unclear(false) }
     list_page(its, rec, e.shelf.rows(at), ask, caller, now)
 }
 
 /// What was proved of an app, for people to read: as text, or with `lines` as JSON.
-pub fn Engine.sheet(mut e: Engine, app: str, lines: bool = false) -> Answer needs { std.sys.Fs } {
+pub fn Engine.sheet(mut e: Engine, app: str, lines: bool = false) -> Answer needs { Outside } {
     let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return answer.clone() }
     let its = e.registry.at(i)
     let text = temper_admit.format_admit_sheet(its)
@@ -353,28 +358,40 @@ pub fn Engine.sheet(mut e: Engine, app: str, lines: bool = false) -> Answer need
 priv struct SheetLines { lines: Vec<str> }
 
 /// The OpenAPI document of an app.
-pub fn Engine.open_api(mut e: Engine, app: str) -> Answer needs { std.sys.Fs } {
+pub fn Engine.open_api(mut e: Engine, app: str) -> Answer needs { Outside } {
     let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return answer.clone() }
     let its = e.registry.at(i)
     Answer { status: 200, body: api_document(its.app), bundle: its.bundle_hash.clone() }
 }
 
-/// The actor and the command that a signed request leads to, or the answer that turns it away.
-pub fn Engine.hear(mut e: Engine, k: Knock) -> Result<(str, Command), Answer> needs { std.sys.Fs } {
+/// What has to be checked before a request through a route is believed, or the answer that turns it away.
+/// `heard` goes on from what the route's module says.
+pub fn Engine.hear(mut e: Engine, k: Knock) -> Result<Check, Answer> needs { Outside } {
     let i = match e.app(k.app) { .Ok(at) => at, .Err(answer) => return .Err(answer.clone()) }
     match hear_knock(e.registry.at(i).app, e.edges.vault, k) {
-        .Ok((place, command)) => match e.actor_of(place) { .Ok(actor) => .Ok((actor.clone(), command.clone())), .Err(answer) => .Err(answer.clone()) },
-        .Err(Unheard { answer, trouble }) => {
-            if trouble is .Some(why) { e.troubles.push(why.clone()) }
-            .Err(answer.clone())
-        },
+        .Ok(check) => .Ok(check),
+        .Err(refused) => .Err(e.turn_away(refused)),
     }
+}
+
+/// The actor and the command that a checked request leads to, or the answer that turns it away.
+pub fn Engine.heard(mut e: Engine, check: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError>) -> Result<(str, Command), Answer> needs { Outside } {
+    match believe(check, verdict) {
+        // The app may have been retired while the module ran.
+        .Ok((place, command)) => match e.actor_of(place) { .Ok(actor) => .Ok((actor.clone(), command.clone())), .Err(answer) => .Err(answer.clone()) },
+        .Err(refused) => .Err(e.turn_away(refused)),
+    }
+}
+
+priv fn Engine.turn_away(mut e: Engine, refused: Unheard) -> Answer {
+    if refused.trouble is .Some(why) { e.troubles.push(why.clone()) }
+    refused.answer.clone()
 }
 
 // ---- Watching an app
 
 /// Whether this caller may watch the app's moves, and the indexes read so that later moves are news.
-pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> needs { std.sys.Fs } {
+pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> needs { Outside } {
     let i = match e.app(app) { .Ok(at) => at, .Err(answer) => return .Some(answer.clone()) }
     let its = e.registry.at(i).app
     if !its.records.any({ r => may_read_some(its, r, caller) }) { return .Some(Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.")) }
@@ -383,7 +400,7 @@ pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> n
 
 /// Read an app's indexes again, for the moves that other nodes made. Gives the answer that says so if
 /// the app is gone.
-pub fn Engine.look_around(mut e: Engine, app: str) -> Option<Answer> needs { std.sys.Fs } {
+pub fn Engine.look_around(mut e: Engine, app: str) -> Option<Answer> needs { Outside } {
     let records: Vec<str> = match e.app(app) {
         .Ok(i) => [r.name.clone() for r in e.registry.at(i).app.records],
         .Err(answer) => return if answer.status == 503 { .None } else { .Some(answer.clone()) },
@@ -408,7 +425,7 @@ priv struct ShownMove {
 }
 
 /// A move as one watcher may hear of it, or `.None` if they may read nothing of the record.
-pub fn Engine.news_for(mut e: Engine, news: News, caller: Caller) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.news_for(mut e: Engine, news: News, caller: Caller) -> Option<str> needs { Outside } {
     let now = e.now()
     let .Ok(i) = e.app(news.app) else { return .None }
     let its = e.registry.at(i).app
@@ -425,7 +442,7 @@ pub fn Engine.news_for(mut e: Engine, news: News, caller: Caller) -> Option<str>
 }
 
 /// Its answer may be there before this returns.
-priv fn Engine.deliver(mut e: Engine, id: u64, actor: str, command: Command) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.deliver(mut e: Engine, id: u64, actor: str, command: Command) needs { Outside } {
     e.make_room(actor)
     let i = e.desk(actor)
     e.desks[i].asked_ms = e.now()
@@ -434,7 +451,7 @@ priv fn Engine.deliver(mut e: Engine, id: u64, actor: str, command: Command) nee
 }
 
 /// Unload an actor that has nothing to do. False if it has something, or is not here.
-priv fn Engine.send_away(mut e: Engine, actor: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.send_away(mut e: Engine, actor: str) -> bool needs { Outside } {
     let .Some(effect) = e.exec.unload(actor) else { return false }
     let todo = std.VecDeque.new<NodeEvent>()
     e.exec_effect(effect, mut todo)
@@ -444,7 +461,7 @@ priv fn Engine.send_away(mut e: Engine, actor: str) -> bool needs { std.sys.Cloc
 
 /// If every place is taken and this actor needs one, the actor that has gone longest without a request
 /// gives up its own.
-priv fn Engine.make_room(mut e: Engine, actor: str) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.make_room(mut e: Engine, actor: str) needs { Outside } {
     if e.exec.stage(actor) != .Unloaded { return }
     let here: Vec<(u64, str)> = [(d.asked_ms, d.actor.clone()) for d in e.desks if e.exec.stage(d.actor) != .Unloaded]
     if here.len() < e.places { return }
@@ -456,7 +473,7 @@ priv fn Engine.make_room(mut e: Engine, actor: str) needs { std.sys.Clock, std.s
 
 /// Send off the effects whose commits are stored. Those that follow from these wait for the next
 /// call, so a chain of them can't keep the node from its leases.
-pub fn Engine.dispatch(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.dispatch(mut e: Engine) needs { Outside } {
     for (from, n, outcome) in std.mem.replace(mut e.outcomes, []) { e.settle(from, n, outcome, "{}") }
     for (from, effect) in std.mem.replace(mut e.outbox, []) {
         e.tick()
@@ -478,10 +495,7 @@ pub fn Engine.dispatch(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
                 }
             },
             .Call { door, inputs } => e.call_out(from, n, door, inputs),
-            .Module { name } => {
-                e.troubles.push("$from: this server runs no modules, so `$name` was not run")
-                e.settle(from, n, .Refused, "{}")
-            },
+            .Module { name, inputs } => e.run_module(from, n, name, inputs),
         }
     }
 }
@@ -489,7 +503,7 @@ pub fn Engine.dispatch(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
 /// Whether `dispatch` has something to do now.
 pub fn Engine.has_work(e: Engine) -> bool { !(e.outbox.is_empty() && e.outcomes.is_empty()) }
 
-priv fn Engine.call_out(mut e: Engine, from: str, n: u64, door: str, inputs: str) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.call_out(mut e: Engine, from: str, n: u64, door: str, inputs: str) needs { Outside } {
     let .Some(place) = Place.of(from) else { return }
     // Without its app the call can't be made now. The effect's timer sends it again.
     let .Ok(i) = e.app(place.app) else { return }
@@ -503,12 +517,30 @@ priv fn Engine.call_out(mut e: Engine, from: str, n: u64, door: str, inputs: str
     }
 }
 
+priv fn Engine.run_module(mut e: Engine, from: str, n: u64, name: str, inputs: str) needs { Outside } {
+    let .Some(place) = Place.of(from) else { return }
+    // As with a call, the effect's timer asks again.
+    let .Ok(i) = e.app(place.app) else { return }
+    if find_module(e.registry.at(i).app, name) is .Some(decl) {
+        e.runs.push(ModuleRun { actor: from.clone(), n, decl: decl.clone(), inputs: inputs.clone() })
+    } else {
+        e.troubles.push("$from: the automaton has no module `$name`")
+        e.settle(from, n, .Refused, "{}")
+    }
+}
+
 /// The requests to make, each once. `settle` says what came of one.
 pub fn Engine.take_calls(mut e: Engine) -> Vec<Outbound> { std.mem.replace(mut e.calls, []) }
 
+/// The modules to run, each once. `settle` takes what one made of its inputs as the answer.
+pub fn Engine.take_runs(mut e: Engine) -> Vec<ModuleRun> { std.mem.replace(mut e.runs, []) }
+
+/// Note something that whoever runs this node should hear of.
+pub fn Engine.report(mut e: Engine, trouble: str) { e.troubles.push(trouble.clone()) }
+
 /// Tell a record what came of its effect `n`. If it is no longer here, whoever has it sends the
 /// effect again.
-pub fn Engine.settle(mut e: Engine, actor: str, n: u64, outcome: Outcome, answer: str) needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.settle(mut e: Engine, actor: str, n: u64, outcome: Outcome, answer: str) needs { Outside } {
     let id = e.take_id()
     e.deliver(id, actor, .Settle { n, outcome, answer: answer.clone() })
 }
@@ -540,7 +572,7 @@ pub fn Engine.take_answers(mut e: Engine) -> Vec<(u64, Answer)> {
 pub fn Engine.take_troubles(mut e: Engine) -> Vec<str> { std.mem.replace(mut e.troubles, []) }
 
 /// Tell the cores the time, unless they were told less than `TICK_MS` ago. Timers fire from here.
-pub fn Engine.tick(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.tick(mut e: Engine) needs { Outside } {
     let now = e.now()
     if now < e.ticked_at + TICK_MS { return }
     e.ticked_at = now
@@ -557,15 +589,15 @@ pub fn Engine.tick(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
 // ---- The index ----
 
 /// Put a move in the index of its record type.
-priv fn Engine.shelve(mut e: Engine, place: Place, row: IndexRow) needs { std.sys.Fs } {
+priv fn Engine.shelve(mut e: Engine, place: Place, row: IndexRow) needs { Outside } {
     match e.app(place.app) {
         .Err(answer) => if answer.status == 503 { e.late.push((place.clone(), row.clone())) },
-        .Ok(_) => e.shelf.put(e.bucket, place.app, place.record, row) catch { std.sys.IoError { .. } => e.late.push((place.clone(), row.clone())) },
+        .Ok(_) => e.shelf.put(e.bucket, place.app, place.record, row) catch { StoreError { .. } => e.late.push((place.clone(), row.clone())) },
     }
 }
 
 /// Put what this database holds in the index, if the node that had the record before did not.
-priv fn Engine.catch_up(mut e: Engine, actor: str) needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+priv fn Engine.catch_up(mut e: Engine, actor: str) needs { Outside } fails { storage.DbError, BadActor } {
     let .Some(place) = Place.of(actor) else { return }
     let .Some(d) = e.db(actor) else { return }
     let .Some(row) = last_row(mut e.dbs[d].db, place.id)? else { return }
@@ -574,7 +606,7 @@ priv fn Engine.catch_up(mut e: Engine, actor: str) needs { std.sys.Fs } fails { 
 
 /// Try late moves again, and look at a few leases. One that ran out was never given back, so its node
 /// died with the record loaded and its last move may be in no index. Loading the record puts that right.
-priv fn Engine.tend_index(mut e: Engine, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.tend_index(mut e: Engine, now: u64) needs { Outside } {
     for (place, row) in std.mem.replace(mut e.late, []) { e.shelve(place, row) }
     if e.sweep.keys.is_empty() {
         if now < e.sweep.next_ms { return }
@@ -590,7 +622,7 @@ priv fn Engine.tend_index(mut e: Engine, now: u64) needs { std.sys.Clock, std.sy
 }
 
 /// The actor of a lease, if its record may be missing from the index.
-priv fn Engine.left_behind(mut e: Engine, key: str, now: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn Engine.left_behind(mut e: Engine, key: str, now: u64) -> Option<str> needs { Outside } {
     let object = ((try e.bucket.get(key)).ok()?)?
     let lease = (try ownership.Lease.decode(object.body)).ok()?
     let actor: str = lease.actor.name().to_owned()
@@ -605,7 +637,7 @@ priv fn Engine.left_behind(mut e: Engine, key: str, now: u64) -> Option<str> nee
     if e.shelf.has(i, place.id, 0) { .None } else { .Some(actor) }
 }
 
-pub fn Engine.health(mut e: Engine) -> Health needs { std.sys.Clock, std.sys.Fs } {
+pub fn Engine.health(mut e: Engine) -> Health needs { Outside } {
     let now = e.now()
     let actors = e.desks.filter({ d => e.exec.epoch(d.actor).is_some() }).len()
     // A store that can't be read is no reason to call the node unwell.
@@ -613,7 +645,8 @@ pub fn Engine.health(mut e: Engine) -> Health needs { std.sys.Clock, std.sys.Fs 
     Health { node: e.name.clone(), boot: e.id.boot, is_scanner: e.timers.is_scanner(now), actors, apps }
 }
 
-priv fn Engine.take_id(mut e: Engine) -> u64 {
+/// A number that no answer has yet.
+pub fn Engine.take_id(mut e: Engine) -> u64 {
     e.next_id += 1
     e.next_id - 1
 }
@@ -641,7 +674,7 @@ priv fn Engine.desk(mut e: Engine, actor: str) -> u64 {
 
 priv fn Engine.db(e: Engine, actor: str) -> Option<u64> { e.dbs.find_index { x => x.actor == actor } }
 
-priv fn Engine.feed(mut e: Engine, move event: NodeEvent) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.feed(mut e: Engine, move event: NodeEvent) needs { Outside } {
     let todo = std.VecDeque.new<NodeEvent>()
     todo.push_back(event)
     e.run(mut todo)
@@ -649,7 +682,7 @@ priv fn Engine.feed(mut e: Engine, move event: NodeEvent) needs { std.sys.Clock,
 
 /// Do everything in `todo` and everything that follows from it. The clock is read again for each
 /// event, because the one before may have waited for the disk.
-priv fn Engine.run(mut e: Engine, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.run(mut e: Engine, mut todo: std.VecDeque<NodeEvent>) needs { Outside } {
     while todo.pop_front() is .Some(next) {
         let now = e.now()
         match move next {
@@ -680,11 +713,12 @@ priv fn Engine.owns(mut e: Engine, actor: str, epoch: u64, mut todo: std.VecDequ
 
 // ---- Ownership ----
 
-priv fn Engine.own_effect(mut e: Engine, move effect: ownership.Effect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+priv fn Engine.own_effect(mut e: Engine, move effect: ownership.Effect, mut todo: std.VecDeque<NodeEvent>) needs { Outside } {
     match move effect {
         .Store { id, op } => {
-            // An error says nothing about whether a write happened.
-            let resp = e.lease_op(op) catch { std.sys.IoError { .. } => .Unknown }
+            // Whether or not a write may have happened, the core finds out by reading the lease again. It must
+            // never take a failed write for one that was not stored.
+            let resp = e.lease_op(op) catch { StoreError { .. } => .Unknown }
             todo.push_back(.Own(.Reply { id, resp }))
         },
         .Acquired { actor, epoch, .. } => {
@@ -714,7 +748,7 @@ priv fn Engine.own_effect(mut e: Engine, move effect: ownership.Effect, mut todo
     }
 }
 
-priv fn Engine.lease_op(e: Engine, op: ownership.StoreOp) -> ownership.StoreResp needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Engine.lease_op(e: Engine, op: ownership.StoreOp) -> ownership.StoreResp needs { Outside } fails { StoreError } {
     match op {
         .Get { key } => match e.bucket.get(key)? {
             .Some(object) => .Ok { etag: object.etag.clone(), body: object.body.clone() },
@@ -780,13 +814,14 @@ priv fn Engine.close_db(mut e: Engine, actor: str) needs { std.sys.Fs } {
 
 // ---- Storage ----
 
-priv fn Engine.store_step(mut e: Engine, move event: storage.Event, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.store_step(mut e: Engine, move event: storage.Event, mut todo: std.VecDeque<NodeEvent>) needs { Outside } {
     let about: str = event_actor(event)
     let now = e.now()
     for effect in move e.store.step(now, move event) {
         match move effect {
             .Send { id, op } => {
-                let reply = e.file_op(op) catch { std.sys.IoError { .. } => .Failed }
+                // The core sends a failed write again, and reads back what is there if the key turns out taken.
+                let reply = e.file_op(op) catch { StoreError { .. } => .Failed }
                 todo.push_back(.Store(.Completed { id, reply }))
             },
             .Install { actor, epoch, frames } => {
@@ -836,7 +871,7 @@ priv fn event_actor(event: storage.Event) -> str {
     }
 }
 
-priv fn Engine.file_op(e: Engine, op: storage.StoreOp) -> storage.StoreReply needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Engine.file_op(e: Engine, op: storage.StoreOp) -> storage.StoreReply needs { Outside } fails { StoreError } {
     match op {
         .PutAbsent { key, bytes } => if e.bucket.put_if_absent(key, bytes)?.is_some() { .Stored } else { .Conflict },
         .Get { key } => match e.bucket.get(key)? {
@@ -883,7 +918,7 @@ priv fn Engine.saved_timers(mut e: Engine, actor: str) -> execution.TimerChange 
 
 /// Run the actor's handler with the app at its current version. An app that can't be loaded now
 /// leaves the record alone: a request is told to ask again, and a timer fires later.
-priv fn Engine.start(mut e: Engine, actor: str, d: u64, now: u64, work: u64, run: execution.Run) -> OpenRun needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+priv fn Engine.start(mut e: Engine, actor: str, d: u64, now: u64, work: u64, run: execution.Run) -> OpenRun needs { Outside } fails { storage.DbError, BadActor } {
     if run is .Retry { .. } | .Reconcile | .Cleanup { .. } { return upkeep(work, load_held(mut e.dbs[d].db)?, now, run) }
     let .Some(place) = Place.of(actor) else { fail BadActor { row: "record" } }
     match e.app(place.app) {
@@ -900,7 +935,7 @@ priv fn Engine.start(mut e: Engine, actor: str, d: u64, now: u64, work: u64, run
 
 // ---- Execution ----
 
-priv fn Engine.exec_effect(mut e: Engine, move effect: execution.ExecEffect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn Engine.exec_effect(mut e: Engine, move effect: execution.ExecEffect, mut todo: std.VecDeque<NodeEvent>) needs { Outside } {
     match move effect {
         .Load { actor, work } => {
             let i = e.desk(actor)
@@ -980,7 +1015,7 @@ priv fn Engine.exec_effect(mut e: Engine, move effect: execution.ExecEffect, mut
     }
 }
 
-priv fn Engine.refusal(mut e: Engine, reason: execution.RefuseReason) -> str needs { std.sys.Fs } {
+priv fn Engine.refusal(mut e: Engine, reason: execution.RefuseReason) -> str needs { Outside } {
     match reason {
         .Moved { node } => "node ${e.node_name(node)} holds the actor's lease",
         .LoadFailed { error } => "the actor could not be loaded: $error",
@@ -992,7 +1027,7 @@ priv fn Engine.refusal(mut e: Engine, reason: execution.RefuseReason) -> str nee
 }
 
 /// Commit the open run to SQLite and hand its change file to storage.
-priv fn Engine.commit(mut e: Engine, actor: str, epoch: u64, work: u64, edit: execution.EntryEdit, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } fails { storage.DbError } {
+priv fn Engine.commit(mut e: Engine, actor: str, epoch: u64, work: u64, edit: execution.EntryEdit, mut todo: std.VecDeque<NodeEvent>) needs { Outside } fails { storage.DbError } {
     let i = e.desk(actor)
     let .Some(run) = e.desks[i].run.take() else { return }
     let .Some(d) = e.db(actor) else { fail storage.DbError.NotInitialized }
@@ -1019,30 +1054,30 @@ priv fn Engine.try_leave(mut e: Engine, actor: str, mut todo: std.VecDeque<NodeE
 
 // ---- Timers ----
 
-priv fn Engine.timer_effect(mut e: Engine, move effect: execution.TimerEffect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+priv fn Engine.timer_effect(mut e: Engine, move effect: execution.TimerEffect, mut todo: std.VecDeque<NodeEvent>) needs { Outside } {
     let answer: execution.TimerEvent = match move effect {
         .PutEntry { request, key } => {
             let stored: execution.PutAnswer = try {
                 if e.bucket.put_if_absent(key, [])?.is_some() { .Stored } else { .Exists }
-            } catch { std.sys.IoError { .. } => .Unknown }
+            } catch { StoreError { .. } => .Unknown }
             .EntryPut { request, answer: stored }
         },
         // An entry that stays wakes its actor again, and that retires it.
         .DeleteEntry { key } => {
-            e.bucket.delete(key) catch { std.sys.IoError { path, .. } => e.troubles.push("could not delete $path") }
+            e.bucket.delete(key) catch { StoreError { key: k, why, .. } => e.troubles.push("could not delete $k: $why") }
             return
         },
         .ListEntries { request, after } => {
             let listed: execution.ListAnswer = try {
                 let page = e.bucket.list(execution.WAKE_PREFIX, after, LIST_PAGE)?
                 .Listed { keys: page.keys, more: page.more }
-            } catch { std.sys.IoError { .. } => .Failed }
+            } catch { StoreError { .. } => .Failed }
             .Listed { request, answer: listed }
         },
         .ReadScanner { request } => {
             let found: execution.ScannerAnswer = try {
                 if e.bucket.get(execution.SCANNER_KEY)? is .Some(object) { read_scanner(object) } else { .Missing }
-            } catch { std.sys.IoError { .. } => .Unknown }
+            } catch { StoreError { .. } => .Unknown }
             .ScannerRead { request, answer: found }
         },
         .WriteScanner { request, expect, record } => {
@@ -1052,7 +1087,7 @@ priv fn Engine.timer_effect(mut e: Engine, move effect: execution.TimerEffect, m
                     .Some(etag) => e.bucket.put_if_match(execution.SCANNER_KEY, etag, body)? is .Stored { .. },
                     .None => e.bucket.put_if_absent(execution.SCANNER_KEY, body)?.is_some(),
                 }
-            } catch { std.sys.IoError { .. } => false }
+            } catch { StoreError { .. } => false }
             .ScannerWritten { request, stored }
         },
         // Nodes do not talk to each other, so the scanner's node tries to load the actor itself. If

@@ -33,7 +33,7 @@ pub fn Registry.new() -> Registry { Registry { apps: [] } }
 priv fn current_key(app: str) -> str { "$APPS_PREFIX$app/current.json" }
 
 /// The names of the apps in the store that are not retired.
-pub fn app_names(bucket: FsBucket) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn app_names(bucket: Bucket) -> Vec<str> needs { Outside } fails { StoreError } {
     let page = bucket.list(APPS_PREFIX, .None, std.u64.MAX)?
     let names: Vec<str> = []
     for key in page.keys {
@@ -48,7 +48,7 @@ pub fn Registry.at(r: Registry, i: u64) -> view temper_admit.AdmittedApp { r.app
 
 /// Where the current version of `app` is in this node's memory, read again if the store has a newer
 /// one. `.None` if there is no such app.
-pub fn Registry.find(mut r: Registry, bucket: FsBucket, app: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, BadApp } {
+pub fn Registry.find(mut r: Registry, bucket: Bucket, app: str) -> Option<u64> needs { Outside } fails { StoreError, BadApp } {
     let .Some(object) = bucket.get(current_key(app))? else { return .None }
     let at = r.apps.find_index { a => a.admitted.app.name == app }
     if at is .Some(i) && r.apps[i].etag == object.etag { return at }
@@ -76,7 +76,7 @@ priv fn Registry.keep(mut r: Registry, move app: Loaded) -> u64 {
     r.apps.len() - 1
 }
 
-priv fn archive(bucket: FsBucket, c: Current) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn archive(bucket: Bucket, c: Current) needs { Outside } fails { StoreError } {
     let _ = bucket.put_if_absent("$APPS_PREFIX${c.app}/v${c.version}.qnt", std.bytes.of_str(c.source))?
 }
 
@@ -221,7 +221,7 @@ pub fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
 
 /// Admit an app that is not in the store yet and deploy it as version 1. The same app sent again
 /// gets the same answer.
-pub fn Registry.admit(mut r: Registry, bucket: FsBucket, source: str) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BadApp } {
+pub fn Registry.admit(mut r: Registry, bucket: Bucket, source: str) -> Answer needs { Outside } fails { StoreError, BadApp } {
     let start = std.sys.Clock.now()
     let admitted = match move temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) {
         .Ok(a) => a,
@@ -245,7 +245,7 @@ pub fn Registry.admit(mut r: Registry, bucket: FsBucket, source: str) -> Answer 
 
 /// Deploy a source as the version after `base`, if that is still the current one. Only a caller the
 /// app's own policy lets propose and deploy may.
-pub fn Registry.evolve(mut r: Registry, bucket: FsBucket, name: str, base: u64, source: str, caller: Caller) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BadApp } {
+pub fn Registry.evolve(mut r: Registry, bucket: Bucket, name: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } fails { StoreError, BadApp } {
     let .Some(i) = r.find(bucket, name)? else { return Answer.refuse(404, "there is no automaton `$name`") }
     let app = r.apps[i].admitted.app
     let ctx = caller.ctx(0, "")
@@ -278,7 +278,7 @@ priv struct RetiredNow { ok: bool = true, app: str, version: u64, retired: bool 
 
 /// Retire an app with one conditional write, which every node reads before its next run of the app. Its
 /// source and records stay in the store.
-pub fn Registry.retire(mut r: Registry, bucket: FsBucket, name: str, caller: Caller) -> Answer needs { std.sys.Fs } fails { std.sys.IoError, BadApp } {
+pub fn Registry.retire(mut r: Registry, bucket: Bucket, name: str, caller: Caller) -> Answer needs { Outside } fails { StoreError, BadApp } {
     let .Some(i) = r.find(bucket, name)? else { return Answer.refuse(404, "there is no automaton `$name`") }
     if temper_policy.decide_app_change(r.apps[i].admitted.app, .AppDelete, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
     let moved_on = Answer.refuse(409, "another version of $name was deployed meanwhile")

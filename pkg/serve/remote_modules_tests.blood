@@ -1,0 +1,761 @@
+/// A node with everything that is outside it: a store in S3, a door over TLS, and real WebAssembly modules
+/// that compute, sign and check. They need `node` on the PATH.
+///
+/// The store and the door are servers in this file. The store keeps S3's conditions and does not look at
+/// signatures, which `pkg/remote`'s tests do.
+namespace temper_serve
+
+// ---- A server for one request at a time
+
+/// A request as a test's server read it. It says `BYE` for a method when nobody needs the server any more.
+priv struct Asked { priv method: str, priv target: str, priv headers: Vec<(str, str)>, priv body: Vec<u8> }
+
+priv fn Asked.said(a: Asked, name: str) -> str {
+    for (key, value) in a.headers { if is_header(key, name) { return value.clone() } }
+    ""
+}
+
+/// The request in these bytes, once all of it is there.
+priv fn read_asked(got: [u8]) -> Option<Asked> {
+    let end = std.bytes.find(got, 0, got.len(), "\r\n\r\n")
+    if end == got.len() { return .None }
+    let lines = std.text.from_utf8_lossy(got[0..end]).split("\r\n")
+    let first = lines[0].split(" ")
+    let headers = [(line.split(": ")[0].clone(), line[line.split(": ")[0].len() + 2..].clone()) for line in lines[1..]]
+    let asked = Asked { method: first[0].clone(), target: first[1].clone(), headers, body: std.slice.to_vec(got[end + 4..]) }
+    let length = std.num.parse_u64(asked.said("content-length")) ?? 0
+    if asked.body.len() < length { .None } else { .Some(asked) }
+}
+
+/// The next connection, or nothing if none comes for half a minute, so that no test can hang.
+priv fn next_caller(door: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    defer close_poller(mut poller)
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register_fd(mut poller, door.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() { return .None }
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(30_000_000_000)) ?? 0
+    if events.is_empty() { return .None }
+    match move (try std.sys.Net.accept(door)) { .Ok(fd) => .Some(fd), .Err(_) => .None }
+}
+
+priv fn read_from(fd: std.os.Fd) -> Option<Asked> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {
+        if read_asked(got.view_of()) is .Some(asked) { return .Some(asked.clone()) }
+    }
+    .None
+}
+
+// ---- A small S3
+
+priv struct Kept { priv key: str, priv etag: str, priv body: Vec<u8> }
+
+/// What the store has been asked, as `<method> <key> <condition>`, and what it holds in the end.
+priv struct Ledger { priv kept: Vec<Kept>, priv asked: Vec<str>, priv lost: u64 }
+
+/// Be the store until somebody says goodbye. Of the writes to records and their leases, the answer to every
+/// `loses`th never arrives, though the write is kept. 0 loses none.
+priv fn keep_store(door: std.os.Fd, loses: u64) -> Ledger needs { std.sys.Net, std.sys.Poll } {
+    let ledger = Ledger { kept: [], asked: [], lost: 0 }
+    let writes: u64 = 0
+    while next_caller(door) is .Some(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(asked) = read_from(fd) else { continue }
+        if asked.method == "BYE" { break }
+        let answer = answer_as_s3(mut ledger, asked)
+        let counts = asked.method == "PUT" && (asked.target.contains("/actors/") || asked.target.contains("/leases/"))
+        if counts { writes += 1 }
+        if counts && loses > 0 && writes % loses == 0 { ledger.lost += 1; continue }
+        let _ = (try std.sys.Net.send(fd, answer)).is_ok()
+    }
+    ledger
+}
+
+priv fn answer_as_s3(mut ledger: Ledger, a: Asked) -> Vec<u8> {
+    if !a.said("authorization").starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/") { return head_of("403 Forbidden", "") }
+    let parts = a.target.split("?")
+    if parts.len() == 2 { return list_as_s3(ledger.kept, parts[1]) }
+    let before: str = "/shelf/"
+    if !parts[0].starts_with(before) { return head_of("404 Not Found", "") }
+    let place = plain(parts[0][before.len()..])
+    let (absent, wanted) = (a.said("if-none-match"), a.said("if-match"))
+    ledger.asked.push("${a.method} $place ${if absent.is_empty() { wanted.clone() } else { absent.clone() }}")
+    let at = ledger.kept.find_index { k => k.key == place }
+    if a.method == "GET" {
+        let .Some(i) = at else { return head_of("404 Not Found", "") }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 200 OK\r\nETag: \"${ledger.kept[i].etag}\"\r\nContent-Length: ${ledger.kept[i].body.len()}\r\n\r\n")
+        out.push_bytes(ledger.kept[i].body)
+        return out.into_vec()
+    }
+    if a.method == "DELETE" {
+        ledger.kept.retain { k => k.key != place }
+        return head_of("204 No Content", "")
+    }
+    if absent == "*" && at.is_some() { return head_of("412 Precondition Failed", "") }
+    if !wanted.is_empty() {
+        let .Some(i) = at else { return head_of("404 Not Found", "") }
+        if wanted != "\"${ledger.kept[i].etag}\"" { return head_of("412 Precondition Failed", "") }
+    }
+    let etag = "${ledger.asked.len()}"
+    ledger.kept.retain { k => k.key != place }
+    ledger.kept.push(Kept { key: place, etag: etag.clone(), body: a.body.clone() })
+    head_of("200 OK", "ETag: \"$etag\"\r\n")
+}
+
+/// An answer with nothing in it.
+priv fn head_of(status: str, headers: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 $status\r\n${headers}Content-Length: 0\r\n\r\n") }
+
+priv fn plain(text: str) -> str { std.text.from_utf8_lossy(std.enc.percent_decode_bytes(text) ?? []) }
+
+priv fn list_as_s3(kept: Vec<Kept>, query: str) -> Vec<u8> {
+    let (prefix, after, most): (str, str, u64) = ("", "", 1_000)
+    for pair in query.split("&") {
+        let (name, value) = (pair.split("=")[0].clone(), plain(pair.split("=")[1]))
+        if name == "prefix" { prefix = value.clone() }
+        if name == "start-after" { after = value.clone() }
+        if name == "max-keys" { most = std.num.min(most, std.num.parse_u64(value) ?? 0) }
+    }
+    let keys = [k.key.clone() for k in kept if k.key.starts_with(prefix) && k.key > after]
+    keys.sort()
+    let more = keys.len() > most
+    if more { keys.truncate(most) }
+    let xml: str = "<ListBucketResult><KeyCount>${keys.len()}</KeyCount><IsTruncated>$more</IsTruncated>"
+    for key in keys { xml.push("<Contents><Key>$key</Key></Contents>") }
+    xml.push("</ListBucketResult>")
+    std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${xml.len()}\r\n\r\n$xml")
+}
+
+/// Tell the store that this is all, and take its ledger.
+priv fn hang_up(port: u16, move store: std.tasks.Task<Ledger, std.tasks.NoError>) -> Ledger needs { std.sys.Net, std.tasks.Tasks } {
+    // If the store has gone already, there is nobody to tell.
+    let _ = (try say_bye(port)).is_ok()
+    std.tasks.Task.join_ok(move store)
+}
+
+priv fn say_bye(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send(fd, "BYE / HTTP/1.1\r\n\r\n")?
+}
+
+priv fn in_s3(port: u16) -> Bucket fails { temper_remote.S3Error } {
+    .S3(temper_remote.S3Bucket.open_with_roots(temper_remote.S3Config {
+        endpoint: "http://127.0.0.1:$port",
+        bucket: "shelf",
+        r#region: "mars-1",
+        prefix: "prod/",
+        access_key: "AKIDTEST",
+        secret_key: "a secret",
+        session_token: .None,
+        path_style: true,
+        timeout_ms: request_ms(S3_LEASE_MS),
+    }, tls.TrustStore.new())?)
+}
+
+// ---- Nodes on a real clock
+
+priv const S3_LEASE_MS: u64 = 2_000
+
+/// Let a node work for `ms`. Nobody asks it for anything.
+priv fn run_for(mut e: Engine, ms: u64) needs { Outside } {
+    let until = elapsed_ms() + ms
+    while elapsed_ms() < until {
+        e.tick()
+        e.dispatch()
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// The answer to one command, within ten seconds.
+priv fn ask_live(mut e: Engine, place: Place, command: Command) -> Answer needs { Outside } {
+    let actor = match e.actor_of(place) { .Ok(name) => name.clone(), .Err(answer) => return answer.clone() }
+    let id = e.tell(actor, command)
+    let until = elapsed_ms() + 10_000
+    while elapsed_ms() < until {
+        for (at, answer) in e.take_answers() { if at == id { return answer.clone() } }
+        run_for(mut e, 2)
+    }
+    Answer.refuse(500, "no answer came")
+}
+
+/// Ask until the node says something other than to try again, for at most fifteen seconds. A move keeps its
+/// `req_id`, so it is made once however often it is asked for.
+priv fn ask_until(mut e: Engine, place: Place, command: Command) -> Answer needs { Outside } {
+    let until = elapsed_ms() + 15_000
+    loop {
+        let answer = ask_live(mut e, place, command)
+        if answer.status != 503 || elapsed_ms() >= until { return answer }
+        run_for(mut e, 50)
+    }
+}
+
+/// A node whose store is the server at `port`.
+priv fn node_in_s3(name: str, port: u16, data: str, move edges: Edges) -> Engine needs { Outside } fails { StoreError } {
+    let bucket = in_s3(port) catch { e => fail StoreError { key: name.clone(), why: "$e", maybe: false } }
+    Engine.open(name, move bucket, data, S3_LEASE_MS, move edges) catch {
+        StoreError { key, why, .. } => fail StoreError { key, why, maybe: false },
+        StartError.LeaseTooShort | StartError.BadRegistry => fail StoreError { key: name.clone(), why: "it did not start", maybe: false },
+        std.sys.IoError { path, .. } => fail StoreError { key: path, why: "a file", maybe: false },
+    }
+}
+
+priv fn move_of(name: str, req_id: str, inputs: str) -> Command { .Move { caller: owner(), move_name: name.clone(), req_id: .Some(req_id.clone()), inputs: inputs.clone() } }
+
+test "a node that dies leaves its records in S3, and another goes on from there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-s3")?
+        defer std.r#test.TempDir.close(move dir)?
+        // A check comes soon, and a call that nobody answers is made again soon.
+        let source = edited(edited(watchloop()?, "WaitFor(seconds(5))", "WaitFor(millis(200))"), "deadline: seconds(10)", "deadline: seconds(1)")
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        let (a_data, b_data) = (dir.join("a")?, dir.join("b")?)
+        let ended = scope {
+            let store = fork { keep_store(door, 0) }
+            let told = try fail_over(port, a_data, b_data, source)
+            (told, hang_up(port, move store))
+        }
+        let (told, ledger) = ended
+        let said = told?
+        assert has(said[0], ["\"status\":\"Idle\"", "\"node\":\"a\"", "\"epoch\":1"])
+        assert has(said[1], ["\"status\":\"Checking\"", "\"pending_effects\":1"])
+        assert has(said[2], ["\"ok\":false", "\"retryable\":true"])
+        assert has(said[3], ["\"node\":\"b\"", "\"epoch\":2", "\"status\":\"Checking\"", "\"spent\":0"])
+        assert said[4] == "the same request"
+        assert has(said[5], ["\"node\":\"b\"", "\"chain_valid\":true", "\"move\":\"create\"", "\"move\":\"tick_check\"", "\"move\":\"check_ok\"", "\"cause\":\"effect_answer\""])
+        assert has(said[6], ["\"ok\":false", "\"retryable\":true"])
+
+        // Two nodes share these keys, so none is ever written without a condition.
+        assert ledger.kept.any({ k => k.key.starts_with("prod/actors/") }) && ledger.kept.all({ k => k.key.starts_with("prod/") })
+        let writes = ledger.asked.filter { a => a.starts_with("PUT ") }
+        assert writes.len() > 10 && writes.all({ a => !a.ends_with(" ") })
+    }
+}
+
+/// What the nodes `a` and `b` say while one takes over from the other.
+priv fn fail_over(port: u16, a_data: str, b_data: str, source: str) -> Vec<str> needs { Outside } fails { StoreError } {
+    let edges = Edges.none()
+    edges.vault.insert("probe_token", "s3cret")
+    let a = node_in_s3("a", port, a_data, move edges)?
+    defer Engine.close(move a)
+    let more = Edges.none()
+    more.vault.insert("probe_token", "s3cret")
+    let b = node_in_s3("b", port, b_data, move more)?
+    defer Engine.close(move b)
+    let said: Vec<str> = []
+    let _ = a.admit(source)
+    said.push(ask_until(mut a, probe("p"), move_of("create", "c1", CREATE)).body.clone())
+    let calls = a.take_calls()
+    for _ in 0..200 { if calls.is_empty() { run_for(mut a, 20); calls = a.take_calls() } }
+    said.push(ask_live(mut a, probe("p"), .Read { caller: owner() }).body.clone())
+    said.push(ask_live(mut b, probe("p"), .Read { caller: owner() }).body.clone())
+
+    // From here nothing runs on `a`, which is how a killed process looks to `b`.
+    said.push(ask_until(mut b, probe("p"), .Read { caller: owner() }).body.clone())
+    let again = b.take_calls()
+    for _ in 0..200 { if again.is_empty() { run_for(mut b, 20); again = b.take_calls() } }
+    if calls.is_empty() || again.is_empty() { said.push("no call"); return said }
+    said.push(if again[0].request == calls[0].request && again[0].n == calls[0].n { "the same request" } else { "another request" })
+    b.settle(again[0].actor, again[0].n, .Applied, "{\"score\":98,\"cost\":2}")
+    run_for(mut b, 100)
+    said.push(ask_until(mut b, probe("p"), .Events { caller: owner() }).body.clone())
+    // `a` was only asleep. It finds that the record is no longer its own.
+    said.push(ask_live(mut a, probe("p"), move_of("halt", "h1", "{}")).body.clone())
+    said
+}
+
+test "a write to S3 whose answer is lost is made once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-s3")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = watchloop()?
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        let data = dir.join("a")?
+        let ended = scope {
+            let store = fork { keep_store(door, 3) }
+            let told = try move_eight_times(port, data, source)
+            (told, hang_up(port, move store))
+        }
+        let (told, ledger) = ended
+        let said = told?
+        assert ledger.lost >= 3
+        assert has(said[0], ["\"status\":\"Idle\"", "\"event_seq\":9"]) && has(said[1], ["\"chain_valid\":true", "\"seq\":9"]) && !said[1].contains("\"seq\":10")
+    }
+}
+
+/// One probe that is halted and resumed, eight moves in all.
+priv fn move_eight_times(port: u16, data: str, source: str) -> Vec<str> needs { Outside } fails { StoreError } {
+    let a = node_in_s3("a", port, data, Edges.none())?
+    defer Engine.close(move a)
+    let _ = a.admit(source)
+    let last = ask_until(mut a, probe("p"), move_of("create", "c", CREATE))
+    for i in 0..8 { last = ask_until(mut a, probe("p"), move_of(if i % 2 == 0 { "halt" } else { "resume" }, "m$i", "{}")) }
+    [last.body, ask_until(mut a, probe("p"), .Events { caller: owner() }).body]
+}
+
+// ---- An app with a module of each kind
+
+/// An order counts the letters of its word with a module, is placed at a shop whose door another module signs
+/// for, and is paid by a hook that a third one checks.
+const ORDERS: str = r#"
+module order_record {
+  import temper.* from "./temper"
+
+  type OrderId = Id
+  type Stage = New | Counting | Counted | Placing | Placed | Paid | Broken
+  type Row = { stage: Stage, word: str, letters: int, receipt: str, payer: str }
+  type Msg = NoMsgs
+  type Ask = AskLetters({ word: str })
+  type OpenIn = { word: str }
+  type CountedIn = { letters: int }
+  type PlacedIn = { receipt: str }
+  type PaidIn = { payer: str }
+
+  pure val record: RecordDecl = { name: "Order", status: "stage" }
+  pure val moves: List[MoveDecl[Stage]] = [
+    { name: "open", from: FirstMove },
+    { name: "counted", from: Statuses([Counting]) },
+    { name: "place", from: Statuses([Counted]) },
+    { name: "placed", from: Statuses([Placing]) },
+    { name: "paid", from: Statuses([Counted, Placed]) },
+    { name: "broke", from: Statuses([Counting, Placing]) },
+  ]
+  pure val count_paths: ModulePaths = { applied: ["counted"], failed: ["broke"], unknown: ["broke"], refused: ["broke"] }
+  pure val shop_paths: Paths = { applied: Some("placed"), failed: Some("broke"), unknown: Some("broke"), refused: Some("broke") }
+
+  pure def open_guard(i: OpenIn, c: Ctx): bool = require(i.word != "", "An order needs a word.")
+  pure def open_apply(i: OpenIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { stage: Counting, word: i.word, letters: 0, receipt: "", payer: "" },
+    follow: [RunModule({ mod: "letters", input: AskLetters({ word: i.word }), paths: count_paths })],
+  }
+  pure def counted_guard(t: Row, i: CountedIn, c: Ctx): bool = require(by_module_answer(c), "The module counts.")
+  pure def counted_apply(t: Row, i: CountedIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Counted, letters: i.letters }, follow: [] }
+  pure def place_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def place_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { ...t, stage: Placing },
+    follow: [CallOutside({ destination: "shop", request: { method: "POST", path: "/orders", body: t.word }, paths: shop_paths })],
+  }
+  pure def placed_guard(t: Row, i: PlacedIn, c: Ctx): bool = require(by_effect_answer(c), "The shop places it.")
+  pure def placed_apply(t: Row, i: PlacedIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Placed, receipt: i.receipt }, follow: [] }
+  pure def paid_guard(t: Row, i: PaidIn, c: Ctx): bool = true
+  pure def paid_apply(t: Row, i: PaidIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Paid, payer: i.payer }, follow: [] }
+  pure def broke_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "Only a failure breaks it.")
+  pure def broke_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Broken }, follow: [] }
+
+  val worded: bool = rule(every(order_record_rows, o => o.word != ""), "Every order has a word.")
+}
+
+module orders {
+  import temper.* from "./temper"
+  import order_record as order_record
+
+  type LettersIn = { word: str }
+  type LettersOut = { letters: int }
+  pure val roles: List[str] = ["owner"]
+  pure val modules: List[ModuleDecl] = [
+    { name: "letters", source_hash: "LETTERS_HASH", form: PureModule, input: "LettersIn", answer: "LettersOut", constraints: [] },
+    { name: "bearer", source_hash: "BEARER_HASH", form: SigningModule, input: "", answer: "" },
+    { name: "token", source_hash: "TOKEN_HASH", form: VerifyingModule, input: "", answer: "" },
+  ]
+  pure val integrations: List[IntegrationDecl] = [
+    KeyDoor({ name: "shop_key" }),
+    KeyDoor({ name: "hook_key" }),
+    DestinationDoor({
+      name: "shop", deadline: seconds(10), honours_keys: true, may_carry_personal_data: false, at_most_once: false,
+      reach: ReachEndpoint({ scheme: SecureHttp, host: "shop.example.com", port: 443, path_prefix: "/v1" }),
+      middleware: Some("bearer"), keys: ["shop_key"],
+    }),
+    RouteDoor({ name: "bank", path: "/bank", middleware: "token", keys: ["hook_key"], target_record: "Order", target_move: "paid" }),
+  ]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Order", moves: ["open", "counted", "place", "placed", "broke"] }), when: Always },
+    { decide: Permit, who: CallerHook, what: MovesOf({ record: "Order", moves: ["paid"] }), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ReadsOf({ record: "Order", fields: AllFields }), when: Always },
+  ]
+}
+"#
+
+priv const SHOP_KEY: str = "sk-shop-5521"
+priv const HOOK_KEY: str = "hk-bank-7781"
+
+/// Write the three modules to `dir`, and give back the app that names them by their hashes.
+priv fn with_modules(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source: str = ORDERS.clone()
+    for (name, mark, wasm) in [("letters", "LETTERS_HASH", letters_guest()), ("bearer", "BEARER_HASH", bearer_guest()), ("token", "TOKEN_HASH", token_guest())] {
+        std.sys.Fs.write("$dir/$name.wasm", wasm)?
+        source = source.replace(mark, std.enc.hex_str(std.hash.blake3(wasm)[0..8]))
+    }
+    source
+}
+
+/// A request to a node, and what its answer has to have before the next one is made. One that wants something
+/// is asked again until it gets it, for at most ten seconds.
+priv struct Line { priv text: str, priv want: str = "" }
+
+priv fn read_order(id: str, want: str) -> Line { Line { text: sent("GET /apps/orders/Order/$id", OWNER, ""), want: want.clone() } }
+
+/// Run a node with its workers for one client, and give back each answer it gets. What went wrong on the
+/// node comes last.
+priv fn converse(at: str, move edges: Edges, runner: temper_modules.RunnerConfig, lines: Vec<Line>) -> Vec<str> needs { Abroad, std.tasks.Tasks } fails { StartError, StoreError, std.sys.IoError } {
+    let engine = Engine.open("a", .Fs(FsBucket.open("$at/store")?), "$at/data", LEASE_MS, move edges)?
+    let server = Server.open(move engine, 0)?
+    defer Server.close(move server)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let bell = server.bell()?
+    defer std.sys.Waker.release(move bell)
+    let jobs = std.sync.Channel.unbounded<Order>()
+    defer std.sync.Channel.release(move jobs)
+    let done = std.sync.Channel.unbounded<Finished>()
+    defer std.sync.Channel.release(move done)
+    let ended = scope {
+        let crew = fork { do_jobs(jobs, done, bell, runner) }
+        let heard = try say_lines(mut server, jobs, done, client, lines)
+        jobs.close()
+        std.tasks.Task.join_ok(move crew)
+        heard
+    }
+    let heard = ended?
+    heard.push(std.text.join(server.take_troubles(), "\n"))
+    heard
+}
+
+priv fn say_lines(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, client: std.os.Fd, lines: Vec<Line>) -> Vec<str> needs { Outside } fails { std.sys.IoError } {
+    let heard: Vec<str> = []
+    for line in lines {
+        let until = elapsed_ms() + 10_000
+        let answer = loop {
+            send_text(client, line.text)?
+            let got = hear(mut s, jobs, done, client, "}\n")?
+            if got.contains(line.want) || elapsed_ms() >= until { break got }
+            for _ in 0..10 { s.turn(jobs, done, 5)? }
+        }
+        heard.push(answer)
+    }
+    heard
+}
+
+priv fn wasm_runner(dir: str) -> temper_modules.RunnerConfig { .Process { cmd: ["node", RUNNER], wasm_dir: dir.clone(), timeout_ms: MODULE_MS, max_output_bytes: BODY_MAX } }
+
+test "a module's output is what its record goes on with" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-wasm")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = with_modules(dir.path())?
+        let open = "{\"word\":\"seaweed\"}"
+        let lines: Vec<Line> = [
+            Line { text: sent("POST /apps", "", source) }
+            Line { text: sent("POST /apps/orders/Order/o1/open", OWNER, open) }
+            read_order("o1", "\"stage\":\"Counted\"")
+        ]
+        let heard = converse(dir.join("one")?, Edges.none(), wasm_runner(dir.path()), lines)?
+        assert has(heard[0], ["HTTP/1.1 200 OK", "\"version\":1"]) && has(heard[1], ["\"stage\":\"Counting\"", "\"letters\":0"])
+        assert has(heard[2], ["\"stage\":\"Counted\"", "\"letters\":7", "\"pending_effects\":0"]) && heard[3].is_empty()
+
+        // A module that is not the one the app was admitted with does not run, and neither does any on a node
+        // without a runner.
+        std.sys.Fs.write(dir.join("letters.wasm")?, bearer_guest())?
+        lines[2] = read_order("o1", "\"stage\":\"Broken\"")
+        for (name, runner, why) in [("two", wasm_runner(dir.path()), "is not the one the automaton declares"), ("three", temper_modules.RunnerConfig.Disabled, "can't run on this node")] {
+            let heard = converse(dir.join(name)?, Edges.none(), runner, lines)?
+            assert has(heard[2], ["\"stage\":\"Broken\"", "\"letters\":0", "\"pending_effects\":0"]) && has(heard[3], [why.clone()])
+        }
+    }
+}
+
+test "a hook is believed when its route's module says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-wasm")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = with_modules(dir.path())?
+        let paid = "{\"id\":\"o1\",\"payer\":\"ada\"}"
+        let lines: Vec<Line> = [
+            Line { text: sent("POST /apps", "", source) }
+            Line { text: sent("POST /apps/orders/Order/o1/open", OWNER, "{\"word\":\"kelp\"}") }
+            read_order("o1", "\"stage\":\"Counted\"")
+            Line { text: sent("POST /hooks/orders/bank", "X-Token: hk-bank-7782", paid) }
+            read_order("o1", "")
+            Line { text: sent("POST /hooks/orders/bank", "X-Token: $HOOK_KEY", paid) }
+            read_order("o1", "")
+            // This module fails on a request without the header.
+            Line { text: sent("POST /hooks/orders/bank", "", paid) }
+        ]
+        let edges = Edges.none()
+        edges.vault.insert("hook_key", HOOK_KEY.clone())
+        let heard = converse(dir.join("one")?, move edges, wasm_runner(dir.path()), lines)?
+        assert has(heard[3], ["HTTP/1.1 401 ", "\"code\":\"Unauthorized\""]) && has(heard[4], ["\"stage\":\"Counted\"", "\"payer\":\"\""])
+        assert has(heard[5], ["HTTP/1.1 200 OK", "\"move\":\"paid\""]) && has(heard[6], ["\"stage\":\"Paid\"", "\"payer\":\"ada\""])
+        assert has(heard[7], ["HTTP/1.1 502 "]) && has(heard[8], ["the route `bank` could not check a request"])
+        for text in heard { assert !text.contains(HOOK_KEY) }
+    }
+}
+
+// ---- A door over TLS
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [9; 32]
+
+/// The certificate of an authority, and one from it for `localhost`.
+priv fn certificates() -> (Vec<u8>, Vec<u8>) needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall().ns
+    let valid = tls.CertValidity { not_before: std.time.Timestamp { ns: now - 3_600_000_000_000 }, not_after: std.time.Timestamp { ns: now + 3_600_000_000_000 } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Test Root", key: CA_KEY, serial: [1; 16], validity: valid })?
+    let leaf = tls.cert_leaf_p256("localhost", valid, ca, CA_KEY, LEAF_KEY, [2; 16])?
+    (ca, leaf)
+}
+
+priv fn tls_server(leaf: Vec<u8>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity { chain: [leaf.clone()], key: tls.ServerKey.p256(LEAF_KEY)?, names: ["localhost"] }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+/// Shake hands with one caller, read its request, and send this answer.
+priv fn keep_shop(door: std.os.Fd, leaf: Vec<u8>, answer: str) -> Option<Asked> needs { std.sys.Net, std.sys.Poll } {
+    let server = tls_server(leaf) catch { e => { dbg(e); return .None } }
+    defer tls.TlsServer.close(move server)
+    let fd = next_caller(door)?
+    loop (shake: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, [3; 32])) {
+        match move (try shake.advance()) {
+            .Err(_) => return .None,
+            .Ok(.Waiting { hs }) => continue(hs),
+            .Ok(.Open { stream }) => return serve_one(move stream, answer),
+        }
+    }
+}
+
+priv fn serve_one(move stream: tls.io.Stream, answer: str) -> Option<Asked> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop (at: tls.io.Stream = stream) {
+        let (next, flow) = at.read(mut got)
+        if !(flow is .Moved { .. }) {
+            next.close()
+            return .None
+        }
+        let .Some(asked) = read_asked(got.view_of()) else { continue(next) }
+        let (done, _) = next.write(answer)
+        let _ = done.shutdown_write().close()
+        return .Some(asked)
+    }
+}
+
+test "a door over TLS gets the request its module signed, and its answer goes on to the record" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-tls")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = with_modules(dir.path())?
+        let (ca, leaf) = certificates()?
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let lines: Vec<Line> = [
+            Line { text: sent("POST /apps", "", source) }
+            Line { text: sent("POST /apps/orders/Order/o1/open", OWNER, "{\"word\":\"kelp\"}") }
+            read_order("o1", "\"stage\":\"Counted\"")
+            Line { text: sent("POST /apps/orders/Order/o1/place", OWNER, "") }
+            read_order("o1", "\"receipt\":\"r-17\"")
+            Line { text: sent("GET /apps/orders/Order/o1/events", OWNER, "") }
+        ]
+        let port = std.sys.Net.local_port(door)?
+        let edges = Edges.none()
+        edges.overrides.insert("shop", Origin { scheme: "https", host: "localhost", port })
+        edges.vault.insert("shop_key", SHOP_KEY.clone())
+        // Another key of this node, which the door does not name.
+        edges.vault.insert("hook_key", HOOK_KEY.clone())
+        let at = dir.join("one")?
+        let ended = provide { std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_der([ca])
+            scope {
+                let shop = fork { keep_shop(door, leaf, "HTTP/1.1 201 Created\r\nContent-Length: 28\r\n\r\n{\"receipt\":\"r-17\",\"extra\":1}") }
+                let heard: Option<Vec<str>> = try converse(at, move edges, wasm_runner(dir.path()), lines)
+                (heard, std.tasks.Task.join_ok(move shop))
+            }
+        }
+        let (told, asked) = ended
+        let .Some(heard) = told else { std.test.fail_msg("the node did not start"); return }
+        let .Some(order) = asked else { std.test.fail_msg("the shop heard nothing: ${heard[heard.len() - 1]}"); return }
+        assert order.method == "POST" && order.target == "/v1/orders" && order.said("authorization") == "Bearer $SHOP_KEY"
+        assert std.text.from_utf8_lossy(order.body) == "kelp" && order.said("host") == "localhost:$port"
+        assert has(heard[4], ["\"stage\":\"Placed\"", "\"receipt\":\"r-17\"", "\"pending_effects\":0"])
+        assert has(heard[5], ["\"chain_valid\":true", "\"move\":\"placed\""])
+        for text in heard { assert !text.contains(SHOP_KEY) }
+        for (_, value) in order.headers { assert !value.contains(HOOK_KEY) }
+    }
+}
+
+// ---- The modules, put together from readable instructions as in `pkg/modules`'s tests
+
+/// Where a guest writes its answer. The envelope goes in the page before it.
+priv const ANSWER_AT: u64 = 131_072
+priv const ENVELOPE_AT: u64 = 65_536
+priv const TEXTS_AT: u64 = 1_024
+
+/// Answers `{"letters":<n>}` for the input's `word`, which has at most nine.
+priv fn letters_guest() -> Vec<u8> {
+    guest(["{\"letters\":", "}", "\"word\":\""], """
+        answer text:0 call:put set:2 get:0 text:2 call:find set:3
+        get:2 get:3 call:quote get:3 sub const:48 add store8
+        get:2 const:1 add text:1 call:put reply
+        """)
+}
+
+/// Puts the key `shop_key` in the request as a bearer token.
+priv fn bearer_guest() -> Vec<u8> {
+    let texts: Vec<str> = ["{\"method\":\"POST\",\"path\":\"", "\"path\":\"", "\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer ", "\"shop_key\":\"", "\"}],\"body\":\"", "\"body\":\"", "\"}"]
+    guest(texts, "answer text:0 call:put get:0 text:1 call:value text:2 call:put get:0 text:3 call:value text:4 call:put get:0 text:5 call:value text:6 call:put reply")
+}
+
+/// Believes a request whose header `X-Token` is the key `hook_key`. The inputs are the request's body.
+priv fn token_guest() -> Vec<u8> {
+    let texts: Vec<str> = [
+        "{\"name\":\"X-Token\",\"value\":\"",
+        "\"hook_key\":\"",
+        "{\"ok\":true,\"reason\":\"\",\"inputs_json\":\"",
+        "\"body\":\"",
+        "\"}",
+        "{\"ok\":false,\"reason\":\"the token is wrong\",\"inputs_json\":\"{}\"}",
+    ]
+    guest(texts, """
+        get:0 text:0 call:find set:2 get:0 text:1 call:find set:3
+        block loop
+            get:2 load8 get:3 load8 ne br_if:1
+            get:3 get:0 text:1 call:find call:quote eq if
+                answer text:2 call:put get:0 text:3 call:value text:4 call:put reply return
+            end
+            get:2 const:1 add set:2 get:3 const:1 add set:3 br:0
+        end end
+        answer text:5 call:put reply
+        """)
+}
+
+/// A module that exports `memory`, `alloc` and `run`, where `run` is `body` with the envelope's place and
+/// length in locals 0 and 1, and 2 and 3 free. `text:n` stands for the place and length of `texts[n]`.
+priv fn guest(texts: Vec<str>, body: str) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    // The types: (i32) -> i32, (i32, i32) -> i64, (i32, i32, i32) -> i32 and (i32, i32, i32, i32) -> i32.
+    push_section(mut out, 1, [4, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7e, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f])
+    push_section(mut out, 3, [6, 0, 2, 0, 2, 3, 1])
+    // Four pages of memory, and where the next `alloc` starts.
+    push_section(mut out, 5, [1, 0, 4])
+    let next: Vec<u8> = [1, 0x7f, 1]
+    push_code(mut next, "const:$ENVELOPE_AT end", [])
+    push_section(mut out, 6, next)
+    push_section(mut out, 7, [3, 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 5, 'a', 'l', 'l', 'o', 'c', 0, 0, 3, 'r', 'u', 'n', 0, 5])
+
+    let bodies = [
+        // alloc(len)
+        "next next get:0 add set_next",
+        // find(at, text, len): the place after the first `text`. It traps if there is none.
+        "loop
+            const:0 set:3
+            block loop
+                get:3 get:2 ge if get:0 get:2 add return end
+                get:0 get:3 add load8 get:1 get:3 add load8 ne br_if:1
+                get:3 const:1 add set:3 br:0
+            end end
+            get:0 const:1 add set:0 br:0
+        end unreachable",
+        // quote(at): the place of the quote that ends the JSON text around `at`.
+        "loop
+            get:0 load8 const:92 eq if get:0 const:2 add set:0 br:1 end
+            get:0 load8 const:34 ne if get:0 const:1 add set:0 br:1 end
+        end get:0",
+        // put(to, from, len): where the next goes.
+        "get:0 get:1 get:2 copy get:0 get:2 add",
+        // value(to, at, text, len): put the JSON text that follows `text`.
+        "get:0 get:1 get:2 get:3 call:find set:4 get:4 get:4 call:quote get:4 sub call:put",
+        body.clone(),
+    ]
+    let code: Vec<u8> = [bodies.len().to_u8()]
+    for text in bodies {
+        // Two more locals, both i32.
+        let one: Vec<u8> = [1, 2, 0x7f]
+        push_code(mut one, "$text end", texts)
+        push_leb(mut code, one.len())
+        for b in one { code.push(b) }
+    }
+    push_section(mut out, 10, code)
+
+    let data: Vec<u8> = [1, 0]
+    push_code(mut data, "const:$TEXTS_AT end", [])
+    let all = std.bytes.of_str(std.text.join(texts, ""))
+    push_leb(mut data, all.len())
+    for b in all { data.push(b) }
+    push_section(mut out, 11, data)
+    out
+}
+
+priv fn push_section(mut out: Vec<u8>, id: u8, content: Vec<u8>) {
+    out.push(id)
+    push_leb(mut out, content.len())
+    for b in content { out.push(b) }
+}
+
+/// A number as WebAssembly writes one. With a zero bit on top it reads the same signed and unsigned.
+priv fn push_leb(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 64 {
+        out.push((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+priv fn push_code(mut out: Vec<u8>, text: str, texts: Vec<str>) {
+    for line in text.lines() {
+        for word in line.trim().split(" ") {
+            let parts = word.split(":")
+            let n = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+            let bytes: Vec<u8> = match parts[0] {
+                "unreachable" => [0x00],
+                "block" => [0x02, 0x40],
+                "loop" => [0x03, 0x40],
+                "if" => [0x04, 0x40],
+                "end" => [0x0b],
+                "br" => [0x0c, n.to_u8()],
+                "br_if" => [0x0d, n.to_u8()],
+                "return" => [0x0f],
+                "get" => [0x20, n.to_u8()],
+                "set" => [0x21, n.to_u8()],
+                "next" => [0x23, 0],
+                "set_next" => [0x24, 0],
+                "load8" => [0x2d, 0, 0],
+                "store8" => [0x3a, 0, 0],
+                "eq" => [0x46],
+                "ne" => [0x47],
+                "ge" => [0x4f],
+                "add" => [0x6a],
+                "sub" => [0x6b],
+                "copy" => [0xfc, 10, 0, 0],
+                "call" => [0x10, match parts[1] { "find" => 1, "quote" => 2, "put" => 3, _ => 4 }],
+                "const" => {
+                    let code: Vec<u8> = [0x41]
+                    push_leb(mut code, n)
+                    code
+                },
+                _ => [],
+            }
+            for b in bytes { out.push(b) }
+            match parts[0] {
+                "answer" => push_code(mut out, "const:$ANSWER_AT", texts),
+                "text" => {
+                    let at = TEXTS_AT + std.text.join(texts.slice(0, n), "").len()
+                    push_code(mut out, "const:$at const:${texts[n].len()}", texts)
+                },
+                // The answer ends where the last `put` did: ANSWER_AT << 32 | length.
+                "reply" => {
+                    push_code(mut out, "const:$ANSWER_AT sub set:2 const:$ANSWER_AT", texts)
+                    // i64.extend_i32_u, i64.const 32, i64.shl, local.get 2, i64.extend_i32_u, i64.or
+                    let packed: Vec<u8> = [0xad, 0x42, 32, 0x86, 0x20, 2, 0xad, 0x84]
+                    for b in packed { out.push(b) }
+                },
+                _ => {},
+            }
+        }
+    }
+}

@@ -131,88 +131,9 @@ priv fn phrase(status: u64) -> str {
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Answer",
-    }
-}
-
-// ---- The answer to a call through a door
-
-@derive(Eq, Show)
-pub enum Heard {
-    /// More bytes have to come.
-    Partial,
-    Whole { status: u64, body: Vec<u8> },
-    /// It is not an HTTP answer, or it ended in the middle.
-    Broken,
-}
-
-/// The answer in what a door has sent back. `ended` says it has hung up.
-pub fn parse_reply(got: [u8], ended: bool) -> Heard {
-    let more: Heard = if ended || got.len() > HEAD_MAX + BODY_MAX { .Broken } else { .Partial }
-    let .Some(end) = head_end(got) else { return more }
-    let head = std.text.from_utf8_slice(got[0..end]) catch { std.Malformed { .. } => return .Broken }
-    let lines = head.split("\r\n")
-    let first = lines[0].split(" ")
-    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { return .Broken }
-    let status = std.num.parse_u64(first[1]) catch { std.Malformed { .. } | std.Overflow => return .Broken }
-    let rest = got[end + 4..]
-    // `100 Continue` and its kind come before the answer.
-    if status < 200 { return parse_reply(rest, ended) }
-
-    let length: Option<u64> = .None
-    let chunked = false
-    for line in lines[1..lines.len()] {
-        let .Some(colon) = std.bytes.of_str(line).find_index({ b => b == ':' }) else { return .Broken }
-        let value = line[colon + 1..line.len()].trim().clone()
-        if is_header(line[0..colon], "content-length") {
-            length = .Some(std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow => return .Broken })
-        }
-        if is_header(line[0..colon], "transfer-encoding") {
-            if !is_header(value, "chunked") { return .Broken }
-            chunked = true
-        }
-    }
-    if status == 204 || status == 304 { return .Whole { status, body: [] } }
-    if chunked {
-        return match unchunk(rest) {
-            .Whole { body, .. } => .Whole { status, body: body.clone() },
-            .Partial => more,
-            .Broken => .Broken,
-        }
-    }
-    if length is .Some(n) {
-        if n > BODY_MAX { return .Broken }
-        return if rest.len() < n { more } else { .Whole { status, body: [b for b in rest[0..n]] } }
-    }
-    // With no length, the body ends where the connection does.
-    if ended { .Whole { status, body: [b for b in rest] } } else { more }
-}
-
-/// Put the chunks of a body together. The status of a `Whole` means nothing here.
-priv fn unchunk(got: [u8]) -> Heard {
-    let body: Vec<u8> = []
-    let at: u64 = 0
-    loop {
-        let size: u64 = 0
-        let digits: u64 = 0
-        while at < got.len() && std.enc.hex_nibble(got[at]) is .Some(d) {
-            digits += 1
-            if digits > 8 { return .Broken }
-            size = size * 16 + d.to_u64()
-            at += 1
-        }
-        // A chunk's size may have an extension after it.
-        while at < got.len() && got[at] != '\n' { at += 1 }
-        if at >= got.len() { return .Partial }
-        if digits == 0 { return .Broken }
-        at += 1
-        if size == 0 { return .Whole { status: 0, body } }
-        if body.len() + size > BODY_MAX { return .Broken }
-        if at + size + 2 > got.len() { return .Partial }
-        for b in got[at..at + size] { body.push(b) }
-        if got[at + size] != '\r' || got[at + size + 1] != '\n' { return .Broken }
-        at += size + 2
     }
 }

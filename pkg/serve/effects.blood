@@ -16,7 +16,8 @@ pub enum Work {
     Send { to: str, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str },
     /// A request through the door `door`.
     Call { door: str, @std.Json(raw) inputs: str },
-    Module { name: str },
+    /// A run of the module `name`, whose output is the answer.
+    Module { name: str, @std.Json(raw) inputs: str = "{}" },
 }
 
 /// `n` counts from 1 in its record and is never used again.
@@ -82,7 +83,7 @@ priv fn effect_of(app: temper_ir.AppIr, n: u64, f: temper_step.EmittedFollowOn) 
             .Some(effect(n, .Send { to, from_app: .Some(app.name.clone()), move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths))
         },
         .CallOutside { destination, inputs, paths } => .Some(effect(n, .Call { door: destination.clone(), inputs: inputs_json(inputs) }, paths)),
-        .RunModule { mod_name, paths, .. } => .Some(effect(n, .Module { name: mod_name.clone() }, paths)),
+        .RunModule { mod_name, inputs, paths } => .Some(effect(n, .Module { name: mod_name.clone(), inputs: inputs_json(inputs) }, paths)),
     }
 }
 
@@ -97,9 +98,13 @@ priv fn effect(n: u64, move work: Work, paths: temper_ir.EffectPaths) -> Effect 
     }
 }
 
+/// How long a module may take, with the time it waits for its turn.
+pub const MODULE_MS: u64 = 10_000
+
 /// How long after `work` leaves it is sent again if nothing has come back. A door has its deadline
-/// first.
+/// first, and a module its own.
 priv fn resend_ms(app: temper_ir.AppIr, work: Work) -> u64 {
+    if work is .Module { .. } { return MODULE_MS + 2 * RESEND_MS }
     if work is .Call { door, .. } && find_door(app, door) is .Some(d) { return d.deadline_ms + 2 * RESEND_MS }
     RESEND_MS
 }
@@ -124,7 +129,7 @@ pub fn Edges.none() -> Edges { Edges { overrides: Map.new(), vault: Map.new() } 
 @derive(Eq, Show)
 pub struct Origin { pub scheme: str, pub host: str, pub port: u16 }
 
-/// Read `http://host:port`.
+/// Read `http://host:port` or `https://host:port`.
 pub fn Origin.parse(text: str) -> Option<Origin> {
     let halves = text.split("://")
     if halves.len() != 2 || !(halves[0] is "http" | "https") { return .None }
@@ -144,12 +149,14 @@ priv struct Door {
     deadline_ms: u64,
     honours_keys: bool,
     at_most_once: bool,
+    /// The module that signs its requests.
+    middleware: Option<str>,
     keys: Vec<str>,
 }
 
 priv fn find_door(app: temper_ir.AppIr, name: str) -> Option<Door> {
     for d in app.doors {
-        let .DestinationDoor { name: door, scheme, host, port, path_prefix, deadline_ms, honours_keys, at_most_once, keys, .. } = d else { continue }
+        let .DestinationDoor { name: door, scheme, host, port, path_prefix, deadline_ms, honours_keys, at_most_once, middleware, keys, .. } = d else { continue }
         if door != name { continue }
         return .Some(Door {
             origin: Origin { scheme: scheme.clone(), host: host.clone(), port },
@@ -157,21 +164,32 @@ priv fn find_door(app: temper_ir.AppIr, name: str) -> Option<Door> {
             deadline_ms,
             honours_keys,
             at_most_once,
+            middleware: middleware.clone(),
             keys: keys.clone(),
         })
     }
     .None
 }
 
-/// A request ready to send. `request` may hold a key, so nothing may print it.
+/// A request to make. It may hold keys, so it has no `Show`.
 pub struct Outbound {
     pub actor: str,
     pub n: u64,
     pub door: str,
-    pub address: std.sys.SocketAddr,
-    pub request: std.bytes.Bytes,
+    /// Where it goes: a scheme, a host and a port.
+    pub site: str,
+    /// What its path has to start with. It has no slash at its end.
+    pub prefix: str,
+    pub request: temper_modules.WireRequest,
+    /// The module that signs it first, with the keys it may use.
+    pub signer: Option<Signer>,
     pub deadline_ms: u64,
 }
+
+pub struct Signer { pub decl: temper_ir.ModuleDecl, pub keys: Map<str, str> }
+
+/// A module to run for effect `n` of `actor`.
+pub struct ModuleRun { pub actor: str, pub n: u64, pub decl: temper_ir.ModuleDecl, pub inputs: str }
 
 /// Why a call can't be made at all.
 @derive(Eq, Show)
@@ -181,31 +199,59 @@ pub struct CannotCall { pub why: str }
 pub fn outbound(app: temper_ir.AppIr, edges: Edges, actor: str, n: u64, name: str, inputs: str) -> Outbound fails { CannotCall } {
     let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the automaton has no door `$name`" } }
     let origin = if edges.overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
-    if origin.scheme != "http" {
-        fail CannotCall { why: "this server speaks no TLS, so the door `$name` needs a --door-override to an http address" }
-    }
-    let ip: str = if origin.host == "localhost" { "127.0.0.1" } else { origin.host.clone() }
-    let address = std.sys.SocketAddr.parse_ip(ip, origin.port) catch { std.Malformed { .. } =>
-        fail CannotCall { why: "this server resolves no names, so the door `$name` needs a --door-override to an IP address" }
-    }
     let ask = read_ask(inputs)?
-    let path = "${without_slash(door.path_prefix)}${ask.path}"
-    if !is_plain_path(path) { fail CannotCall { why: "the request's path is not one a door may be given" } }
+    let prefix = without_slash(door.path_prefix)
+    let path = "$prefix${ask.path}"
+    if !stays_under(path, prefix) { fail CannotCall { why: "the request's path is not one a door may be given" } }
 
-    let out = std.bytes.Bytes.new()
-    out.push_str("${ask.verb} $path HTTP/1.1\r\nHost: ${origin.host}:${origin.port}\r\nAccept: application/json\r\nConnection: close\r\n")
+    // A signature may cover the host, so whoever signs is told it.
+    let usual: u16 = if origin.scheme == "https" { 443 } else { 80 }
+    let headers: Vec<temper_modules.Header> = [
+        temper_modules.Header { name: "Host", value: if origin.port == usual { origin.host.clone() } else { "${origin.host}:${origin.port}" } },
+        temper_modules.Header { name: "Accept", value: "application/json" },
+    ]
     if door.honours_keys {
         // The same for every sending of this effect, and safe in a header whatever the record's id is.
         let hash = std.hash.blake3(std.bytes.of_str("$actor\n$n"))
-        out.push_str("Idempotency-Key: ${std.enc.hex_str(hash[0..16])}\r\n")
+        headers.push(temper_modules.Header { name: "Idempotency-Key", value: std.enc.hex_str(hash[0..16]) })
     }
-    for key in door.keys {
-        if edges.vault.get_view(key) is .Some(secret) { out.push_str("${key_header(key)}: $secret\r\n") }
+    if !ask.body.is_empty() { headers.push(temper_modules.Header { name: "Content-Type", value: "application/json" }) }
+    let keys = keys_for(edges.vault, door.keys) catch { NoSuchKey { key } => fail CannotCall { why: "the door `$name` needs the key `$key`, which this node does not have" } }
+    let signer: Option<Signer> = .None
+    if door.middleware is .Some(by) {
+        let .Some(decl) = find_module(app, by) else { fail CannotCall { why: "the automaton has no module `$by`" } }
+        signer = .Some(Signer { decl, keys })
+    } else {
+        for key in door.keys { headers.push(temper_modules.Header { name: key_header(key), value: keys.lookup(key) ?? "" }) }
     }
-    if !ask.body.is_empty() { out.push_str("Content-Type: application/json\r\n") }
-    if !ask.body.is_empty() || !(ask.verb is "GET" | "HEAD") { out.push_str("Content-Length: ${ask.body.len()}\r\n") }
-    out.push_str("\r\n${ask.body}")
-    Outbound { actor: actor.clone(), n, door: name.clone(), address, request: out, deadline_ms: door.deadline_ms }
+    Outbound {
+        actor: actor.clone(),
+        n,
+        door: name.clone(),
+        site: "${origin.scheme}://${origin.host}:${origin.port}",
+        prefix,
+        request: temper_modules.WireRequest { method: ask.verb, path, headers, body: ask.body },
+        signer,
+        deadline_ms: door.deadline_ms,
+    }
+}
+
+priv fn find_module(app: temper_ir.AppIr, name: str) -> Option<temper_ir.ModuleDecl> {
+    for m in app.modules { if m.name == name { return .Some(m.clone()) } }
+    .None
+}
+
+@derive(Eq, Show)
+priv struct NoSuchKey { key: str }
+
+/// The keys an automaton names for one door or route, and no other, in its order.
+priv fn keys_for(vault: Map<str, str>, names: Vec<str>) -> Map<str, str> fails { NoSuchKey } {
+    let keys: Map<str, str> = Map.new()
+    for name in names {
+        let .Some(secret) = vault.get_view(name) else { fail NoSuchKey { key: name.clone() } }
+        keys.insert(name.clone(), secret.to_owned())
+    }
+    keys
 }
 
 /// The header a door's key goes in: `X-Key-probe-token` for `probe_token`.
@@ -236,8 +282,14 @@ priv fn read_ask(inputs: str) -> DoorAsk fails { CannotCall } {
 
 priv fn without_slash(path: str) -> str { if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() } }
 
-/// Whether a path is safe in a request line and stays under the door's prefix. A record's own text
-/// can end up in it.
+/// Whether a path may be asked for through a door whose paths start with `prefix`.
+priv fn stays_under(path: str, prefix: str) -> bool {
+    if !is_plain_path(path) || !path.starts_with(prefix) { return false }
+    let rest = path[prefix.len()..]
+    rest.is_empty() || rest.starts_with("/") || rest.starts_with("?")
+}
+
+/// Whether a path is safe in a request line and never climbs. A record's own text can end up in it.
 priv fn is_plain_path(path: str) -> bool {
     if !path.starts_with("/") || std.bytes.of_str(path).any({ b => b <= ' ' || b >= 127 || b == '#' || b == '\\' }) { return false }
     let .Some(plain) = percent_decode(path.split("?")[0]) else { return false }

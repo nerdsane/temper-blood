@@ -158,54 +158,86 @@ priv fn names_in(text: str) -> Vec<str> { [name.trim().clone() for name in text.
 @derive(Eq, Show)
 pub struct Unheard { pub answer: Answer, pub trouble: Option<str> = .None }
 
-/// A request to `POST /hooks/<app>/<route>`.
+/// A request to `POST /hooks/<app>/<route>`, as it came. A header may hold a secret of the sender's.
 @derive(Eq, Show)
-pub struct Knock {
-    pub app: str,
-    pub route: str,
-    /// `X-Signature-256`, and `X-Event-Id`, which is not signed.
-    pub signature: Option<str>,
-    pub event: Option<str>,
-    pub body: Vec<u8>,
+pub struct Knock { pub app: str, pub route: str, pub path: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// `X-Event-Id`, which no signature has to cover.
+priv fn Knock.event(k: Knock) -> Option<str> {
+    for (name, value) in k.headers { if is_header(name, "X-Event-Id") && !value.is_empty() { return .Some(value.clone()) } }
+    .None
 }
 
-/// The move a signed request leads to, and the record it is on. The signature is checked over the body
-/// as it came, before any of it is read.
-pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Result<(Place, Command), Unheard> {
+/// A request that a route's module has to check. It holds the keys to check it with, so it has no `Show`.
+pub struct Check {
+    pub app: str,
+    pub route: str,
+    pub record: str,
+    pub move_name: str,
+    pub event: Option<str>,
+    pub decl: temper_ir.ModuleDecl,
+    pub request: temper_modules.WireRequest,
+    pub keys: Map<str, str>,
+}
+
+/// What it takes to check a request to one of the app's routes. Nothing in the body is read before.
+pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Result<Check, Unheard> {
     for d in app.doors {
-        let .RouteDoor { name, path, keys, target_record, target_move, .. } = d else { continue }
+        let .RouteDoor { name, path, middleware, keys, target_record, target_move } = d else { continue }
         if name != k.route && path != "/${k.route}" { continue }
-        if keys.is_empty() || vault.get_view(keys[0]).is_none() {
-            let lacks: str = if keys.is_empty() { "names no key" } else { "needs the key `${keys[0]}`, which this node does not have" }
-            return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` $lacks") })
+        if keys.is_empty() { return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` names no key") }) }
+        let its = keys_for(vault, keys) catch { NoSuchKey { key } =>
+            return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` needs the key `$key`, which this node does not have") })
         }
-        if !is_signed(vault.lookup(keys[0]) ?? "", k) { return .Err(Unheard { answer: unsigned() }) }
-        let text = std.Vec.to_str(k.body) catch { std.Malformed { .. } => return .Err(Unheard { answer: Answer.refuse(400, "the body is not UTF-8") }) }
-        let doc = std.json.Doc.parse(if text.trim().is_empty() { "{}" } else { text }) catch { std.json.Bad { .. } => return .Err(Unheard { answer: Answer.refuse(400, "the body is not JSON") }) }
-        if !doc.root().is_object() { return .Err(Unheard { answer: Answer.refuse(400, "the body should be a JSON object") }) }
-        let .Some(id) = knock_id(doc.root(), k) else {
-            return .Err(Unheard { answer: Answer.refuse(400, "the body's `id` or an X-Event-Id header should say which record this is for") })
+        let .Some(decl) = find_module(app, middleware) else {
+            return .Err(Unheard { answer: unchecked(502), trouble: .Some("${app.name}: the route `$name` has no module `$middleware`") })
         }
-        let req_id: Option<str> = if k.event is .Some(event) { .Some("hook:$name:$event") } else { .None }
-        let place = Place { app: app.name.clone(), record: target_record.clone(), id }
-        return .Ok((place, .Hook { route: name.clone(), move_name: target_move.clone(), req_id, inputs: doc.root().encode() }))
+        let body = std.Vec.to_str(k.body) catch { std.Malformed { .. } => return .Err(Unheard { answer: Answer.refuse(400, "the body is not UTF-8") }) }
+        let headers = [temper_modules.Header { name: h.0.clone(), value: h.1.clone() } for h in k.headers]
+        return .Ok(Check {
+            app: app.name.clone(),
+            route: name.clone(),
+            record: target_record.clone(),
+            move_name: target_move.clone(),
+            event: k.event(),
+            decl,
+            request: temper_modules.WireRequest { method: "POST", path: k.path.clone(), headers, body },
+            keys: its,
+        })
     }
     .Err(Unheard { answer: Answer.refuse(404, "${app.name} has no route `${k.route}`") })
 }
 
-priv fn unsigned() -> Answer { Answer.refuse(401, "the request's X-Signature-256 is missing or does not hold") }
-
-priv fn is_signed(key: str, k: Knock) -> bool {
-    let .Some(said) = k.signature else { return false }
-    let before: str = "sha256="
-    if key.is_empty() || !said.starts_with(before) { return false }
-    let hex: str = said[before.len()..said.len()].clone()
-    let tag = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return false }
-    std.crypto.hmac_sha256_verify(std.bytes.of_str(key), k.body, tag)
+/// The move that a request leads to and the record it is on, by what the route's module says of it.
+pub fn believe(c: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError>) -> Result<(Place, Command), Unheard> {
+    let said = match verdict {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            // One that was too slow, or has no runner yet, may do better another time.
+            let status: u64 = if e is .Timeout { .. } | .NotConfigured { .. } { 503 } else { 502 }
+            return .Err(Unheard { answer: unchecked(status), trouble: .Some("${c.app}: the route `${c.route}` could not check a request: ${e.message()}") })
+        },
+    }
+    if !said.ok { return .Err(Unheard { answer: unsigned() }) }
+    let doc = std.json.Doc.parse(said.inputs_json) catch { std.json.Bad { .. } => return .Err(Unheard { answer: unchecked(502) }) }
+    let .Some(id) = knock_id(doc.root(), c.event) else {
+        return .Err(Unheard { answer: Answer.refuse(400, "the body's `id` or an X-Event-Id header should say which record this is for") })
+    }
+    let req_id: Option<str> = if c.event is .Some(event) { .Some("hook:${c.route}:$event") } else { .None }
+    let place = Place { app: c.app.clone(), record: c.record.clone(), id }
+    .Ok((place, .Hook { route: c.route.clone(), move_name: c.move_name.clone(), req_id, inputs: said.inputs_json.clone() }))
 }
 
-priv fn knock_id(body: std.json.DocNode, k: Knock) -> Option<str> {
-    let .Some(n) = body.get("id") else { return k.event.clone() }
+priv fn unsigned() -> Answer { Answer.refuse(401, "the request's signature is missing or does not hold") }
+
+/// Nobody could say whether the request is to be believed. A sender that tries again may be heard.
+priv fn unchecked(status: u64) -> Answer {
+    let why = "the request could not be checked"
+    if status == 503 { Answer.retry(why) } else { Answer.refuse(status, why) }
+}
+
+priv fn knock_id(body: std.json.DocNode, event: Option<str>) -> Option<str> {
+    let .Some(n) = body.get("id") else { return event.clone() }
     let id: str = if n.as_str() is .Some(text) { text } else { "${n.as_i64()?}" }
     if id.is_empty() { .None } else { .Some(id) }
 }

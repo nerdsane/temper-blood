@@ -11,6 +11,8 @@ Separate from `nerdsane/temperd-blood` (the standalone durable actor engine).
 - `pkg/policy` — Default-deny Cedar-style policy evaluator (`Permit` / `Forbid`) and sealed door non-disclosure boundary.
 - `pkg/step` — Deterministic guard/apply evaluator, follow-ons, and hash-chained per-record event log.
 - `pkg/admit` — Millisecond admission using Blood's `pkg/verify` BFS directly over `temper_step` + Policy & Proof Sheet output.
+- `pkg/remote` — An HTTP client over TLS 1.3, and a store in S3 with conditional writes and SigV4, all in Blood.
+- `pkg/modules` — Runs an automaton's WebAssembly modules outside the node, and signs and checks requests without one.
 - `pkg/serve` — The `temper-blood` command: checks an automaton, and serves automatons over HTTP from several processes that share one store. Records are durable actors on the vendored `temperd` cores.
 
 ## Quickstart
@@ -22,6 +24,9 @@ blood build pkg/serve --release -o /tmp/temper-blood
 
 # Check an automaton: its policy and proofs (exit 0), or the run that breaks a rule (exit 1)
 /tmp/temper-blood admit fixtures/watchloop.qnt
+
+# The same, and then ask cvc5 or z3 to prove each rule for every value, not only the sampled ones
+/tmp/temper-blood admit --smt fixtures/watchloop.qnt
 
 # Run watchloop.qnt on two nodes, kill -9 one, trip the breaker, evolve it to version 2
 bash scripts/demo_watchloop.sh /tmp/temper-blood
@@ -41,7 +46,34 @@ curl -X POST -H 'X-Caller-Role: owner' -H 'X-Caller-Person: ada' \
 curl -H 'X-Caller-Person: ada' http://127.0.0.1:18001/apps/watchloop/Probe/p1/events
 ```
 
-Start a second node with another `--node`, `--port` and `--data`, and the same `--store`, `--lease-ms`, doors and keys.
+Start a second node with another `--node`, `--port` and `--data`, and the same store, `--lease-ms`, doors and keys.
+
+`admit --smt` uses the first `cvc5` on the `PATH`, or else the first `z3`. It exits 1 if the solver finds values that break a rule, and 2 if there is no solver. A rule the solver can't decide is printed as not proved and is no failure.
+
+### Where records are kept
+
+| Flags | Store |
+| --- | --- |
+| `--store <dir>` | A directory, for nodes on one machine |
+| `--s3-endpoint <url> --s3-bucket <name>` | A bucket, for nodes anywhere. Also `--s3-region` (`us-east-1`), `--s3-prefix` and `--s3-path-style` |
+
+A node takes one of the two. The credentials for S3 come only from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, if there is one, `AWS_SESSION_TOKEN`. The service has to honour `If-None-Match: *` and `If-Match` on a `PUT`, because two nodes that both win such a write would both own a record. Without `--lease-ms` a lease lasts 2 seconds in a directory and 15 in S3.
+
+```sh
+export AWS_ACCESS_KEY_ID=.. AWS_SECRET_ACCESS_KEY=..
+/tmp/temper-blood serve --node n1 --port 18001 --data /tmp/tb/n1 --vault-file /tmp/tb/vault \
+  --s3-endpoint https://s3.us-east-1.amazonaws.com --s3-bucket my-bucket --s3-prefix prod
+```
+
+### Doors and modules
+
+- A door goes to the address it declares, over `http` or `https`. `--egress-override <door>=http[s]://<host>[:<port>]` sends it elsewhere. `--door-override` is the same flag. An automaton may call its doors `doors` or `integrations`.
+- `--wasm-dir <dir>` runs `<dir>/<module>.wasm` with `node tools/wasm_runner.mjs`, a process for each run. That path is relative to where the node starts. `--module-runner-cmd <path>` names another program.
+- `--module-runner-url http://127.0.0.1:<port>/run` uses a runner that stays up: `node tools/wasm_runner.mjs --serve 127.0.0.1:<port> <dir>`.
+- A `RunModule` hands the module its input, and the module's output is what the `applied` move takes its inputs from. A module that fails goes to `failed`.
+- A door's `middleware` signs its requests, with the keys that door names and no others. The path it gives back has to stay under the door's `path_prefix`.
+- Without a runner a `RunModule` fails. Signing and checking are then done by the node itself, whatever the module would have done: each key in `X-Key-<name>`, and an HMAC-SHA256 of the method, the path and the body in `X-Temper-Signature`.
+- 16 calls and 4 modules are under way at once, and the rest wait their turn. They never hold up a lease or another request.
 
 ## Collections, times and types
 
@@ -104,7 +136,11 @@ Without that secret the caller is named by `X-Caller-Role` and `X-Caller-Group` 
 
 ### Hooks
 
-`<route>` is the door's name, or its path without the first slash. `X-Signature-256: sha256=<hex>` is the HMAC-SHA256 of the body under the door's first key. It is checked before the body is read, and a wrong one, a missing one and a key this node lacks are all a 401. The record is the body's `id`, or else the `X-Event-Id` header. With that header the same event is done once. The caller is `CallerHook`, so the policy has to permit the move.
+`<route>` is the door's name, or its path without the first slash. Its `middleware` checks the request with the route's keys, before anything reads the body, and its `inputs_json` is what the move takes its inputs from. A request it does not believe is a 401, and so is one to a route whose key this node lacks. A module that fails is a 502. One that is too slow, or has no runner to run it, is a 503.
+
+Without a runner the node checks by itself. It takes `X-Temper-Signature: sha256=<hex>`, or `X-Signature-256: sha256=<hex>` with the HMAC-SHA256 of the body alone, as GitHub signs it. Any of the route's keys will do.
+
+The record is the body's `id`, or else the `X-Event-Id` header. With that header the same event is done once. The caller is `CallerHook`, so the policy has to permit the move.
 
 ### The stream
 
@@ -130,7 +166,10 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | Version 2 of `watchloop` in the demo | 1,128 states, 3,672 transitions, 5.5 to 19 ms |
 | `kill -9` to the next node's call to the target | about 5 s with a 1.5 s lease, in 4 of 4 runs. The timer was itself due 5 s after the last check |
 | The whole demo | 31 s |
-| `pkg/serve` | 42 tests pass, 0 lint findings, no `unsafe` |
+| A move with its store in a stand-in for S3 that takes 25 ms to answer | about 0.21 s. A move asks the store 7 times, one after the other |
+| `kill -9` to the next node's answer, in that store | about 16 s with the 15 s lease, and 2 s with one of 2 s |
+| A hook checked by a WebAssembly module | 33 ms with a runner that stays up, 84 ms with a process for each run |
+| `pkg/serve` | 48 tests pass, 0 lint findings, no `unsafe` |
 
 ## Limits
 
@@ -140,16 +179,21 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 - `X-Event-Id` is not signed. Someone who holds a signed request can send it again under another event id, so a hook's move should be one that does no harm twice, or take its `id` from the body.
 - One store is one tenant's. The tenant in `DELETE /tenants/<tenant>/apps/<app>` is not checked.
 - Every move writes the whole index of its record type again, so a move costs more as a type gets more records.
-- **No TLS and no name lookup.** A door declared as `https`, or by a host name, needs a `--door-override` to an `http` IP address.
-- **Modules are not run.** A `RunModule` goes to its refused path. A door's middleware (`door_auth` in `watchloop`) is skipped, and its keys go as plain headers, `X-Key-probe-token` for `probe_token`.
+- **S3 sets the pace.** The node talks to its store on the thread that serves requests, so a slow store slows everything: about 5 moves a second at 25 ms for each request, whichever record they are on. More nodes spread the records. This was measured with a stand-in on the same machine. No node has run against AWS's own S3 yet.
+- A node that can't reach its store when it starts exits. Something has to start it again.
+- TLS is 1.3 only, and the server's certificate has to lead to one of the system's roots. A target that speaks only 1.2 can't be called.
+- A door goes wherever its automaton says, private addresses included. Whoever may deploy can reach what the node can reach.
+- Looking up a name can't be cut short. It holds one of the 16 workers for as long as the system takes, and nothing else.
+- Modules run outside the node. `tools/wasm_runner.mjs` gives them no clock, files or network, and needs `node`. A module gets 10 seconds, with the time it waits for its turn.
+- If a module's `source_hash` is not the start of its file's BLAKE3, it does not run.
 - A key given with `--vault-key` can be read in the process list, and one in a vault file can't. Neither is in a log, a record or an answer.
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
 - The event hash covers the move, statuses, cause and time. It does not cover the caller or the row, so a change to those alone is not found.
-- The SMT proof (`temper_admit.verify_smt`, a library call that `admit` does not make) is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
+- The SMT proof is made by `admit --smt` alone. A node does not ask a solver when an automaton is deployed. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
 - The walk tries small collections as inputs: none, one item and two.
 - A door may be called more than once for one effect, with the same `Idempotency-Key` each time if it `honours_keys`. A door with `at_most_once` is not called again: the outcome is unknown.
 - An answer that comes late can be taken by a later check that waits for the same move. The automaton has to tell them apart if that matters.
 - Nodes do not pass requests on. The one that lacks the lease answers 503 with the holder's name, and a client has to go there.
-- A node holds `lease_ms / 60` records at once, 25 at 1,500 ms. The one used least recently gives up its place.
-- The store is a directory with `flock` and `rename`, for processes on one machine. Its files start with a version line, so `v1.qnt` there is not plain Quint.
+- A node holds `lease_ms / 60` records at once, 25 at 1,500 ms. In S3 it is `lease_ms / 600`, 25 at 15 seconds. The one used least recently gives up its place.
+- A store in a directory uses `flock` and `rename`, for processes on one machine. Its files start with a version line, so `v1.qnt` there is not plain Quint.
 - Events and `req_id`s are kept for ever, and reading a log reads all of it. Admission runs on the serving thread, so an automaton that takes longer than a lease to check would cost the node its leases.

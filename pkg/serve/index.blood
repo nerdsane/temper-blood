@@ -35,7 +35,7 @@ pub fn Shelf.new() -> Shelf { Shelf { known: [], news: [] } }
 priv fn index_key(app: str, record: str) -> str { "apps/$app/index/$record.json" }
 
 /// Where the index of a record type is on the shelf, read again if the store has a newer one.
-pub fn Shelf.load(mut s: Shelf, bucket: FsBucket, app: str, record: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Shelf.load(mut s: Shelf, bucket: Bucket, app: str, record: str) -> u64 needs { Outside } fails { StoreError } {
     let found = bucket.get(index_key(app, record))?
     let at = s.at(app, record)
     let etag: str = if found is .Some(object) { object.etag.clone() } else { "" }
@@ -59,7 +59,7 @@ pub fn Shelf.has(s: Shelf, i: u64, id: str, seq: u64) -> bool {
 }
 
 /// Put a record in its index, unless a later move of it is there.
-pub fn Shelf.put(mut s: Shelf, bucket: FsBucket, app: str, record: str, row: IndexRow) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Shelf.put(mut s: Shelf, bucket: Bucket, app: str, record: str, row: IndexRow) needs { Outside } fails { StoreError } {
     loop {
         let i = s.load(bucket, app, record)?
         if s.has(i, row.id, row.seq) { return }
@@ -89,7 +89,7 @@ priv fn Shelf.renew(mut s: Shelf, i: u64, etag: str, move rows: Vec<IndexRow>) {
 }
 
 /// Forget an app that is retired, and remove its indexes from the store.
-pub fn Shelf.drop_app(mut s: Shelf, bucket: FsBucket, app: str, records: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Shelf.drop_app(mut s: Shelf, bucket: Bucket, app: str, records: Vec<str>) needs { Outside } fails { StoreError } {
     s.known.retain { x => x.app != app }
     s.news.retain { x => x.app != app }
     for record in records { bucket.delete(index_key(app, record))? }
