@@ -340,18 +340,21 @@ priv fn token(head: str, claims: str, secret: str) -> str {
 
 priv const HS256: str = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
 
+/// A node that takes tokens for `inbox` signed with this secret.
+priv fn gate_of(secret: str) -> Gate { Gate { jwt_secret: .Some(secret.clone()), audience: .Some("inbox") } }
+
 /// Why a token with these claims is refused, or nothing if it is not.
 priv fn refused_for(head: str, claims: str, now_ms: u64) -> str {
-    let read = try read_token("k", .Some("inbox"), token(head, claims, "k"), now_ms)
+    let read = try gate_of("k").read_token(token(head, claims, "k"), now_ms)
     if read is .Err(BadToken { why }) { why } else { "" }
 }
 
 test "a token is read as others write it, and holds up to its last second" {
     // Made with Python's hmac module.
     let other = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJraW0iLCJyb2xlcyI6WyJvd25lciJdLCJncm91cHMiOiJzdGFmZiwgb3BzIiwiYWdlbnQiOiJhMSIsImFnZW50X2tpbmQiOiJqdWRnZSIsImF1ZCI6WyJ4IiwiaW5ib3giXSwiZXhwIjoxMDB9.P4Neszv7qQepGxsgD4cidKDfNQ_DYYqp-9OTUI0O6U0"
-    let read = read_token("a shared secret", .Some("inbox"), other, 99_999)?
+    let read = gate_of("a shared secret").read_token(other, 99_999)?
     assert read == Admitted { caller: Caller { person: .Some("kim"), agent: .Some("a1"), agent_kind: .Some("judge"), roles: ["owner"], groups: ["staff", "ops"] }, until_ms: .Some(100_000) }
-    let late = try read_token("a shared secret", .Some("inbox"), other, 100_000)
+    let late = try gate_of("a shared secret").read_token(other, 100_000)
     assert late == .Err(BadToken { why: "the token has expired" })
 }
 
@@ -367,10 +370,10 @@ test "a token that says or proves anything less is refused" {
     let parts = whole.split(".")
     let forged = "${parts[0]}.${std.enc.base64_str(bytes("{$good,\"roles\":[\"owner\"]}").view_of(), .UrlNoPad)}.${parts[2]}"
     for wrong in [forged, "${parts[0]}.${parts[1]}.", "${parts[0]}.${parts[1]}", "$whole.x", "${whole}A", "a.b.c", ""] {
-        let read = try read_token("k", .Some("inbox"), wrong, 0)
+        let read = try gate_of("k").read_token(wrong, 0)
         assert read.is_err()
     }
-    assert (try read_token("other", .Some("inbox"), whole, 0)).is_err()
+    assert (try gate_of("other").read_token(whole, 0)).is_err()
 }
 
 test "with a token secret, the headers say nothing and the token says it all" {

@@ -322,6 +322,10 @@ pub fn Engine.retire(mut e: Engine, app: str, caller: Caller) -> Answer needs { 
     answer
 }
 
+/// Whether this node knows that a record has reached move `seq`. A move of its own it knows at once, and
+/// another node's from the next `look_around`.
+pub fn Engine.has_reached(e: Engine, place: Place, seq: u64) -> bool { e.shelf.at(place.app, place.record) is .Some(i) && e.shelf.has(i, place.id, seq) }
+
 /// Whether an actor is a record of this app.
 pub fn is_of(app: str, actor: str) -> bool { actor.starts_with("$app:") }
 

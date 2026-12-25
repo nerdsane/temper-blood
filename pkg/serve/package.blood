@@ -14,10 +14,10 @@ Package {
         Dep { name: "temper_admit", caps: [.Process] }
         Dep { name: "temper_remote", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "temper_modules", caps: [.Clock, .Fs, .Net, .Process] }
+        Dep { name: "tls", caps: [.Fs] }
     ]
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_deps: [
-        Dep { name: "tls", caps: [.Fs] }
         Dep { name: "tls.io", caps: [.Fs, .Net] }
     ]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

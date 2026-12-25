@@ -1,0 +1,267 @@
+/// What UniKon's client and a game's gateway ask of a record beyond its fields: its past moves, the position
+/// it is at, a read that waits for one, and callers proved by ES256 tokens. `scripts/verify_unikon_v2_client.mjs`
+/// asks the same with UniKon's own code.
+namespace temper_serve
+
+/// The positions of the moves a `$history` answers with.
+priv fn past(mut e: Engine, headers: str, query: str) -> str needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
+    let answer = web(mut e, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')/$$history$query", headers, ""))
+    if answer.status != 200 { return "${answer.status}" }
+    let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return "not JSON" }
+    let .Some(moves) = doc.root().get("moves") else { return "no moves" }
+    let seqs: Vec<str> = []
+    let each = moves.elems()
+    while each.next(moves) is .Some(m) { if m.get("position") is .Some(n) { seqs.push(n.encode()) } }
+    std.text.join(seqs, " ")
+}
+
+test "a record's history is its last moves, newest first, with what the caller may read of each" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "p", "tea", 1)
+        assert ask(mut a, parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
+        let all = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')/$$history", STAFF, ""))
+        assert has(all.body, ["{\"moves\":[{\"position\":2,\"action\":\"arrived\",\"time\":${START_S}", "\"by\":\"van\"", "{\"position\":1,\"action\":\"file\",\"time\":${START_S}", "\"place\":\"Waiting\"", "\"secret\":\"s-p\""])
+        assert past(mut a, STAFF, "") == "2 1" && past(mut a, STAFF, "?$$top=1") == "2" && past(mut a, STAFF, "?%24top=500") == "2 1"
+        for odd in ["$$top=0", "$$top=x", "$$top", "$$skip=1", "limit=2"] { assert past(mut a, STAFF, "?$odd") == "400" }
+
+        let person = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('p')/$$history", "X-Caller-Person: ada", ""))
+        assert has(person.body, ["\"fields\":{\"place\":\"Held\",\"label\":\"tea\",\"weight\":1}", "\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1}"]) && !person.body.contains("secret")
+        // An agent may read a parcel while it is held, and so not as it was before that.
+        let agent = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('p')/$$history", "X-Caller-Agent: j", ""))
+        assert has(agent.body, ["\"action\":\"arrived\"", "\"fields\":{\"label\":\"tea\"}", "\"fields\":{}"])
+        assert past(mut a, "", "") == "403"
+        assert web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('none')/$$history", STAFF, "")).status == 404 && web(mut a, Gate {}, sent("POST /apps/inbox/Parcel('p')/$$history", STAFF, "")).status == 405
+    }
+}
+
+test "a history never holds more than it says it can" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "p", "tea", 1)
+        for _ in 0..140 { pass(mut a, 1_000) }
+        for query in ["", "?$$top=500"] {
+            let seqs = past(mut a, STAFF, query).split(" ")
+            let newest = std.num.parse_u64(seqs[0])?
+            assert newest > MOVES_MAX && seqs.len() == MOVES_MAX && std.num.parse_u64(seqs[seqs.len() - 1])? == newest - MOVES_MAX + 1
+        }
+    }
+}
+
+test "a read and a move say which position the record is at" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        let body = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}"
+        for duplicate in ["false", "true"] {
+            let made = web(mut a, Gate {}, sent("POST /apps/inbox/tdata/Parcel('p')/App.file", "$STAFF\r\nIdempotency-Key: k", body))
+            assert has(made.body, ["\"position\":1,\"event_seq\":1,", "\"duplicate\":$duplicate"]) && made.body.split("\"event_seq\"").len() == 2
+        }
+        assert has(web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')", STAFF, "")).body, ["\"position\":1,\"event_seq\":1}"])
+    }
+    let place = Place { app: "w", record: "Probe", id: "p" }
+    assert meaning("GET", "/apps/w/tdata/Probe('p')", [("X-Temper-Min-Position", "7")], "") == .Ok(.Await { place, caller: Caller {}, min_position: 7 })
+    for odd in ["x", "-1", "1.5"] { assert meaning("GET", "/apps/w/tdata/Probe('p')", [("x-temper-min-position", odd.clone())], "") == .Err(400) }
+}
+
+// ---- Reads that wait
+
+priv const FILED: str = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}"
+
+priv fn reads(id: str, position: u64, headers: str) -> str { sent("GET /apps/inbox/tdata/Parcel('$id')", "$headers\r\nx-temper-min-position: $position", "") }
+
+/// Whether nothing comes to this client for a while.
+priv fn is_quiet(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, client: std.os.Fd) -> bool needs { Outside } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let until = elapsed_ms() + 200
+    while elapsed_ms() < until {
+        s.turn(jobs, done, 1)?
+        let _ = std.sys.Net.recv_upto(client, mut got, 65_536) catch { e => { if would_block(e) { continue } else { fail e } } }
+        return false
+    }
+    true
+}
+
+test "a read waits for the position it names, and nobody waits for it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-await")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        // Nobody takes these jobs, and these reads ask for none.
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        // The timer would move the parcels while these wait for somebody else's moves.
+        assert server.engine.admit(edited(INBOX, "WaitFor(seconds(1))", "WaitFor(seconds(600))")).status == 200
+        let waits = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move waits)
+        std.sys.Net.set_nonblocking(waits, true)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        // No parcel yet: the first position is worth waiting for, and position 0 is there already.
+        send_text(client, reads("p", 0, STAFF))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 404 "])
+        send_text(waits, reads("p", 1, STAFF))?
+        assert is_quiet(mut server, jobs, done, waits)?
+        send_text(client, sent("POST /apps/inbox/Parcel('p')/App.file", STAFF, FILED))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":1,"])
+        let start = elapsed_ms()
+        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":1,"]) && elapsed_ms() < start + 1_000
+
+        // The position a move has just given is there: this is how UniKon reads what it wrote.
+        send_text(waits, reads("p", 1, STAFF))?
+        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["\"position\":1,"]) && elapsed_ms() < start + 2_000
+        // The next one is not, and another parcel's move does not count. A request behind it keeps its turn.
+        send_text(waits, "${reads("p", 2, STAFF)}${sent("GET /apps/inbox/Parcel('q')", STAFF, "")}")?
+        send_text(client, sent("POST /apps/inbox/Parcel('q')/App.file", STAFF, FILED))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK"]) && is_quiet(mut server, jobs, done, waits)?
+        let _ = server.engine.tell("inbox:Parcel:p", .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" })
+        let both = hear(mut server, jobs, done, waits, "\"id\":\"q\"")?
+        assert has(both, ["\"id\":\"p\",\"fields\":{\"place\":\"Held\"", "\"position\":2,"]) && both.split("HTTP/1.1 200 OK").len() == 3
+
+        // Whoever may not read is told so at once, and an app that goes takes its readers with it.
+        send_text(client, reads("p", 9, "X-Request: 1"))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 403 "])
+        send_text(waits, reads("p", 9, STAFF))?
+        assert is_quiet(mut server, jobs, done, waits)?
+        send_text(client, sent("DELETE /apps/inbox", OWNER, ""))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["\"retired\":true"])
+        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["HTTP/1.1 410 "])
+    }
+}
+
+test "a read that waits for nothing is answered when its time is up, or its token's" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-await-end")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
+        let server = Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, 0, Gate { jwt_secret: .Some("k") })?
+        defer Server.close(move server)
+        // Nobody takes these jobs, and these reads ask for none.
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        assert server.engine.admit(edited(INBOX, "WaitFor(seconds(1))", "WaitFor(seconds(600))")).status == 200
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let long = "Authorization: Bearer ${token(HS256, "{\"sub\":\"kim\",\"groups\":[\"staff\"],\"exp\":${wall_ms() / 1_000 + 600}}", "k")}"
+        send_text(client, sent("POST /apps/inbox/Parcel('p')/App.file", long, FILED))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK"])
+
+        let start = elapsed_ms()
+        send_text(client, reads("p", 2, long))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":1,"])
+        assert elapsed_ms() >= start + HOLD_MS && elapsed_ms() < start + HOLD_MS + 1_000
+        let short = "Authorization: Bearer ${token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 2}}", "k")}"
+        let again = elapsed_ms()
+        send_text(client, reads("none", 1, short))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 404 "]) && elapsed_ms() < again + 3_000
+
+        // A client that hangs up is let go of.
+        give_up(mut server, jobs, done, long)?
+        for _ in 0..5 { server.turn(jobs, done, 10)? }
+        assert server.conns.len_linear() == 1
+    }
+}
+
+/// Ask for a position that does not come, and go away.
+priv fn give_up(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, headers: str) needs { Outside, std.test.Asserts } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    send_text(client, reads("p", 2, headers))?
+    assert is_quiet(mut s, jobs, done, client)? && s.conns.len_linear() == 2
+}
+
+// ---- ES256
+
+/// The key and the token of RFC 7515, A.3.
+priv const RFC_POINT: str = "047fcdce2770f6c45d4183cbee6fdb4b7b580733357be9ef13bacf6e3c7bd15445c7f144cd1bbd9b7e872cdfedb9eeb9f4b3695d6ea90b24ad8a4623288588e5ad"
+priv const RFC_TOKEN: str = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+
+/// A key made with Node, and a header and claims it signed: `sub` kim, `client_id` desk, `agent_kind`
+/// judge, `aud` inbox and `exp` 100.
+priv const PEM: str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErkUDMAwRO8Vljn3dVqMknE82Q2p5\nQbGwAOylxEUTMduRU5BxPz4uVcUiGZkot5i1uoTJG5rPZWeyVdsFG+7ppg==\n-----END PUBLIC KEY-----\n"
+priv const POINT: str = "04ae4503300c113bc5658e7ddd56a3249c4f36436a7941b1b000eca5c4451331db915390713f3e2e55c522199928b798b5ba84c91b9acf6567b255db051beee9a6"
+priv const SIGNED: str = "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL3NpdGUudGVzdC8iLCJhdWQiOiJpbmJveCIsInN1YiI6ImtpbSIsImNsaWVudF9pZCI6ImRlc2siLCJhZ2VudF9raW5kIjoianVkZ2UiLCJleHAiOjEwMH0"
+
+priv fn why_not(gate: Gate, token: str) -> str { if (try gate.read_token(token, 0)) is .Err(BadToken { why }) { why } else { "" } }
+
+test "an ES256 token is read as others sign it, whatever its signature starts with" {
+    let rfc = Gate { es256_key: read_es256_key(RFC_POINT) }
+    assert rfc.read_token(RFC_TOKEN, 0)? == Admitted { caller: Caller {}, until_ms: .Some(1_300_819_380_000) }
+    assert (try rfc.read_token(RFC_TOKEN, 1_300_819_380_000)) == .Err(BadToken { why: "the token has expired" })
+
+    let gate = Gate { es256_key: read_es256_key(PEM), audience: .Some("inbox") }
+    // `r` or `s` starts with a zero byte, with a zero and then a high bit, with a high bit, or with neither.
+    for sig in [
+        "ABs5-U6DYVQJaBoYGQCCdQ2w-Z_pLNHeTSZwZbra4u8yG7_O4ZSS1vCQpo0Fd2p7pdsQrv88dU_kgJ3Sc0w5yQ"
+        "AMqt5BkCP65zDS8iOhhkAjSJkzTkfcuYa_SssdLiMRHGa7WhXZ6rjns42oVze7Y5XSOPonDHoTaXPSVsMfqL1w"
+        "W_eD0zy6fzErnPdvh7xj2M10GDxjyJD4IaqA-4hAISAA0ieUYaJ4uqrQD89bN5qPi9HBT1-T93WgsGr436j30Q"
+        "qcEF2Hwfw7kvjYZRzyuIPUhkCVU0y0K2dteFV3qh_zWEPFxNCLLFCOSPAZ3OWC-WERX8ItvfKTtn2wFnfJeVTA"
+        "Xr5yX_8TFkj7WhlXHLNKDCPD-7W5u0IfigNN8Uni5oBnElA-DSlU6gLKlihTFymNzfH1yjHDXAXnqp_CuAkdpQ"
+    ] {
+        // A program that acts for a person is not that person.
+        assert gate.read_token("$SIGNED.$sig", 99_999)?.caller.principal() == .Agent { actor: "desk", acting_for: "kim", kind: "judge" }
+        // Any other bit, and a tag of another length, is no signature.
+        let raw = std.enc.base64_decode_vec(bytes(sig).view_of(), .UrlNoPad)?
+        for at in [0u64, 31, 32, 63] {
+            let bent = raw.clone()
+            bent[at] = bent[at] ^ 1
+            assert why_not(gate, "$SIGNED.${std.enc.base64_str(bent, .UrlNoPad)}").contains("does not hold")
+        }
+        for wrong in [raw.slice(0, 63), raw.slice(0, 32), [], [0 for _ in 0..64], [0xff for _ in 0..64]] { assert why_not(gate, "$SIGNED.${std.enc.base64_str(wrong, .UrlNoPad)}").contains("does not hold") }
+    }
+}
+
+test "each key is good for its own algorithm alone" {
+    let point = read_es256_key(POINT)
+    assert point.is_some() && point == read_es256_key(PEM)
+    let es = Gate { es256_key: point.clone() }
+    // The public key is no secret, so a token signed with it as one must not pass.
+    let raw = std.enc.hex_decode_vec(POINT)?
+    let signed = "${std.enc.base64_str(bytes(HS256).view_of(), .UrlNoPad)}.${std.enc.base64_str(bytes("{\"exp\":100}").view_of(), .UrlNoPad)}"
+    let mixed = "$signed.${std.enc.base64_str(std.crypto.hmac_sha256(raw, bytes(signed)), .UrlNoPad)}"
+    assert why_not(es, mixed) == "the token should be signed with ES256" && why_not(es, token(HS256, "{\"exp\":100}", PEM)) == "the token should be signed with ES256"
+    let both = Gate { es256_key: point, jwt_secret: .Some("k") }
+    assert why_not(both, mixed).contains("does not hold") && why_not(both, token(HS256, "{\"exp\":100}", "k")) == ""
+    assert why_not(both, token("{\"alg\":\"ES256\"}", "{\"exp\":100}", "k")).contains("does not hold") && why_not(both, token("{\"alg\":\"none\"}", "{\"exp\":100}", "k")).contains("HS256 or ES256")
+    assert why_not(Gate { jwt_secret: .Some("k") }, RFC_TOKEN) == "the token should be signed with HS256"
+    // With this key alone the headers are not believed, and a new app needs a token.
+    assert es.check(Request { method: "GET", path: "/apps/w/Probe/p", headers: [("X-Caller-Role", "owner")], body: [], keep_alive: true }, 0) == .Ok(Admitted { caller: Caller {} })
+    assert !passes(es, "POST", "/apps", "")
+}
+
+/// Who a token of kim's with `more` claims speaks for.
+priv fn says(more: str) -> Caller fails { BadToken } { gate_of("k").read_token(token(HS256, "{\"sub\":\"kim\",\"exp\":100,\"aud\":\"inbox\"$more}", "k"), 0)?.caller }
+
+test "a token's agent and kind by either name" {
+    assert says("")?.principal() == .Person("kim")
+    assert says(",\"client_id\":\"desk\"")?.principal() == .Agent { actor: "desk", acting_for: "kim", kind: "" }
+    assert says(",\"client_id\":\"desk\",\"agent\":\"a1\",\"kind\":\"x\",\"agent_kind\":\"judge\"")?.principal() == .Agent { actor: "a1", acting_for: "kim", kind: "judge" }
+    let caller = says(",\"agent\":\"a1\",\"kind\":\"judge\",\"roles\":[\"owner\"],\"groups\":[\"staff\",\"ops\"]")?
+    assert caller == Caller { person: .Some("kim"), agent: .Some("a1"), agent_kind: .Some("judge"), roles: ["owner"], groups: ["staff", "ops"] }
+}
+
+test "what is no P-256 public key is not taken for one" {
+    let cut = PEM.replace("-----END PUBLIC KEY-----", "")
+    let p384 = "-----BEGIN PUBLIC KEY-----\nMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE2mMJ8w/NfRIDUUw0MQ8NQhQioHrhBKa+\nvnj/CitaU42todoNLSh3YLaFVtP3k3QOgSOCIr87YdvTZWsOBDZui6/tATfBumnH\n7u6y8BAPBOFx7JcCiRLNzTeUJ68LEYwa\n-----END PUBLIC KEY-----"
+    for odd in ["", "04", "zz", cut, p384, POINT.replace("04ae", "04af"), POINT.replace("04ae", "02ae"), "${POINT}00", PEM.replace("PUBLIC", "PRIVATE"), "-----BEGIN PUBLIC KEY----------END PUBLIC KEY-----", "-----BEGIN PUBLIC KEY-----"] {
+        assert read_es256_key(odd).is_none()
+    }
+}

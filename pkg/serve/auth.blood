@@ -1,7 +1,7 @@
 /// Who a request is from, and whether it may ask at all.
 ///
-/// With a token secret, a caller is what a signed token says and nothing else: the `X-Caller-*` headers
-/// are not read. Without one the headers are believed, so whatever sets them has to stand in front.
+/// With a key to check tokens by, a caller is what a signed token says and nothing else: the `X-Caller-*`
+/// headers are not read. Without one the headers are believed, so whatever sets them has to stand in front.
 namespace temper_serve
 
 /// What this node asks of requests. It holds secrets, so it has no `Show`.
@@ -10,6 +10,8 @@ pub struct Gate {
     pub token: Option<str> = .None,
     /// The HS256 secret that callers' tokens are signed with.
     pub jwt_secret: Option<str> = .None,
+    /// The P-256 key that callers' ES256 tokens are checked with, as `read_es256_key` gives it.
+    pub es256_key: Option<Vec<u8>> = .None,
     /// The audience those tokens have to be for.
     pub audience: Option<str> = .None,
 }
@@ -29,7 +31,7 @@ pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> 
     let bearer = bearer_of(r)
     let has_token = g.token is .Some(token) && bearer is .Some(given) && std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token))
     let writes = r.method != "GET"
-    let .Some(secret) = g.jwt_secret else {
+    if g.jwt_secret.is_none() && g.es256_key.is_none() {
         if g.token.is_some() && writes && !has_token { return .Err(Answer.refuse(401, "missing or invalid Authorization Bearer token")) }
         return .Ok(Admitted { caller: caller_of(r) })
     }
@@ -40,7 +42,7 @@ pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> 
         let needs_token = writes && (g.token.is_some() || percent_decode(r.path) == .Some("/apps"))
         return if needs_token { .Err(Answer.refuse(401, "this needs an Authorization Bearer token")) } else { .Ok(Admitted { caller: Caller {} }) }
     }
-    .Ok(read_token(secret, g.audience, given, now_ms) catch { BadToken { why } => return .Err(Answer.refuse(401, why)) })
+    .Ok(g.read_token(given, now_ms) catch { BadToken { why } => return .Err(Answer.refuse(401, why)) })
 }
 
 priv fn bearer_of(r: Request) -> Option<str> {
@@ -50,17 +52,68 @@ priv fn bearer_of(r: Request) -> Option<str> {
     .Some(said[scheme.len()..said.len()].trim().clone())
 }
 
-/// Who a token speaks for. Its signature is checked before anything in it is read.
-pub fn read_token(secret: str, audience: Option<str>, token: str, now_ms: u64) -> Admitted fails { BadToken } {
+/// The P-256 public key in `text`: its 65-byte uncompressed point in hex, or a PEM `PUBLIC KEY`. `.None` if
+/// it is neither, or no point of the curve.
+pub fn read_es256_key(text: str) -> Option<Vec<u8>> {
+    let begin: str = "-----BEGIN PUBLIC KEY-----"
+    let end: str = "-----END PUBLIC KEY-----"
+    let said: str = text.trim().clone()
+    let point: Vec<u8> = if said.starts_with(begin) && said.ends_with(end) && said.len() >= begin.len() + end.len() {
+        let lines = said[begin.len()..said.len() - end.len()].clone().lines()
+        let packed = std.text.join([line.trim().clone() for line in lines], "")
+        let der = (try std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(), .Standard)).ok()?
+        if der.len() != SPKI_P256.len() + 65 || der.slice(0, SPKI_P256.len()) != std.slice.to_vec(SPKI_P256) { return .None }
+        der.slice(SPKI_P256.len(), der.len())
+    } else {
+        (try std.enc.hex_decode_vec(said)).ok()?
+    }
+    if tls.ec_point_valid(.P256, point) { .Some(point) } else { .None }
+}
+
+/// All that a DER `SubjectPublicKeyInfo` has before the point of a P-256 key (RFC 5480): the lengths, the
+/// algorithm `id-ecPublicKey` and the curve `prime256v1`.
+priv const SPKI_P256: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+]
+
+/// Whether `sig` is this key's ES256 signature: `r` and `s` in 32 bytes each (RFC 7518, 3.4).
+priv fn es256_holds(point: Vec<u8>, signed: Vec<u8>, sig: Vec<u8>) -> bool {
+    if sig.len() != 64 { return false }
+    // The verifier reads the DER form, in which a number has no spare zeros and its first bit is its sign.
+    let numbers: Vec<u8> = []
+    for half in [sig.slice(0, 32), sig.slice(32, 64)] {
+        let digits = half.slice(half.find_index({ b => b != 0 }) ?? 31, 32)
+        let positive = digits[0] < 0x80
+        numbers.push(0x02)
+        numbers.push((digits.len() + if positive { 0 } else { 1 }).to_u8())
+        if !positive { numbers.push(0) }
+        for b in digits { numbers.push(b) }
+    }
+    let der: Vec<u8> = [0x30, numbers.len().to_u8()]
+    for b in numbers { der.push(b) }
+    (try tls.ecdsa_verify(.P256, point, std.crypto.sha256(signed), der)).is_ok()
+}
+
+/// Who a token speaks for. Of what it says, only its header is read before its signature is checked, to know
+/// which key that is for. Each key is used with its own algorithm alone, whatever the header asks for.
+pub fn Gate.read_token(g: Gate, token: str, now_ms: u64) -> Admitted fails { BadToken } {
     let parts = token.split(".")
     if parts.len() != 3 { fail BadToken { why: "the token is not a JWT" } }
     let tag = unwrapped(parts[2])?
     let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
-    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), signed, tag) { fail BadToken { why: "the token's signature does not hold" } }
-
     let head = text_in(parts[0])?
     let header = object_in(head)?
-    if text_claim(header.root(), "alg")? != .Some("HS256") { fail BadToken { why: "the token should be signed with HS256" } }
+    let alg = text_claim(header.root(), "alg")?
+    let holds = if alg == .Some("HS256") && g.jwt_secret is .Some(secret) {
+        std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), signed, tag)
+    } else if alg == .Some("ES256") && g.es256_key is .Some(point) {
+        es256_holds(point, signed, tag)
+    } else {
+        let known = if g.es256_key.is_none() { "HS256" } else if g.jwt_secret.is_none() { "ES256" } else { "HS256 or ES256" }
+        fail BadToken { why: "the token should be signed with $known" }
+    }
+    if !holds { fail BadToken { why: "the token's signature does not hold" } }
     if header.root().get("crit").is_some() { fail BadToken { why: "the token needs an extension this server does not know" } }
 
     let body = text_in(parts[1])?
@@ -70,11 +123,12 @@ pub fn read_token(secret: str, audience: Option<str>, token: str, now_ms: u64) -
     let .Some(exp) = time_claim(claims, "exp")? else { fail BadToken { why: "the token has no exp" } }
     if now >= exp { fail BadToken { why: "the token has expired" } }
     if time_claim(claims, "nbf")? is .Some(from) && now < from { fail BadToken { why: "the token is not valid yet" } }
-    if audience is .Some(wanted) && !is_for(claims, wanted) { fail BadToken { why: "the token is for another audience" } }
+    if g.audience is .Some(wanted) && !is_for(claims, wanted) { fail BadToken { why: "the token is for another audience" } }
     let caller = Caller {
         person: text_claim(claims, "sub")?,
-        agent: text_claim(claims, "agent")?,
-        agent_kind: text_claim(claims, "agent_kind")?,
+        // UniKon names a program that acts for `sub` in `client_id`. Passed over, it would pass for the person.
+        agent: either_claim(claims, "agent", "client_id")?,
+        agent_kind: either_claim(claims, "agent_kind", "kind")?,
         roles: names_claim(claims, "roles")?,
         groups: names_claim(claims, "groups")?,
     }
@@ -103,6 +157,12 @@ priv fn text_claim(claims: std.json.DocNode, name: str) -> Option<str> fails { B
     if n.is_null() { return .None }
     let .Some(text) = n.as_str() else { fail BadToken { why: "the token's `$name` should be a text" } }
     if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// The first of two claims that is there.
+priv fn either_claim(claims: std.json.DocNode, name: str, other: str) -> Option<str> fails { BadToken } {
+    let said = text_claim(claims, name)?
+    if said.is_some() { said } else { text_claim(claims, other)? }
 }
 
 /// A claim in seconds since 1970, as milliseconds.

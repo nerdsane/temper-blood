@@ -10,6 +10,10 @@ namespace temper_serve
 /// fails once to be tried again.
 priv const ANSWER_MS: u64 = 10_000
 
+/// How long a read waits for its record to reach the position it names. It is well under `ANSWER_MS`, so that
+/// the read after the wait still has its time, and a client that wants more asks again.
+priv const HOLD_MS: u64 = 5_000
+
 /// How long a connection may stay open with nothing to do.
 priv const QUIET_MS: u64 = 30_000
 
@@ -134,6 +138,8 @@ pub enum Call {
     Knock { knock: Knock },
     /// With `unikon`, the answer is written the way UniKon reads a record.
     Tell { place: Place, command: Command, unikon: bool = false },
+    /// Read a record for UniKon once it has reached move `min_position`.
+    Await { place: Place, caller: Caller, min_position: u64 },
 }
 
 @derive(std.Json)
@@ -232,7 +238,14 @@ priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<s
     if id.is_empty() { return .Some(.Err(Answer.refuse(400, "the record's id is empty"))) }
     let place = Place { app: app.clone(), record, id }
     if rest.len() == 1 {
-        return .Some(if r.method == "GET" { .Ok(.Tell { place, command: .Read { caller: caller.clone() }, unikon: true }) } else { .Err(wrong_method("GET")) })
+        if r.method != "GET" { return .Some(.Err(wrong_method("GET"))) }
+        let .Some(position) = r.header(MIN_POSITION) else { return .Some(.Ok(.Tell { place, command: .Read { caller: caller.clone() }, unikon: true })) }
+        let .Some(min_position) = (try std.num.parse_u64(position)).ok() else { return .Some(.Err(bad_option(MIN_POSITION, "`$MIN_POSITION` should be a number"))) }
+        return .Some(.Ok(.Await { place, caller: caller.clone(), min_position }))
+    }
+    if rest[1] == "$$history" {
+        if r.method != "GET" { return .Some(.Err(wrong_method("GET"))) }
+        return .Some(match moves_asked(query) { .Ok(top) => .Ok(.Tell { place, command: .History { caller: caller.clone(), top } }), .Err(a) => .Err(a.clone()) })
     }
     let before: str = "App."
     if !rest[1].starts_with(before) { return .None }
@@ -247,6 +260,25 @@ priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<s
     })
 }
 
+priv const MIN_POSITION: str = "x-temper-min-position"
+
+/// The most moves one answer holds, as UniKon asks for them. Each is a whole row.
+priv const MOVES_MAX: u64 = 128
+
+/// How many moves the query of a `$history` asks for.
+priv fn moves_asked(query: str) -> Result<u64, Answer> {
+    let top = MOVES_MAX
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let at = std.text.find(part, "=") catch { std.NotFound => part.len() }
+        if percent_decode(part[0..at]) != .Some("$$top") { return .Err(bad_option(part[0..at], "`$$history` takes only `$$top`")) }
+        let n = (try std.num.parse_u64(part[std.num.min(at + 1, part.len())..part.len()])).ok() ?? 0
+        if n == 0 { return .Err(bad_option("$$top", "`$$top` should be a number from 1")) }
+        top = std.num.min(n, MOVES_MAX)
+    }
+    .Ok(top)
+}
+
 /// The two parts of `<Record>('<id>')`. An id may have a quote in it, because it ends at the last one.
 priv fn keyed(part: str) -> Option<(str, str)> {
     if !part.ends_with("')") { return .None }
@@ -257,20 +289,26 @@ priv fn keyed(part: str) -> Option<(str, str)> {
 
 priv fn time_in(n: std.json.DocNode, name: str) -> u64 { if n.get(name) is .Some(t) { std.num.max(t.as_i64() ?? 0, 0).to_u64() } else { 0 } }
 
-/// An answer about a record as UniKon reads it: its id, and its fields with its times among them. A
-/// move's answer keeps the rest of what it says.
+/// An answer about a record as UniKon reads it: its id, its fields with its times among them, and which move
+/// it is at, as `position` and by this server's own name for it. A move's answer keeps the rest of what it says.
 priv fn for_unikon(a: Answer) -> Answer {
     if a.status != 200 { return a.clone() }
     let doc = std.json.Doc.parse(a.body) catch { std.json.Bad { .. } => return a.clone() }
     let root = doc.root()
     let row: str = if root.get("row") is .Some(n) { n.encode() } else { "{}" }
     let id: str = if root.get("id") is .Some(n) { n.encode() } else { "null" }
-    let members: Vec<(str, str)> = [("id", id), ("fields", with_times(row, time_in(root, "created"), time_in(root, "updated")))]
+    let seq = "${time_in(root, "event_seq")}"
+    let members: Vec<(str, str)> = [
+        ("id", id),
+        ("fields", with_times(row, time_in(root, "created"), time_in(root, "updated"))),
+        ("position", seq.clone()),
+        ("event_seq", seq),
+    ]
     if root.get("move").is_some() {
         let each = root.fields()
         while each.next(root) is .Some(member) {
             let name = member.key_str()
-            if !(name is "id" | "row" | "created" | "updated") { members.push((name, member.value.encode())) }
+            if !(name is "id" | "row" | "created" | "updated" | "event_seq") { members.push((name, member.value.encode())) }
         }
     }
     Answer { body: object(members), ..a.clone() }
@@ -318,6 +356,20 @@ priv fn wrong_method(right: str) -> Answer { Answer.refuse(405, "this path takes
 @derive(Copy)
 priv struct Waiting { id: u64, since_ms: u64, keep_alive: bool, unikon: bool }
 
+/// The number of no request: what a connection waits on while its record has yet to move.
+priv const PARKED: u64 = 0
+
+/// A read that is not answered before its record has reached a position or its time is up.
+priv struct Hold { place: Place, caller: Caller, min_position: u64, until_ms: u64 }
+
+/// Whether this answer to its read comes too early. A record that is not there yet is at position 0.
+priv fn Hold.is_early(h: Hold, answer: Answer) -> bool {
+    if answer.status == 404 { return h.min_position > 0 }
+    if answer.status != 200 { return false }
+    let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return false }
+    time_in(doc.root(), "event_seq") < h.min_position
+}
+
 /// A connection that hears of an app's moves.
 priv struct Watcher {
     app: str,
@@ -342,6 +394,8 @@ priv linear struct Conn {
     /// Bytes of `sending` that have left.
     sent: u64,
     waiting: Option<Waiting>,
+    /// What holds back the answer it waits for, if anything does.
+    hold: Option<Hold>,
     watcher: Option<Watcher>,
     /// When it last did something.
     active_ms: u64,
@@ -431,6 +485,7 @@ pub fn Server.turn(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.
     s.engine.dispatch()
     s.bring_back(done)
     s.reach_out(jobs)
+    s.ask_again()
     s.hand_out()
     s.tell_watchers()
     for i in 0..s.conns.len_linear() {
@@ -458,6 +513,7 @@ priv fn Server.accept(mut s: Server) needs { std.sys.Clock, std.sys.Net, std.sys
             sending: std.bytes.Bytes.new(),
             sent: 0,
             waiting: .None,
+            hold: .None,
             watcher: .None,
             active_ms: elapsed_ms(),
             last: false,
@@ -544,6 +600,16 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
             .Ok(actor) => { s.conns[i].wait_for(s.engine.tell(actor, command), keep_alive, unikon); return },
             .Err(answer) => answer.clone(),
         },
+        .Await { place, caller, min_position } => match s.engine.actor_of(place) {
+            .Ok(actor) => {
+                // What comes after its token has ended is not for this caller.
+                let left = if until_ms is .Some(end) { std.u64.saturating_sub(end, wall_ms()) } else { HOLD_MS }
+                s.conns[i].hold = .Some(Hold { place: place.clone(), caller: caller.clone(), min_position, until_ms: elapsed_ms() + std.num.min(left, HOLD_MS) })
+                s.conns[i].wait_for(s.engine.tell(actor, .Read { caller: caller.clone() }), keep_alive, true)
+                return
+            },
+            .Err(answer) => answer.clone(),
+        },
     }
     s.conns[i].answer(answer, keep_alive)
 }
@@ -566,10 +632,37 @@ priv fn Conn.answer(mut c: Conn, answer: Answer, keep_alive: bool) {
     if !keep_alive { c.last = true }
 }
 
-/// Give each answer to the connection that waits for it. Its client may have gone.
-priv fn Server.hand_out(mut s: Server) {
+/// Read again for each parked connection whose record has moved far enough, or whose time is up. What it
+/// reads then is what it may see now.
+priv fn Server.ask_again(mut s: Server) needs { Outside } {
+    for i in 0..s.conns.len_linear() {
+        let .Some(w) = s.conns[i].waiting else { continue }
+        if w.id != PARKED { continue }
+        let .Some(h) = s.conns[i].hold.take() else { continue }
+        if elapsed_ms() < h.until_ms && !s.engine.has_reached(h.place, h.min_position) { s.conns[i].hold = .Some(h); continue }
+        match s.engine.actor_of(h.place) {
+            .Ok(actor) => {
+                s.conns[i].wait_for(s.engine.tell(actor, .Read { caller: h.caller.clone() }), w.keep_alive, w.unikon)
+                s.conns[i].hold = .Some(h)
+            },
+            .Err(answer) => {
+                s.conns[i].waiting = .None
+                s.conns[i].answer(answer, w.keep_alive)
+            },
+        }
+    }
+}
+
+/// Give each answer to the connection that waits for it, unless its record has yet to move. Its client may
+/// have gone.
+priv fn Server.hand_out(mut s: Server) needs { std.sys.Clock } {
     for (id, answer) in s.engine.take_answers() {
         let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(w) && w.id == id }) else { continue }
+        if s.conns[i].hold.take() is .Some(h) && elapsed_ms() < h.until_ms && h.is_early(answer) {
+            s.conns[i].hold = .Some(h)
+            if s.conns[i].waiting.take() is .Some(w) { s.conns[i].waiting = .Some(Waiting { id: PARKED, ..w }) }
+            continue
+        }
         if s.conns[i].waiting.take() is .Some(w) { s.conns[i].answer(if w.unikon { for_unikon(answer) } else { answer }, w.keep_alive) }
     }
 }
@@ -578,7 +671,10 @@ priv fn Server.hand_out(mut s: Server) {
 priv fn Server.tell_watchers(mut s: Server) needs { Outside } {
     let now = elapsed_ms()
     let apps: Vec<str> = []
-    for i in 0..s.conns.len_linear() { if s.conns[i].watcher is .Some(w) && !apps.contains(w.app) { apps.push(w.app.clone()) } }
+    for i in 0..s.conns.len_linear() {
+        if s.conns[i].watcher is .Some(w) && !apps.contains(w.app) { apps.push(w.app.clone()) }
+        if s.conns[i].hold is .Some(h) && !apps.contains(h.place.app) { apps.push(h.place.app.clone()) }
+    }
     let gone: Vec<str> = []
     if !apps.is_empty() && now >= s.look_ms {
         s.look_ms = now + LOOK_MS
@@ -587,6 +683,8 @@ priv fn Server.tell_watchers(mut s: Server) needs { Outside } {
     // They are taken even with nobody watching, so that they do not pile up.
     let news = s.engine.take_news()
     for i in 0..s.conns.len_linear() {
+        // A read of an app that is gone has nothing left to wait for.
+        if s.conns[i].hold.take() is .Some(h) { s.conns[i].hold = .Some(Hold { until_ms: if gone.contains(h.place.app) { 0 } else { h.until_ms }, ..h }) }
         let .Some(w) = s.conns[i].watcher.take() else { continue }
         for n in news {
             if n.app != w.app { continue }
@@ -636,6 +734,7 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
     while i < s.conns.len_linear() {
         if s.conns[i].waiting is .Some(w) && now >= w.since_ms + ANSWER_MS {
             s.conns[i].waiting = .None
+            s.conns[i].hold = .None
             // The next turn sends it.
             s.conns[i].answer(Answer.retry("no answer in time, and the request may have taken effect"), w.keep_alive)
         }

@@ -32,9 +32,11 @@ temper-blood: runs automatons written in Quint
 
       --vault-file (or TEMPER_VAULT_FILE) names a file of KEY=VALUE lines that only its owner can read.
       A --vault-key is used in place of the file's key of that name.
-      TEMPER_JWT_SECRET makes callers prove who they are, with HS256 tokens signed with it, and
-      TEMPER_JWT_AUDIENCE says who those tokens have to be for. Without a secret the X-Caller-*
-      headers are believed. TEMPER_AUTH_TOKEN is a bearer token that every write has to bring.
+      TEMPER_JWT_SECRET makes callers prove who they are, with HS256 tokens signed with it, and so does
+      TEMPER_JWT_ES256_PUBLIC_KEY, with ES256 tokens signed with that P-256 key's private half. It is a
+      PEM public key, or its uncompressed point in hex. TEMPER_JWT_AUDIENCE says who those tokens have
+      to be for. Without either key the X-Caller-* headers are believed. TEMPER_AUTH_TOKEN is a bearer
+      token that every write has to bring.
 
   temper-blood --help
 """
@@ -266,12 +268,19 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
     let path: Option<str> = if s.vault_file.is_some() { s.vault_file.clone() } else { std.sys.Env.var_non_empty("TEMPER_VAULT_FILE") }
     let from_file: Vec<(str, str)> = []
     if path is .Some(p) { from_file = read_vault(p) catch { BadArgs { why } => return complain(why) } }
+    let es256_key: Option<Vec<u8>> = .None
+    if std.sys.Env.var_non_empty("TEMPER_JWT_ES256_PUBLIC_KEY") is .Some(text) {
+        es256_key = read_es256_key(text)
+        // Going on without it would believe the headers.
+        if es256_key.is_none() { return complain("TEMPER_JWT_ES256_PUBLIC_KEY should be a P-256 public key: a PEM one, or its 65-byte uncompressed point in hex") }
+    }
     let gate = Gate {
         token: std.sys.Env.var_non_empty("TEMPER_AUTH_TOKEN"),
         jwt_secret: std.sys.Env.var_non_empty("TEMPER_JWT_SECRET"),
+        es256_key,
         audience: std.sys.Env.var_non_empty("TEMPER_JWT_AUDIENCE"),
     }
-    if gate.audience.is_some() && gate.jwt_secret.is_none() { return complain("TEMPER_JWT_AUDIENCE does nothing without TEMPER_JWT_SECRET") }
+    if gate.audience.is_some() && gate.jwt_secret.is_none() && gate.es256_key.is_none() { return complain("TEMPER_JWT_AUDIENCE does nothing without TEMPER_JWT_SECRET or TEMPER_JWT_ES256_PUBLIC_KEY") }
     let bucket = open_store(s) catch { BadArgs { why } => return complain(why) }
     let Serve { node, bind, port, store, s3, data, edges, .. } = move s
     for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }

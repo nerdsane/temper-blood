@@ -74,7 +74,7 @@ priv fn principal_text(p: temper_ir.Principal) -> str {
 
 // ---- Messages and answers
 
-/// One message to a record's actor. Only `Move`, `Hook`, `Read` and `Events` come from outside.
+/// One message to a record's actor. Only `Move`, `Hook`, `Read`, `Events` and `History` come from outside.
 @derive(Eq, Show, std.Json)
 pub enum Command {
     Move { caller: Caller, move_name: str, req_id: Option<str>, @std.Json(raw) inputs: str },
@@ -82,6 +82,8 @@ pub enum Command {
     Hook { route: str, move_name: str, req_id: Option<str>, @std.Json(raw) inputs: str },
     Read { caller: Caller },
     Events { caller: Caller },
+    /// The last `top` moves, newest first.
+    History { caller: Caller, top: u64 },
     /// Make the move that effect `n`, an `Intent` of this record, asks for.
     Carry { n: u64 },
     /// What came of effect `n`. `answer` is a JSON object the next move may take its inputs from.
@@ -478,6 +480,7 @@ pub fn handle(mut db: storage.ActorDb, here: Here, work: u64, run: execution.Run
                 .Wake => return done(work, Answer { status: 200, body: "{}" }),
                 .Read { caller } => return done(work, read(db, here, held, caller)?),
                 .Events { caller } => return done(work, events(mut db, here, held, caller)?),
+                .History { caller, top } => return done(work, history(mut db, here, held, caller, top)?),
                 .Carry { n } => {
                     if !carry(here, mut held, mut draft, n)? { return done(work, Answer.refuse(400, "the intent is done")) }
                     Answer { status: 200, body: "{}" }
@@ -849,6 +852,36 @@ priv fn read(db: storage.ActorDb, here: Here, held: Held, caller: Caller) -> Ans
     }) }
 }
 
+/// The fields of an old row that a caller may read both now, which is `allowed`, and as the record was then.
+priv fn seen_then(here: Here, rec: temper_ir.RecordIr, ctx: temper_ir.Ctx, old: temper_ir.Row, allowed: Vec<str>) -> Vec<str> {
+    // A condition on a field the record did not have yet has no value then, and hides the row.
+    let .Some(holding) = temper_step.holding_predicates(here.app, rec.name, old, ctx).ok() else { return [] }
+    [f.clone() for f in temper_policy.allowed_read_fields(here.app, rec.name, ctx, holding) if allowed.contains(f)]
+}
+
+@derive(std.Json)
+priv struct Moves { moves: Vec<PastMove> }
+
+/// A move as UniKon reads it, with the record as it left it.
+@derive(std.Json)
+priv struct PastMove { position: u64, action: str, time: i64, @std.Json(raw) fields: str }
+
+/// The last `top` moves, newest first. Only their own events are read, however long the log is.
+priv fn history(mut db: storage.ActorDb, here: Here, held: Held, caller: Caller, top: u64) -> Answer needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let rec = here.record()?
+    let ctx = caller.ctx(here.now_ms, here.place.id)
+    let sight = see(here, held, ctx)?
+    if turned_away(here, held, sight) is .Some(answer) { return answer }
+    let moves: Vec<PastMove> = []
+    for back in 0..std.num.min(top, held.seq) {
+        let e = saved_event(mut db, held.seq - back)?
+        let old = row_from(rec, e.row, false)?
+        let fields = shown_row(rec, old, seen_then(here, rec, ctx, old, sight.allowed))
+        moves.push(PastMove { position: e.seq, action: e.move_name.clone(), time: e.now_ms, fields })
+    }
+    Answer { status: 200, body: std.json.encode(Moves { moves }) }
+}
+
 /// The whole log, and whether every entry follows the one before it up to the head the record names.
 /// An old row shows the fields that the caller may read both now and as the record was then.
 priv fn events(mut db: storage.ActorDb, here: Here, held: Held, caller: Caller) -> Answer needs { std.sys.Fs } fails { storage.DbError, BadActor } {
@@ -866,10 +899,7 @@ priv fn events(mut db: storage.ActorDb, here: Here, held: Held, caller: Caller) 
         let follows = match last { .Some(prev) => entry.follows(.Some(prev)), .None => entry.follows(.None) }
         valid = valid && follows
         let old = row_from(rec, e.row, false)?
-        // A condition on a field the record did not have yet has no value then, and hides the row.
-        let holding: Option<Vec<str>> = temper_step.holding_predicates(here.app, rec.name, old, ctx).ok()
-        let then: Vec<str> = if holding is .Some(names) { temper_policy.allowed_read_fields(here.app, rec.name, ctx, names) } else { [] }
-        let both = [f.clone() for f in then if sight.allowed.contains(f)]
+        let both = seen_then(here, rec, ctx, old, sight.allowed)
         let status_shows = both.contains(rec.status_field)
         shown.push(ShownEvent {
             seq: e.seq,
