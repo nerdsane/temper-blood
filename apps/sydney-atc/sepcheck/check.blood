@@ -1,0 +1,209 @@
+/// The separation check: whether one aircraft may be cleared to an altitude, a heading and a speed.
+///
+/// Its path is followed for 300 seconds, a step every 15. At each of the 21 steps it has to be 5 nm or 1,000 ft
+/// from every aircraft in the radar picture and from the path of every clearance that is active, and at or above
+/// 3,000 ft. It is a port of `sepcheck.rs`, which Verus has proved, and `parity_check.mjs` shows that they agree.
+namespace sepcheck
+
+pub const STEPS: i64 = 21
+pub const STEP_S: i64 = 15
+
+/// The oldest radar picture that a clearance may rest on.
+pub const PICTURE_MAX_S: i64 = 90
+
+/// How fast a cleared aircraft is taken to climb or descend, in feet a minute.
+priv const CLEARED_RATE: i64 = 1_500
+
+/// Why nothing was checked, or that the path is not safe.
+priv struct No { priv source: Source, priv why: str }
+
+/// What the 21 steps found.
+priv struct Sweep {
+    priv violations: i64 = 0,
+    priv is_low: bool = false,
+    priv lowest60: i64 = 36_000_000,
+    priv conflict_with: str = "",
+    priv conflict_source: Source = .Nothing,
+    priv first_step: i64 = -1,
+    priv least: Option<Gap> = .None,
+    priv closest_with: str = "",
+    priv closest_source: Source = .Nothing,
+    priv closest_step: i64 = 0,
+}
+
+pub fn check(i: Input) -> Answer {
+    let priority: i64 = if i.emergency && i.emergency_cs == i.callsign { 100 } else { 0 }
+    let (path, age_s) = cleared_path(i, priority) catch { No { source, why } => return refusal(i, priority, source, why) }
+    let s = follow(path, i, age_s)
+    let is_safe = s.violations == 0
+    let source: Source = if s.is_low { .MsaFloor } else { s.conflict_source }
+    let why: str = if is_safe {
+        "System 0 approved: 5 nm or 1,000 ft from all live traffic and active clearances, and at or above 3,000 ft, at all 21 steps."
+    } else if s.is_low {
+        "The cleared path goes below Sydney's 3,000 ft floor within 300 s."
+    } else {
+        "The cleared path loses both 5 nm and 1,000 ft from other traffic within 300 s."
+    }
+    let a = Answer {
+        approved: is_safe,
+        conflict_with: s.conflict_with.clone(),
+        violations: s.violations,
+        steps: STEPS,
+        min_alt_ft: s.lowest60 / 60,
+        age_s,
+        x: path.x,
+        y: path.y,
+        alt60: path.alt60,
+        vx: path.vx,
+        vy: path.vy,
+        rate: path.rate,
+        target60: path.target60,
+        has_target: path.has_target,
+        t0: i.picture_s,
+        conflict_step: s.first_step,
+        ..refusal(i, priority, source, why)
+    }
+    if s.least is .Some(gap) {
+        a.min_sep_nm_x100 = gap.nm_x100()
+        a.min_sep_ft = gap.feet()
+        a.closest_with = s.closest_with.clone()
+        a.closest_source = s.closest_source.text()
+        a.closest_at_s = STEP_S * s.closest_step
+    }
+    if is_safe { a.track_json = std.json.encode(track_of(i, path)) }
+    a
+}
+
+/// The answer without a path that was checked.
+priv fn refusal(i: Input, priority: i64, source: Source, why: str) -> Answer {
+    Answer {
+        callsign: i.callsign.clone(),
+        role: i.role.clone(),
+        source: i.source.clone(),
+        why: why.clone(),
+        alt: i.alt,
+        hdg: i.hdg,
+        spd: i.spd,
+        priority,
+        clr_version: i.clr_version,
+        conflict_source: source.text(),
+    }
+}
+
+/// The path as other clearances will be checked against it.
+priv fn track_of(i: Input, p: Path) -> Cleared {
+    Cleared {
+        callsign: i.callsign.clone(),
+        role: i.role.clone(),
+        x: p.x,
+        y: p.y,
+        alt60: p.alt60,
+        vx: p.vx,
+        vy: p.vy,
+        rate: p.rate,
+        target60: p.target60,
+        has_target: p.has_target,
+        t0: i.picture_s,
+        until: i.picture_s + STEP_S * (STEPS - 1),
+    }
+}
+
+// ---- The request
+
+/// The path that the clearance gives the aircraft, and how many seconds old the picture is. What is asked and
+/// what the picture holds are both checked here, in the order of the Rust module, and nothing after this doubts them.
+priv fn cleared_path(i: Input, priority: i64) -> (Path, i64) fails { No } {
+    if !(i.role is "APP" | "TWR" | "DEP" | "FLOW") { fail no(.Request, "Only the APP, TWR, DEP or FLOW controller asks for a clearance.") }
+    let age_s = i.age_ms / 1000
+    if i.age_ms > 1000 * PICTURE_MAX_S || age_s < 0 { fail no(.StaleRadar, "The traffic picture is older than 90 s; wait for the next sweep.") }
+    let .Some(own) = i.own else { fail no(.Request, "That callsign is not in the live ADS-B picture.") }
+    if i.emergency && priority < 100 { fail no(.Emergency, "A sector emergency is active; routine clearances wait until it is resolved.") }
+    if i.alt != -1 && i.alt < 3000 { fail no(.MsaFloor, "The target is below Sydney's locked 3,000 ft minimum safe altitude.") }
+    if i.alt > 45_000 { fail no(.Request, "The target altitude is outside 3,000 to 45,000 ft.") }
+    if !within(i.hdg, -1, 359) || i.spd != -1 && !within(i.spd, 100, 600) { fail no(.Request, "A heading is 0 to 359 degrees and a speed 100 to 600 kt.") }
+    if !within(i.picture_s, 0, 1_000_000_000_000) { fail no(.Request, "The picture time is out of range.") }
+    if !is_possible(own) || !within(own.gs, 0, 1_500_000) || !within(own.trk, 0, 359) { fail no(.Request, "The aircraft's ADS-B state is out of range.") }
+    let path = own.path()
+    if i.hdg != -1 || i.spd != -1 {
+        let heading = if i.hdg == -1 { own.trk } else { i.hdg }
+        let speed = if i.spd == -1 { own.gs } else { 1000 * i.spd }
+        path.vx = speed * sin_e4(heading) / 10_000
+        path.vy = speed * cos_e4(heading) / 10_000
+    }
+    if i.alt != -1 {
+        path.has_target = true
+        path.target60 = 60 * i.alt
+        path.rate = if path.target60 > path.alt60 { CLEARED_RATE } else if path.target60 < path.alt60 { -CLEARED_RATE } else { 0 }
+    }
+    for (_, p) in i.others { if !is_possible(p) { fail no(.Request, "Traffic in the picture is out of range.") } }
+    for (_, c) in i.active { if !is_current(c, i.picture_s) { fail no(.Request, "An active clearance is out of range or stale.") } }
+    (path, age_s)
+}
+
+priv fn no(source: Source, why: str) -> No { No { source, why: why.clone() } }
+
+priv fn within(x: i64, lo: i64, hi: i64) -> bool { x >= lo && x <= hi }
+
+/// Within 111 nm of the airport at a speed and height that aircraft have.
+priv fn is_possible(p: Plane) -> bool { is_near(p.x, p.y, p.vx, p.vy, p.rate) && within(p.alt, -2000, 99_000) }
+
+priv fn is_near(x: i64, y: i64, vx: i64, vy: i64, rate: i64) -> bool {
+    within(x, -400_000_000, 400_000_000) && within(y, -400_000_000, 400_000_000)
+        && within(vx, -1_500_000, 1_500_000) && within(vy, -1_500_000, 1_500_000) && within(rate, -30_000, 30_000)
+}
+
+priv fn is_current(c: Cleared, picture_s: i64) -> bool {
+    is_near(c.x, c.y, c.vx, c.vy, c.rate) && within(c.alt60, -6_000_000, 6_000_000) && within(c.target60, -6_000_000, 6_000_000)
+        && c.t0 >= 0 && c.t0 <= picture_s && picture_s - c.t0 <= 600
+}
+
+// ---- The steps
+
+/// Follow `path` for 300 seconds from now. A step counts at most one violation for each of the floor, the traffic
+/// and the clearances, but every aircraft is measured, for the least separation there is.
+priv fn follow(path: Path, i: Input, age_s: i64) -> Sweep {
+    let s = Sweep {}
+    let others = [p.path() for (_, p) in i.others]
+    let cleared = [c.path() for (_, c) in i.active]
+    for k in 0..STEPS {
+        let t = age_s + STEP_S * k
+        let alt60 = path.alt60_at(t)
+        s.lowest60 = std.num.min(s.lowest60, alt60)
+        if alt60 < FLOOR60 { s.is_low = true; s.count(k) }
+        let is_clear = true
+        for j in 0..others.len() {
+            let gap = gap_between(path, t, others[j], t)
+            s.measure(k, gap, i.others[j].0, .LiveTraffic)
+            if !gap.is_safe() && is_clear { is_clear = false; s.conflict(k, i.others[j].0, .LiveTraffic) }
+        }
+        is_clear = true
+        for j in 0..cleared.len() {
+            let gap = gap_between(path, t, cleared[j], i.picture_s - i.active[j].1.t0 + t)
+            s.measure(k, gap, i.active[j].0, .ActiveClearance)
+            if !gap.is_safe() && is_clear { is_clear = false; s.conflict(k, i.active[j].0, .ActiveClearance) }
+        }
+    }
+    s
+}
+
+priv fn Sweep.count(mut s: Sweep, step: i64) {
+    s.violations += 1
+    if s.first_step == -1 { s.first_step = step }
+}
+
+/// Count a loss of separation. The answer names the first one.
+priv fn Sweep.conflict(mut s: Sweep, step: i64, with: str, source: Source) {
+    s.count(step)
+    if s.conflict_source is .Nothing { s.conflict_source = source }
+    if s.conflict_with.is_empty() { s.conflict_with = with.clone() }
+}
+
+/// Keep this moment if no earlier one had less separation.
+priv fn Sweep.measure(mut s: Sweep, step: i64, gap: Gap, with: str, source: Source) {
+    let is_least = if s.least is .Some(least) { gap.room() < least.room() } else { true }
+    if !is_least { return }
+    s.least = .Some(gap)
+    s.closest_with = with.clone()
+    s.closest_source = source
+    s.closest_step = step
+}

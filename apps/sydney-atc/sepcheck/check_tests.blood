@@ -1,0 +1,185 @@
+/// The rules of the check. That it answers as the Rust one does is for `parity_check.mjs` to show.
+namespace sepcheck
+
+priv const PICTURE_S: i64 = 1_798_200_000
+
+/// A nautical mile, in the units of a `Plane`.
+priv const NM: i64 = 3_600_000
+
+/// An aircraft flying level and east at 240 knots, so many miles north of the airport.
+priv fn eastbound(north_nm: i64, alt: i64) -> Plane {
+    Plane { x: 0, y: north_nm * NM, alt, vx: 240_000, vy: 0, rate: 0, squawk: 1200, gs: 240_000, trk: 90 }
+}
+
+/// QFA746 at 10,000 ft, asked to stay as it is, with nobody else there.
+priv fn alone() -> Input {
+    Input {
+        age_ms: 0,
+        picture_s: PICTURE_S,
+        callsign: "QFA746",
+        role: "APP",
+        source: "test",
+        alt: -1,
+        hdg: -1,
+        spd: -1,
+        own: .Some(eastbound(0, 10_000)),
+        others: [],
+        active: [],
+        emergency: false,
+        emergency_cs: "",
+        clr_version: 7,
+    }
+}
+
+priv fn beside(other: Plane) -> Input {
+    let i = alone()
+    i.others = [("ANA880", other.clone())]
+    i
+}
+
+/// A clearance of ANA880's from the picture of now, along the path of `p`.
+priv fn cleared(p: Plane, alt: i64, rate: i64) -> Cleared {
+    Cleared {
+        callsign: "ANA880",
+        role: "DEP",
+        x: p.x,
+        y: p.y,
+        alt60: 60 * p.alt,
+        vx: p.vx,
+        vy: p.vy,
+        rate,
+        target60: 60 * alt,
+        has_target: true,
+        t0: PICTURE_S,
+        until: PICTURE_S + 300,
+    }
+}
+
+test "an aircraft by itself is safe at every step" {
+    let a = check(alone())
+    assert a.approved && a.steps == 21 && a.violations == 0 && a.min_alt_ft == 10_000
+    assert a.conflict_source == "" && a.conflict_step == -1
+    assert a.min_sep_nm_x100 == NO_TRAFFIC && a.min_sep_ft == NO_TRAFFIC && a.closest_at_s == -1
+}
+
+test "five miles or a thousand feet is enough, and one unit less of both is not" {
+    let near = eastbound(5, 10_000)
+    assert check(beside(near)).approved
+    near.y -= 1
+    let a = check(beside(near))
+    assert !a.approved && a.conflict_source == "live_traffic" && a.conflict_with == "ANA880" && a.conflict_step == 0
+    assert a.min_sep_nm_x100 == 499 && a.min_sep_ft == 0 && a.violations == 21
+    near.alt = 11_000
+    assert check(beside(near)).approved
+    near.alt = 10_999
+    assert !check(beside(near)).approved
+}
+
+test "the picture may be 90 seconds old and no older" {
+    let i = alone()
+    i.age_ms = 90_000
+    assert check(i).approved && check(i).age_s == 90
+    i.age_ms = 90_001
+    std.test.assert_eq("too old", check(i).conflict_source, "stale_radar")
+    i.age_ms = -1_000
+    std.test.assert_eq("from the future", check(i).conflict_source, "stale_radar")
+}
+
+test "a clearance to 3,000 ft is the lowest there is" {
+    let i = alone()
+    i.alt = 3000
+    assert check(i).approved
+    i.alt = 2999
+    let a = check(i)
+    assert !a.approved && a.conflict_source == "msa_floor" && a.steps == 0
+}
+
+test "a descent that goes through the floor within 300 seconds is refused at the step where it does" {
+    let i = alone()
+    // 10,000 ft at 1,500 ft a minute is at 3,000 ft after 280 seconds.
+    i.own = .Some(Plane { rate: -1500, ..eastbound(0, 10_000) })
+    let a = check(i)
+    assert !a.approved && a.conflict_source == "msa_floor" && a.conflict_step == 19 && a.min_alt_ft == 2500
+}
+
+test "a climb stops at the altitude it is cleared to" {
+    let i = alone()
+    i.alt = 12_000
+    let a = check(i)
+    let p = Path { x: a.x, y: a.y, vx: a.vx, vy: a.vy, alt60: a.alt60, rate: a.rate, target60: a.target60, has_target: a.has_target }
+    assert p.alt60_at(60) == 60 * 11_500 && p.alt60_at(80) == 60 * 12_000 && p.alt60_at(300) == 60 * 12_000
+}
+
+test "an active clearance counts where the radar shows nothing yet" {
+    // ANA880 flies level at 15,000 ft and is cleared down to QFA746's altitude, three miles beside it.
+    let ana = eastbound(3, 15_000)
+    let i = beside(ana)
+    assert check(i).approved
+    i.active = [("ANA880", cleared(ana, 10_000, -1500))]
+    let a = check(i)
+    assert !a.approved && a.conflict_source == "active_clearance" && a.conflict_with == "ANA880"
+    // After 160 seconds it has come down 4,000 ft and is still 1,000 above. The next step finds it.
+    assert a.conflict_step == 11 && a.min_sep_nm_x100 == 300 && a.min_sep_ft == 0 && a.closest_at_s == 210
+}
+
+test "both distances are of the same moment" {
+    let i = beside(eastbound(1, 14_000))
+    i.others.push(("UPS151", eastbound(40, 10_000)))
+    let a = check(i)
+    // One mile from the first and level with the second is safe, and neither is told as the other's.
+    assert a.approved && a.closest_with == "ANA880" && a.min_sep_nm_x100 == 100 && a.min_sep_ft == 4000
+}
+
+test "an emergency holds everyone but its own flight" {
+    let i = alone()
+    i.emergency = true
+    i.emergency_cs = "ANA880"
+    std.test.assert_eq("routine", check(i).conflict_source, "emergency_hold")
+    i.emergency_cs = "QFA746"
+    assert check(i).approved && check(i).priority == 100
+}
+
+test "what can't be checked is refused" {
+    let role = alone()
+    role.role = "PILOT"
+    let unknown = alone()
+    unknown.own = .None
+    let turn = alone()
+    turn.hdg = 360
+    let slow = alone()
+    slow.spd = 99
+    let far = beside(Plane { x: 400_000_001, ..eastbound(9, 10_000) })
+    for i in [role, unknown, turn, slow, far] {
+        let a = check(i)
+        assert !a.approved && a.conflict_source == "request" && a.steps == 0
+    }
+}
+
+test "a heading and a speed give the velocity" {
+    assert sin_e4(0) == 0 && sin_e4(90) == 10_000 && sin_e4(180) == 0 && sin_e4(270) == -10_000
+    assert cos_e4(0) == 10_000 && cos_e4(90) == 0 && cos_e4(180) == -10_000 && cos_e4(300) == 5000
+    let i = alone()
+    i.hdg = 335
+    i.spd = 250
+    let a = check(i)
+    assert a.vx == -105_650 && a.vy == 226_575
+}
+
+test "an answer is yes exactly if its own two distances are enough" {
+    // Pairs all over the sky, at every speed and altitude.
+    for n in 0..4000i64 {
+        let other = Plane {
+            x: (n * 7_919 % 41 - 20) * NM,
+            y: (n * 104_729 % 41 - 20) * NM,
+            alt: 6_000 + n * 1_299_709 % 9_000,
+            vx: n * 15_485_863 % 600_000 - 300_000,
+            vy: n * 32_452_843 % 600_000 - 300_000,
+            rate: n * 49_979_687 % 3_000 - 1_500,
+            squawk: 1200,
+            gs: 300_000,
+            trk: 0,
+        }
+        let a = check(beside(other))
+        assert a.approved == (a.min_sep_nm_x100 >= 500 || a.min_sep_ft >= 1000)
+    }
+}

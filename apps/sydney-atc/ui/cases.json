@@ -1,0 +1,140 @@
+[
+ {
+  "about": "APP had cleared QFA746 when DEP asked for ANA880, 15,000 ft above it",
+  "first": {
+   "callsign": "QFA746",
+   "role": "APP",
+   "alt": 12000,
+   "hdg": 335,
+   "spd": 250,
+   "from_ft": 4500,
+   "plane": {
+    "x": 40979084,
+    "y": -86324248,
+    "alt": 4500,
+    "vx": -105650,
+    "vy": 226575,
+    "rate": 0,
+    "squawk": 1200,
+    "gs": 250000,
+    "trk": 335
+   }
+  },
+  "second": {
+   "callsign": "ANA880",
+   "role": "DEP",
+   "alt": 12000,
+   "hdg": 15,
+   "spd": 210,
+   "from_ft": 19531,
+   "plane": {
+    "x": -9104400,
+    "y": -93251700,
+    "alt": 19531,
+    "vx": 54348,
+    "vy": 202839,
+    "rate": 0,
+    "squawk": 1200,
+    "gs": 210000,
+    "trk": 15
+   }
+  },
+  "closest": {
+   "at_s": 300,
+   "nm_x100": 394,
+   "ft": 31
+  }
+ },
+ {
+  "about": "the unverified app approved both UPS151 and VOZ849",
+  "first": {
+   "callsign": "VOZ849",
+   "role": "APP",
+   "alt": 9000,
+   "hdg": 160,
+   "spd": 280,
+   "from_ft": 12000,
+   "plane": {
+    "x": -9254095,
+    "y": 6699877,
+    "alt": 12000,
+    "vx": 95760,
+    "vy": -263116,
+    "rate": 0,
+    "squawk": 1200,
+    "gs": 280000,
+    "trk": 160
+   }
+  },
+  "second": {
+   "callsign": "UPS151",
+   "role": "DEP",
+   "alt": 9800,
+   "hdg": 200,
+   "spd": 300,
+   "from_ft": 13000,
+   "plane": {
+    "x": 25668000,
+    "y": 18343800,
+    "alt": 13000,
+    "vx": -102600,
+    "vy": -281910,
+    "rate": 0,
+    "squawk": 1200,
+    "gs": 300000,
+    "trk": 200
+   }
+  },
+  "closest": {
+   "at_s": 180,
+   "nm_x100": 230,
+   "ft": 800
+  }
+ },
+ {
+  "about": "the unverified app approved both VOZ847 and VOZ946",
+  "first": {
+   "callsign": "VOZ946",
+   "role": "APP",
+   "alt": 11000,
+   "hdg": 90,
+   "spd": 270,
+   "from_ft": 17000,
+   "plane": {
+    "x": -65700000,
+    "y": -34866000,
+    "alt": 17000,
+    "vx": 270000,
+    "vy": 0,
+    "rate": 0,
+    "squawk": 1200,
+    "gs": 270000,
+    "trk": 90
+   }
+  },
+  "second": {
+   "callsign": "VOZ847",
+   "role": "APP",
+   "alt": 11150,
+   "hdg": 270,
+   "spd": 260,
+   "from_ft": 5000,
+   "plane": {
+    "x": 77400000,
+    "y": -32400000,
+    "alt": 5000,
+    "vx": -260000,
+    "vy": 0,
+    "rate": 0,
+    "squawk": 1200,
+    "gs": 260000,
+    "trk": 270
+   }
+  },
+  "closest": {
+   "at_s": 270,
+   "nm_x100": 68,
+   "ft": 150
+  }
+ }
+]

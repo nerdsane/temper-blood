@@ -1,0 +1,70 @@
+/// Envelopes in, verdicts out, and what is neither.
+namespace sepcheck
+
+priv const PLANE: str = "{\"x\":0,\"y\":Y,\"alt\":ALT,\"vx\":240000,\"vy\":0,\"rate\":0,\"squawk\":1200,\"gs\":240000,\"trk\":90}"
+
+priv fn plane(y: str, alt: str) -> str { PLANE.replace("Y", y).replace("ALT", alt) }
+
+/// An envelope as the node sends it, for QFA746 at 10,000 ft with ANA880 three miles beside it at 20,000 ft.
+priv fn envelope(active: Map<str, str>, planes: str) -> str {
+    let ask = Ask {
+        now_ms: 1_798_200_010_000,
+        radar_ms: 1_798_200_000_500,
+        callsign: "QFA746",
+        role: "APP",
+        source: "u1",
+        alt: 10_000,
+        hdg: -1,
+        spd: -1,
+        planes_json: planes.clone(),
+        active: active.clone(),
+        emergency: false,
+        emergency_cs: "",
+        clr_version: 3,
+    }
+    "{\"kind\":\"pure\",\"module\":\"sepcheck\",\"source_hash\":\"\",\"input\":${std.json.encode(ask)}}"
+}
+
+priv fn both() -> str { "{\"QFA746\":${plane("0", "10000")},\"ANA880\":${plane("10800000", "20000")}}" }
+
+priv fn answer(text: str) -> Answer fails { std.json.Bad } { std.json.decode<Answer>(answer_envelope(std.bytes.of_str(text)))? }
+
+test "an envelope is answered in JSON, and a safe answer has the path to keep" {
+    let a = answer(envelope(Map.new(), both()))?
+    assert a.approved && a.age_s == 9 && a.clr_version == 3 && a.t0 == 1_798_200_000
+    assert a.closest_with == "ANA880" && a.min_sep_nm_x100 == 300 && a.min_sep_ft == 10_000
+    let kept = std.json.decode<Cleared>(a.track_json)?
+    assert kept.callsign == "QFA746" && kept.target60 == 600_000 && kept.until == a.t0 + 300
+}
+
+test "the path that one answer gives is what the next one is checked against" {
+    let first = answer(envelope(Map.new(), "{\"QFA746\":${plane("0", "10000")}}"))?
+    let active: Map<str, str> = Map.new()
+    active.insert("c1", first.track_json.replace("QFA746", "ANA880"))
+    let second = answer(envelope(active, "{\"QFA746\":${plane("0", "10000")}}"))?
+    assert !second.approved && second.conflict_source == "active_clearance" && second.min_sep_nm_x100 == 0
+    assert second.track_json == ""
+}
+
+test "an aircraft is not in the way of itself, and a path that has run out is in nobody's" {
+    let first = answer(envelope(Map.new(), both()))?
+    let own: Map<str, str> = Map.new()
+    own.insert("c1", first.track_json.clone())
+    assert answer(envelope(own, both()))?.approved
+    let old = std.json.decode<Cleared>(first.track_json)?
+    old.callsign = "ANA880"
+    old.t0 -= 400
+    old.until -= 400
+    let over: Map<str, str> = Map.new()
+    over.insert("c1", std.json.encode(old))
+    assert answer(envelope(over, both()))?.approved
+}
+
+test "what can't be read gets no answer" {
+    let broken: Map<str, str> = Map.new()
+    broken.insert("c1", "{}")
+    std.test.assert_eq("a clearance", answer_envelope(std.bytes.of_str(envelope(broken, both()))), "")
+    std.test.assert_eq("a picture", answer_envelope(std.bytes.of_str(envelope(Map.new(), ""))), "")
+    std.test.assert_eq("another kind", answer_envelope(std.bytes.of_str(envelope(Map.new(), both()).replace("pure", "door"))), "")
+    std.test.assert_eq("nothing", answer_envelope([]), "")
+}

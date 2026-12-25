@@ -1,0 +1,136 @@
+/// What the separation check is asked and what it answers.
+///
+/// Every quantity is a whole number, so that the answer is exact and the same on every machine:
+///
+///   x, y          east and north of Sydney Airport, 3,600,000 to a nautical mile
+///   vx, vy, gs    1,000 to a knot, which is how many of those units a second it is
+///   alt60, dz     60 to a foot, so that a rate in feet a minute is how much of it a second changes
+///   trk, hdg      whole degrees from north
+namespace sepcheck
+
+/// An aircraft in the radar picture.
+@derive(Eq, Show, std.Json)
+pub struct Plane {
+    pub x: i64,
+    pub y: i64,
+    pub alt: i64,
+    pub vx: i64,
+    pub vy: i64,
+    pub rate: i64,
+    pub squawk: i64,
+    pub gs: i64,
+    pub trk: i64,
+}
+
+/// The path of a clearance that some controller has already been given, from the picture of second `t0`.
+@derive(Eq, Show, std.Json)
+pub struct Cleared {
+    pub callsign: str,
+    pub role: str,
+    pub x: i64,
+    pub y: i64,
+    pub alt60: i64,
+    pub vx: i64,
+    pub vy: i64,
+    pub rate: i64,
+    pub target60: i64,
+    pub has_target: bool,
+    pub t0: i64,
+    /// The second after which the path says nothing any more.
+    pub until: i64,
+}
+
+/// One clearance to check. An altitude, a heading or a speed of -1 keeps what the aircraft has.
+pub struct Input {
+    pub age_ms: i64,
+    pub picture_s: i64,
+    pub callsign: str,
+    pub role: str,
+    pub source: str,
+    pub alt: i64,
+    pub hdg: i64,
+    pub spd: i64,
+    /// The aircraft itself, if the picture has it.
+    pub own: Option<Plane>,
+    pub others: Vec<(str, Plane)>,
+    pub active: Vec<(str, Cleared)>,
+    pub emergency: bool,
+    pub emergency_cs: str,
+    pub clr_version: i64,
+}
+
+/// What a refusal is about.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// The clearance is safe.
+    Nothing,
+    LiveTraffic,
+    ActiveClearance,
+    MsaFloor,
+    StaleRadar,
+    /// A sector emergency holds everyone else.
+    Emergency,
+    /// The request itself is no good, so no path was checked.
+    Request,
+}
+
+pub fn Source.text(s: Source) -> str {
+    match s {
+        .Nothing => "",
+        .LiveTraffic => "live_traffic",
+        .ActiveClearance => "active_clearance",
+        .MsaFloor => "msa_floor",
+        .StaleRadar => "stale_radar",
+        .Emergency => "emergency_hold",
+        .Request => "request",
+    }
+}
+
+/// The verdict. The fields down to `clr_version` are those of the Rust module, and always hold what it says.
+@derive(Eq, Show, std.Json)
+pub struct Answer {
+    pub ok: bool = true,
+    pub approved: bool = false,
+    pub callsign: str,
+    pub role: str,
+    pub source: str,
+    pub why: str,
+    /// The first aircraft found to be too close.
+    pub conflict_with: str = "",
+    pub alt: i64,
+    pub hdg: i64,
+    pub spd: i64,
+    pub priority: i64,
+    pub violations: i64 = 0,
+    pub steps: i64 = 0,
+    pub min_alt_ft: i64 = 0,
+    pub age_s: i64 = 0,
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+    pub alt60: i64 = 0,
+    pub vx: i64 = 0,
+    pub vy: i64 = 0,
+    pub rate: i64 = 0,
+    pub target60: i64 = 0,
+    pub has_target: bool = false,
+    pub t0: i64 = 0,
+    pub clr_version: i64,
+    /// `live_traffic`, `active_clearance`, `msa_floor` or `stale_radar`, and `emergency_hold` or `request` where
+    /// no path was checked. Empty if the clearance is safe.
+    pub conflict_source: str,
+    /// The first step that goes wrong, or -1.
+    pub conflict_step: i64 = -1,
+    /// The one moment, with one other aircraft, at which the least separation is left. Both distances are of that
+    /// moment, so a safe clearance has 5 nm or 1,000 ft in them, and one that is too close to traffic has neither.
+    pub min_sep_nm_x100: i64 = NO_TRAFFIC,
+    pub min_sep_ft: i64 = NO_TRAFFIC,
+    pub closest_with: str = "",
+    pub closest_source: str = "",
+    /// How many seconds from now that moment is, or -1 without other traffic.
+    pub closest_at_s: i64 = -1,
+    /// The path, as the sector keeps it while the clearance is active. Empty unless it is safe.
+    pub track_json: str = "",
+}
+
+/// Both distances of a clearance with nobody else in the sky.
+pub const NO_TRAFFIC: i64 = 99_999

@@ -1,0 +1,68 @@
+/// The check as a pure module: an envelope of JSON in, the verdict as JSON out.
+namespace sepcheck
+
+/// An envelope, as far as this module reads it. It also names the module and its hash, which the runner checks.
+@derive(std.Json)
+priv struct Envelope { priv kind: str, priv input: Ask }
+
+/// What the automaton asks: a clearance, and what the sector knows. The sector gives it, and not whoever wants the
+/// clearance, so nobody can leave an aircraft out.
+@derive(std.Json)
+pub struct Ask {
+    pub now_ms: i64,
+    pub radar_ms: i64,
+    pub callsign: str,
+    pub role: str,
+    pub source: str,
+    pub alt: i64,
+    pub hdg: i64,
+    pub spd: i64,
+    /// The radar picture: a JSON object with a `Plane` for each callsign.
+    pub planes_json: str,
+    /// The path of each active clearance by the clearance's id, each as the `track_json` of the answer that made it.
+    pub active: Map<str, str>,
+    pub emergency: bool,
+    pub emergency_cs: str,
+    pub clr_version: i64,
+}
+
+/// What to answer an envelope. One that is not for a pure module, or holds something that can't be read, gets no
+/// text at all. That is no JSON, so the caller takes it for a module that failed, and nothing is approved.
+pub fn answer_envelope(envelope: [u8]) -> str {
+    let e = std.json.decode_bytes<Envelope>(envelope) catch { std.json.Bad { .. } => return "" }
+    if e.kind != "pure" { return "" }
+    let input = input_of(e.input) catch { std.json.Bad { .. } => return "" }
+    std.json.encode(check(input))
+}
+
+/// The aircraft by itself, everyone else, and every clearance of another aircraft whose path still says something,
+/// each in the order of its name.
+pub fn input_of(ask: Ask) -> Input fails { std.json.Bad } {
+    let planes = std.json.decode<Map<str, Plane>>(ask.planes_json)?
+    let picture_s = ask.radar_ms / 1000
+    let others: Vec<(str, Plane)> = []
+    planes.for_each { name, p => if name != ask.callsign { others.push((name.clone(), p.clone())) } }
+    others.sort_by { a, b => a.0.cmp(b.0) }
+    let active: Vec<(str, Cleared)> = []
+    for text in ask.active.values_view() {
+        let c = std.json.decode<Cleared>(text)?
+        if c.callsign != ask.callsign && c.until >= picture_s { active.push((c.callsign.clone(), c)) }
+    }
+    active.sort_by { a, b => a.0.cmp(b.0) }
+    Input {
+        age_ms: ask.now_ms - ask.radar_ms,
+        picture_s,
+        callsign: ask.callsign.clone(),
+        role: ask.role.clone(),
+        source: ask.source.clone(),
+        alt: ask.alt,
+        hdg: ask.hdg,
+        spd: ask.spd,
+        own: planes.get_cloned(ask.callsign),
+        others,
+        active,
+        emergency: ask.emergency,
+        emergency_cs: ask.emergency_cs.clone(),
+        clr_version: ask.clr_version,
+    }
+}

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070a0a">
+<title>Sydney radar</title>
+<meta name="description" content="Live aircraft around Sydney Airport, and clearances that are checked for separation before anyone can approve them.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23070a0a'/%3E%3Cpath d='M12 3l8 26M4 19l24-7' stroke='%2349f2a6' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-place="live">
+<header class="top">
+  <h1>Sydney <span>SYD</span></h1>
+  <div class="places" role="group" aria-label="What the radar shows">
+    <button type="button" id="see-live" aria-pressed="true">Live</button>
+    <button type="button" id="see-drill" aria-pressed="false" disabled>Drill</button>
+  </div>
+  <p class="picture" id="picture" role="status">Connecting</p>
+  <dl class="facts">
+    <div><dt>In the air</dt><dd id="count">0</dd></div>
+    <div><dt>Level</dt><dd id="level">Quiet</dd></div>
+    <div><dt>Sydney</dt><dd id="clock">00:00</dd></div>
+  </dl>
+</header>
+
+<main>
+  <section class="scope" aria-label="Radar">
+    <canvas id="radar" tabindex="0" aria-label="Radar scope. Use the arrow keys to go from flight to flight."></canvas>
+    <p class="banner" id="banner" hidden></p>
+    <div class="zoom" role="group" aria-label="Range">
+      <button type="button" data-range="60" aria-pressed="true">60 nm</button>
+      <button type="button" data-range="30" aria-pressed="false">30</button>
+      <button type="button" data-range="12" aria-pressed="false">12</button>
+    </div>
+    <p class="unreal">For show. Nothing here reaches an aircraft.</p>
+  </section>
+
+  <aside class="desk">
+    <section class="tries" aria-label="Try to break it">
+      <button type="button" class="try amber" id="try-conflict"><b>Simulate conflict</b><span>ANA880 × QFA746</span></button>
+      <button type="button" class="try crimson" id="try-emergency"><b>Declare 7700</b><span id="mayday-flight">for a flight here</span></button>
+    </section>
+
+    <section class="story" id="story" hidden aria-live="polite">
+      <h2 id="story-title"></h2>
+      <ol id="story-steps"></ol>
+      <button type="button" class="quiet" id="story-leave">Back to the live radar</button>
+    </section>
+
+    <section class="verdict" id="verdict" hidden aria-live="polite"></section>
+
+    <section class="runways" aria-label="Runways">
+      <svg viewBox="0 0 220 132" role="img" aria-labelledby="runway-words">
+        <g id="strip-34" class="strip"><path d="M94 12 L126 120"/><text x="54" y="17">16R</text><text x="135" y="127">34L</text></g>
+        <g id="strip-07" class="strip"><path d="M24 74 L196 30"/><text x="6" y="98">07</text><text x="196" y="22">25</text></g>
+        <circle id="crossing" cx="105.5" cy="53" r="5"/>
+      </svg>
+      <div class="holding">
+        <h2>Crossing runways</h2>
+        <p id="runway-words">Both are free. Only one can be given at a time.</p>
+        <div id="runway-moves" class="moves"></div>
+      </div>
+    </section>
+
+    <form class="propose" id="propose">
+      <h2>Clearance</h2>
+      <label class="wide">Flight
+        <select id="flight" required><option value="">Choose one, or click it on the radar</option></select>
+      </label>
+      <fieldset class="seg" id="role"><legend>Controller</legend>
+        <label><input type="radio" name="role" value="APP" checked><span>Approach</span></label>
+        <label><input type="radio" name="role" value="TWR"><span>Tower</span></label>
+        <label><input type="radio" name="role" value="DEP"><span>Departure</span></label>
+        <label><input type="radio" name="role" value="EMG"><span>Emergency</span></label>
+      </fieldset>
+      <label class="wide alt">Altitude <output id="alt-says">10,000 ft</output>
+        <input type="range" id="alt" min="1000" max="41000" step="500" value="10000">
+        <span class="floor" aria-hidden="true">3,000 ft floor</span>
+      </label>
+      <div class="pair">
+        <label>Heading<input type="number" id="hdg" min="0" max="359" placeholder="keep" inputmode="numeric"></label>
+        <label>Speed, kt<input type="number" id="spd" min="100" max="600" placeholder="keep" inputmode="numeric"></label>
+      </div>
+      <fieldset class="seg" id="runway"><legend>Runway</legend>
+        <label><input type="radio" name="runway" value="" checked><span>None</span></label>
+        <label><input type="radio" name="runway" value="34L"><span>34L</span></label>
+        <label><input type="radio" name="runway" value="07/25"><span>07/25</span></label>
+      </fieldset>
+      <button type="submit" class="go" id="go">Propose clearance</button>
+    </form>
+
+    <section class="force" id="force" hidden>
+      <h2>In force</h2>
+      <ul id="force-list"></ul>
+    </section>
+  </aside>
+</main>
+
+<footer class="proof">
+  <button type="button" id="proof-open" aria-expanded="false" aria-controls="proof-all">
+    <span class="tick" id="p-rules"></span>
+    <span class="tick" id="p-mutations"></span>
+    <span class="tick" id="p-parity"></span>
+    <code id="p-wasm"></code>
+  </button>
+  <div id="proof-all" hidden></div>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

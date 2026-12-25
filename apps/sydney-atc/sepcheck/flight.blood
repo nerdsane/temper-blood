@@ -1,0 +1,93 @@
+/// Where an aircraft will be, and how far apart two are. All of it is exact.
+namespace sepcheck
+
+/// 5 nautical miles, 1,000 ft and Sydney's lowest safe altitude.
+pub const NM5: i64 = 18_000_000
+pub const FT1000: i64 = 60_000
+pub const FLOOR60: i64 = 180_000
+
+/// The path that a clearance gives: a straight line, and a climb or descent that stops at its target.
+@derive(Copy, Eq, Show)
+pub struct Path {
+    pub x: i64,
+    pub y: i64,
+    pub vx: i64,
+    pub vy: i64,
+    pub alt60: i64,
+    pub rate: i64,
+    pub target60: i64,
+    pub has_target: bool,
+}
+
+/// The path of an aircraft that goes on as it is.
+pub fn Plane.path(p: Plane) -> Path { Path { x: p.x, y: p.y, vx: p.vx, vy: p.vy, alt60: 60 * p.alt, rate: p.rate, target60: 0, has_target: false } }
+
+pub fn Cleared.path(c: Cleared) -> Path { Path { x: c.x, y: c.y, vx: c.vx, vy: c.vy, alt60: c.alt60, rate: c.rate, target60: c.target60, has_target: c.has_target } }
+
+/// The altitude `t` seconds on, 60 to a foot.
+pub fn Path.alt60_at(p: Path, t: i64) -> i64 {
+    let flown = p.alt60 + p.rate * t
+    if p.has_target && (p.rate > 0 && flown > p.target60 || p.rate < 0 && flown < p.target60) { p.target60 } else { flown }
+}
+
+/// How far apart two aircraft are at one moment.
+@derive(Copy, Eq, Show)
+pub struct Gap {
+    /// The square of the distance over the ground.
+    pub ground_sq: u64,
+    /// The difference in altitude, 60 to a foot.
+    pub height60: i64,
+}
+
+/// The gap between `a` in `ta` seconds and `b` in `tb`, which count from the picture each path starts from.
+///
+/// The bounds that `check` puts on a path keep a difference under 2.9e9, and so the sum of two squares in 64 bits.
+pub fn gap_between(a: Path, ta: i64, b: Path, tb: i64) -> Gap {
+    let dx = ((a.x + a.vx * ta) - (b.x + b.vx * tb)).unsigned_abs()
+    let dy = ((a.y + a.vy * ta) - (b.y + b.vy * tb)).unsigned_abs()
+    Gap { ground_sq: dx * dx + dy * dy, height60: (a.alt60_at(ta) - b.alt60_at(tb)).abs() }
+}
+
+/// 5 nm over the ground or 1,000 ft in height.
+pub fn Gap.is_safe(g: Gap) -> bool { g.ground_sq >= SAFE_SQ || g.height60 >= FT1000 }
+
+priv const SAFE_SQ: u64 = 324_000_000_000_000
+
+/// How much separation is left, as squares of a distance over the ground, where 1,000 ft counts as 5 nm: first by
+/// whichever of the two there is more of, which is too little under `SAFE_SQ`, and then by the other.
+pub fn Gap.room(g: Gap) -> (u64, u64) {
+    // Past 160,000 ft no height is the least of anything, and its square would not fit.
+    let height = std.num.min(g.height60, 9_600_000).to_u64() * 300
+    let height_sq = height * height
+    if g.ground_sq > height_sq { (g.ground_sq, height_sq) } else { (height_sq, g.ground_sq) }
+}
+
+/// Hundredths of a nautical mile, rounded down, so that 499 is under 5 nm and 500 is not.
+pub fn Gap.nm_x100(g: Gap) -> i64 { (g.ground_sq.isqrt() / 36_000).to_i64() }
+
+pub fn Gap.feet(g: Gap) -> i64 { g.height60 / 60 }
+
+// ---- Headings
+
+/// The sine of each whole degree to 90, in ten-thousandths, as the Rust module rounds it.
+priv const SINES: [i64; 91] = [
+    0, 175, 349, 523, 698, 872, 1045, 1219, 1392, 1564,
+    1736, 1908, 2079, 2250, 2419, 2588, 2756, 2924, 3090, 3256,
+    3420, 3584, 3746, 3907, 4067, 4226, 4384, 4540, 4695, 4848,
+    5000, 5150, 5299, 5446, 5592, 5736, 5878, 6018, 6157, 6293,
+    6428, 6561, 6691, 6820, 6947, 7071, 7193, 7314, 7431, 7547,
+    7660, 7771, 7880, 7986, 8090, 8192, 8290, 8387, 8480, 8572,
+    8660, 8746, 8829, 8910, 8988, 9063, 9135, 9205, 9272, 9336,
+    9397, 9455, 9511, 9563, 9613, 9659, 9703, 9744, 9781, 9816,
+    9848, 9877, 9903, 9925, 9945, 9962, 9976, 9986, 9994, 9998,
+    10000,
+]
+
+/// The sine of a heading from 0 to 359, in ten-thousandths.
+pub fn sin_e4(deg: i64) -> i64 {
+    let half = deg % 180
+    let sine = SINES[(if half > 90 { 180 - half } else { half }).to_u64()]
+    if deg > 180 { -sine } else { sine }
+}
+
+pub fn cos_e4(deg: i64) -> i64 { sin_e4((deg + 90) % 360) }

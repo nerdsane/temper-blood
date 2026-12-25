@@ -1,0 +1,122 @@
+{
+ "wasm": {
+  "blake3": "a3158c07b88cf2d5e18068463f5e5c45d57784dc850d23a105f230e190544b2d",
+  "bytes": 165341,
+  "gzip_bytes": 58338,
+  "imports": 0,
+  "build_ms": 1208
+ },
+ "parity": {
+  "wasm": "a3158c07b88cf2d5e18068463f5e5c45d57784dc850d23a105f230e190544b2d",
+  "cases": 12006,
+  "fields": 396198,
+  "mismatches": 0,
+  "seed": 1
+ },
+ "rules": [
+  {
+   "name": "crossing_runway_exclusive",
+   "smt": "z3, 9 moves, 28 ms",
+   "bfs": "4096 states",
+   "says": "Runways 34L and 07/25 cross, and are never both held."
+  },
+  {
+   "name": "emergency_squawk_valid",
+   "smt": "z3, 9 moves, 25 ms",
+   "bfs": "4096 states",
+   "says": "An emergency squawks 7700, 7600 or 7500."
+  },
+  {
+   "name": "emergency_escalates",
+   "smt": "z3, 9 moves, 27 ms",
+   "bfs": "4096 states",
+   "says": "A sector is at Escalate for as long as it has an emergency, and no longer."
+  },
+  {
+   "name": "monotonic_sweep_and_triage",
+   "smt": "z3, 7 moves, 22 ms",
+   "bfs": "38779 transitions",
+   "says": "The counts of sweeps and of triage changes never go back."
+  },
+  {
+   "name": "routine_cannot_override_emergency",
+   "smt": "z3, 7 moves, 23 ms",
+   "bfs": "38779 transitions",
+   "says": "In an emergency only its own flight is given a runway, and no clearance ends the emergency."
+  },
+  {
+   "name": "active_clearance_msa_floor",
+   "smt": "z3, 12 moves, 52 ms",
+   "bfs": "4096 states",
+   "says": "Every routine clearance in force is at 3,000 ft or above."
+  },
+  {
+   "name": "active_clearance_sep_verified",
+   "smt": "z3, 12 moves, 38 ms",
+   "bfs": "4096 states",
+   "says": "Every clearance in force passed the separation check, with 5 nm or 1,000 ft."
+  },
+  {
+   "name": "readback_only_approved",
+   "smt": "z3, 12 moves, 37 ms",
+   "bfs": "4096 states",
+   "says": "A pilot reads back only a clearance that was approved."
+  },
+  {
+   "name": "in_force_was_approved",
+   "smt": "z3, 12 moves, 36 ms",
+   "bfs": "4096 states",
+   "says": "Somebody approved every clearance in force."
+  },
+  {
+   "name": "checked_before_approved",
+   "smt": "z3, 12 moves, 36 ms",
+   "bfs": "4096 states",
+   "says": "Nothing is verified or approved before its check is done."
+  }
+ ],
+ "mutations": [
+  {
+   "name": "M1_drop_runway_exclusivity",
+   "what": "the Sector no longer asks whether a crossing runway is held",
+   "refused": true,
+   "by": "SMT",
+   "rule": "crossing_runway_exclusive"
+  },
+  {
+   "name": "M2_weaken_5nm_minima",
+   "what": "3 nm or 500 ft is taken for separated",
+   "refused": true,
+   "by": "BFS",
+   "rule": "active_clearance_sep_verified"
+  },
+  {
+   "name": "M3_drop_3000ft_msa_floor",
+   "what": "approval no longer looks at the 3,000 ft floor",
+   "refused": true,
+   "by": "BFS",
+   "rule": "active_clearance_msa_floor"
+  },
+  {
+   "name": "M4_routine_override_emergency",
+   "what": "the Sector grants a runway to a routine flight during an emergency",
+   "refused": true,
+   "by": "SMT",
+   "rule": "routine_cannot_override_emergency"
+  },
+  {
+   "name": "M5_approve_unverified_clearance",
+   "what": "a clearance can be approved while its check is still running",
+   "refused": true,
+   "by": "BFS",
+   "rule": "active_clearance_sep_verified"
+  },
+  {
+   "name": "M6_rollback_triage_counter",
+   "what": "a sweep starts the count of triage changes again",
+   "refused": true,
+   "by": "SMT",
+   "rule": "monotonic_sweep_and_triage"
+  }
+ ]
+}

@@ -1,0 +1,28 @@
+/// The two functions `tools/wasm_runner.mjs` calls: `alloc(len) -> ptr` for the envelope, then
+/// `run(ptr, len) -> ptr << 32 | len` for the answer. Every call gets a new instance, so nothing is freed.
+///
+/// A slice crosses as its address and length, so reading the envelope needs nothing special. Handing back an
+/// address does: the answer is copied to memory from Blood's own allocator, whose address Blood does give out.
+namespace sepcheck
+
+/// Two functions of Blood's WebAssembly runtime, under their C names.
+priv extern service Memory {
+    fn take(size: u32, align: u32) -> Option<std.ffi.MutPtr<u8>> = "blood_alloc";
+    fn fill(to: std.ffi.MutPtr<u8>, from: [u8]) -> std.ffi.MutPtr<u8> = "memcpy";
+}
+
+@export("alloc")
+pub fn wasm_alloc(len: u32) -> Option<std.ffi.MutPtr<u8>> {
+    provide { Memory } { Memory.take(len, 1) }
+}
+
+@export("run")
+pub fn wasm_run(envelope: [u8]) -> u64 {
+    let answer = answer_envelope(envelope)
+    provide { Memory } {
+        // Without memory for the answer there is none, as for an envelope that can't be read.
+        let .Some(at) = Memory.take(answer.len().to_u32(), 1) else { return 0 }
+        let _ = Memory.fill(at, std.bytes.of_str(answer))
+        (at.raw() << 32) | answer.len()
+    }
+}

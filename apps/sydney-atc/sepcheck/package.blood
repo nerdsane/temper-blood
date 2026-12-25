@@ -1,0 +1,6 @@
+Package {
+    name: "sepcheck"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["alloc", "run", "blood_alloc", "memcpy"] }
+}
