@@ -1,0 +1,171 @@
+/// An app in a SQLite file of its own, `<dir>/<app>.db`.
+namespace temper_sqldb
+
+/// One app's database. Every call is one transaction, and one that fails leaves the file as it was.
+pub linear struct SqliteAppStore { priv db: bsqlite.Database, priv app: temper_ir.AppIr, priv bundle: str }
+
+/// How long a call waits for another process to finish its own.
+priv const BUSY_WAIT_MS: u64 = 5_000
+
+/// Open the app's file, and make its tables or bring them to this version of the app.
+pub fn SqliteAppStore.open(dir: str, app: temper_ir.AppIr) -> SqliteAppStore needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError } {
+    // The name goes into a path, so it has to be plain before that.
+    check_app(app, .Sqlite) catch { why => fail StoreError.Schema(why) }
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail StoreError.Sqlite(.Io) }
+    let bundle = temper_ir.bundle_hash(app)
+    let until = std.sys.Clock.now() + BUSY_WAIT_MS * 1_000_000
+    loop {
+        match move (try open_once("$dir/${app.name}.db", app, bundle)) {
+            .Ok(db) => return SqliteAppStore { db: move db, app: app.clone(), bundle },
+            .Err(why) => {
+                // A connection that was opened before another one made the file is of no use after, so
+                // waiting on it doesn't help, but a new one does.
+                if !(why is .Sqlite(.Busy)) || std.sys.Clock.now() >= until { fail why }
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+        }
+    }
+}
+
+priv fn open_once(path: str, app: temper_ir.AppIr, bundle: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let key = std.crypto.SipKey.random() catch { _ => fail StoreError.Sqlite(.Io) }
+    let db = bsqlite.Database.open_rw_with_key(path, key) catch { why => fail StoreError.Sqlite(why) }
+    db.set_busy_timeout(std.time.millis(BUSY_WAIT_MS.to_i64()))
+    if (try open_file(mut db, app, bundle)) is .Err(why) {
+        db.close()
+        fail why
+    }
+    db
+}
+
+pub fn SqliteAppStore.close(move s: SqliteAppStore) needs { std.sys.Fs } {
+    let SqliteAppStore { db, .. } = move s
+    db.close()
+}
+
+/// The app this store is open for.
+pub fn SqliteAppStore.app(s: SqliteAppStore) -> view temper_ir.AppIr { s.app }
+
+/// Make a move on record `id`, with everything it sets off in this app. The same `idempotency_key` again
+/// gives the same receipt, and does nothing.
+pub fn SqliteAppStore.apply_move(
+    mut s: SqliteAppStore, record_name: str, id: str, move_name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx, idempotency_key: Option<str>,
+) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
+    let call = Call { record: record_name.clone(), id: id.clone(), move_name: move_name.clone(), inputs: inputs.clone(), ctx: ctx.clone(), key: idempotency_key.clone() }
+    file_move(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, call)?
+}
+
+/// The record as `ctx` may see it.
+pub fn SqliteAppStore.read_record(mut s: SqliteAppStore, record_name: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Fs } fails { StoreError } {
+    file_read(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, record_name, id, ctx)?
+}
+
+/// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`.
+pub fn SqliteAppStore.list_records(
+    mut s: SqliteAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
+) -> ListPage needs { std.sys.Fs } fails { StoreError } {
+    file_list(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, record_name, filter, orderby, top, cursor, ctx)?
+}
+
+/// The record's last `top` moves, and whether its whole log is as it was written.
+pub fn SqliteAppStore.read_history(mut s: SqliteAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Fs } fails { StoreError } {
+    file_history(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, record_name, id, top, ctx)?
+}
+
+/// Go on with a later version of the app. Every record, event and timer stays.
+pub fn SqliteAppStore.evolve(mut s: SqliteAppStore, new_app: temper_ir.AppIr) needs { std.sys.Fs } fails { StoreError } {
+    let bundle = temper_ir.bundle_hash(new_app)
+    open_file(mut s.db, new_app, bundle)?
+    s.app = new_app.clone()
+    s.bundle = bundle
+}
+
+priv fn file_move(mut db: bsqlite.Database, here: Here, call: Call) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
+    begin_file(mut db, "BEGIN IMMEDIATE")?
+    let made = try run_move<StoreError>(here, call, { q => ask_file(mut db, q)? })
+    end_file(mut db, made.is_ok())?
+    made?
+}
+
+priv fn file_read(mut db: bsqlite.Database, here: Here, record: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Fs } fails { StoreError } {
+    begin_file(mut db, "BEGIN")?
+    let made = try run_read<StoreError>(here, record, id, ctx, { q => ask_file(mut db, q)? })
+    end_file(mut db, made.is_ok())?
+    made?
+}
+
+priv fn file_list(mut db: bsqlite.Database, here: Here, record: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx) -> ListPage needs { std.sys.Fs } fails { StoreError } {
+    begin_file(mut db, "BEGIN")?
+    let made = try run_list<StoreError>(here, record, filter, orderby, top, cursor, ctx, { q => ask_file(mut db, q)? })
+    end_file(mut db, made.is_ok())?
+    made?
+}
+
+priv fn file_history(mut db: bsqlite.Database, here: Here, record: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Fs } fails { StoreError } {
+    begin_file(mut db, "BEGIN")?
+    let made = try run_history<StoreError>(here, record, id, top, ctx, { q => ask_file(mut db, q)? })
+    end_file(mut db, made.is_ok())?
+    made?
+}
+
+priv fn open_file(mut db: bsqlite.Database, app: temper_ir.AppIr, bundle: str) needs { std.sys.Fs } fails { StoreError } {
+    begin_file(mut db, "BEGIN IMMEDIATE")?
+    let made = try run_open<StoreError>(Here { app, bundle, dialect: .Sqlite }, { q => ask_file(mut db, q)? })
+    end_file(mut db, made.is_ok())?
+    made?
+}
+
+priv fn begin_file(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec(sql) catch { why => fail StoreError.Sqlite(why) }
+}
+
+/// Keep all of the transaction or none of it.
+priv fn end_file(mut db: bsqlite.Database, keep: bool) needs { std.sys.Fs } fails { StoreError } {
+    let failed: Option<bsqlite.Error> = .None
+    if keep {
+        match (try db.exec("COMMIT")) {
+            .Ok(_) => return,
+            .Err(why) => { failed = .Some(why) },
+        }
+    }
+    // SQLite has rolled back by itself after some failures, and then there is nothing to end.
+    if db.is_in_transaction() { let _ = db.exec("ROLLBACK") catch { why => fail StoreError.Sqlite(failed ?? why) } }
+    if failed is .Some(why) { fail .Sqlite(why) }
+}
+
+/// Run one statement, and give its rows if it has any.
+priv fn ask_file(mut db: bsqlite.Database, q: SqlQuery) -> Vec<Vec<SqlParam>> needs { std.sys.Fs } fails { StoreError } {
+    let params = [file_value(p) for p in q.params]
+    let rows: Vec<Vec<SqlParam>> = []
+    if !q.sql.starts_with("SELECT") {
+        if params.is_empty() {
+            let _ = db.exec(q.sql) catch { why => fail StoreError.Sqlite(why) }
+        } else {
+            let _ = db.exec_params(q.sql, params.view_of()) catch { why => fail StoreError.Sqlite(why) }
+        }
+        return rows
+    }
+    let found = db.query_params(q.sql, params.view_of()) catch { why => fail StoreError.Sqlite(why) }
+    for row in found.rows {
+        let cells: Vec<SqlParam> = []
+        for v in row.vals { cells.push(file_cell(v)?) }
+        rows.push(cells)
+    }
+    rows
+}
+
+priv fn file_value(p: SqlParam) -> bsqlite.OwnedVal {
+    match p {
+        .Null => .Null,
+        .Int(n) => .Int(n),
+        .Bool(b) => bsqlite.OwnedVal.bool(b),
+        .Text(s) | .Json(s) => bsqlite.OwnedVal.text(s),
+    }
+}
+
+priv fn file_cell(v: bsqlite.OwnedVal) -> SqlParam fails { StoreError } {
+    if v.is_null() { return .Null }
+    if v.as_i64() is .Some(n) { return .Int(n) }
+    if v.as_str() is .Some(s) { return .Text(s) }
+    fail .Corrupt { what: "a cell that is neither a whole number nor a text" }
+}

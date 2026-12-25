@@ -1,0 +1,303 @@
+/// An app's tables, from its IR. Every record type gets a table of its own with a column for each
+/// field, and the app gets one set of tables for its events, timers, effects and requests.
+///
+/// Nothing here runs a statement. A name goes into SQL only through `quoted`, after `check_app` found it
+/// to be a plain identifier. A value never does, except the initial value of an added column, which no
+/// database lets a `DEFAULT` clause bind: `literal` writes that one.
+namespace temper_sqldb
+
+@derive(Copy, Eq, Show)
+pub enum Dialect { Sqlite, Postgres }
+
+/// Why an app can't have tables, or can't have these in place of the ones it has.
+@derive(Eq, Show)
+pub enum SchemaError {
+    BadName { name: str, why: str },
+    /// The initial value of an added field can't be written in SQL.
+    BadInitial { record: str, field: str },
+    NotAdditive { errors: Vec<temper_ir.EvolveError> },
+}
+
+// ---- Names
+
+/// The columns every record's table starts with, besides its status.
+priv const OWN_COLUMNS: [str; 5] = ["id", "created", "updated", "event_seq", "event_hash"]
+
+/// Postgres cuts a longer name off without a word, and then two names may be one.
+priv const PG_NAME_MAX: u64 = 63
+
+priv fn is_plain(name: str) -> bool {
+    if name.is_empty() || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+/// `name` as SQL. A name too long for Postgres keeps its start and gets a digest of all of it.
+priv fn quoted(name: str, dialect: Dialect) -> str {
+    let fitting: str = name.clone()
+    if dialect is .Postgres && name.len() > PG_NAME_MAX {
+        let digest = std.hash.blake3(std.bytes.of_str(name).view_of())
+        fitting = "${name[0..name.floor_char_boundary(46)]}~${std.enc.hex_str(digest[0..8])}"
+    }
+    "\"${fitting.replace("\"", "\"\"")}\""
+}
+
+priv fn schema_name(app_name: str) -> str { quoted("app_$app_name", .Postgres) }
+
+/// A table of the app. In SQLite the app has a file to itself, and in Postgres a schema.
+priv fn table_name(app_name: str, name: str, dialect: Dialect) -> str {
+    match dialect {
+        .Sqlite => quoted(name, dialect),
+        .Postgres => "${schema_name(app_name)}.${quoted(name, dialect)}",
+    }
+}
+
+/// The column of a field, or of the status field. One called like a column every table has gets a
+/// name no field can have, because a field's has no colon.
+priv fn column_name(field: str) -> str {
+    let low = std.text.ascii_lower_str(field)
+    for own in OWN_COLUMNS { if own == low { return "field:$field" } }
+    field.clone()
+}
+
+priv fn column(field: str, dialect: Dialect) -> str { quoted(column_name(field), dialect) }
+
+/// `<Record>.<field>` has a dot, so it is never a table's name, and never two fields' either.
+priv fn index_name(record: str, field: str) -> str { "$record.${column_name(field)}" }
+
+/// Refuse an app with a name that isn't an identifier, or with two that a database takes for one.
+priv fn check_app(app: temper_ir.AppIr, dialect: Dialect) fails { SchemaError } {
+    if !is_plain(app.name) { fail .BadName { name: app.name.clone(), why: "an app's name should be letters, digits and _" } }
+    let tables: Vec<str> = []
+    for r in app.records {
+        if !is_plain(r.name) { fail .BadName { name: r.name.clone(), why: "a record type's name should be letters, digits and _" } }
+        let low = std.text.ascii_lower_str(r.name)
+        if low.starts_with("__") || low.starts_with("sqlite_") { fail .BadName { name: r.name.clone(), why: "the database keeps names that start like this for itself" } }
+        take_name(mut tables, r.name, dialect)?
+        let columns: Vec<str> = []
+        for name in columns_of(r) {
+            if !is_plain(name) { fail .BadName { name: name.clone(), why: "a field's name should be letters, digits and _" } }
+            take_name(mut columns, name, dialect)?
+        }
+        for name in indexed(r) {
+            if name != r.status_field && r.find_field(name).is_none() { fail .BadName { name: name.clone(), why: "${r.name} has no such field to index" } }
+        }
+    }
+}
+
+/// SQLite takes `Title` and `title` for one name.
+priv fn take_name(mut taken: Vec<str>, name: str, dialect: Dialect) fails { SchemaError } {
+    let key: str = if dialect is .Sqlite { std.text.ascii_lower_str(name) } else { name.clone() }
+    if taken.contains(key) { fail .BadName { name: name.clone(), why: "another name differs from it only in its capitals" } }
+    taken.push(key)
+}
+
+/// The status field and the others, as declared.
+priv fn columns_of(r: temper_ir.RecordIr) -> Vec<str> {
+    let names: Vec<str> = [r.status_field.clone()]
+    for f in r.fields { names.push(f.name.clone()) }
+    names
+}
+
+/// The fields with an `Indexed` mark, each once.
+priv fn indexed(r: temper_ir.RecordIr) -> Vec<str> {
+    let names: Vec<str> = []
+    for m in r.marks { if m is .Indexed(name) && !names.contains(name) { names.push(name.clone()) } }
+    names
+}
+
+// ---- Types
+
+/// How a column holds a field.
+@derive(Copy, Eq, Show)
+priv enum Held { Whole, Truth, Words, Json }
+
+priv fn held(ty: temper_ir.FieldType) -> Held {
+    match ty {
+        .TInt | .TTime | .TMillis => .Whole,
+        .TBool => .Truth,
+        .TStr | .TStatus | .TId(_) | .TUser => .Words,
+        .TOpt(_) | .TList(_) | .TSet(_) | .TMap(_, _) | .TSum { .. } => .Json,
+    }
+}
+
+/// Texts sort by their bytes in SQLite. `COLLATE "C"` makes Postgres do the same, whatever its locale.
+priv fn words(dialect: Dialect, more: str = "") -> str {
+    match dialect { .Sqlite => "TEXT$more", .Postgres => "TEXT$more COLLATE \"C\"" }
+}
+
+priv fn column_type(ty: temper_ir.FieldType, dialect: Dialect) -> str {
+    match held(ty) {
+        .Whole => if dialect is .Sqlite { "INTEGER" } else { "BIGINT" },
+        .Truth => if dialect is .Sqlite { "INTEGER" } else { "BOOLEAN" },
+        .Words => words(dialect),
+        .Json => json_type(dialect),
+    }
+}
+
+priv fn json_type(dialect: Dialect) -> str { if dialect is .Sqlite { "TEXT" } else { "JSONB" } }
+
+/// `value` as a constant in SQL, or nothing if it is NULL or has no such form.
+priv fn literal(value: SqlParam, dialect: Dialect) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Int(n) => .Some("$n"),
+        .Bool(b) => .Some(if dialect is .Sqlite { if b { "1" } else { "0" } } else { "$b" }),
+        .Text(s) | .Json(s) => {
+            if s.contains("\0") { return .None }
+            let safe: str = s.replace("'", "''")
+            // An `E` text means the same whichever way the server is set to read a backslash.
+            if dialect is .Postgres && s.contains("\\") { return .Some("E'${safe.replace("\\", "\\\\")}'") }
+            .Some("'$safe'")
+        },
+    }
+}
+
+// ---- Statements
+
+priv fn create_table(app: temper_ir.AppIr, r: temper_ir.RecordIr, dialect: Dialect) -> str {
+    let lines: Vec<str> = [
+        "\"id\" ${words(dialect, " PRIMARY KEY")}",
+        "${column(r.status_field, dialect)} ${words(dialect, " NOT NULL")}",
+        "\"created\" BIGINT NOT NULL",
+        "\"updated\" BIGINT NOT NULL",
+        "\"event_seq\" BIGINT NOT NULL",
+        "\"event_hash\" ${words(dialect, " NOT NULL")}",
+    ]
+    // A later version may drop a field, and its column stays. It can't be `NOT NULL` then.
+    for f in r.fields { lines.push("${column(f.name, dialect)} ${column_type(f.ty, dialect)}") }
+    "CREATE TABLE IF NOT EXISTS ${table_name(app.name, r.name, dialect)} (\n  ${std.text.join(lines, ",\n  ")}\n)"
+}
+
+priv fn create_index(app: temper_ir.AppIr, r: temper_ir.RecordIr, field: str, dialect: Dialect) -> str {
+    // A B-tree of Postgres refuses a row whose text is longer than about 2,700 bytes, so an index on
+    // free text would refuse the move that writes it. A hash index holds any length, and answers `eq`.
+    let any_length = r.find_field(field) is .Some(f) && (f.ty is .TStr || held(f.ty) is .Json)
+    let how = if dialect is .Postgres && any_length { " USING hash" } else { "" }
+    "CREATE INDEX IF NOT EXISTS ${quoted(index_name(r.name, field), dialect)} ON ${table_name(app.name, r.name, dialect)}$how (${column(field, dialect)})"
+}
+
+priv fn create_record(app: temper_ir.AppIr, r: temper_ir.RecordIr, dialect: Dialect) -> Vec<str> {
+    let made: Vec<str> = [create_table(app, r, dialect)]
+    for field in indexed(r) { made.push(create_index(app, r, field, dialect)) }
+    made.push("CREATE INDEX IF NOT EXISTS ${quoted("${r.name}.updated.id", dialect)} ON ${table_name(app.name, r.name, dialect)} (\"updated\", \"id\")")
+    made
+}
+
+/// The app's version, and what its tables hold.
+priv fn create_meta(app_name: str, dialect: Dialect) -> str {
+    "CREATE TABLE IF NOT EXISTS ${table_name(app_name, "__meta", dialect)} (\n  \"key\" ${words(dialect, " PRIMARY KEY")},\n  \"value\" ${words(dialect, " NOT NULL")}\n)"
+}
+
+/// What a column of the package's own tables holds.
+@derive(Copy)
+priv enum Own { Text, MaybeText, Whole, Json }
+
+priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, dialect: Dialect) -> str {
+    let lines: Vec<str> = []
+    for (column, holds) in columns {
+        lines.push("\"$column\" ${match holds {
+            .Text => words(dialect, " NOT NULL"),
+            .MaybeText => words(dialect),
+            .Whole => "BIGINT NOT NULL",
+            .Json => json_type(dialect),
+        }}")
+    }
+    lines.push("PRIMARY KEY ($key)")
+    "CREATE TABLE IF NOT EXISTS ${table_name(app_name, name, dialect)} (\n  ${std.text.join(lines, ",\n  ")}\n)"
+}
+
+/// The tables every app has.
+priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
+    let of_record = "\"record\", \"record_id\""
+    [
+        create_meta(app_name, dialect),
+        own_table(app_name, "__events", [
+            ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("prev_hash", .Text), ("event_hash", .Text), ("move_name", .Text),
+            ("from_status", .MaybeText), ("to_status", .Text), ("principal", .Text), ("cause", .Text), ("now_ms", .Whole), ("row", .Json),
+        ], "$of_record, \"seq\"", dialect),
+        own_table(app_name, "__timers", [
+            ("record", .Text), ("record_id", .Text), ("name", .Text), ("fires", .Text), ("due_ms", .Whole), ("inputs", .Json), ("caller", .Json),
+        ], "$of_record, \"name\"", dialect),
+        "CREATE INDEX IF NOT EXISTS \"__timers.due_ms\" ON ${table_name(app_name, "__timers", dialect)} (\"due_ms\")",
+        own_table(app_name, "__outbox", [
+            ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("n", .Whole), ("kind", .Text), ("target", .Text), ("target_record", .Text),
+            ("target_id", .Text), ("move_name", .Text), ("inputs", .Json), ("paths", .Json), ("caller", .Json), ("created_ms", .Whole), ("state", .Text),
+            ("reason", .Text),
+        ], "$of_record, \"seq\", \"n\"", dialect),
+        "CREATE INDEX IF NOT EXISTS \"__outbox.state\" ON ${table_name(app_name, "__outbox", dialect)} (\"state\", \"created_ms\")",
+        own_table(app_name, "__idempotency", [
+            ("record", .Text), ("record_id", .Text), ("key", .Text), ("asked", .Text), ("receipt", .Text), ("now_ms", .Whole),
+        ], "$of_record, \"key\"", dialect),
+    ]
+}
+
+/// Every statement that a new app's database needs. All of them can be run again.
+pub fn schema_ddl(app: temper_ir.AppIr, dialect: Dialect) -> Vec<str> fails { SchemaError } {
+    check_app(app, dialect)?
+    let made: Vec<str> = []
+    if dialect is .Postgres { made.push("CREATE SCHEMA IF NOT EXISTS ${schema_name(app.name)}") }
+    for r in app.records { made.append_move(create_record(app, r, dialect)) }
+    made.append_move(create_own(app.name, dialect))
+    made
+}
+
+/// The statements that take `old_app`'s tables to `new_app`'s, with every stored record still there. It
+/// refuses what `check_evolution` refuses. The rows already there get an added field's initial value.
+///
+/// A field the new version leaves out keeps its column under another name, `<field>~<version>`. A later
+/// version may then have a field of that name again, and of another type.
+pub fn evolve_ddl(old_app: temper_ir.AppIr, new_app: temper_ir.AppIr, dialect: Dialect) -> Vec<str> fails { SchemaError } {
+    check_app(new_app, dialect)?
+    if temper_ir.check_evolution(old_app, new_app, old_app.version) is .Err(errors) { fail .NotAdditive { errors: errors.clone() } }
+    let made: Vec<str> = []
+    for now in new_app.records {
+        match old_app.find_record(now.name) {
+            .Some(was) => made.append_move(evolve_record(new_app, was, now, dialect)?),
+            .None => made.append_move(create_record(new_app, now, dialect)),
+        }
+    }
+    made
+}
+
+priv fn evolve_record(app: temper_ir.AppIr, was: temper_ir.RecordIr, now: temper_ir.RecordIr, dialect: Dialect) -> Vec<str> fails { SchemaError } {
+    let made: Vec<str> = []
+    let place = table_name(app.name, now.name, dialect)
+    let had = indexed(was)
+    // Names are given up before they are taken again.
+    for f in was.fields {
+        if now.find_field(f.name).is_some() { continue }
+        if had.contains(f.name) { made.push(drop_index(app.name, was.name, f.name, dialect)) }
+        made.push("ALTER TABLE $place RENAME COLUMN ${column(f.name, dialect)} TO ${quoted("${column_name(f.name)}~${app.version}", dialect)}")
+    }
+    if was.status_field != now.status_field {
+        if had.contains(was.status_field) { made.push(drop_index(app.name, was.name, was.status_field, dialect)) }
+        made.push("ALTER TABLE $place RENAME COLUMN ${column(was.status_field, dialect)} TO ${column(now.status_field, dialect)}")
+    }
+    for f in now.fields {
+        if was.find_field(f.name).is_some() { continue }
+        let line = "ALTER TABLE $place ADD COLUMN ${column(f.name, dialect)} ${column_type(f.ty, dialect)}"
+        // `check_evolution` found an initial value of the right type.
+        let .Some(initial) = now.initial_row else { fail .BadInitial { record: now.name.clone(), field: f.name.clone() } }
+        let .Some(value) = initial.get(f.name) else { fail .BadInitial { record: now.name.clone(), field: f.name.clone() } }
+        let param = to_param(value, f.ty)
+        if !(param is .Null) {
+            let .Some(text) = literal(param, dialect) else { fail .BadInitial { record: now.name.clone(), field: f.name.clone() } }
+            line.push(" DEFAULT $text")
+        }
+        made.push(line)
+    }
+    for field in indexed(now) {
+        let kept = had.contains(field) && (was.find_field(field).is_some() || field == was.status_field && field == now.status_field)
+        if !kept { made.push(create_index(app, now, field, dialect)) }
+    }
+    made
+}
+
+priv fn drop_index(app_name: str, record: str, field: str, dialect: Dialect) -> str {
+    let name = quoted(index_name(record, field), dialect)
+    "DROP INDEX IF EXISTS ${if dialect is .Postgres { "${schema_name(app_name)}.$name" } else { name }}"
+}

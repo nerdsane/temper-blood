@@ -1,0 +1,204 @@
+/// Values as the cells of a table and as JSON, read back by the types the app declares.
+namespace temper_sqldb
+
+/// One bound value, and one cell of an answer. `Json` is a text that holds JSON.
+@derive(Eq, Hash, Show)
+pub enum SqlParam { Null, Int(i64), Bool(bool), Text(str), Json(str) }
+
+/// One statement. `sql` has a placeholder for each of `params`, in their order.
+@derive(Eq, Show)
+pub struct SqlQuery { pub sql: str, pub params: Vec<SqlParam> }
+
+/// A statement being written, that binds each value it is given.
+struct Writer { priv dialect: Dialect, priv sql: str = "", priv params: Vec<SqlParam> = [] }
+
+fn Writer.push(mut w: Writer, text: str) { w.sql.push(text) }
+
+fn Writer.bind(mut w: Writer, move value: SqlParam) {
+    w.params.push(value)
+    w.sql.push(if w.dialect is .Sqlite { "?" } else { "$$" })
+    w.sql.push_u64(w.params.len())
+}
+
+fn Writer.done(move w: Writer) -> SqlQuery {
+    let Writer { sql, params, .. } = move w
+    SqlQuery { sql, params }
+}
+
+priv fn bare(sql: str) -> SqlQuery { SqlQuery { sql: sql.clone(), params: [] } }
+
+// ---- JSON
+
+/// A JSON object of members that are JSON already.
+priv fn object(members: Vec<(str, str)>) -> str {
+    let out: str = "{"
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(members[i].0))
+        out.push(":")
+        out.push(members[i].1)
+    }
+    out.push("}")
+    out
+}
+
+priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// A value as JSON: an id, a user and a status are texts, a time is its milliseconds, and a list and a
+/// set are arrays. A map is an object if its keys are texts, and else an array of `[key, value]`. A case
+/// of a sum type is its name, or `{"<name>": <what it carries>}`. An option within an option is in an
+/// array, so `Some(None)` isn't read back as `None`.
+pub fn value_json(v: temper_ir.Value) -> str {
+    match v {
+        .VInt(n) | .VTime(n) => "$n",
+        .VBool(b) => "$b",
+        .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => std.json.encode(s),
+        .VNone => "null",
+        .VSome(inner) => if inner is .VNone | .VSome(_) { array([value_json(inner)]) } else { value_json(inner) },
+        .VList(items) | .VSet(items) => array([value_json(x) for x in items]),
+        .VMap(entries) => {
+            let named: Vec<(str, str)> = []
+            for e in entries {
+                let .Some(key) = key_text(e.0) else { return array([array([value_json(p.0), value_json(p.1)]) for p in entries]) }
+                named.push((key, value_json(e.1)))
+            }
+            object(named)
+        },
+        .VSum { tag, payload } => match payload {
+            .Some(inner) => object([(tag.clone(), value_json(inner))]),
+            .None => std.json.encode(tag),
+        },
+    }
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Doc> { .Some(std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }) }
+
+/// The text a map's key is in JSON, if it is one.
+priv fn key_text(v: temper_ir.Value) -> Option<str> {
+    match v {
+        .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The value of type `ty` that `value_json` wrote as `n`.
+pub fn json_value(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match ty {
+        .TInt | .TMillis => .Some(.VInt(n.as_i64()?)),
+        .TTime => .Some(.VTime(n.as_i64()?)),
+        .TBool => .Some(.VBool(n.as_bool()?)),
+        .TStr => .Some(.VStr(n.as_str()?)),
+        .TStatus => .Some(.VStatus(n.as_str()?)),
+        .TId(_) => .Some(.VId(n.as_str()?)),
+        .TUser => .Some(.VUser(n.as_str()?)),
+        .TOpt(inner) => {
+            if n.is_null() { return .Some(.VNone) }
+            if !(inner is .TOpt(_)) { return .Some(.VSome(json_value(n, inner)?)) }
+            if !n.is_array() || n.len() != 1 { return .None }
+            .Some(.VSome(json_value(n.at(0)?, inner)?))
+        },
+        .TList(item) => .Some(.VList(items_of(n, item)?)),
+        .TSet(item) => .Some(temper_ir.Value.set(items_of(n, item)?)),
+        .TMap(key, val) => map_of(n, key, val),
+        .TSum { cases, .. } => case_of(n, cases),
+    }
+}
+
+priv fn items_of(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<Vec<temper_ir.Value>> {
+    if !n.is_array() { return .None }
+    let items: Vec<temper_ir.Value> = []
+    let elems = n.elems()
+    while elems.next(n) is .Some(e) { items.push(json_value(e, ty)?) }
+    .Some(items)
+}
+
+priv fn map_of(n: std.json.DocNode, key: temper_ir.FieldType, val: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
+    if n.is_object() {
+        let members = n.fields()
+        while members.next(n) is .Some(m) {
+            let name = m.key_str()
+            let k: temper_ir.Value = match key {
+                .TStr => .VStr(name),
+                .TStatus => .VStatus(name),
+                .TId(_) => .VId(name),
+                .TUser => .VUser(name),
+                _ => return .None,
+            }
+            entries.push((k, json_value(m.value, val)?))
+        }
+    } else {
+        if !n.is_array() { return .None }
+        let pairs = n.elems()
+        while pairs.next(n) is .Some(pair) { entries.push((json_value(pair.at(0)?, key)?, json_value(pair.at(1)?, val)?)) }
+    }
+    .Some(temper_ir.Value.map(entries))
+}
+
+priv fn case_of(n: std.json.DocNode, cases: Vec<temper_ir.SumCase>) -> Option<temper_ir.Value> {
+    if n.as_str() is .Some(tag) {
+        if !cases.any({ c => c.tag == tag && c.payload.is_none() }) { return .None }
+        return .Some(.VSum { tag, payload: .None })
+    }
+    if !n.is_object() || n.len() != 1 { return .None }
+    let members = n.fields()
+    let member = members.next(n)?
+    let tag = member.key_str()
+    for c in cases {
+        if c.tag == tag && c.payload is .Some(inner) { return .Some(.VSum { tag, payload: .Some(json_value(member.value, inner)?) }) }
+    }
+    .None
+}
+
+/// Named values as one JSON object.
+priv fn fields_json(fields: [temper_ir.FieldVal]) -> str { object([(f.name.clone(), value_json(f.value)) for f in fields]) }
+
+// ---- Cells
+
+/// `v`, which is of type `ty`, as a cell. An option is JSON, or NULL for `None`.
+priv fn to_param(v: temper_ir.Value, ty: temper_ir.FieldType) -> SqlParam {
+    if held(ty) is .Json { return if v is .VNone { .Null } else { .Json(value_json(v)) } }
+    match v {
+        .VInt(n) | .VTime(n) => .Int(n),
+        .VBool(b) => .Bool(b),
+        .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => .Text(s.clone()),
+        other => .Json(value_json(other)),
+    }
+}
+
+/// The value a cell holds, or nothing if it is none of type `ty`.
+priv fn from_param(cell: SqlParam, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match cell {
+        .Null => if ty is .TOpt(_) { .Some(.VNone) } else { .None },
+        .Int(n) => match ty {
+            .TInt | .TMillis => .Some(.VInt(n)),
+            .TTime => .Some(.VTime(n)),
+            .TBool if n == 0 || n == 1 => .Some(.VBool(n == 1)),
+            _ => .None,
+        },
+        .Bool(b) => if ty is .TBool { .Some(.VBool(b)) } else { .None },
+        .Text(s) | .Json(s) => match ty {
+            .TStr => .Some(.VStr(s.clone())),
+            .TStatus => .Some(.VStatus(s.clone())),
+            .TId(_) => .Some(.VId(s.clone())),
+            .TUser => .Some(.VUser(s.clone())),
+            _ => {
+                if !(held(ty) is .Json) { return .None }
+                let doc = parse_json(s)?
+                json_value(doc.root(), ty)
+            },
+        },
+    }
+}
+
+priv fn cell_int(row: Vec<SqlParam>, at: u64) -> i64 fails { StoreError } {
+    if at < row.len() && row[at] is .Int(n) { n } else { fail .Corrupt { what: "a number that isn't one" } }
+}
+
+priv fn cell_text(row: Vec<SqlParam>, at: u64) -> str fails { StoreError } {
+    if at < row.len() {
+        if row[at] is .Text(s) { return s.clone() }
+        if row[at] is .Json(s) { return s.clone() }
+    }
+    fail .Corrupt { what: "a text that isn't one" }
+}

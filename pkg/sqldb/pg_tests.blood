@@ -1,0 +1,709 @@
+/// `PgAppStore` over real sockets, through the vendored client. The server is one made here: it speaks the
+/// v3 wire protocol, writes down every statement it gets, and answers from a SQLite file, so what
+/// a test reads back is what the statements left. With `TEMPER_PG_URL` set, the last tests also run
+/// on a real Postgres. They drop the schemas of the apps they use there.
+namespace temper_sqldb
+
+// ---- A server
+
+/// Make the next `times` statements that start with `on` fail with this SQLSTATE, or hang up if it is "".
+priv struct Fault { on: str, code: str, times: u64 = 1 }
+
+/// What a statement came to. `rows` are texts as the server sends them.
+priv struct Answer { names: Vec<str> = [], oids: Vec<u32> = [], rows: Vec<Vec<Option<str>>> = [], tag: str, code: str = "" }
+
+priv linear struct Fake { db: bsqlite.Database, faults: Vec<Fault>, log: Vec<str>, failed: bool = false }
+
+/// What a client has sent. `at` is how far it was read.
+priv struct Heard { bytes: std.bytes.Bytes, at: u64 = 0 }
+
+/// The next `n` bytes, or nothing if the client has hung up.
+priv fn Heard.take(mut h: Heard, fd: std.os.Fd, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    while h.bytes.len() < h.at + n {
+        if (std.sys.Net.recv_upto(fd, mut h.bytes, 65_536) ?? 0) == 0 { return .None }
+    }
+    h.at += n
+    .Some(std.slice.to_vec(h.bytes.view_of()[h.at - n..h.at]))
+}
+
+priv fn big_endian(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() { n = n * 256 + b[i].to_u64() }
+    n
+}
+
+/// The text up to the next zero byte, which `at` then goes past.
+priv fn zero_ended(b: [u8], mut at: u64) -> str {
+    let start = at
+    while b[at] != 0 { at += 1 }
+    at += 1
+    std.text.from_utf8_lossy(b[start..at - 1])
+}
+
+/// The columns, tables and texts of a statement for Postgres as SQLite takes them.
+priv fn as_sqlite(sql: str) -> str {
+    let out = sql.clone()
+    if sql.contains("\"app_") {
+        let start = std.text.find(sql, "\"app_") ?? 0
+        let end = std.text.find_from(sql, "\".", start) ?? start
+        out = out.replace(sql[start..std.num.min(end + 2, sql.len())], "")
+    }
+    if out.contains(" DEFAULT E'") { out = out.replace(" DEFAULT E'", " DEFAULT '").replace("\\\\", "\\") }
+    for (theirs, ours) in [(" FOR UPDATE", ""), (" COLLATE \"C\"", ""), (" USING hash", ""), (" IS DISTINCT FROM ", " IS NOT "), ("$$", "?"), (" ISOLATION LEVEL REPEATABLE READ, READ ONLY", "")] {
+        out = out.replace(theirs, ours)
+    }
+    out
+}
+
+priv fn first_words(sql: str, n: u64) -> str {
+    let words = sql.split(" ")
+    std.text.join([words[i].clone() for i in 0..std.num.min(n, words.len())], " ")
+}
+
+/// Run one statement, as a server would in the state this one is in.
+priv fn Fake.run(mut f: Fake, sql: str, params: Vec<Option<str>>) -> Answer needs { std.sys.Fs } {
+    f.log.push(if params.is_empty() { sql.clone() } else { "$sql <- ${std.text.join([p.clone() ?? "NULL" for p in params], " | ")}" })
+    let first = first_words(sql, 1)
+    for i in 0..f.faults.len() {
+        if f.faults[i].times == 0 || !sql.starts_with(f.faults[i].on) { continue }
+        f.faults[i].times -= 1
+        let code = f.faults[i].code.clone()
+        if first == "COMMIT" { f.roll_back() } else { f.failed = true }
+        return Answer { tag: "", code: if code.is_empty() { "hang up" } else { code } }
+    }
+    if first == "ROLLBACK" || (first == "COMMIT" && f.failed) { f.roll_back(); return Answer { tag: "ROLLBACK" } }
+    if f.failed { return Answer { tag: "", code: "25P02" } }
+    let two = first_words(sql, 2)
+    if two == "CREATE SCHEMA" { return Answer { tag: two } }
+    let values = [if p is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null } for p in params]
+    if first == "SELECT" {
+        let got = try f.db.query_params(as_sqlite(sql), values.view_of())
+        if got is .Ok(set) {
+            let oids = [oid_of(c.decl, c.name) for c in set.columns]
+            let rows = [[text_of(row.vals[i], oids[i]) for i in 0..oids.len()] for row in set.rows]
+            return Answer { names: [c.name.clone() for c in set.columns], oids, rows, tag: "SELECT ${rows.len()}" }
+        }
+        if got is .Err(why) { return f.refuse(why) }
+    }
+    let done: Result<i64, bsqlite.Error> = if params.is_empty() {
+        match (try f.db.exec(as_sqlite(sql))) { .Ok(_) => .Ok(0), .Err(why) => .Err(why) }
+    } else {
+        try f.db.exec_params(as_sqlite(sql), values.view_of())
+    }
+    match done {
+        .Ok(n) => Answer { tag: match first { "INSERT" => "INSERT 0 $n", "UPDATE" | "DELETE" => "$first $n", "BEGIN" | "COMMIT" => first, _ => two } },
+        .Err(why) => f.refuse(why),
+    }
+}
+
+priv fn Fake.roll_back(mut f: Fake) needs { std.sys.Fs } {
+    if f.db.is_in_transaction() { let _ = (try f.db.exec("ROLLBACK")).is_ok() }
+    f.failed = false
+}
+
+priv fn Fake.refuse(mut f: Fake, why: bsqlite.Error) -> Answer {
+    f.log.push("refused, ${std.text.show(why)}: ${f.log[f.log.len() - 1]}")
+    if f.db.is_in_transaction() { f.failed = true }
+    Answer { tag: "", code: if why is .Constraint { "23505" } else { "42601" } }
+}
+
+/// The type a column was declared with. What is worked out has none, and is a count here.
+priv fn oid_of(decl: str, name: str) -> u32 {
+    if decl.starts_with("BIGINT") || name.starts_with("COUNT") { return pg.INT8 }
+    if decl.starts_with("BOOLEAN") { return pg.BOOL }
+    if decl.starts_with("JSONB") { pg.JSONB } else { pg.TEXT }
+}
+
+priv fn text_of(v: bsqlite.OwnedVal, oid: u32) -> Option<str> {
+    if v.is_null() { return .None }
+    let text: str = if v.as_i64() is .Some(n) { "$n" } else { v.as_str() ?? "" }
+    .Some(if oid != pg.BOOL { text } else if text is "true" | "1" { "t" } else { "f" })
+}
+
+priv fn put_message(tag: u8, body: [u8], mut out: Vec<u8>) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn put_ready(f: Fake, mut out: Vec<u8>) { put_message('Z', [if f.failed { 'E' } else if f.db.is_in_transaction() { 'T' } else { 'I' }], mut out) }
+
+/// The names and types of the columns, or that there are none.
+priv fn put_columns(a: Answer, mut out: Vec<u8>) {
+    if a.names.is_empty() { put_message('n', [], mut out); return }
+    let b: Vec<u8> = []
+    b.push_u16_be(a.names.len().to_u16())
+    for i in 0..a.names.len() {
+        b.push_str(a.names[i])
+        b.push_byte(0)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+        b.push_u32_be(a.oids[i])
+        b.push_u16_be(8)
+        b.push_u32_be(0xffff_ffff)
+        b.push_u16_be(0)
+    }
+    put_message('T', b.view_of(), mut out)
+}
+
+priv fn put_rows(a: Answer, mut out: Vec<u8>) {
+    for row in a.rows {
+        let b: Vec<u8> = []
+        b.push_u16_be(row.len().to_u16())
+        for cell in row {
+            if cell is .Some(text) { b.push_u32_be(text.len().to_u32()); b.push_str(text) } else { b.push_u32_be(0xffff_ffff) }
+        }
+        put_message('D', b.view_of(), mut out)
+    }
+    put_message('C', std.bytes.of_str("${a.tag}\0").view_of(), mut out)
+}
+
+priv fn put_error(code: str, mut out: Vec<u8>) { put_message('E', std.bytes.of_str("SERROR\0VERROR\0C$code\0Mno\0\0").view_of(), mut out) }
+
+/// Serve one client until it says goodbye, hangs up, or a fault says to hang up on it.
+priv fn Fake.serve(mut f: Fake, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net } {
+    let heard = Heard { bytes: std.bytes.Bytes.new() }
+    let .Some(size) = heard.take(fd, 4) else { return }
+    let .Some(startup) = heard.take(fd, big_endian(size.view_of()) - 4) else { return }
+    // Version 3.0, and who is asking for which database.
+    f.log.push(std.text.from_utf8_lossy(startup[4..]).replace("\0", " ").trim().clone())
+    let out: Vec<u8> = []
+    put_message('R', [0, 0, 0, 0], mut out)
+    put_ready(f, mut out)
+    if big_endian(startup[0..4]) != 196_608 || (try std.sys.Net.send(fd, out.view_of())) is .Err(_) { return }
+
+    let prepared = Map.new<str, str>()
+    let bound: (str, Vec<Option<str>>) = ("", [])
+    let answer: Option<Answer> = .None
+    let skipping = false
+    loop {
+        let .Some(head) = heard.take(fd, 5) else { return }
+        let .Some(b) = heard.take(fd, big_endian(head[1..5]) - 4) else { return }
+        let at: u64 = 0
+        out.clear()
+        if head[0] == 'X' { return }
+        if head[0] == 'S' { skipping = false; put_ready(f, mut out) }
+        if head[0] == 'Q' {
+            let got = f.run(zero_ended(b.view_of(), mut at), [])
+            if got.code == "hang up" { return }
+            if got.code.is_empty() { if !got.names.is_empty() { put_columns(got, mut out) }; put_rows(got, mut out) } else { put_error(got.code, mut out) }
+            put_ready(f, mut out)
+        }
+        if !skipping {
+            match head[0] {
+                'P' => {
+                    let name = zero_ended(b.view_of(), mut at)
+                    prepared.insert(name, zero_ended(b.view_of(), mut at))
+                    put_message('1', [], mut out)
+                },
+                'B' => {
+                    let _ = zero_ended(b.view_of(), mut at)
+                    let sql = prepared.get(zero_ended(b.view_of(), mut at)) ?? "SELECT 'never prepared'"
+                    // Every value comes as text here, so how each is written needn't be read.
+                    at += 2 + 2 * big_endian(b[at..at + 2])
+                    let count = big_endian(b[at..at + 2])
+                    at += 2
+                    let params: Vec<Option<str>> = []
+                    for _ in 0..count {
+                        let size = big_endian(b[at..at + 4])
+                        at += 4
+                        if size == 0xffff_ffff { params.push(.None); continue }
+                        params.push(.Some(std.text.from_utf8_lossy(b[at..at + size])))
+                        at += size
+                    }
+                    bound = (sql, params)
+                    answer = .None
+                    put_message('2', [], mut out)
+                },
+                'D' | 'E' => {
+                    if answer.is_none() { answer = .Some(f.run(bound.0, bound.1)) }
+                    if answer is .Some(got) {
+                        if got.code == "hang up" { return }
+                        if !got.code.is_empty() { put_error(got.code, mut out); skipping = true } else if head[0] == 'D' { put_columns(got, mut out) } else { put_rows(got, mut out) }
+                    }
+                },
+                'C' => put_message('3', [], mut out),
+                _ => (),
+            }
+        }
+        if !out.is_empty() && (try std.sys.Net.send(fd, out.view_of())) is .Err(_) { return }
+    }
+}
+
+/// Serve `visits` clients, one after the other, and give back every statement they sent. Another of these on
+/// the same door and file is another connection of the same server.
+priv fn be_postgres(door: std.os.Fd, path: str, faults: Vec<Fault>, visits: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let key = std.crypto.SipKey.random() catch { why => return ["no random key: ${std.text.show(why)}"] }
+    let db = bsqlite.Database.open_rw_with_key(path, key) catch { why => return ["no database: ${std.text.show(why)}"] }
+    db.set_busy_timeout(std.time.millis(BUSY_WAIT_MS.to_i64()))
+    let f = Fake { db: move db, faults: faults.clone(), log: [] }
+    for _ in 0..visits {
+        let got = try std.sys.Net.accept(door)
+        if move got is .Ok(fd) {
+            f.serve(fd)
+            f.roll_back()
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    let Fake { db, log, .. } = move f
+    db.close()
+    log
+}
+
+// ---- A client
+
+priv fn listening() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? }
+
+priv fn config_of(door: std.os.Fd) -> pg.Config needs { std.sys.Net } fails { std.sys.IoError } {
+    pg.Config { host: "127.0.0.1", port: std.sys.Net.local_port(door)?, user: "temper", database: "apps", sslmode: .Disable }
+}
+
+priv bundle Dial = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+
+priv fn dial(config: pg.Config, app: temper_ir.AppIr) -> PgAppStore needs { Dial } fails { StoreError } {
+    let conn = pg.connect(config) catch { why => fail StoreError.Postgres(why) }
+    PgAppStore.open_app(move conn, app)?
+}
+
+/// The statements after the last `BEGIN`.
+priv fn last_transaction(log: Vec<str>) -> Vec<str> {
+    let start: u64 = 0
+    for i in 0..log.len() { if log[i].starts_with("BEGIN") { start = i } }
+    log[start..].to_vec()
+}
+
+/// The statements without what is bound to them.
+priv fn only_sql(log: Vec<str>) -> Vec<str> { [line.split(" <- ")[0].clone() for line in log] }
+
+priv const WAVE: str = "\"id\", \"phase\", \"created\", \"updated\", \"event_seq\", \"event_hash\", \"title\", \"wave_order\", \"owner_label\", \"headline\", \"summary\", \"repo_ref\", \"tests_passed\", \"states_proved\", \"lines_of_blood\""
+
+// ---- What is said
+
+test "a move locks its record, and keeps the row, the event and the answer in one transaction" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        let (receipt, log) = scope {
+            let server = fork { be_postgres(door, file, [], 1) }
+            let got = try {
+                let s = dial(config, app)?
+                defer s.close()
+                s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k1"))?
+            }
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        let first = receipt?
+        assert log[0].starts_with("user temper database apps")
+        assert log[1] == "BEGIN"
+        assert log[2] == "CREATE SCHEMA IF NOT EXISTS \"app_blood_temper\""
+        // Every statement that makes the tables came, and all in one transaction.
+        for sql in schema_ddl(app, .Postgres)? { assert log.contains(sql) }
+        assert log.any({ line => line == "COMMIT" })
+
+        let said = last_transaction(log)
+        assert only_sql(said) == [
+            "BEGIN",
+            "SELECT $WAVE FROM \"app_blood_temper\".\"Wave\" WHERE \"id\" = $$1 FOR UPDATE",
+            "SELECT m.\"key\", m.\"value\", i.\"asked\", i.\"receipt\" FROM \"app_blood_temper\".\"__meta\" m LEFT JOIN \"app_blood_temper\".\"__idempotency\" i ON i.\"record\" = $$1 AND i.\"record_id\" = $$2 AND i.\"key\" = $$3 WHERE m.\"key\" IN ('bundle', 'version')",
+            "INSERT INTO \"app_blood_temper\".\"Wave\" ($WAVE) VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12, $$13, $$14, $$15)",
+            "INSERT INTO \"app_blood_temper\".\"__events\" (\"record\", \"record_id\", \"seq\", \"prev_hash\", \"event_hash\", \"move_name\", \"from_status\", \"to_status\", \"principal\", \"cause\", \"now_ms\", \"row\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12)",
+            "INSERT INTO \"app_blood_temper\".\"__idempotency\" (\"record\", \"record_id\", \"key\", \"asked\", \"receipt\", \"now_ms\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6)",
+            "COMMIT",
+        ]
+        assert said[1].ends_with(" <- w1")
+        assert said[3].ends_with(" <- w1 | Queued | 1000 | 1000 | 1 | ${first.event_hash} | One | 1 | a runner | h of One |  |  | 0 | 0 | 0")
+        assert said[4].split(" <- ")[1] == "Wave | w1 | 1 |  | ${first.event_hash} | plan | NULL | Queued | person:mira | request | 1000 | {\"headline\":\"h of One\",\"lines_of_blood\":0,\"owner_label\":\"a runner\",\"repo_ref\":\"\",\"states_proved\":0,\"summary\":\"\",\"tests_passed\":0,\"title\":\"One\",\"wave_order\":1}"
+    }
+}
+
+test "a second move updates the row, and a refused one is rolled back before it writes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        let (got, log) = scope {
+            let server = fork { be_postgres(door, file, [], 1) }
+            let got = try {
+                let s = dial(config, app)?
+                defer s.close()
+                let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
+                let _ = s.apply_move("Wave", "w1", "begin", [], owner(2_000), .None)?
+                let refused = [
+                    outcome(try s.apply_move("Wave", "w1", "begin", [], owner(3_000), .None)),
+                    outcome(try s.apply_move("Wave", "w1", "ship", progress("h", "", 1), owner(3_000), .Some("k"))),
+                    outcome(try s.apply_move("Wave", "w1", "pause", [], person("joel", 3_000, []), .None)),
+                ].to_vec()
+                refused.push("${s.read_record("Wave", "w1", owner(4_000))?.event_seq}")
+                refused
+            }
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        assert got? == ["PlaceRefused begin", "GuardRefused ship", "PolicyDenied pause", "2"]
+        let locks = "SELECT $WAVE FROM \"app_blood_temper\".\"Wave\" WHERE \"id\" = $$1 FOR UPDATE <- w1"
+        let moves = [i for i in 0..log.len() if log[i] == locks]
+        assert moves.len() == 5
+        let update = moves[1] + 2
+        assert only_sql(log)[update] == "UPDATE \"app_blood_temper\".\"Wave\" SET \"phase\" = $$1, \"created\" = $$2, \"updated\" = $$3, \"event_seq\" = $$4, \"event_hash\" = $$5, \"title\" = $$6, \"wave_order\" = $$7, \"owner_label\" = $$8, \"headline\" = $$9, \"summary\" = $$10, \"repo_ref\" = $$11, \"tests_passed\" = $$12, \"states_proved\" = $$13, \"lines_of_blood\" = $$14 WHERE \"id\" = $$15"
+        assert log[update].contains(" <- Running | 1000 | 2000 | 2 | ")
+        for i in 2..5 {
+            assert log[moves[i] - 1] == "BEGIN"
+            assert log[moves[i] + 1].starts_with("SELECT m.\"key\"")
+            assert log[moves[i] + 2] == "ROLLBACK"
+        }
+        assert last_transaction(log)[0] == BEGIN_READING
+    }
+}
+
+/// Open a room of Castle Siege, have someone join it, and see what its lobby and it say.
+priv fn room_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs { Dial } fails { StoreError } {
+    let s = dial(config, app)?
+    defer s.close()
+    let mira = person("mira", 1_000, [])
+    let _ = s.apply_move("GameRoom", "r1", "open_room", [words_in("name", "Mira"), input("lobby", .VId("global")), input("board", .VId("global"))], mira, .None)?
+    let _ = s.apply_move("GameRoom", "r1", "join", [words_in("name", "Joel")], person("joel", 2_000, []), .None)?
+    let lobby = s.read_record("Lobby", "global", mira)?
+    let room = s.list_records("GameRoom", "status eq 'Lobby' and effects_enabled eq true and turn_team eq 'TeamA' and owner eq 'mira' and winner eq null", "castle_max_hp desc", 5, .None, mira)?
+    ["${lobby.event_seq} ${lobby.json().contains("\"r1\":2")}", "${ids(room)} ${std.text.show(room.rows[0].get("p_name"))}", "${s.read_history("Lobby", "global", 5, mira)?.chain_valid}"]
+}
+
+priv const ROOM_TOLD: str = "2 true\nr1 Option.Some { value: Value.VMap { 0: [(Value.VUser { 0: joel }, Value.VStr { 0: Joel }), (Value.VUser { 0: mira }, Value.VStr { 0: Mira })] } }\ntrue"
+
+/// Spend a watchdog's budget, and try to spend more.
+priv fn probe_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs { Dial } fails { StoreError } {
+    let s = dial(config, app)?
+    defer s.close()
+    let said: Vec<str> = []
+    let _ = s.apply_move("Probe", "p1", "create", [words_in("title", "disk"), input("budget", .VInt(10)), input("max_retries", .VInt(2))], owner(1_000), .None)?
+    let _ = s.apply_move("Probe", "p1", "tick_check", [], temper_ir.Ctx { cause: .ByTimer, ..owner(6_000) }, .None)?
+    let _ = s.apply_move("Probe", "p1", "check_alert", [input("score", .VInt(40)), input("cost", .VInt(4))], owner(7_000), .None)?
+    said.push(outcome(try s.apply_move("Probe", "p1", "remediate", [input("cost", .VInt(7))], owner(8_000), .None)))
+    let _ = s.apply_move("Probe", "p1", "halt", [], owner(9_000), .None)?
+    for filter in ["halted eq true and spent eq 4", "halted eq false", "halted ne false and phase eq 'Halted'"] { said.push("${s.list_records("Probe", filter, "", 5, .None, owner(9_000))?.count}") }
+    let timers = ask_server(mut s.conn, bare("SELECT \"name\" FROM \"app_watchloop\".\"__timers\""))?
+    let calls = ask_server(mut s.conn, bare("SELECT \"target\", \"state\" FROM \"app_watchloop\".\"__outbox\""))?
+    said.push("${timers.len()} timers, ${calls.len()} calls to ${cell_text(calls[0], 0)?}, ${cell_text(calls[0], 1)?}")
+    said
+}
+
+priv const PROBE_TOLD: str = "GuardRefused remediate\n1\n0\n1\n0 timers, 1 calls to target_health, pending"
+
+test "a timer's move takes its timer, and over the budget all is rolled back" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("fixtures/watchloop.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        let (got, log) = scope {
+            let server = fork { be_postgres(door, file, [], 1) }
+            let got = try probe_story(config, app)
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        assert std.text.join(got?, "\n") == PROBE_TOLD
+        let taken = [line.clone() for line in log if line.starts_with("DELETE FROM \"app_watchloop\".\"__timers\" WHERE \"record\" = $$1 AND \"record_id\" = $$2 AND \"name\" = (SELECT")]
+        assert [line.split(" <- ")[1].clone() for line in taken] == ["Probe | p1 | Probe | p1 | tick_check | 6000"]
+        assert [line.clone() for line in log if line == "ROLLBACK"].len() == 1
+        assert log.any({ line => line.contains("\"halted\" BOOLEAN") })
+    }
+}
+
+test "a room and its lobby are locked and written in one transaction" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(app) = castle_siege() else {
+            assert std.sys.Env.var("TEMPER_APPS").is_none()
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        let (got, log) = scope {
+            let server = fork { be_postgres(door, file, [], 1) }
+            let got = try room_story(config, app)
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        assert std.text.join(got?, "\n") == ROOM_TOLD
+        let begin = [i for i in 0..log.len() if log[i] == "BEGIN"]
+        let opening = log[begin[1]..begin[2]].to_vec()
+        assert [first_words(line, 3) for line in opening if !line.starts_with("SELECT")] == [
+            "BEGIN", "INSERT INTO \"app_castle_siege\".\"GameRoom\"", "INSERT INTO \"app_castle_siege\".\"__events\"", "INSERT INTO \"app_castle_siege\".\"__timers\"",
+            "INSERT INTO \"app_castle_siege\".\"Lobby\"", "INSERT INTO \"app_castle_siege\".\"__events\"", "INSERT INTO \"app_castle_siege\".\"__timers\"", "COMMIT",
+        ]
+        assert [line.split(" <- ")[1].clone() for line in opening if line.contains(" FOR UPDATE")] == ["r1", "global"]
+    }
+}
+
+// ---- What goes wrong
+
+/// Plan one wave on a server with these faults, and say what came of it.
+priv fn plan_despite(faults: Vec<Fault>) -> (str, Vec<str>) needs { Dial, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let app = parsed(source("fixtures/bloody_temper.qnt")?)
+    let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+    defer dir.close_quiet()
+    let file = "${dir.path()}/server.db"
+    let door = listening()?
+    defer std.sys.Net.close_quiet(move door)
+    let config = config_of(door)?
+    scope {
+        let server = fork { be_postgres(door, file, faults, 1) }
+        let got = try {
+            let s = dial(config, app)?
+            defer s.close()
+            let made = outcome(try s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k")))
+            "$made, closed ${s.is_closed()}"
+        }
+        (match got { .Ok(text) => text.clone(), .Err(why) => std.text.show(why) }, std.tasks.Task.join_ok(move server))
+    }
+}
+
+test "a transaction that lost to another one is done over from its start" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let insert: str = "INSERT INTO \"app_blood_temper\".\"Wave\""
+        // Another store made the same record first, or a deadlock was broken by ending this one.
+        for (code, on) in [("23505", insert.clone()), ("40P01", insert.clone()), ("40001", "COMMIT"), ("40001", "INSERT INTO \"app_blood_temper\".\"__events\"")] {
+            let (got, log) = plan_despite([Fault { on: on.clone(), code: code.clone() }])?
+            assert got == "ok, closed false"
+            let turns = [line.clone() for line in only_sql(log) if line == "BEGIN" || line == "ROLLBACK" || line == "COMMIT"]
+            // The first `COMMIT` is of the tables.
+            assert turns == ["BEGIN", "COMMIT", "BEGIN", if on == "COMMIT" { "COMMIT" } else { "ROLLBACK" }, "BEGIN", "COMMIT"]
+        }
+        // One that never wins is given up on, and any other failure is not tried twice.
+        let (lost, tries) = plan_despite([Fault { on: insert.clone(), code: "40001", times: 100 }])?
+        assert lost.contains("code: 40001")
+        assert [line.clone() for line in tries if line.starts_with(insert)].len() == TURNS
+        let (full, once) = plan_despite([Fault { on: insert.clone(), code: "53100", times: 100 }])?
+        assert full.contains("code: 53100")
+        assert [line.clone() for line in once if line.starts_with(insert)].len() == 1
+        assert once[once.len() - 1] == "ROLLBACK"
+    }
+}
+
+test "a connection that breaks in a commit is an error, and the key settles it on a new one" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        // The first `COMMIT` keeps the tables, so the fault waits for a move's.
+        let (got, log) = scope {
+            let server = fork { be_postgres(door, file, [Fault { on: "INSERT INTO \"app_blood_temper\".\"__idempotency\"", code: "" }], 2) }
+            let got = try {
+                let said: Vec<str> = []
+                {
+                    let s = dial(config, app)?
+                    defer s.close()
+                    let broken = try s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k"))
+                    said.push("${broken is .Err(.Postgres(_))} ${s.is_closed()}")
+                }
+                let s = dial(config, app)?
+                defer s.close()
+                let made = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k"))?
+                let again = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .Some("k"))?
+                said.push("${made.event_seq} ${made.duplicate} ${again.duplicate} ${again.event_hash == made.event_hash}")
+                said
+            }
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        assert got? == ["true true", "1 false true true"]
+        assert log.len() > 0
+    }
+}
+
+// ---- The same story, on the server made here and on a real one
+
+/// Everything a store does, on `bloody_temper` and then its next version.
+priv fn story(config: pg.Config, text: str) -> Vec<str> needs { Dial, std.test.Asserts } fails { StoreError } {
+    let said: Vec<str> = []
+    let s = dial(config, parsed(text))?
+    defer s.close()
+    let me = owner(9_000)
+    let waves: Vec<(str, str, i64, i64)> = [("d", "It's \\four", 4, 1_000), ("b", "two", 2, 3_000), ("a", "one", 2, 3_000), ("B", "three", 3, 2_000)]
+    for (id, title, order, at) in waves { let _ = s.apply_move("Wave", id, "plan", plan(title, order), owner(at), .Some("k"))? }
+    for (filter, orderby) in [
+        ("", ""), ("phase eq 'Queued' and (wave_order gt 2 or title eq 'one')", "wave_order desc,title asc"), ("title eq 'It''s \\four'", ""), ("", "id asc"), ("wave_order le 2", "id desc"), ("id gt 'B'", "id"),
+    ] {
+        let page = s.list_records("Wave", filter, orderby, 10, .None, me)?
+        said.push("${ids(page)} of ${page.count}")
+    }
+    let walked: Vec<str> = []
+    let cursor: Option<str> = .None
+    loop {
+        let page = s.list_records("Wave", "", "wave_order asc", 1, cursor, me)?
+        walked.push(ids(page))
+        cursor = page.next.clone()
+        if cursor.is_none() { break }
+    }
+    said.push(std.text.join(walked, ","))
+    let first = s.apply_move("Wave", "a", "plan", plan("one", 2), owner(8_000), .Some("k"))?
+    said.push("${first.duplicate} ${first.updated}")
+    said.push(outcome(try s.apply_move("Wave", "a", "plan", plan("other", 2), owner(8_000), .Some("k"))))
+    let _ = s.apply_move("Wave", "a", "begin", [], owner(4_000), .None)?
+    said.push(outcome(try s.apply_move("Wave", "a", "ship", progress("h", "", 1), owner(5_000), .None)))
+
+    let next = parsed(with_risk(text), 2)
+    let old = dial(config, parsed(text))?
+    defer old.close()
+    s.evolve(next)?
+    said.push(outcome(try old.apply_move("Wave", "b", "begin", [], me, .None)))
+    said.push(ids(s.list_records("Wave", "risk eq 'it''s \\unknown' and checked eq null", "id asc", 9, .None, me)?))
+    let _ = s.apply_move("Wave", "a", "ship", progress("done", "abc", 7), owner(6_000), .None)?
+    let _ = s.apply_move("Wave", "e", "plan", plan("five", 5), owner(7_000), .None)?
+    said.push(ids(s.list_records("Wave", "checked eq false", "", 9, .None, me)?))
+    said.push(ids(s.list_records("Wave", "checked ne false", "id asc", 9, .None, me)?))
+    let past = s.read_history("Wave", "a", 9, me)?
+    said.push("${past.chain_valid} ${std.text.join([m.move_name.clone() for m in past.moves], " ")}")
+    let got = s.read_record("Wave", "a", me)?
+    said.push("${got.status ?? "?"} ${got.json()}")
+    said
+}
+
+priv fn story_told() -> Vec<str> {
+    [
+        "d B a b of 4", "d B a of 3", "d of 1", "B a b d of 4", "b a of 2", "a b d of 3", "a,b,B,d", "true 3000", "Conflict k", "GuardRefused ship",
+        "StoreError.Stale { opened: 1, stored: 2 }", "B a b d", "e", "B a b d", "true ship begin plan",
+        "Shipped {\"title\":\"one\",\"wave_order\":2,\"owner_label\":\"a runner\",\"headline\":\"done\",\"summary\":\"s\",\"repo_ref\":\"abc\",\"tests_passed\":7,\"states_proved\":0,\"lines_of_blood\":0,\"risk\":\"it's \\\\unknown\",\"checked\":null}",
+    ]
+}
+
+test "a store in Postgres lists, replays, upgrades and proves its history as one in SQLite does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        let text = source("fixtures/bloody_temper.qnt")?
+        {
+            // A file that is there already can take both servers at once.
+            let db = bsqlite.Database.open_rw(file)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE first (id INTEGER)")?
+        }
+        let (got, log) = scope {
+            // Two of its connections are open at once, and either server may get the one that says the most.
+            let one = fork { be_postgres(door, file, [], 1) }
+            let other = fork { be_postgres(door, file, [], 1) }
+            let got = match (try story(config, text)) { .Ok(said) => said.clone(), .Err(why) => [std.text.show(why)].to_vec() }
+            let log = std.tasks.Task.join_ok(move one)
+            log.append_move(std.tasks.Task.join_ok(move other))
+            (got, log)
+        }
+        assert std.text.join([line.clone() for line in log if line.starts_with("refused")], "\n") == ""
+        assert std.text.join(got, "\n") == std.text.join(story_told(), "\n")
+        let altered = [line.clone() for line in log if line.starts_with("ALTER TABLE")]
+        assert altered == [
+            "ALTER TABLE \"app_blood_temper\".\"Wave\" ADD COLUMN \"risk\" TEXT COLLATE \"C\" DEFAULT E'it''s \\\\unknown'",
+            "ALTER TABLE \"app_blood_temper\".\"Wave\" ADD COLUMN \"checked\" JSONB",
+        ]
+        assert log.contains("CREATE INDEX IF NOT EXISTS \"Wave.risk\" ON \"app_blood_temper\".\"Wave\" USING hash (\"risk\")")
+        assert log.any({ line => line.contains("WHERE (\"wave_order\" >= $$1 AND ((\"wave_order\" > $$2) OR (\"wave_order\" = $$3 AND \"id\" > $$4)))") })
+    }
+}
+
+/// The real server to test on, if there is one.
+priv fn real_postgres() -> Option<pg.Config> needs { std.sys.Env, std.sys.Stdio, std.test.Asserts } {
+    let .Some(url) = std.sys.Env.var("TEMPER_PG_URL") else {
+        std.sys.Stdio.eprintln("not run on a real Postgres: TEMPER_PG_URL is not set")
+        return .None
+    }
+    let config: Option<pg.Config> = try pg.Config.from_url(url)
+    assert config.is_some()
+    config
+}
+
+/// Drop an app's schema on the real server, if it is there.
+priv fn clear(config: pg.Config, app: str) needs { Dial } fails { pg.Error } {
+    let conn = pg.connect(config)?
+    defer conn.close()
+    let _ = conn.simple_query("DROP SCHEMA IF EXISTS ${schema_name(app)} CASCADE")?
+}
+
+test "a real Postgres tells the same story" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { return }
+        clear(config, "blood_temper")?
+        let got = match (try story(config, source("fixtures/bloody_temper.qnt")?)) { .Ok(said) => said.clone(), .Err(why) => [std.text.show(why)].to_vec() }
+        assert std.text.join(got, "\n") == std.text.join(story_told(), "\n")
+        clear(config, "blood_temper")?
+    }
+}
+
+/// Open `turns` matches of one's own from one connection, and try for as many that everyone wants. It gives
+/// how many of its own it got.
+priv fn open_many_there(config: pg.Config, app: temper_ir.AppIr, who: str, turns: u64) -> str needs { Dial } {
+    let done: u64 = 0
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        for i in 0..turns {
+            let id = "$who-$i"
+            let made = try s.apply_move("Match", id, "open", [words_in("name", "m"), input("hall", .VId("h"))], person(who, 1_000 + i.to_i64(), []), .Some("k"))
+            if made is .Ok(_) { done += 1 }
+            let _ = (try s.apply_move("Match", "shared-$i", "open", [words_in("name", "m"), input("hall", .VId("h"))], person(who, 1_000, []), .Some(who.clone()))).is_ok()
+        }
+    }
+    "$done"
+}
+
+test "a real Postgres takes every real app, and the next version of each" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { return }
+        let apps = [parsed(source("fixtures/bloody_temper.qnt")?), parsed(source("fixtures/watchloop.qnt")?), parsed(source("pkg/parse/testdata/arena.qnt")?), parsed(source("fixtures/dispatch_queue.qnt")?)].to_vec()
+        if steerflow() is .Some(app) { apps.push(app.clone()) }
+        if castle_siege() is .Some(app) { apps.push(app.clone()) }
+        for app in apps {
+            clear(config, app.name)?
+            if app.name == "watchloop" { assert std.text.join(probe_story(config, app)?, "\n") == PROBE_TOLD }
+            if app.name == "castle_siege" { assert std.text.join(room_story(config, app)?, "\n") == ROOM_TOLD }
+            {
+                let s = dial(config, app)?
+                defer s.close()
+                for sql in schema_ddl(app, .Postgres)? { let _ = ask_server(mut s.conn, bare(sql))? }
+                s.evolve(with_flag(app))?
+            }
+            clear(config, app.name)?
+        }
+    }
+}
+
+test "stores that race on a real Postgres lose no move and make no record twice" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { return }
+        let app = parsed(source("pkg/parse/testdata/arena.qnt")?)
+        clear(config, "arena")?
+        // They race to make the tables too.
+        let done = scope {
+            let a = fork { open_many_there(config, app, "mira", 25) }
+            let b = fork { open_many_there(config, app, "joel", 25) }
+            let c = fork { open_many_there(config, app, "ines", 25) }
+            [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]
+        }
+        assert done == ["25", "25", "25"]
+        let s = dial(config, app)?
+        defer s.close()
+        let me = person("mira", 5_000, [])
+        // 75 matches of their own and 25 that only one of the three could open, and the hall heard of each once.
+        assert s.list_records("Match", "", "", 1, .None, me)?.count == 100
+        let hall = s.read_record("Hall", "h", me)?
+        assert (hall.event_seq, hall.get("told")) == (100, .Some(.VInt(100)))
+        assert s.read_history("Hall", "h", 1, me)?.chain_valid
+        clear(config, "arena")?
+    }
+}
