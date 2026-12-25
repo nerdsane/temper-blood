@@ -1,0 +1,132 @@
+/// An automaton that starts by the clock, makes records of its own, keeps records inside records, and hears a
+/// sender that signs requests its own way.
+namespace temper_serve
+
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn gate_at(id: str) -> Place { Place { app: "yard", record: "Gate", id: id.clone() } }
+
+/// Let a node sit until `ms` have gone by, in long steps.
+priv fn sit(mut e: Engine, ms: u64) needs { Outside, std.sys.Clock.TestControl } {
+    for _ in 0..ms / 60_000 {
+        std.sys.Clock.Test.advance(std.time.millis(60_000))
+        e.tick(Room.all())
+    }
+    pass(mut e, 3_000)
+}
+
+priv fn notes_of(mut e: Engine) -> str needs { Outside, std.test.Asserts } {
+    web(mut e, Gate {}, sent("GET /apps/yard/Note?$$orderby=created", OWNER, "")).body
+}
+
+test "a schedule fires at its time each day, until it is cancelled, and once for the days it missed" {
+    let source = provide { std.sys.Host } { fixture("yard")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = engine("a")?
+        defer Engine.close(move e)
+        assert e.admit(source).status == 200
+        assert make(mut e, gate_at("g"), "add", "", "{\"spot\":{\"row\":1,\"name\":\"north\"},\"next_to\":\"h\"}").status == 200
+        assert make(mut e, gate_at("h"), "add", "", "{\"spot\":{\"row\":2,\"name\":\"south\"}}").status == 200
+
+        let start = wall_ms()
+        let due = temper_ir.next_cron_ms("30 2 * * *", start) ?? 0
+        assert due > start && due <= start + DAY_MS && due % DAY_MS == (2 * 60 + 30) * 60_000
+        assert has(look(mut e, gate_at("g")), ["\"rounds\":0", "\"due_ms\":$due"])
+        sit(mut e, due - wall_ms() - 120_000)
+        assert has(look(mut e, gate_at("g")), ["\"rounds\":0"])
+        sit(mut e, 180_000)
+        assert has(look(mut e, gate_at("g")), ["\"rounds\":1", "\"due_ms\":${due + DAY_MS}"])
+        assert has(look(mut e, gate_at("h")), ["\"rounds\":1", "\"last\":\"nudged\""])
+
+        // Three days gone at once is one round, and the next is on time.
+        std.sys.Clock.Test.advance(std.time.millis((3 * DAY_MS).to_i64()))
+        pass(mut e, 6_000)
+        assert has(look(mut e, gate_at("g")), ["\"rounds\":2", "\"due_ms\":${due + 4 * DAY_MS}"])
+
+        assert make(mut e, gate_at("g"), "shut", "", "{}").status == 200
+        sit(mut e, DAY_MS + 60_000)
+        assert has(look(mut e, gate_at("g")), ["\"rounds\":2", "\"timers\":[]"])
+    }
+}
+
+test "a move makes records under ids nobody else can take, and one under its own id only once" {
+    let source = provide { std.sys.Host } { fixture("yard")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = engine("a")?
+        defer Engine.close(move e)
+        assert e.admit(source).status == 200
+        assert make(mut e, gate_at("g"), "add", "", "{\"spot\":{\"row\":1,\"name\":\"north\"}}").status == 200
+        for _ in 0..2 {
+            std.sys.Clock.Test.advance(std.time.millis(DAY_MS.to_i64()))
+            pass(mut e, 6_000)
+        }
+        let all = notes_of(mut e)
+        assert has(look(mut e, gate_at("g")), ["\"rounds\":2", "\"pending_effects\":0"])
+        // Two for each round, and the first round's own.
+        assert all.split("\"text\":\"round north\"").len() == 3 && all.split("\"text\":\"all well\"").len() == 3
+        assert all.split("\"text\":\"the first round\"").len() == 2 && all.split("\"id\":\"~").len() == 5
+
+        let taken = make(mut e, Place { app: "yard", record: "Note", id: "~00" }, "write", "", "{\"text\":\"mine\"}")
+        assert taken.status == 400 && taken.body.contains("starts with `~`")
+    }
+}
+
+test "a record inside a record is read, changed in part and refused where it doesn't fit" {
+    let source = provide { std.sys.Host } { fixture("yard")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = engine("a")?
+        defer Engine.close(move e)
+        assert e.admit(source).status == 200
+        assert make(mut e, gate_at("g"), "add", "", "{\"spot\":{\"name\":\"north\",\"row\":1}}").status == 200
+        assert make(mut e, gate_at("g"), "shift", "", "{}").status == 200
+        assert has(look(mut e, gate_at("g")), ["\"spot\":{\"name\":\"north\",\"row\":2}"])
+        for odd in ["{\"row\":1}", "{\"row\":\"1\",\"name\":\"n\"}", "{\"row\":1,\"name\":\"n\",\"more\":1}", "[]"] {
+            assert make(mut e, gate_at("x"), "add", "", "{\"spot\":$odd}").status == 400
+        }
+        let api = e.open_api("yard").body
+        assert has(api, ["\"spot\":{\"type\":\"object\"", "\"required\":[\"row\",\"name\"]"])
+    }
+}
+
+test "a route picks its move by what a request says, checks it as its params say and counts it once" {
+    let source = provide { std.sys.Host } { fixture("yard")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = engine("a")?
+        defer Engine.close(move e)
+        e.edges.vault.insert("hook_key", "k3y")
+        assert e.admit(source).status == 200
+        assert make(mut e, gate_at("g"), "add", "", "{\"spot\":{\"row\":1,\"name\":\"north\"}}").status == 200
+
+        let visit = "{\"kind\":\"visit\",\"size\":2,\"data\":[{\"open\":true,\"gate\":\"g\",\"who\":\"kim\"}]}"
+        for _ in 0..2 { assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(visit, "e1"), visit)).status == 200 }
+        assert has(look(mut e, gate_at("g")), ["\"heard\":2", "\"last\":\"kim\"", "\"event_seq\":2"])
+        assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(visit, "e2"), visit)).status == 200
+        assert has(look(mut e, gate_at("g")), ["\"heard\":4"])
+
+        let gone = "{\"gate\":\"g\"}"
+        assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", "${theirs(gone, "e3")}\r\nX-Kind: leave", gone)).status == 200
+        assert has(look(mut e, gate_at("g")), ["\"last\":\"\"", "\"event_seq\":4"])
+
+        // One that no move is for is heard, and changes nothing.
+        let other = "{\"kind\":\"weather\"}"
+        let ignored = web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(other, "e4"), other))
+        assert ignored.status == 200 && ignored.body.contains("\"ignored\":true")
+        let nowhere = "{\"kind\":\"visit\",\"data\":[{\"open\":true}]}"
+        assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(nowhere, "e5"), nowhere)).status == 400
+        assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(visit, ""), visit)).status == 400
+
+        // A signature by any other header, prefix or key is none.
+        for headers in [signed("k3y", visit), theirs("$visit ", "e6"), "X-Their-Signature: v1=", "X-Their-Signature: k3y"] {
+            assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", headers, visit)).status == 401
+        }
+        assert has(look(mut e, gate_at("g")), ["\"event_seq\":4"])
+    }
+}
+
+priv fn theirs(body: str, event: str) -> str {
+    "X-Their-Signature: v1=${std.enc.hex_str(std.crypto.hmac_sha256(bytes("k3y"), bytes(body)))}\r\nX-Their-Event: $event"
+}

@@ -26,6 +26,8 @@ pub fn format_admit_sheet(admitted: AdmittedApp) -> str {
 priv fn put_proof(mut out: str, p: RecordProof) {
     let reach = if p.exhaustive {
         "Exhaustive: every state the samples lead to was checked"
+    } else if p.real_runs {
+        "Real runs only: a rule breaks if a message, a timer or an answer comes that nothing set off"
     } else {
         "Bounded: the walk stopped early, so some states were not checked"
     }

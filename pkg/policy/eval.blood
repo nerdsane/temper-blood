@@ -35,6 +35,19 @@ pub fn who_matches(who: temper_ir.Who, ctx: temper_ir.Ctx) -> bool {
     }
 }
 
+/// Whether a permit for `who` counts for the caller of `ctx`. For an agent hired for only some roles it
+/// counts if it is for one of those, which the caller has to hold too, or for the agent's kind. A `Forbid`
+/// counts for every caller it names.
+pub fn who_permits(who: temper_ir.Who, ctx: temper_ir.Ctx) -> bool {
+    if !who_matches(who, ctx) { return false }
+    let .Some(hired) = ctx.only_roles else { return true }
+    match who {
+        .HasRole(role) => hired.contains(role),
+        .CallerAgentOfKind(_) => true,
+        _ => false,
+    }
+}
+
 /// The record a statement is about, or `.None` for one about the automaton itself.
 priv fn record_of(what: temper_ir.What) -> Option<view str> {
     match what {
@@ -82,7 +95,7 @@ priv fn decide(
         if !holds { continue }
         match s.decide {
             .Forbid => return forbidden(),
-            .Permit => { permitted = true },
+            .Permit => if who_permits(s.who, ctx) { permitted = true },
         }
     }
     if permitted { .Allow } else { no_permit() }
@@ -144,8 +157,9 @@ pub fn allowed_read_fields(
 }
 
 /// Whether the caller may change the automaton itself. There is no record to hold a predicate of, so
-/// only an `Always` statement counts.
+/// only an `Always` statement counts. An agent hired for some roles is hired to use the automaton, not to change it.
 pub fn decide_app_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx) -> Decision {
+    if ctx.only_roles.is_some() { return no_permit() }
     decide(app, ctx, []) { what => match what {
         .ChangesOfApp(kind) => kind == change,
         _ => false,

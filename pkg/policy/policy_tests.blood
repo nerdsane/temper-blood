@@ -181,6 +181,22 @@ test "a role, a group and an agent's kind are matched exactly" {
     assert !who_matches(.CallerAgentOfKind("ana"), person())
 }
 
+test "one hired for some roles is permitted by those alone, and forbidden by everything" {
+    let app = with_statements([
+        permit(.HasRole("owner"), moves_of("Probe", ["tick", "halt"])), permit(.HasRole("editor"), moves_of("Log", ["add"])),
+        permit(.InGroup("oncall"), all_of("Probe")), permit(.CallerAgentOfKind("judge"), reads_of("Probe", ["title"])),
+        forbid(.InGroup("oncall"), moves_of("Probe", ["halt"])), permit(.HasRole("owner"), .ChangesOfApp(.AppDeploy)),
+    ])
+    let all = temper_ir.Ctx { roles: ["owner"], groups: ["oncall"], ..agent("judge") }
+    let hired = temper_ir.Ctx { only_roles: .Some(["owner", "editor"]), ..all.clone() }
+    assert decide_move(app, "Probe", "tick", hired, []).is_allowed() && is_forbidden(decide_move(app, "Probe", "halt", hired, []))
+    // Being hired for a role does not give it.
+    assert is_no_permit(decide_move(app, "Log", "add", hired, []))
+    assert allowed_read_fields(app, "Probe", all, []) == ["phase", "title", "notes"] && allowed_read_fields(app, "Probe", hired, []) == ["title"]
+    assert decide_app_change(app, .AppDeploy, all).is_allowed() && is_no_permit(decide_app_change(app, .AppDeploy, hired))
+    assert is_no_permit(decide_move(app, "Probe", "tick", temper_ir.Ctx { only_roles: .Some([]), ..all }, []))
+}
+
 // ---- Moves
 
 test "with no statement about it, a move is denied" {

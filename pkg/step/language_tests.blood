@@ -144,7 +144,7 @@ priv fn counters() -> temper_ir.AppIr {
     r.moves = [bump, copy]
     let thousand = lit_int(mut p, 1_000)
     let wait = binary_of(mut p, .Mul, n, thousand)
-    r.timers = [temper_ir.TimerDecl { name: "again", fires: "bump", wait: .Some(wait) }]
+    r.timers = [temper_ir.TimerDecl { name: "again", fires: "bump", when: .WaitFromRecord(wait) }]
     r.status_timers = [temper_ir.StatusTimer { name: "rest", while_in: "On", after_ms: 9, fires: "bump" }]
     app.records = [r]
     app.exprs = move p

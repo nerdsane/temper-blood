@@ -121,8 +121,8 @@ priv fn held(ty: temper_ir.FieldType) -> Held {
     match ty {
         .TInt | .TTime | .TMillis => .Whole,
         .TBool => .Truth,
-        .TStr | .TStatus | .TId(_) | .TUser => .Words,
-        .TOpt(_) | .TList(_) | .TSet(_) | .TMap(_, _) | .TSum { .. } => .Json,
+        .TStr | .TStatus | .TId(_) | .TUser | .TBlob => .Words,
+        .TOpt(_) | .TList(_) | .TSet(_) | .TMap(_, _) | .TSum { .. } | .TRecord(_) => .Json,
     }
 }
 
@@ -145,7 +145,7 @@ priv fn json_type(dialect: Dialect) -> str { if dialect is .Sqlite { "TEXT" } el
 /// `value` as a constant in SQL, or nothing if it is NULL or has no such form.
 priv fn literal(value: SqlParam, dialect: Dialect) -> Option<str> {
     match value {
-        .Null => .None,
+        .Null | .Bytes(_) => .None,
         .Int(n) => .Some("$n"),
         .Bool(b) => .Some(if dialect is .Sqlite { if b { "1" } else { "0" } } else { "$b" }),
         .Text(s) | .Json(s) => {
@@ -196,7 +196,7 @@ priv fn create_meta(app_name: str, dialect: Dialect) -> str {
 
 /// What a column of the package's own tables holds.
 @derive(Copy)
-priv enum Own { Text, MaybeText, Whole, Json }
+priv enum Own { Text, MaybeText, Whole, Json, Bytes }
 
 priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, dialect: Dialect) -> str {
     let lines: Vec<str> = []
@@ -206,11 +206,15 @@ priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, 
             .MaybeText => words(dialect),
             .Whole => "BIGINT NOT NULL",
             .Json => json_type(dialect),
+            .Bytes => if dialect is .Sqlite { "BLOB NOT NULL" } else { "BYTEA NOT NULL" },
         }}")
     }
     lines.push("PRIMARY KEY ($key)")
     "CREATE TABLE IF NOT EXISTS ${table_name(app_name, name, dialect)} (\n  ${std.text.join(lines, ",\n  ")}\n)"
 }
+
+/// Which tables `create_own` makes. A database that was made with others gets the ones it lacks when it is opened.
+priv const OWN_TABLES: str = "2"
 
 /// The tables every automaton has.
 priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
@@ -235,6 +239,16 @@ priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
         own_table(app_name, "__idempotency", [
             ("record", .Text), ("record_id", .Text), ("key", .Text), ("asked", .Text), ("receipt", .Text), ("now_ms", .Whole),
         ], "$of_record, \"key\"", dialect),
+        own_table(app_name, "__blobs", [
+            ("record", .Text), ("record_id", .Text), ("digest", .Text), ("body", .Bytes), ("now_ms", .Whole),
+        ], "$of_record, \"digest\"", dialect),
+        own_table(app_name, "__webhooks", [
+            ("id", .Text), ("url", .Text), ("secret_key", .Text), ("records", .Json), ("asked_by", .Json), ("claimed_ms", .Whole),
+        ], "\"id\"", dialect),
+        own_table(app_name, "__notices", [
+            ("hook", .Text), ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("tries", .Whole), ("since_ms", .Whole), ("due_ms", .Whole),
+        ], "\"hook\", $of_record, \"seq\"", dialect),
+        "CREATE INDEX IF NOT EXISTS \"__notices.due_ms\" ON ${table_name(app_name, "__notices", dialect)} (\"hook\", \"due_ms\")",
     ]
 }
 

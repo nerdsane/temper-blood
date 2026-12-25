@@ -1,0 +1,72 @@
+// Pure-Blood automaton specification for an Order workflow with owner-scoped
+// reads, admin-only internal_margin redaction, durable expiration timer, and
+// provable safety invariants (zero Quint).
+app shop {
+    roles: ["owner", "admin"]
+
+    record Order {
+        status OrderStatus { Draft, Submitted, Paid, Expired }
+
+        owner: User
+        total_cents: i64
+        internal_margin: i64
+
+        mark indexed(owner)
+        mark indexed(total_cents)
+
+        predicate is_owner(self, ctx) -> bool {
+            Some(self.owner) == ctx.acting_for()
+        }
+
+        move create(total_cents: i64, internal_margin: i64) from FirstMove -> Draft {
+            guard total_cents >= 0 else "Order total cannot be negative."
+            guard total_cents <= 100_000_000 else "Order total exceeds limit."
+            guard internal_margin >= 0 else "Margin cannot be negative."
+            set owner = ctx.user()
+            set total_cents = total_cents
+            set internal_margin = internal_margin
+        }
+
+        move add_item(amount_cents: i64) from [Draft] {
+            guard amount_cents > 0 else "Item amount must be positive."
+            guard self.total_cents + amount_cents <= 100_000_000 else "Order exceeds maximum total."
+            set total_cents = self.total_cents + amount_cents
+        }
+
+        move submit() from [Draft] -> Submitted {
+            guard self.total_cents > 0 else "Cannot submit an empty order."
+            arm_timer expire_draft after 1800000ms
+        }
+
+        move mark_paid() from [Submitted] -> Paid {
+            guard self.total_cents > 0 else "Paid orders must have a positive total."
+            cancel_timer expire_draft
+        }
+
+        move expire() from [Submitted] -> Expired {
+            guard ctx.by_timer() else "Only the expiration timer may expire an order."
+        }
+
+        timer expire_draft fires expire after 1800000ms
+
+        invariant paid_positive "Paid orders always have a positive total." {
+            self.status != Paid || self.total_cents > 0
+        }
+
+        invariant non_negative_total "Order total is never negative." {
+            self.total_cents >= 0 && self.internal_margin >= 0
+        }
+    }
+
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("admin") on Order read *
+        permit role("admin") on Order move [create, add_item, submit, mark_paid, expire]
+        permit person on Order read [status, owner, total_cents] when is_owner
+        permit person on Order move [create]
+        permit person on Order move [add_item, submit, mark_paid] when is_owner
+        permit app on Order move [expire]
+    }
+}

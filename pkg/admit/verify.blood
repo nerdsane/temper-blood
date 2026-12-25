@@ -1,9 +1,10 @@
 namespace temper_admit
 
 /// A place in a record's life: its row, or none before its first move, and the time of its last
-/// move, since no later move can come before that.
+/// move, since no later move can come before that. `owed` is what its moves have set off, in a walk of
+/// real runs.
 @derive(Eq, Hash)
-priv struct State { priv row: Option<temper_ir.Row>, priv now_ms: i64 }
+priv struct State { priv row: Option<temper_ir.Row>, priv now_ms: i64, priv owed: Vec<str> = [] }
 
 /// The move a state was first reached by, as places in the list of nodes and the move's plan. An
 /// `input_at` past the plan's own inputs is one of the walk's.
@@ -56,8 +57,15 @@ priv fn prove_record(
     rec: temper_ir.RecordIr,
     config: AdmitConfig,
     mut advisories: Vec<str>,
+) -> RecordProof fails { AdmitError } { walk_record(app, rec, config, .None, mut advisories, mut [])? }
+
+/// `prove_record`, or with `real` the same over only the runs where something set off every move. What
+/// they send goes into `sent`.
+priv fn walk_record(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, config: AdmitConfig, real: Option<Real>,
+    mut advisories: Vec<str>, mut sent: Vec<Sent>,
 ) -> RecordProof fails { AdmitError } {
-    let plans = plan_moves(app, rec)
+    let plans = plan_moves(app, rec, real)
     let w = Walk {
         nodes: [Node { state: State { row: .None, now_ms: 0 }, arrival: .None, depth: 0, done: false, fresh: true }],
         seen: Set.new<State>(),
@@ -81,16 +89,17 @@ priv fn prove_record(
         if w.cost.tries >= config.max_tries_per_record || w.cost.steps >= config.max_steps_per_record { out_of_tries = true; break }
         let halfway = w.nodes.len() > config.max_states_per_record / 2 || w.cost.tries >= config.max_tries_per_record / 2 || w.cost.steps >= config.max_steps_per_record / 2
         let missing = w.reached.len() < rec.statuses.len() || w.made.contains(false)
-        expand(app, rec, plans, config, if halfway && missing { least_tried(w, next, config.max_depth) } else { next }, mut w)?
+        expand(app, rec, plans, config, if halfway && missing { least_tried(w, next, config.max_depth) } else { next }, real, mut w, mut sent)?
     }
     let deep = w.nodes.any { n => !n.done && n.depth >= config.max_depth }
     let sampled = [rec.moves[m].name.clone() for m in 0..plans.len() if plans[m].sampled]
-    let exhaustive = !w.full && !deep && !out_of_tries && sampled.is_empty()
+    let exhaustive = real.is_none() && !w.full && !deep && !out_of_tries && sampled.is_empty()
     let proof = RecordProof {
         record_name: rec.name.clone(),
         states_explored: w.seen.len(),
         transitions_explored: w.transitions,
         exhaustive,
+        real_runs: real.is_some(),
         reachable_statuses: [s.clone() for s in rec.statuses if w.reached.contains(s)],
         unreachable_statuses: [s.clone() for s in rec.statuses if !w.reached.contains(s)],
         reachable_moves: [rec.moves[m].name.clone() for m in 0..w.made.len() if w.made[m]],
@@ -154,13 +163,14 @@ priv fn way_of(v: temper_ir.Value) -> str {
         .VSome(held) => "some ${way_of(held)}",
         .VList(items) | .VSet(items) => "${items.is_empty()}",
         .VMap(entries) => "${entries.is_empty()}",
+        .VRecord(fields) => std.text.join([way_of(f.value) for f in fields], " "),
         .VInt(_) | .VStr(_) | .VId(_) | .VUser(_) | .VTime(_) => "",
     }
 }
 
 /// Makes every move the plans have for the state of node `at`.
 priv fn expand(
-    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, at: u64, mut w: Walk,
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, at: u64, real: Option<Real>, mut w: Walk, mut sent: Vec<Sent>,
 ) fails { AdmitError } {
     let old = w.nodes[at].state.clone()
     w.nodes[at].done = true
@@ -172,11 +182,19 @@ priv fn expand(
         for c in 0..plan.callers.len() {
             let .Some(ctx) = caller_at(plan, c, old.now_ms) else { continue }
             let arrival = Arrival { from: at, move_at: m, caller_at: c, input_at: 0 }
+            if !set_off(real, old.owed, ctx.cause, mv.name) {
+                let .Some(known) = real else { continue }
+                if !(ctx.cause is .ByMessage) { continue }
+                for given in known.messages.get_cloned("${rec.name}.${mv.name}") ?? [] {
+                    make(app, rec, plans, config, old, Arrival { input_at: plan.inputs.len(), ..arrival }, ctx, given, real, mut w, mut sent)?
+                }
+                continue
+            }
             // Where the plan holds every mix there is, or its first one goes through, its own are tried.
             let open = !plan.sampled || fails_at(app, plan, old.row, ctx, plan.inputs[0], mut w.cost).is_none()
             if open {
                 for i in 0..plan.inputs.len() {
-                    make(app, rec, plans, config, old, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], mut w)?
+                    make(app, rec, plans, config, old, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], real, mut w, mut sent)?
                 }
             }
             if !plan.sampled { continue }
@@ -185,14 +203,14 @@ priv fn expand(
             let seed = seed_of(plan, w.seeds[m], of)
             let .Some(base) = mended(app, rec, mv, plan, old.row, ctx, seed, .None, mut w.cost) else { continue }
             let past = plan.inputs.len()
-            if !open { make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, base, mut w)? }
+            if !open { make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, base, real, mut w, mut sent)? }
             for _ in 0..std.num.min(CHANGES_PER_TURN, plan.changes.len()) {
                 let (i, v) = plan.changes[w.turns[m] % plan.changes.len()]
                 w.turns[m] += 1
                 let input = base.clone()
                 input[i].value = plan.domains[i][v].clone()
                 let .Some(whole) = mended(app, rec, mv, plan, old.row, ctx, input, .Some(i), mut w.cost) else { continue }
-                make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, whole, mut w)?
+                make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, whole, real, mut w, mut sent)?
             }
         }
     }
@@ -207,23 +225,26 @@ priv fn seed_of(plan: MovePlan, seeds: Vec<Seed>, turn: u64) -> Vec<temper_ir.Fi
 /// Makes one move from `old`, and keeps the state it leads to if it is new.
 priv fn make(
     app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, old: State,
-    move arrival: Arrival, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, mut w: Walk,
+    move arrival: Arrival, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, real: Option<Real>, mut w: Walk, mut sent: Vec<Sent>,
 ) fails { AdmitError } {
     let mv = rec.moves[arrival.move_at]
     w.cost.tries += 1
-    let next = match move temper_step.step_move_counted(app, rec.name, old.row, mv.name, input, ctx, mut w.cost.steps) {
-        .Ok(done) => done.next_row,
+    let done = match move temper_step.step_move_counted(app, rec.name, old.row, mv.name, input, ctx, mut w.cost.steps) {
+        .Ok(done) => done,
         .Err(why) => {
             if is_refusal(why) { return }
             fail eval_error(rec.name, mv.name, std.text.show(why))
         },
     }
+    let owed: Vec<str> = if real.is_some() { owed_after(old.owed, done) } else { [] }
+    if real.is_some() { add_sent(app, done, mut sent) }
+    let next = done.next_row
     w.transitions += 1
     w.made[arrival.move_at] = true
     if plans[arrival.move_at].sampled && !w.seeds[arrival.move_at].any({ s => s.status == next.status }) {
         w.seeds[arrival.move_at].push(Seed { status: next.status.clone(), input: input.clone() })
     }
-    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms }
+    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms, owed }
     let is_new = !w.seen.contains(state)
     // An opening move of a record that isn't there goes from the one its type starts from.
     let before: Option<temper_ir.Row> = if old.row.is_none() && mv.from.has_row() { rec.initial_row.clone() } else { old.row.clone() }

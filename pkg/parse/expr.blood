@@ -57,8 +57,19 @@ priv fn lower_expr(site: Site, mut b: Build, id: NodeId) -> temper_ir.ExprId fai
             let all = lower_all(plain, mut b, items)?
             b.pool.push(.MakeList(all))
         },
-        .Record { .. } | .Lambda { .. } | .Applied { .. } | .Sum(_) | .Mapping { .. } =>
-            fail wrong(pos, "expected a value: a number, a text, a bool, a status, an id, an option, a list, a set or a map"),
+        .Record { base, entries } => {
+            let parts: Vec<temper_ir.FieldAssign> = []
+            for e in entries { parts.push(temper_ir.FieldAssign { field: e.name.clone(), expr: lower_expr(plain, mut b, e.value)? }) }
+            match base {
+                .None => b.pool.push(.MakeRecord(parts)),
+                .Some(from) => {
+                    let base_e = lower_expr(plain, mut b, from)?
+                    b.pool.push(.RecordWith { base: base_e, parts })
+                },
+            }
+        },
+        .Lambda { .. } | .Applied { .. } | .Sum(_) | .Mapping { .. } =>
+            fail wrong(pos, "expected a value: a number, a text, a bool, a status, an id, an option, a list, a set, a map or a record"),
     }
 }
 
@@ -130,11 +141,16 @@ priv fn make_case(
     b.pool.push(.MakeSum { ty, tag: case.name.clone(), payload: held })
 }
 
-/// `t.sold`, `i.seats`, `c.now`, `old.sold` or `new.sold`, or a field of a record written out.
+/// `t.sold`, `i.seats`, `c.now`, `old.sold` or `new.sold`, or a field of a record that is a value.
 priv fn read_field(site: Site, mut b: Build, of: NodeId, field: str, pos: Pos) -> temper_ir.ExprId fails { ParseError } {
     if role_at(site, mut b, of)? is .Some(role) { return b.pool.push(field_node(site, b, role, field, pos)?) }
     let at = resolve(site, mut b, of)?
-    let .Record { base, entries } = shape(site.file, at.node) else { fail wrong(pos, "nothing here has a field `$field`") }
+    let .Record { base, entries } = shape(site.file, at.node) else {
+        if shape(site.file, at.node) is .Name(name) && seen(b, at.place, name).is_none() { fail wrong(pos, "nothing here has a field `$field`") }
+        let whole = lower_expr(site, mut b, of)?
+        let val = once(mut b, whole, site.place.depth)
+        return b.pool.push(.RecordField { val, field: field.clone() })
+    }
     if setting(entries.view_of(), field) is .Some(value) { return lower_expr(seeing(site, at.place), mut b, value)? }
     let .Some(from) = base else { fail wrong(pos, "nothing here has a field `$field`") }
     read_field(Site { level: site.level + 1, ..seeing(site, at.place) }, mut b, from, field, pos)?
@@ -439,7 +455,7 @@ priv fn holds_options(site: Site, b: Build, coll: temper_ir.ExprId) -> bool {
     }
 }
 
-/// The type `e` is declared with, if it reads a field or an input.
+/// The type `e` has, where what it reads was declared with one.
 priv fn type_of_field(site: Site, b: Build, e: temper_ir.ExprId) -> Option<temper_ir.FieldType> {
     match b.pool.node(e) {
         .Once { expr, .. } => type_of_field(site, b, expr),
@@ -449,6 +465,19 @@ priv fn type_of_field(site: Site, b: Build, e: temper_ir.ExprId) -> Option<tempe
             .None
         },
         .CtxOwnId => .Some(.TId(site.record.name.clone())),
+        .Unary { op: .MakeSome, arg } => .Some(.TOpt(type_of_field(site, b, arg)?)),
+        .Unwrap(opt) => if type_of_field(site, b, opt)? is .TOpt(held) { .Some(held) } else { .None },
+        .OrElse { fallback, .. } => type_of_field(site, b, fallback),
+        // `None` on one side says nothing of what the other holds.
+        .If { then_e, else_e, .. } => if type_of_field(site, b, then_e) is .Some(ty) { .Some(ty) } else { type_of_field(site, b, else_e) },
+        .SumPayload { val, tag } => {
+            let .TSum { cases, .. } = type_of_field(site, b, val)? else { return .None }
+            cases[cases.find_index({ c => c.tag == tag })?].payload.clone()
+        },
+        .RecordField { val, field } => {
+            let .TRecord(fields) = type_of_field(site, b, val)? else { return .None }
+            .Some(fields[fields.find_index({ f => f.name == field })?].ty.clone())
+        },
         _ => .None,
     }
 }

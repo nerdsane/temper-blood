@@ -14,6 +14,7 @@ pub enum EmittedFollowOn {
         move_name: str,
         inputs: Vec<temper_ir.FieldVal>,
         paths: temper_ir.EffectPaths,
+        if_missing: bool = false,
     },
     SendToApp {
         alias: str,
@@ -204,17 +205,18 @@ priv fn emit_all(
             }),
             .ArmTimer { timer_name, delay_ms, inputs } => out.push(.ArmTimer {
                 timer_name: timer_name.clone(),
-                delay_ms: wait_of(pool, record, timer_name, delay_ms, after, mut memo)?,
+                delay_ms: wait_of(pool, record, timer_name, delay_ms, after, env, mut memo)?,
                 fires: fires_of(record, timer_name)?,
                 inputs: assigned(pool, inputs, env, mut memo)?,
             }),
             .CancelTimer { timer_name } => out.push(.CancelTimer { timer_name: timer_name.clone() }),
-            .SendToRecord { target_record, target_id_expr, move_name, inputs, paths } => out.push(.SendToRecord {
+            .SendToRecord { target_record, target_id_expr, move_name, inputs, paths, if_missing } => out.push(.SendToRecord {
                 target_record: target_record.clone(),
-                target_id: id_of(pool, target_id_expr, env, mut memo)?,
+                target_id: if pool.node(target_id_expr) is .CtxMintedId { minted_id(env, out.len())? } else { id_of(pool, target_id_expr, env, mut memo)? },
                 move_name: move_name.clone(),
                 inputs: assigned(pool, inputs, env, mut memo)?,
                 paths: paths.clone(),
+                if_missing,
             }),
             .SendToApp { alias, target_record, target_id_expr, move_name, inputs, paths } => out.push(.SendToApp {
                 alias: alias.clone(),
@@ -243,6 +245,12 @@ priv fn emit_all(
     }
 }
 
+/// The id of the record that the move's follow-on number `place` makes. The same move made again gives the same id.
+priv fn minted_id(env: EvalEnv, place: u64) -> str fails { StepRefusal } {
+    let .Some(ctx) = env.ctx else { fail .Eval(.MissingCtx) }
+    "~${std.enc.hex_str(std.hash.blake3(std.bytes.of_str("${ctx.mint}/$place"))[0..16])}"
+}
+
 priv fn assigned(
     pool: temper_ir.ExprPool,
     assigns: Vec<temper_ir.FieldAssign>,
@@ -261,14 +269,20 @@ priv fn fires_of(record: temper_ir.RecordIr, timer_name: str) -> str fails { Ste
     fail .UnknownTimer("$timer_name")
 }
 
-/// How long the timer waits: what its declaration reads in the record after the move, or else
-/// `delay_ms`. A length below zero has passed already.
+/// How long the timer waits: until its schedule comes round after the move, what its declaration reads in
+/// the record after the move, or else `delay_ms`. A length below zero has passed already.
 priv fn wait_of(
-    pool: temper_ir.ExprPool, record: temper_ir.RecordIr, timer_name: str, delay_ms: u64, after: temper_ir.Row, mut memo: Memo,
+    pool: temper_ir.ExprPool, record: temper_ir.RecordIr, timer_name: str, delay_ms: u64, after: temper_ir.Row, env: EvalEnv, mut memo: Memo,
 ) -> u64 fails { StepRefusal } {
     for t in record.timers {
-        if t.name != timer_name || t.wait.is_none() { continue }
-        let .Some(wait) = t.wait else { continue }
+        if t.name != timer_name { continue }
+        if t.when is .CronAt { schedule, .. } {
+            let .Some(ctx) = env.ctx else { fail .Eval(.MissingCtx) }
+            let now = std.num.max(ctx.now_ms, 0).to_u64()
+            // Reading the app refused a schedule that never comes round.
+            return (temper_ir.next_cron_ms(schedule, now) ?? fail .Eval(.NoValue)) - now
+        }
+        let .WaitFromRecord(wait) = t.when else { continue }
         // What `memo` keeps is of the record before the move, so only its count goes on.
         let own = new_memo()
         own.work = memo.work

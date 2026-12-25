@@ -11,6 +11,9 @@ priv bundle Idle = { std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.
 
 // ---- Helpers
 
+/// The automaton in `fixtures/<name>.qnt`.
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("fixtures/$name.qnt")? }
+
 priv fn watchloop() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("fixtures/watchloop.qnt")? }
 
 /// `source` with the one place that says `from` saying `to`.
@@ -537,6 +540,10 @@ test "serve's flags" {
         }
     }
     assert (try read_flags([])).is_err()
+    assert (try read_flags(more_args(given, ["--blood-bin", "/b"]))).is_err() && read_flags(more_args(given, ["--blood-bin", "/b", "--wasm-dir", "/w"]))?.blood_bin == "/b"
+    // The one flag without a value may stand anywhere.
+    let proves = read_flags(more_args(["--smt-on-admit"], more_args(given, ["--jwt-issuer", "https://id.example"])))?
+    assert proves.smt_on_admit && proves.jwt_issuer == "https://id.example" && proves.node == "n1" && !s.smt_on_admit
 }
 
 test "a node has one database, one runner, and an egress by either name" {

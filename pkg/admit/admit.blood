@@ -6,12 +6,14 @@ namespace temper_admit
 /// nothing on the way, but its proof says `exhaustive: false`. `max_tries_per_record` counts the moves
 /// and the guards that are worked out, and `max_steps_per_record` the steps their expressions take. A clock
 /// would stop a walk sooner on a slow machine, and with these the same automaton always gets the same answer.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct AdmitConfig {
     pub max_states_per_record: u64,
     pub max_depth: u64,
     pub max_tries_per_record: u64 = 60_000,
     pub max_steps_per_record: u64 = 50_000_000,
+    /// The modules that come with the app as source.
+    pub modules: Vec<ModuleSource> = [],
 }
 
 pub fn AdmitConfig.default() -> AdmitConfig { AdmitConfig { max_states_per_record: 4096, max_depth: 12 } }
@@ -56,6 +58,8 @@ pub struct RecordProof {
     pub states_explored: u64,
     pub transitions_explored: u64,
     pub exhaustive: bool,
+    /// Whether only runs were tried where something set off every move, since a rule broke in the others.
+    pub real_runs: bool = false,
     pub reachable_statuses: Vec<str>,
     pub unreachable_statuses: Vec<str>,
     pub reachable_moves: Vec<str>,
@@ -78,6 +82,8 @@ pub struct AdmittedApp {
 @derive(Eq, Show)
 pub enum AdmitError {
     Parse(temper_parse.ParseError),
+    /// The app and the module sources that came with it don't fit each other.
+    Modules(Vec<str>),
     PolicyIssues(Vec<temper_policy.PolicyIssue>),
     /// The automaton has no policy statement, so nobody could do anything with it.
     EmptyPolicy,
@@ -94,9 +100,9 @@ pub enum AdmitError {
 /// Checks `app`'s policy and its types, then walks every record type with its rules checked at each step.
 pub fn admit_app(app: temper_ir.AppIr, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> { try admit(app, config) }
 
-/// Reads a Quint source as version `version` of an automaton and admits it.
+/// Reads a source, a Blood spec or Quint, as version `version` of an automaton and admits it.
 pub fn admit_quint(source: str, version: u64, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> {
-    try { admit(read(source, version)?, config)? }
+    try { admit(read(source, version, config.modules)?, config)? }
 }
 
 /// Admits a source as the version after `current`, if every record stored under `current` stays
@@ -108,7 +114,7 @@ pub fn admit_evolution(
     config: AdmitConfig,
 ) -> Result<AdmittedApp, AdmitError> {
     try {
-        let proposed = read(proposed_source, current.version + 1)?
+        let proposed = read(proposed_source, current.version + 1, config.modules)?
         if temper_ir.check_evolution(current, proposed, expected_base_version) is .Err(errors) {
             fail AdmitError.Evolution(errors.clone())
         }
@@ -116,8 +122,11 @@ pub fn admit_evolution(
     }
 }
 
-priv fn read(source: str, version: u64) -> temper_ir.AppIr fails { AdmitError } {
-    match move temper_parse.parse_quint(source, version) { .Ok(app) => app, .Err(e) => fail .Parse(e) }
+priv fn read(source: str, version: u64, modules: Vec<ModuleSource>) -> temper_ir.AppIr fails { AdmitError } {
+    let app = match move temper_parse.parse_spec(source, version) { .Ok(app) => app, .Err(e) => fail .Parse(e) }
+    let wrong = bind_modules(mut app, modules)
+    if !wrong.is_empty() { fail .Modules(wrong) }
+    app
 }
 
 priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { AdmitError } {
@@ -137,7 +146,14 @@ priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { 
     if !mistyped.is_empty() { fail .TypeErrors(mistyped) }
     let proofs: Vec<RecordProof> = []
     let advisories: Vec<str> = []
-    for rec in app.records { proofs.push(prove_record(app, rec, config, mut advisories)?) }
+    let broken: Vec<Counterexample> = []
+    for rec in app.records {
+        match move (try prove_record(app, rec, config, mut advisories)) {
+            .Ok(proof) => proofs.push(proof),
+            .Err(e) => if e is .RuleViolated(found) { broken.push(found.clone()) } else { fail e.clone() },
+        }
+    }
+    if !broken.is_empty() { for p in prove_by_real_runs(app, broken, config, mut advisories)? { proofs.push(p.clone()) } }
     AdmittedApp {
         app: app.clone(),
         bundle_hash: temper_ir.bundle_hash(app),

@@ -1,0 +1,49 @@
+// A question sent out through a signed door, one that comes in through a route, and a module between.
+app caller {
+    roles: ["owner"]
+
+    module door_auth { source_hash: "a7c91e04b51288f0", form: Signing }
+    module hook_auth { source_hash: "b7c91e04b51288f0", form: Verifying }
+    module tidy { source_hash: "c7c91e04b51288f0", form: Pure }
+
+    door key api_token
+    door target {
+        scheme: "http"
+        host: "127.0.0.1"
+        port: 18080
+        path_prefix: "/v1"
+        deadline_ms: 2000
+        honours_keys: true
+        middleware: "door_auth"
+        keys: ["api_token"]
+        params: { header: "X-Sig" }
+    }
+    door route inbox {
+        path: "/inbox"
+        middleware: "hook_auth"
+        keys: ["api_token"]
+        record: Ask
+        move: hear
+    }
+
+    record Ask {
+        status AskStatus { Open, Sent, Done, Failed }
+        note: str
+        tags: List<str>
+        move create(note: str) from FirstMove -> Open { set note = note  set tags = [] }
+        move hear(note: str) from [Open] { set note = note }
+        move send() from [Open] -> Sent {
+            call target { body: self.note } on { applied: answered, failed: failed, unknown: failed, refused: failed }
+        }
+        move clean() from [Open] { run tidy { note: self.note } on { applied: hear, failed: failed } }
+        move answered() from [Sent] -> Done {}
+        move failed() from [Open, Sent] -> Failed {}
+    }
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on Ask read *
+        permit role("owner") on Ask move [create, hear, send, clean]
+        permit app on Ask move [hear, answered, failed]
+    }
+}

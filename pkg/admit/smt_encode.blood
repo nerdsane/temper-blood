@@ -382,7 +382,7 @@ priv fn sort_of(ty: temper_ir.FieldType) -> Sort fails { SmtEncodeError } {
     match ty {
         .TInt | .TMillis => .Int,
         .TBool => .Bool,
-        .TStr => .Str,
+        .TStr | .TBlob => .Str,
         .TStatus => .Status,
         .TId(_) => .Id,
         .TUser => .User,
@@ -392,6 +392,7 @@ priv fn sort_of(ty: temper_ir.FieldType) -> Sort fails { SmtEncodeError } {
         .TSet(_) => fail .Unsupported("a set"),
         .TMap(_, _) => fail .Unsupported("a map"),
         .TSum { .. } => fail .Unsupported("a type with cases"),
+        .TRecord(_) => fail .Unsupported("a record in a field"),
     }
 }
 
@@ -445,6 +446,7 @@ priv fn literal(rec: temper_ir.RecordIr, v: temper_ir.Value) -> Term fails { Smt
         .VSet(_) => fail .Unsupported("a set"),
         .VMap(_) => fail .Unsupported("a map"),
         .VSum { .. } => fail .Unsupported("a type with cases"),
+        .VRecord(_) => fail .Unsupported("a record in a field"),
     }
 }
 
@@ -579,8 +581,10 @@ priv fn encode_node(
             Term { ok: both(t.ok, t.some), ..plain(sort, t.val) }
         },
         .CtxSender => fail .Unsupported("the sender of a message"),
+        .CtxMintedId => fail .Unsupported("an id the kernel makes up"),
         .ListAt { .. } | .ListConcat { .. } => fail .Unsupported("a list"),
         .MakeSum { .. } | .SumIs { .. } | .SumPayload { .. } => fail .Unsupported("a type with cases"),
+        .MakeRecord(_) | .RecordWith { .. } | .RecordField { .. } => fail .Unsupported("a record in a field"),
         .Local { .. } | .Each { .. } | .Fold { .. } => fail .Unsupported("each item of a collection"),
         .Format { .. } | .AsText(_) => fail .Unsupported("a text made from values"),
     }

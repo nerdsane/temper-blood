@@ -1,0 +1,155 @@
+/// Reads for more than one caller, whom `X-Temper-Also-Authorize` names: each has to be allowed what the
+/// answer shows. And agents whose token says which roles they were hired for.
+namespace temper_serve
+
+priv const SCRIBE: str = "X-Caller-Person: kim\r\nX-Caller-Role: scribe"
+
+/// Notes `a` and `b`, of which `b` is sealed.
+priv fn write_notes(mut e: Engine, source: str) needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
+    let admitted = e.admit(source)
+    std.test.assert_eq("${admitted.body}", admitted.status, 200)
+    for (id, title, mark) in [("a", "one", 2u64), ("b", "two", 1)] {
+        assert web(mut e, Gate {}, sent("POST /apps/notes/Note('$id')/App.write", SCRIBE, "{\"title\":\"$title\",\"mark\":$mark}")).status == 200
+        pass(mut e, 100)
+    }
+    assert web(mut e, Gate {}, sent("POST /apps/notes/Note('b')/App.seal", SCRIBE, "{}")).status == 200
+}
+
+/// What a read says to `group` and also to `others`, with its status if that is not 200.
+priv fn told(mut e: Engine, path: str, group: str, others: str) -> str needs { Outside, std.test.Asserts } {
+    let answer = web(mut e, Gate {}, sent("GET /apps/notes/tdata/$path", "X-Caller-Person: ann\r\nX-Caller-Group: $group\r\n$others", ""))
+    if answer.status == 200 { answer.body } else { "${answer.status}" }
+}
+
+test "a read for two callers shows only what both may read" {
+    let source = provide { std.sys.Host } { fixture("notes")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        write_notes(mut a, source)
+        let right = "X-Temper-Also-Authorize: person=lee; group=rights"
+        let both = told(mut a, "Note('a')", "lefts", right)
+        assert has(both, ["\"title\":\"one\""]) && !both.contains("mark") && !both.contains("\"L\"") && !both.contains("\"R\"")
+        // The same said as JSON, one of them or several, and the other way round.
+        let as_json = "X-Temper-Also-Authorize: {\"person\":\"lee\",\"groups\":[\"rights\"]}"
+        assert told(mut a, "Note('a')", "lefts", as_json) == both && told(mut a, "Note('a')", "lefts", "X-Temper-Also-Authorize: [{\"sub\":\"lee\",\"groups\":\"rights\"}]") == both
+        assert told(mut a, "Note('a')", "rights", "X-Temper-Also-Authorize: person=lee; group=lefts") == both
+        // Nobody gains by it: with a caller who reads all, what the first may read is what is left.
+        assert has(told(mut a, "Note('a')", "lefts", "X-Temper-Also-Authorize: person=kim; role=scribe"), ["\"mark\":2", "\"left\":\"L\"", "\"title\":\"one\""])
+        assert !told(mut a, "Note('a')", "lefts", "X-Temper-Also-Authorize: person=kim; role=scribe").contains("\"R\"")
+
+        // With nothing both may read there is no answer, and it does not say which records there are.
+        let other = "X-Temper-Also-Authorize: person=lee; group=others"
+        for path in ["Note('a')", "Note('none')", "Note('a')/$$history", "Note('none')/$$history"] { assert told(mut a, path, "rights", other) == "403" }
+        assert told(mut a, "Note('a')", "lefts", "X-Temper-Also-Authorize: person=stranger") == "403" && told(mut a, "Note", "lefts", "X-Temper-Also-Authorize: person=stranger") == "403"
+        // Three callers: any one of them can take a field away.
+        assert told(mut a, "Note('a')", "lefts", "$right\r\n$other") == "403"
+
+        let past = told(mut a, "Note('b')/$$history", "lefts", right)
+        assert has(past, ["\"position\":2", "\"position\":1", "\"fields\":{\"title\":\"two\"}"]) && !past.contains("\"L\"") && !past.contains("mark")
+    }
+}
+
+test "a list for two callers holds, counts and compares only what both may read" {
+    let source = provide { std.sys.Host } { fixture("notes")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        write_notes(mut a, source)
+        let right = "X-Temper-Also-Authorize: person=lee; group=rights"
+        let both = told(mut a, "Note?$$orderby=title%20desc", "lefts", right)
+        assert has(both, ["\"count\":2", "{\"rows\":[{\"id\":\"b\"", "\"title\":\"two\""]) && !both.contains("mark") && !both.contains("\"L\"")
+        // What one of them may not read can't be compared, though the other may.
+        assert has(told(mut a, "Note?$$filter=mark%20ge%200", "lefts", right), ["\"rows\":[]", "\"count\":0"])
+        assert has(told(mut a, "Note?$$orderby=mark", "lefts", right), ["\"rows\":[]", "\"count\":0"]) && has(told(mut a, "Note?$$orderby=mark", "lefts", ""), ["{\"rows\":[{\"id\":\"b\""])
+        // A judge reads no sealed note, and so nobody who reads for one does.
+        let judged = told(mut a, "Note", "lefts", "X-Temper-Also-Authorize: person=jo; role=judge")
+        assert has(judged, ["\"count\":1", "\"id\":\"a\"", "\"mark\":2"]) && !judged.contains("\"id\":\"b\"")
+        assert has(told(mut a, "Note", "rights", "X-Temper-Also-Authorize: person=lee; group=others"), ["\"rows\":[]", "\"count\":0"])
+    }
+}
+
+test "only a read takes others along, and what does not name them is refused" {
+    let source = provide { std.sys.Host } { fixture("notes")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        write_notes(mut a, source)
+        let moved = web(mut a, Gate {}, sent("POST /apps/notes/Note('c')/App.write", "$SCRIBE\r\nX-Temper-Also-Authorize: person=lee", "{\"title\":\"x\",\"mark\":1}"))
+        assert moved.status == 400 && has(moved.body, ["\"code\":\"also_authorize_read_only\""])
+        assert web(mut a, Gate {}, sent("GET /apps/notes/Note('c')", SCRIBE, "")).status == 404
+        for odd in ["", "lee", "person=lee; rank=1", "{\"sub\":1}", "[]", "[1]", "{oops"] { assert told(mut a, "Note('a')", "lefts", "X-Temper-Also-Authorize: $odd") == "401" }
+
+        // Where tokens prove who calls, one has to prove each of the others too.
+        let gate = gate_of("k")
+        let ann = "Authorization: Bearer ${token(HS256, "{\"sub\":\"ann\",\"groups\":[\"lefts\"],\"aud\":\"inbox\",\"exp\":2000000000}", "k")}"
+        let lee = token(HS256, "{\"sub\":\"lee\",\"groups\":[\"rights\"],\"aud\":\"inbox\",\"exp\":1999999999}", "k")
+        let first = web(mut a, gate, sent("GET /apps/notes/Note('a')", "$ann\r\nX-Temper-Also-Authorize: Bearer $lee", ""))
+        assert first.status == 200 && has(first.body, ["\"title\":\"one\""]) && !first.body.contains("mark")
+        assert web(mut a, gate, sent("GET /apps/notes/Note('a')", "$ann\r\nx-temper-also-authorize: $lee,$lee", "")) == first
+        let late = token(HS256, "{\"sub\":\"lee\",\"groups\":[\"rights\"],\"aud\":\"inbox\",\"exp\":100}", "k")
+        let forged = token(HS256, "{\"sub\":\"lee\",\"groups\":[\"rights\"],\"aud\":\"inbox\",\"exp\":1999999999}", "other")
+        for bad in ["person=lee; group=rights", "{\"sub\":\"lee\",\"groups\":[\"rights\"]}", late, forged, "$lee,$forged", ","] {
+            assert web(mut a, gate, sent("GET /apps/notes/Note('a')", "$ann\r\nX-Temper-Also-Authorize: $bad", "")).status == 401
+        }
+        // An answer that keeps coming ends with the first of the tokens.
+        let watch = Request { method: "GET", path: "/apps/notes/stream", headers: [("Authorization", "Bearer ${ann.replace("Authorization: Bearer ", "")}"), ("X-Temper-Also-Authorize", lee.clone())], body: [], keep_alive: true }
+        let .Ok(admitted) = gate.check(watch, 0) else { std.test.fail_msg("the tokens are good"); return }
+        assert admitted.until_ms == .Some(1_999_999_999_000) && admitted.caller.also.len() == 1
+    }
+}
+
+// ---- Roles
+
+test "an agent is allowed nothing but by the roles it was hired for" {
+    assert says(",\"agent\":\"a1\",\"roles\":[\"owner\",\"judge\"],\"hired_roles\":[\"judge\",\"scribe\"]")?.only_roles == .Some(["judge", "scribe"])
+    assert says(",\"allowed_roles\":\"owner, judge\",\"hired_roles\":[\"judge\"]")?.only_roles == .Some(["judge"]) && says("")?.only_roles.is_none()
+    // A cap with nothing in it allows nothing, and one that can't be read is no token.
+    assert says(",\"allowed_roles\":[]")?.only_roles == .Some([]) && says(",\"hired_roles\":null")?.only_roles == .Some([])
+    // `"all"` is what a token that caps nothing says, and only under this name.
+    assert says(",\"only_roles\":\"all\"")?.only_roles.is_none() && says(",\"only_roles\":[\"judge\"]")?.only_roles == .Some(["judge"])
+    assert says(",\"hired_roles\":\"all\"")?.only_roles == .Some(["all"])
+    assert (try says(",\"roles\":[\"owner\"],\"allowed_roles\":7")).is_err()
+    let source = provide { std.sys.Host } { fixture("notes")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        write_notes(mut a, source)
+        for (hired, writes, reads) in [
+            ("", 200u64, 200u64)
+            (",\"hired_roles\":[\"scribe\"]", 200, 200)
+            (",\"hired_roles\":[\"judge\"]", 403, 200)
+            // A role it was hired for and its person does not hold is no role, and the person's groups are not the agent's.
+            (",\"hired_roles\":[\"editor\"]", 403, 403)
+            (",\"hired_roles\":[]", 403, 403)
+        ] {
+            let agent = "Authorization: Bearer ${token(HS256, "{\"sub\":\"kim\",\"agent\":\"a1\",\"roles\":[\"owner\",\"scribe\",\"judge\"],\"groups\":[\"lefts\"],\"aud\":\"inbox\",\"exp\":2000000000$hired}", "k")}"
+            let made = web(mut a, gate_of("k"), sent("POST /apps/notes/Note('n${hired.len()}')/App.write", agent, "{\"title\":\"x\",\"mark\":1}"))
+            std.test.assert_eq("writes with $hired", made.status, writes)
+            std.test.assert_eq("reads with $hired", web(mut a, gate_of("k"), sent("GET /apps/notes/Note('a')", agent, "")).status, reads)
+            std.test.assert_eq("lists with $hired", web(mut a, gate_of("k"), sent("GET /apps/notes/Note", agent, "")).status, reads)
+        }
+        // Not even an owner's agent retires the automaton, once it is hired for a role.
+        let owners = "\"sub\":\"rita\",\"agent\":\"a1\",\"roles\":[\"owner\"],\"aud\":\"inbox\",\"exp\":2000000000"
+        let retire = "DELETE /apps/notes"
+        assert web(mut a, gate_of("k"), sent(retire, "Authorization: Bearer ${token(HS256, "{$owners,\"hired_roles\":[\"owner\"]}", "k")}", "")).status == 403
+        assert web(mut a, gate_of("k"), sent(retire, "Authorization: Bearer ${token(HS256, "{$owners}", "k")}", "")).status == 200
+    }
+}
+
+test "a role holds for the records a rule about the record gives it" {
+    let source = provide { std.sys.Host } { fixture("notes")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        write_notes(mut a, source)
+        // Every scribe may seal, but only the note that they wrote.
+        assert web(mut a, Gate {}, sent("POST /apps/notes/Note('a')/App.seal", "X-Caller-Person: lee\r\nX-Caller-Role: scribe", "{}")).status == 403
+        assert web(mut a, Gate {}, sent("POST /apps/notes/Note('a')/App.seal", SCRIBE, "{}")).status == 200
+    }
+}

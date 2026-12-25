@@ -251,10 +251,87 @@ test "a move that breaks a step rule is found by its last step" {
 
 test "a move of the timer's comes from no person" {
     let guarded = changed(NOTES, "require(t.kind == \"list\", \"Only a list is locked.\")", "require(by_timer(c), \"Time locks it.\")")
-    let source = changed(guarded, "{ ...t, phase: Locked }", "{ ...t, phase: Locked, editor: acting_for(c) }")
-    let refused = admit_quint(changed(source, "n.editor == n.owner", "is_some(n.editor)"), 1, AdmitConfig.default())
+    let edited = changed(guarded, "{ ...t, phase: Locked }", "{ ...t, phase: Locked, editor: acting_for(c) }")
+    let source = changed(edited, "n.editor == n.owner", "is_some(n.editor)")
+    let timer = "  pure val status_timers: List[StatusTimer[Phase]] = [{ name: \"old\", while_in: Open, after: seconds(5), fires: \"lock\" }]\n"
+    let timed = changed(source, "  pure def write_guard", "$timer  pure def write_guard")
+    let refused = admit_quint(timed, 1, AdmitConfig.default())
     let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("not found broken"); return }
     assert [s.cause for s in found.trace] == [temper_ir.Cause.ByRequest, .ByTimer]
+
+    // Without the timer nothing ever locks a note, and the sheet says what the rule rests on.
+    let .Some(a) = admitted(source) else { return }
+    assert a.proofs[0].real_runs && a.proofs[0].unreachable_moves == ["lock", "shred"]
+    assert a.proofs[0].rules.all { r => !r.exhaustive }
+    assert a.advisories.any { line => line.contains("the rule owner_edits would break if `lock` came") }
+}
+
+/// A rule of Bin's that breaks if a Lid sends it a weight of 0 or less.
+priv const BINS: str = r#"
+module lid_record {
+  import temper.* from "./temper"
+  type BinId = Id
+  type Phase = | Shut
+  type Row = { phase: Phase, weight: int, bin: BinId }
+  type Msg = DoPress({ weight: int })
+  type Ask = NoAsks
+  type AddIn = { weight: int, bin: BinId }
+  pure val record: RecordDecl = { name: "Lid", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [{ name: "add", from: FirstMove }, { name: "lean", from: Statuses([Shut]) }]
+  pure def add_guard(i: AddIn, c: Ctx): bool = require(i.weight > 0, "A lid weighs something.")
+  pure def add_apply(i: AddIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { phase: Shut, weight: i.weight, bin: i.bin }, follow: [] }
+  pure def lean_guard(t: Row, i: NoInput, c: Ctx): bool = true
+  pure def lean_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: t, follow: [SendToRecord({ to: t.bin, record: "Bin", msg: DoPress({ weight: t.weight }), paths: no_paths })],
+  }
+}
+module bin_record {
+  import temper.* from "./temper"
+  type Phase = Empty | Pressed
+  type Row = { phase: Phase, weight: int }
+  type Msg = NoMsgs
+  type Ask = NoAsks
+  type PressIn = { weight: int }
+  pure val record: RecordDecl = { name: "Bin", status: "phase" }
+  pure val moves: List[MoveDecl[Phase]] = [{ name: "add", from: FirstMove }, { name: "press", from: Statuses([Empty, Pressed]) }]
+  pure def add_guard(i: NoInput, c: Ctx): bool = true
+  pure def add_apply(i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { phase: Empty, weight: 0 }, follow: [] }
+  pure def press_guard(t: Row, i: PressIn, c: Ctx): bool = require(by_message(c), "A lid presses it.")
+  pure def press_apply(t: Row, i: PressIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { phase: Pressed, weight: i.weight }, follow: [] }
+  val pressed_weighs: bool = rule(every(bin_record_rows, b => b.phase != Pressed or b.weight > 0), "A pressed bin holds a weight.")
+}
+module bins {
+  import temper.* from "./temper"
+  import lid_record as lid_record
+  import bin_record as bin_record
+  pure val roles: List[str] = ["owner"]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppGiveGrant), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppTakeGrant), when: Always },
+    { decide: Permit, who: CallerPerson, what: MovesOf({ record: "Lid", moves: ["add", "lean"] }), when: Always },
+    { decide: Permit, who: CallerPerson, what: MovesOf({ record: "Bin", moves: ["add", "press"] }), when: Always },
+  ]
+}
+"#
+
+test "a rule that only a message breaks is broken where a record sends that message, and not where none does" {
+    let bins = admitted(BINS)
+    assert bins.is_some()
+    let .Some(a) = bins else { return }
+    let bin = a.proofs[1]
+    assert bin.record_name == "Bin" && bin.real_runs && bin.reachable_moves == ["add", "press"]
+    assert has_line(format_admit_sheet(a), "    Real runs only: a rule breaks if a message, a timer or an answer comes that nothing set off")
+
+    let light = changed(BINS, "require(i.weight > 0, \"A lid weighs something.\")", "true")
+    let .Err(.RuleViolated(found)) = admit_quint(light, 1, AdmitConfig.default()) else { std.test.fail_msg("not found broken"); return }
+    assert found.rule_name == "pressed_weighs"
+    assert [s.move_name.clone() for s in found.trace] == ["add", "press"]
+
+    // What another automaton says is not known, so it may say anything.
+    let open = changed(BINS, "{ decide: Permit, who: CallerPerson, what: MovesOf({ record: \"Bin\"", "{ decide: Permit, who: CallerApp, what: MovesOf({ record: \"Bin\", moves: [\"press\"] }), when: Always },\n    { decide: Permit, who: CallerPerson, what: MovesOf({ record: \"Bin\"")
+    assert admit_quint(open, 1, AdmitConfig.default()) is .Err(.RuleViolated(_))
 }
 
 test "an input that gets to a rule through another field takes more than one value" {

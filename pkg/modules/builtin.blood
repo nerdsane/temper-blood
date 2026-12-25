@@ -5,6 +5,21 @@
 ///   the body with a line break between them.
 /// - **In.** That same signature is believed, and so is `X-Signature-256: sha256=<hex>`, which covers the
 ///   body alone. Any of the route's keys may have made it, so that a key can be changed without a gap.
+///
+/// A door's `params` say it another way, and then only what they say is done. A parameter that is not here
+/// is one that only the automaton's own module knows, so the request is neither signed nor checked.
+///
+/// | Out, for each key `k` | |
+/// | --- | --- |
+/// | `header_k` | the header the key goes in |
+/// | `hmac_k` | the header that the HMAC-SHA256 of the body under the key goes in, in hex |
+/// | `prefix_k` | what stands before either, such as `Bearer ` |
+///
+/// | In | |
+/// | --- | --- |
+/// | `header` | the header that is checked |
+/// | `prefix` | what its value starts with |
+/// | `digest` | `sha256` or `sha1`, for that HMAC of the body in hex. Without it the header holds the key itself |
 namespace temper_modules
 
 pub const TEMPER_SIGNATURE: str = "X-Temper-Signature"
@@ -40,6 +55,57 @@ pub fn verify_builtin(req: WireRequest, keys: Map<str, str>) -> VerifyOutcome {
     let body: str = if req.body.trim().is_empty() { "{}" } else { req.body.clone() }
     let .Some(inputs_json) = object_text(body) else { return turned_away("the request is signed, but its body is not a JSON object") }
     VerifyOutcome { ok: true, reason: "", inputs_json }
+}
+
+/// Sign a request as the door's `params` say, or as any other where there are none.
+pub fn sign_by_params(module: str, req: WireRequest, keys: Map<str, str>, params: Map<str, str>) -> SignedRequest fails { ModuleError } {
+    if params.is_empty() { return sign_builtin(module, req, keys)? }
+    let headers = [h.clone() for h in req.headers]
+    for name in params.keys_view() {
+        let parts = name.split("_")
+        let key_name = std.text.join(parts.slice(1, parts.len()), "_")
+        let key = keys.lookup(key_name) ?? ""
+        // Anyone can sign with an empty key.
+        if key.is_empty() || !(parts[0] is "header" | "hmac" | "prefix") { fail .NotConfigured { module: module.clone(), why: "the parameter `$name` needs the automaton's own module" } }
+        if parts[0] == "prefix" { continue }
+        let said: str = if parts[0] == "header" { key } else { std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(req.body))) }
+        headers.push(Header { name: params.lookup(name) ?? "", value: "${params.lookup("prefix_$key_name") ?? ""}$said" })
+    }
+    let signed = SignedRequest { method: req.method.clone(), path: req.path.clone(), headers, body: req.body.clone() }
+    if !is_sendable(signed) { fail .ExecutionFailed { module: module.clone(), why: "the request or a key has a character that no request may carry" } }
+    signed
+}
+
+/// Check an incoming request as the door's `params` say, or as any other where there are none.
+pub fn verify_by_params(module: str, req: WireRequest, keys: Map<str, str>, params: Map<str, str>) -> VerifyOutcome fails { ModuleError } {
+    if params.is_empty() { return verify_builtin(req, keys) }
+    let digest = params.lookup("digest")
+    for name in params.keys_view() {
+        if !(name is "header" | "prefix" | "digest") || digest is .Some(kind) && !(kind is "sha256" | "sha1") || params.lookup("header").is_none() {
+            fail .NotConfigured { module: module.clone(), why: "its parameters need the automaton's own module" }
+        }
+    }
+    let .Some(value) = header_of(req, params.lookup("header") ?? "") else { return turned_away("the request has no signature") }
+    let before = params.lookup("prefix") ?? ""
+    if !value.starts_with(before) { return turned_away("the request's signature does not hold") }
+    let said = value[before.len()..value.len()].clone()
+    let holds = false
+    for name in keys.keys_view() {
+        let key = keys.lookup(name) ?? ""
+        // Anyone can sign with an empty key.
+        if key.is_empty() { continue }
+        let want = if digest is .Some(kind) { digest_of(kind, key, req.body) } else { key }
+        if std.crypto.ct_eq(std.bytes.of_str(said), std.bytes.of_str(want)) { holds = true }
+    }
+    if !holds { return turned_away("the request's signature does not hold") }
+    let .Some(inputs_json) = object_text(req.body) else { return turned_away("the request is signed, but its body is not a JSON object") }
+    VerifyOutcome { ok: true, reason: "", inputs_json }
+}
+
+/// The HMAC of `body` under `key`, in hex.
+priv fn digest_of(kind: str, key: str, body: str) -> str {
+    let (k, b) = (std.bytes.of_str(key), std.bytes.of_str(body))
+    if kind == "sha1" { std.enc.hex_str(std.crypto.hmac_sha1(k, b)) } else { std.enc.hex_str(std.crypto.hmac_sha256(k, b)) }
 }
 
 priv fn turned_away(reason: str) -> VerifyOutcome { VerifyOutcome { ok: false, reason: reason.clone(), inputs_json: "{}" } }

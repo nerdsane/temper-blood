@@ -137,7 +137,7 @@ test "arena.qnt reads in full: how its moves start, their names for callers, cas
         let .Some(copied) = game.find_wire_move("Import") else { std.test.fail_msg("no import"); return }
         assert copied.name == "copy_in" && copied.from is .Imported
         assert game.find_wire_move("Fire").is_some() && game.find_wire_move("open").is_some()
-        assert game.timers[0].wait.is_some()
+        assert game.timers[0].when is .WaitFromRecord(_)
         let .Some(shoot) = game.find_move("shoot") else { std.test.fail_msg("no shot"); return }
         let .SendToRecord { paths, target_record, .. } = shoot.follow[0] else { std.test.fail_msg("no send"); return }
         assert target_record == "Hall" && paths.applied == ["win", "pass_turn"] && paths.failed == ["time_out"]

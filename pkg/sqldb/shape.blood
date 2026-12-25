@@ -25,12 +25,7 @@ priv fn shape_app(name: str, text: str) -> Option<temper_ir.AppIr> {
     let records = root.get("records")?
     let each = records.elems()
     while each.next(records) is .Some(n) {
-        let fields: Vec<temper_ir.FieldDecl> = []
-        let pairs = n.get("fields")?
-        let each_field = pairs.elems()
-        while each_field.next(pairs) is .Some(pair) {
-            fields.push(temper_ir.FieldDecl { name: pair.at(0)?.as_str()?, ty: type_of(pair.at(1)?)? })
-        }
+        let fields = fields_of(n.get("fields")?)?
         app.records.push(temper_ir.RecordIr {
             module_name: "",
             name: n.get("name")?.as_str()?,
@@ -47,6 +42,14 @@ priv fn shape_app(name: str, text: str) -> Option<temper_ir.AppIr> {
         })
     }
     .Some(app)
+}
+
+/// Fields from their pairs of a name and a type.
+priv fn fields_of(pairs: std.json.DocNode) -> Option<Vec<temper_ir.FieldDecl>> {
+    let fields: Vec<temper_ir.FieldDecl> = []
+    let each = pairs.elems()
+    while each.next(pairs) is .Some(pair) { fields.push(temper_ir.FieldDecl { name: pair.at(0)?.as_str()?, ty: type_of(pair.at(1)?)? }) }
+    .Some(fields)
 }
 
 priv fn texts_of(n: std.json.DocNode) -> Option<Vec<str>> {
@@ -66,6 +69,8 @@ priv fn type_json(ty: temper_ir.FieldType) -> str {
         .TUser => "\"user\"",
         .TTime => "\"time\"",
         .TMillis => "\"millis\"",
+        .TBlob => "\"blob\"",
+        .TRecord(fields) => object([("record", array([array([std.json.encode(f.name), type_json(f.ty)]) for f in fields]))]),
         .TId(record) => object([("id", std.json.encode(record))]),
         .TOpt(inner) => object([("opt", type_json(inner))]),
         .TList(item) => object([("list", type_json(item))]),
@@ -89,6 +94,7 @@ priv fn type_of(n: std.json.DocNode) -> Option<temper_ir.FieldType> {
             "user" => .Some(.TUser),
             "time" => .Some(.TTime),
             "millis" => .Some(.TMillis),
+            "blob" => .Some(.TBlob),
             _ => .None,
         }
     }
@@ -110,6 +116,7 @@ priv fn type_of(n: std.json.DocNode) -> Option<temper_ir.FieldType> {
             }
             .Some(.TSum { name: of.at(0)?.as_str()?, cases })
         },
+        "record" => .Some(.TRecord(fields_of(of)?)),
         _ => .None,
     }
 }

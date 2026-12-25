@@ -14,6 +14,8 @@ pub struct Gate {
     pub es256_key: Option<Vec<u8>> = .None,
     /// The audience those tokens have to be for.
     pub audience: Option<str> = .None,
+    /// Who those tokens have to be from.
+    pub issuer: Option<str> = .None,
 }
 
 /// A caller the gate lets in, and when their token ends.
@@ -24,8 +26,75 @@ pub struct Admitted { pub caller: Caller, pub until_ms: Option<u64> = .None }
 @derive(Eq, Show)
 pub struct BadToken { why: str }
 
+/// The header that names who else has to be allowed what a read shows, one or more of them.
+priv const ALSO: str = "X-Temper-Also-Authorize"
+
 /// Let a request in, or say why not.
 pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> {
+    let asked = [value.trim().clone() for (name, value) in r.headers if is_header(name, ALSO)]
+    if asked.is_empty() { return g.check_caller(r, now_ms) }
+    // Passed over, it would let through more than was asked for.
+    if r.method != "GET" { return .Err(Refusal { status: 400, reason: "only a read takes `$ALSO`", code: "also_authorize_read_only", names: ALSO.clone() }.answer()) }
+    let admitted = match g.check_caller(r, now_ms) { .Ok(a) => a.clone(), .Err(answer) => return .Err(answer.clone()) }
+    for text in asked {
+        let others = g.others_in(text, now_ms) catch { BadToken { why } => return .Err(Refusal { status: 401, reason: "`$ALSO`: $why", names: ALSO.clone() }.answer()) }
+        for other in others {
+            // An answer may keep coming, and it ends with the first of the tokens.
+            if other.until_ms is .Some(end) { admitted.until_ms = .Some(std.num.min(end, admitted.until_ms ?? end)) }
+            admitted.caller.also.push(other.caller.clone())
+        }
+    }
+    .Ok(admitted)
+}
+
+/// Those one `X-Temper-Also-Authorize` header names. Where callers prove themselves with tokens it holds
+/// tokens, with commas between them. Elsewhere it holds a JSON object with a token's claims, or a list of
+/// those, or `person=kim; group=staff` with the names of the `X-Caller-*` headers.
+priv fn Gate.others_in(g: Gate, text: str, now_ms: u64) -> Vec<Admitted> fails { BadToken } {
+    let all: Vec<Admitted> = []
+    if g.jwt_secret.is_some() || g.es256_key.is_some() {
+        for part in text.split(",") {
+            let words = [w.clone() for w in part.split(" ") if !w.is_empty()]
+            if words.is_empty() || words.len() > 2 || words.len() == 2 && !std.text.eq_ignore_ascii_case(words[0], "Bearer") { fail BadToken { why: "it should hold a token" } }
+            all.push(g.read_token(words[words.len() - 1], now_ms)?)
+        }
+    } else if text.starts_with("{") || text.starts_with("[") {
+        let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail BadToken { why: "it is not JSON" } }
+        let root = doc.root()
+        if root.is_object() { all.push(Admitted { caller: described(root)? }); return all }
+        let each = root.elems()
+        while each.next(root) is .Some(item) {
+            if !item.is_object() { fail BadToken { why: "it should hold JSON objects" } }
+            all.push(Admitted { caller: described(item)? })
+        }
+    } else {
+        let c = Caller {}
+        for part in text.split(";") {
+            let at = std.text.find(part, "=") catch { std.NotFound => fail BadToken { why: "it should say `person=..; role=..`" } }
+            let said: str = part[at + 1..part.len()].trim().clone()
+            match part[0..at].trim() {
+                "person" => { c.person = .Some(said) },
+                "agent" => { c.agent = .Some(said) },
+                "agent_kind" => { c.agent_kind = .Some(said) },
+                "role" | "roles" => c.roles.append_cloned(names_in(said)),
+                "group" | "groups" => c.groups.append_cloned(names_in(said)),
+                other => fail BadToken { why: "a caller has no `$other`" },
+            }
+        }
+        all.push(Admitted { caller: c })
+    }
+    if all.is_empty() { fail BadToken { why: "it names nobody" } }
+    all
+}
+
+/// A caller as JSON that nobody signed: a token's claims, where `person` is as good as `sub`.
+priv fn described(claims: std.json.DocNode) -> Caller fails { BadToken } {
+    let c = claimed(claims)?
+    if c.person.is_none() { c.person = text_claim(claims, "person")? }
+    c
+}
+
+priv fn Gate.check_caller(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> {
     // A door's sender signs the body instead.
     if r.path.starts_with("/hooks/") { return .Ok(Admitted { caller: Caller {} }) }
     let bearer = bearer_of(r)
@@ -38,11 +107,18 @@ pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> 
     if has_token { return .Ok(Admitted { caller: Caller {} }) }
     let .Some(given) = bearer else {
         // Nothing but the node's own rule guards a new automaton, because it has no policy to ask yet.
-        // The path is compared as `route` reads it, so that no spelling of it gets by.
-        let needs_token = writes && (g.token.is_some() || percent_decode(r.path) is .Some("/automatons" | "/apps"))
+        let needs_token = writes && (g.token.is_some() || deploys_new(r.path))
         return if needs_token { .Err(Answer.refuse(401, "this needs an Authorization Bearer token")) } else { .Ok(Admitted { caller: Caller {} }) }
     }
     .Ok(g.read_token(given, now_ms) catch { BadToken { why } => return .Err(Answer.refuse(401, why)) })
+}
+
+/// Whether a POST to this path deploys a new automaton. The path is read as `route` reads it, so that no
+/// spelling of it gets by.
+priv fn deploys_new(path: str) -> bool {
+    let parts = [percent_decode(part) ?? "" for part in path.split("/")]
+    let at: u64 = if parts.len() > 3 && parts[1] == "tenants" { 3 } else { 1 }
+    parts.len() == at + 1 && is_automatons(parts[at])
 }
 
 priv fn bearer_of(r: Request) -> Option<str> {
@@ -124,7 +200,15 @@ pub fn Gate.read_token(g: Gate, token: str, now_ms: u64) -> Admitted fails { Bad
     if now >= exp { fail BadToken { why: "the token has expired" } }
     if time_claim(claims, "nbf")? is .Some(from) && now < from { fail BadToken { why: "the token is not valid yet" } }
     if g.audience is .Some(wanted) && !is_for(claims, wanted) { fail BadToken { why: "the token is for another audience" } }
-    let caller = Caller {
+    if g.issuer.is_some() && text_claim(claims, "iss")? != g.issuer { fail BadToken { why: "the token is from another issuer" } }
+    let caller = claimed(claims)?
+    // A time past the year 9999 is no end at all.
+    Admitted { caller, until_ms: if exp < 253_402_300_800_000.0 { .Some(exp.to_u64()) } else { .None } }
+}
+
+/// The caller that `claims` speak of.
+priv fn claimed(claims: std.json.DocNode) -> Caller fails { BadToken } {
+    let c = Caller {
         person: text_claim(claims, "sub")?,
         // UniKon names a program that acts for `sub` in `client_id`. Passed over, it would pass for the person.
         agent: either_claim(claims, "agent", "client_id")?,
@@ -132,8 +216,16 @@ pub fn Gate.read_token(g: Gate, token: str, now_ms: u64) -> Admitted fails { Bad
         roles: names_claim(claims, "roles")?,
         groups: names_claim(claims, "groups")?,
     }
-    // A time past the year 9999 is no end at all.
-    Admitted { caller, until_ms: if exp < 253_402_300_800_000.0 { .Some(exp.to_u64()) } else { .None } }
+    // An agent is allowed nothing but by the roles it was hired for, whatever else its token gives it.
+    for cap in ["allowed_roles", "hired_roles", "only_roles"] {
+        if claims.get(cap).is_none() { continue }
+        // A helper that does all its person does says so by this one word.
+        if cap == "only_roles" && claims.get(cap) is .Some(n) && n.as_str() == .Some("all") { continue }
+        let hired = names_claim(claims, cap)?
+        if c.only_roles is .Some(before) { hired.retain { role => before.contains(role) } }
+        c.only_roles = .Some(hired)
+    }
+    c
 }
 
 priv fn unwrapped(part: str) -> Vec<u8> fails { BadToken } {
@@ -238,12 +330,16 @@ pub struct Check {
     pub decl: temper_ir.ModuleDecl,
     pub request: temper_modules.WireRequest,
     pub keys: Map<str, str>,
+    pub params: Map<str, str>,
+    /// Where the event's name is, and the moves to pick from, for a route that has them.
+    pub event_part: Option<temper_ir.RequestPart>,
+    pub moves: Vec<temper_ir.RouteMove>,
 }
 
 /// What it takes to check a request to one of the automaton's routes. Nothing in the body is read before.
 pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Result<Check, Unheard> {
     for d in app.doors {
-        let .RouteDoor { name, path, middleware, keys, target_record, target_move } = d else { continue }
+        let .RouteDoor { name, path, middleware, keys, target_record, target_move, params, event_id, moves } = d else { continue }
         if name != k.route && path != "/${k.route}" { continue }
         if keys.is_empty() { return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` names no key") }) }
         let its = keys_for(vault, keys) catch { NoSuchKey { key } =>
@@ -263,6 +359,9 @@ pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Resul
             decl,
             request: temper_modules.WireRequest { method: "POST", path: k.path.clone(), headers, body },
             keys: its,
+            params: params_map(params),
+            event_part: event_id.clone(),
+            moves: moves.clone(),
         })
     }
     .Err(Unheard { answer: Answer.refuse(404, "${app.name} has no route `${k.route}`") })
@@ -280,12 +379,62 @@ pub fn believe(c: Check, verdict: Result<temper_modules.VerifyOutcome, temper_mo
     }
     if !said.ok { return .Err(Unheard { answer: unsigned() }) }
     let doc = std.json.Doc.parse(said.inputs_json) catch { std.json.Bad { .. } => return .Err(Unheard { answer: unchecked(502) }) }
+    if !c.moves.is_empty() { return pick_move(c, doc.root()) }
     let .Some(id) = knock_id(doc.root(), c.event) else {
         return .Err(Unheard { answer: Answer.refuse(400, "the body's `id` or an X-Event-Id header should say which record this is for") })
     }
     let req_id: Option<str> = if c.event is .Some(event) { .Some("hook:${c.route}:$event") } else { .None }
     let place = Place { app: c.app.clone(), record: c.record.clone(), id }
     .Ok((place, .Hook { route: c.route.clone(), move_name: c.move_name.clone(), req_id, inputs: said.inputs_json.clone() }))
+}
+
+/// The first move whose conditions hold of the request, with the inputs it names. A request that none of
+/// them is for is heard and changes nothing.
+priv fn pick_move(c: Check, body: std.json.DocNode) -> Result<(Place, Command), Unheard> {
+    for m in c.moves {
+        if !m.when.all({ w => part_text_of(c, body, w.0) == .Some(w.1.clone()) }) { continue }
+        let id = part_text_of(c, body, m.id) ?? ""
+        if id.is_empty() { return .Err(Unheard { answer: Answer.refuse(400, "the request does not say which ${m.record} it is for") }) }
+        let inputs: Vec<(str, str)> = []
+        for (field, part) in m.inputs { if part_json(c, body, part) is .Some(value) { inputs.push((field.clone(), value)) } }
+        let event: str = match c.event_part {
+            .Some(part) => match part_text_of(c, body, part) {
+                .Some(text) if !text.is_empty() => text,
+                _ => return .Err(Unheard { answer: Answer.refuse(400, "the request does not say which event it is") }),
+            },
+            .None => std.enc.hex_str(std.hash.blake3(std.bytes.of_str(c.request.body))[0..16]),
+        }
+        let place = Place { app: c.app.clone(), record: m.record.clone(), id }
+        return .Ok((place, .Hook { route: c.route.clone(), move_name: m.move_name.clone(), req_id: .Some("hook:${c.route}:$event"), inputs: object(inputs) }))
+    }
+    .Err(Unheard { answer: Answer { status: 200, body: "{\"ok\":true,\"ignored\":true}" } })
+}
+
+/// The part of a request as JSON, if it has that part. A null says nothing.
+priv fn part_json(c: Check, body: std.json.DocNode, part: temper_ir.RequestPart) -> Option<str> {
+    match part {
+        .Header(name) => {
+            for h in c.request.headers { if is_header(h.name, name) { return .Some(std.json.encode(h.value)) } }
+            .None
+        },
+        .Body(pointer) => {
+            let steps = [s.replace("~1", "/").replace("~0", "~") for s in pointer.split("/")]
+            json_at(body, steps, 1)
+        },
+    }
+}
+
+/// What stands at the end of `steps`, from the step `i` on.
+priv fn json_at(node: std.json.DocNode, steps: Vec<str>, i: u64) -> Option<str> {
+    if i >= steps.len() { return if node.is_null() { .None } else { .Some(node.encode()) } }
+    let next = if node.is_array() { node.at((try std.num.parse_u64(steps[i])).ok()?)? } else { node.get(steps[i])? }
+    json_at(next, steps, i + 1)
+}
+
+/// The part of a request as text: a text without its quotes, and anything else as it is written in JSON.
+priv fn part_text_of(c: Check, body: std.json.DocNode, part: temper_ir.RequestPart) -> Option<str> {
+    let value = part_json(c, body, part)?
+    if (try std.json.decode<str>(value)) is .Ok(text) { .Some(text) } else { .Some(value) }
 }
 
 priv fn unsigned() -> Answer { Answer.refuse(401, "the request's signature is missing or does not hold") }

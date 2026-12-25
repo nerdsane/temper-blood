@@ -12,6 +12,8 @@ pub struct ListAsk {
     pub filter: str = "",
     pub orderby: str = "created asc",
     pub cursor: Option<str> = .None,
+    /// How many rows to leave out first. A cursor is of a page that came after those, so it counts only without one.
+    pub skip: u64 = 0,
     /// Only these fields, if any are named.
     pub select: Vec<str> = [],
 }
@@ -37,6 +39,10 @@ pub fn ListAsk.parse(query: str) -> Result<ListAsk, Answer> {
             },
             "$$filter" => { ask.filter = value },
             "$$orderby" => { if !value.trim().is_empty() { ask.orderby = value } },
+            "$$skip" => {
+                let .Some(n) = (try std.num.parse_u64(value)).ok() else { return .Err(bad_option("$$skip", "`$$skip` should be a whole number")) }
+                ask.skip = n
+            },
             // Either `next` itself or the cursor in it.
             "$$cursor" | "$$skiptoken" => {
                 let cursor: str = if value.starts_with(NEXT) { value[NEXT.len()..value.len()].clone() } else { value }
@@ -81,8 +87,9 @@ priv fn page_json(rec: temper_ir.RecordIr, page: temper_sqldb.ListPage, select: 
     std.json.encode(Page { rows: array(rows), next, count: page.count })
 }
 
-/// Whether some statement lets this caller read some record of the type.
+/// Whether some statement lets this caller read some record of the type, and one each of those they read for.
 priv fn may_read_some(app: temper_ir.AppIr, rec: temper_ir.RecordIr, caller: Caller) -> bool {
-    let ctx = caller.ctx(0, "")
-    app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, .. } && record == rec.name && temper_policy.who_matches(s.who, ctx) }
+    caller.readers(0, "").all { ctx =>
+        app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, .. } && record == rec.name && temper_policy.who_permits(s.who, ctx) }
+    }
 }

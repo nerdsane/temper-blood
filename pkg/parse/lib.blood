@@ -16,6 +16,11 @@ pub fn parse_quint(source: str, version: u64) -> Result<temper_ir.AppIr, ParseEr
     try { lower_app(parse_file(source)?, version)? }
 }
 
+/// Reads a Blood spec, `app <name> { .. }`, or a Quint file, whichever `source` is.
+pub fn parse_spec(source: str, version: u64) -> Result<temper_ir.AppIr, ParseError> {
+    if is_blood_spec(source) { parse_blood(source, version) } else { parse_quint(source, version) }
+}
+
 priv fn wrong(pos: Pos, message: str) -> ParseError {
     ParseError { line: pos.line, col: pos.col, message: message.clone() }
 }

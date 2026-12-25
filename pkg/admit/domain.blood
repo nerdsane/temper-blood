@@ -55,7 +55,7 @@ priv fn add_reads(pool: temper_ir.ExprPool, id: temper_ir.ExprId, mut reads: Rea
             .Lit(_) => reads.literals.push(at),
             .RowField(name) | .OldField(name) | .NewField(name) => { reads.fields.insert(name.clone()) },
             .InputField(name) => { reads.inputs.insert(name.clone()) },
-            .RowStatus | .OldStatus | .NewStatus | .CtxOwnId => {},
+            .RowStatus | .OldStatus | .NewStatus | .CtxOwnId | .CtxMintedId => {},
             .CtxActingFor | .CtxUser => { reads.caller_person = true },
             .CtxSender => { reads.sender = true },
             .CtxNow => { reads.clock = true },
@@ -64,6 +64,7 @@ priv fn add_reads(pool: temper_ir.ExprPool, id: temper_ir.ExprId, mut reads: Rea
             .CtxAgentKindIs(kind) => reads.agent_kinds.push(kind.clone()),
             .Unary { .. } | .Binary { .. } | .If { .. } | .OrElse { .. } => {},
             .Once { .. } | .Unwrap(_) | .MakeSum { .. } | .SumIs { .. } | .SumPayload { .. } | .Format { .. } | .AsText(_) | .Local { .. } => {},
+            .MakeRecord(_) | .RecordWith { .. } | .RecordField { .. } => {},
             _ => for part in operands { if pool.node(part) is .InputField(name) { reads.items.insert(name.clone()) } },
         }
         todo.append_copy(operands)
@@ -122,22 +123,26 @@ priv fn divides(pool: temper_ir.ExprPool, id: temper_ir.ExprId) -> bool {
 }
 
 /// What decides whether `mv` is made and what it leaves in the fields of `live`.
-priv fn reads_of_move(pool: temper_ir.ExprPool, mv: temper_ir.MoveIr, live: Set<str>) -> Reads {
+priv fn reads_of_move(pool: temper_ir.ExprPool, mv: temper_ir.MoveIr, live: Set<str>, wanted: Set<str>) -> Reads {
     let reads = no_reads()
     for g in mv.guards { add_reads(pool, g.expr, mut reads) }
     if mv.next_status is .Some(id) { add_reads(pool, id, mut reads) }
     for u in mv.updates { if live.contains(u.field) || divides(pool, u.expr) { add_reads(pool, u.expr, mut reads) } }
-    add_follow_reads(pool, mv.follow, mut reads)
+    add_follow_reads(pool, mv.follow, wanted, mut reads)
     reads
 }
 
-priv fn add_follow_reads(pool: temper_ir.ExprPool, follow: Vec<temper_ir.FollowOn>, mut reads: Reads) {
+/// `wanted` names the inputs of other records' moves that count, as `Task.close.by`.
+priv fn add_follow_reads(pool: temper_ir.ExprPool, follow: Vec<temper_ir.FollowOn>, wanted: Set<str>, mut reads: Reads) {
     for f in follow {
+        if f is .SendToRecord { target_record, move_name, inputs, .. } {
+            for a in inputs { if wanted.contains("$target_record.$move_name.${a.field}") { add_reads(pool, a.expr, mut reads) } }
+        }
         match f {
             .If { cond, then_f, else_f } => {
                 add_reads(pool, cond, mut reads)
-                add_follow_reads(pool, then_f, mut reads)
-                add_follow_reads(pool, else_f, mut reads)
+                add_follow_reads(pool, then_f, wanted, mut reads)
+                add_follow_reads(pool, else_f, wanted, mut reads)
             },
             .Intent { inputs, .. } | .ArmTimer { inputs, .. } | .SendToRecord { inputs, .. }
             | .SendToApp { inputs, .. } | .CallOutside { inputs, .. } | .RunModule { inputs, .. } => {
@@ -195,17 +200,10 @@ priv fn caller_at(p: MovePlan, c: u64, now_ms: i64) -> Option<temper_ir.Ctx> {
 
 /// A plan for each of the record's moves, in their order. An input that ends up only in fields no
 /// condition reads can change nothing a rule sees, so one value stands for all of them.
-priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<MovePlan> {
+priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr, real: Option<Real> = .None) -> Vec<MovePlan> {
     let rules = no_reads()
     for r in rules_of(app, rec) { add_reads(app.exprs, r.expr, mut rules) }
-    let live = rules.fields.clone()
-    let reads: Vec<Reads> = []
-    loop {
-        let known = live.len()
-        reads = [reads_of_move(app.exprs, m, live) for m in rec.moves]
-        for r in reads { for f in r.fields.items_view() { live.insert(f.clone()) } }
-        if live.len() == known { break }
-    }
+    let reads = reads_of_record(app, rec, if real is .Some(known) { known.wanted.clone() } else { Set.new<str>() })
     let spans = Set.new<temper_ir.ExprId>()
     add_spans(app.exprs, rec, rules, mut spans)
     for r in reads { add_spans(app.exprs, rec, r, mut spans) }
@@ -222,12 +220,25 @@ priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<MovePla
     let plans: Vec<MovePlan> = []
     for i in 0..rec.moves.len() {
         let mv = rec.moves[i]
-        let callers = [c.clone() for c in callers_for(reads[i], rules, clocks) if !turned_away(app.exprs, mv, c)]
+        let callers = [c.clone() for c in callers_for(reads[i], rules, clocks, real.is_some()) if !turned_away(app.exprs, mv, c)]
         let plan = plan_inputs(app.exprs, rec, rec.moves[i], reads[i], literals, callers)
         plan.timeless = !reads[i].clock && !rules.clock
         plans.push(plan)
     }
     plans
+}
+
+/// What counts in each of the record's moves, in their order.
+priv fn reads_of_record(app: temper_ir.AppIr, rec: temper_ir.RecordIr, wanted: Set<str>) -> Vec<Reads> {
+    let rules = no_reads()
+    for r in rules_of(app, rec) { add_reads(app.exprs, r.expr, mut rules) }
+    let live = rules.fields.clone()
+    loop {
+        let known = live.len()
+        let reads = [reads_of_move(app.exprs, m, live, wanted) for m in rec.moves]
+        for r in reads { for f in r.fields.items_view() { live.insert(f.clone()) } }
+        if live.len() == known { return reads }
+    }
 }
 
 /// Adds the values `reads` names. A length of time only moves the clock on, so it is left out.
@@ -249,8 +260,8 @@ priv fn rules_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<temper_ir
 /// One caller for each kind the move or a step rule tells apart: the causes named and one that
 /// isn't, two people where the person counts, and an agent of each kind named and one that isn't.
 /// Only a move that isn't a request can come from the platform. Where the time counts, each comes at
-/// every one of `times`.
-priv fn callers_for(reads: Reads, rules: Reads, times: Vec<i64>) -> Vec<temper_ir.Ctx> {
+/// every one of `times`. With `every_cause` each cause has its own callers, named or not.
+priv fn callers_for(reads: Reads, rules: Reads, times: Vec<i64>, every_cause: bool) -> Vec<temper_ir.Ctx> {
     let kinds = reads.agent_kinds.clone()
     for k in rules.agent_kinds { kinds.push(k.clone()) }
     let by_person = reads.caller_person || rules.caller_person
@@ -263,7 +274,7 @@ priv fn callers_for(reads: Reads, rules: Reads, times: Vec<i64>) -> Vec<temper_i
     let out: Vec<temper_ir.Ctx> = []
     let tried_unnamed = false
     for cause in [temper_ir.Cause.ByRequest, .ByTimer, .ByEffectAnswer, .ByIntent, .ByMessage] {
-        if !reads.causes.contains(cause) && !rules.causes.contains(cause) {
+        if !every_cause && !reads.causes.contains(cause) && !rules.causes.contains(cause) {
             if tried_unnamed { continue }
             tried_unnamed = true
         }
@@ -446,6 +457,7 @@ priv fn values_of(
         .TStatus => [temper_ir.Value.VStatus(s.clone()) for s in statuses],
         .TId(_) => [.VId("id1"), .VId("id2")],
         .TUser => [.VUser("u1"), .VUser("u2")],
+        .TBlob => [.VStr("file1"), .VStr("file2")],
         .TTime => [.VTime(NOW_MS), .VTime(0), .VTime(2 * NOW_MS)],
         .TOpt(inner) => {
             let held = [temper_ir.Value.VSome(v.clone()) for v in values_of(inner, statuses, literals)]
@@ -475,6 +487,20 @@ priv fn values_of(
                 let carried = values_of(held, statuses, literals)
                 carried.truncate(2)
                 for v in carried { all.push(.VSum { tag: c.tag.clone(), payload: .Some(v.clone()) }) }
+            }
+            return all
+        },
+        .TRecord(fields) => {
+            // The plainest value of each field, then each other value in its turn.
+            let domains = [values_of(f.ty, statuses, literals) for f in fields]
+            let plain = [temper_ir.FieldVal { name: fields[i].name.clone(), value: domains[i][0].clone() } for i in 0..fields.len()]
+            let all: Vec<temper_ir.Value> = [temper_ir.Value.record(plain.clone())]
+            for i in 0..fields.len() {
+                for v in domains[i].slice(1, domains[i].len()) {
+                    let changed = plain.clone()
+                    changed[i].value = v.clone()
+                    all.push(temper_ir.Value.record(changed))
+                }
             }
             return all
         },

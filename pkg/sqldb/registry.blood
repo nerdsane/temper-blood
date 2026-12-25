@@ -7,7 +7,24 @@ priv const REGISTRY_FILE: str = "_registry"
 
 /// A deployed automaton, or with `deleted` one that is gone for good. `admitted_at` is when this version came.
 @derive(Eq, Show)
-pub struct Automaton { pub name: str, pub version: u64, pub bundle_hash: str, pub quint_source: str, pub admitted_at: i64, pub deleted: bool = false }
+pub struct Automaton {
+    pub name: str,
+    pub version: u64,
+    pub bundle_hash: str,
+    pub quint_source: str,
+    pub admitted_at: i64,
+    pub deleted: bool = false,
+    /// Whose automaton it is, or "" if whoever deployed it named no tenant.
+    pub tenant: str = "",
+    /// A JSON object with the source of each module that came as source. Like `quint_source`, only `find` reads it.
+    pub modules: str = "{}",
+    /// How often its surface was put there. Only `put_surface` changes it.
+    pub surface_version: u64 = 0,
+}
+
+/// The page an automaton shows. Each one that is put there has the next `version`.
+@derive(Eq, Show)
+pub struct Surface { pub body: str, pub content_type: str, pub version: u64, pub updated_at: i64 }
 
 pub linear struct SqliteRegistry { priv db: bsqlite.Database }
 
@@ -20,10 +37,33 @@ priv fn create_registry(dialect: Dialect) -> str {
     "CREATE TABLE IF NOT EXISTS ${registry_table(dialect)} (\n  \"name\" ${words(dialect, " PRIMARY KEY")},\n  \"version\" BIGINT NOT NULL,\n  \"bundle_hash\" $text,\n  \"quint_source\" $text,\n  \"admitted_at\" BIGINT NOT NULL,\n  \"deleted\" ${column_type(.TBool, dialect)} NOT NULL\n)"
 }
 
+/// The columns that came after the first registries were made, each with what an automaton has that never said.
+priv fn later_columns(dialect: Dialect) -> Vec<(str, str)> {
+    [
+        ("tenant", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("modules", "${words(dialect, " NOT NULL DEFAULT '{}'")}"),
+        ("surface", words(dialect)),
+        ("surface_type", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("surface_version", "BIGINT NOT NULL DEFAULT 0"),
+        ("surface_at", "BIGINT NOT NULL DEFAULT 0"),
+    ]
+}
+
+/// Make the registry's table, or give one that is there the columns it lacks.
+priv fn run_registry<E>(dialect: Dialect, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    let _ = ask(bare(create_registry(dialect)))?
+    let there: str = if dialect is .Sqlite { cell_text(ask(bare("SELECT \"sql\" FROM \"sqlite_master\" WHERE \"name\" = '__temper_automatons'"))?[0], 0)? } else { "" }
+    for (name, kind) in later_columns(dialect) {
+        // SQLite has no `IF NOT EXISTS` for a column.
+        if there.contains("\"$name\"") { continue }
+        let _ = ask(bare("ALTER TABLE ${registry_table(dialect)} ADD COLUMN ${if dialect is .Postgres { "IF NOT EXISTS " } else { "" }}\"$name\" $kind"))?
+    }
+}
+
 /// Every automaton, or the one of this name, without its source, by name.
 priv fn list_query(dialect: Dialect, only: Option<str>) -> SqlQuery {
     let w = Writer { dialect }
-    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\" FROM ${registry_table(dialect)}")
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", '{}' AS \"modules\", \"surface_version\" FROM ${registry_table(dialect)}")
     if only is .Some(name) {
         w.push(" WHERE \"name\" = ")
         w.bind(.Text(name.clone()))
@@ -39,7 +79,7 @@ priv fn first_automaton(rows: Vec<Vec<SqlParam>>) -> Option<Automaton> fails { S
 
 priv fn find_query(name: str, dialect: Dialect, lock: bool) -> SqlQuery {
     let w = Writer { dialect }
-    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"surface_version\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
     w.bind(.Text(name.clone()))
     if lock && dialect is .Postgres { w.push(" FOR UPDATE") }
     w.done()
@@ -49,33 +89,73 @@ priv fn read_automatons(rows: Vec<Vec<SqlParam>>) -> Vec<Automaton> fails { Stor
     let out: Vec<Automaton> = []
     for c in rows {
         let .Some(.VBool(deleted)) = from_param(c[5], .TBool) else { fail .Corrupt { what: "the registry" } }
-        out.push(Automaton { name: cell_text(c, 0)?, version: cell_int(c, 1)?.to_u64(), bundle_hash: cell_text(c, 2)?, quint_source: cell_text(c, 3)?, admitted_at: cell_int(c, 4)?, deleted })
+        out.push(Automaton {
+            name: cell_text(c, 0)?, version: cell_int(c, 1)?.to_u64(), bundle_hash: cell_text(c, 2)?, quint_source: cell_text(c, 3)?, admitted_at: cell_int(c, 4)?, deleted,
+            tenant: cell_text(c, 6)?, modules: cell_text(c, 7)?, surface_version: cell_int(c, 8)?.to_u64(),
+        })
     }
     out
 }
 
 /// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
+/// The tenant of one that is there stays too, and so does its surface until the automaton is deleted.
 priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> bool fails { StoreError, E } {
     let there = read_automatons(ask(find_query(a.name, dialect, true))?)?
-    let free = if there.is_empty() { was.is_none() } else { !there[0].deleted && was == .Some(there[0].version) }
+    let free = if there.is_empty() { was.is_none() } else { !there[0].deleted && was == .Some(there[0].version) && there[0].tenant == a.tenant }
     if !free { return false }
     let w = Writer { dialect }
-    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\") VALUES (")
-    let values: Vec<SqlParam> = [.Text(a.name.clone()), .Int(a.version.to_i64()), .Text(a.bundle_hash.clone()), .Text(a.quint_source.clone()), .Int(a.admitted_at), .Bool(a.deleted)]
+    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\") VALUES (")
+    let values: Vec<SqlParam> = [
+        .Text(a.name.clone()), .Int(a.version.to_i64()), .Text(a.bundle_hash.clone()), .Text(a.quint_source.clone()), .Int(a.admitted_at), .Bool(a.deleted),
+        .Text(a.tenant.clone()), .Text(a.modules.clone()),
+    ]
     for i in 0..values.len() {
         if i > 0 { w.push(", ") }
         w.bind(values[i].clone())
     }
-    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\"")
+    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
     let _ = ask(w.done())?
     true
+}
+
+/// Put a surface in place of the one that is there, and give its version. `.None` if there is no such automaton.
+priv fn run_put_surface<E>(dialect: Dialect, name: str, body: str, content_type: str, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<u64> fails { StoreError, E } {
+    let there = read_automatons(ask(find_query(name, dialect, true))?)?
+    if there.is_empty() || there[0].deleted { return .None }
+    let next = there[0].surface_version + 1
+    let w = Writer { dialect }
+    w.push("UPDATE ${registry_table(dialect)} SET \"surface\" = ")
+    w.bind(.Text(body.clone()))
+    w.push(", \"surface_type\" = ")
+    w.bind(.Text(content_type.clone()))
+    w.push(", \"surface_version\" = ")
+    w.bind(.Int(next.to_i64()))
+    w.push(", \"surface_at\" = ")
+    w.bind(.Int(now_ms))
+    w.push(" WHERE \"name\" = ")
+    w.bind(.Text(name.clone()))
+    let _ = ask(w.done())?
+    .Some(next)
+}
+
+priv fn surface_query(name: str, dialect: Dialect) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT \"surface\", \"surface_type\", \"surface_version\", \"surface_at\" FROM ${registry_table(dialect)} WHERE \"surface\" IS NOT NULL AND \"name\" = ")
+    w.bind(.Text(name.clone()))
+    w.done()
+}
+
+priv fn first_surface(rows: Vec<Vec<SqlParam>>) -> Option<Surface> fails { StoreError } {
+    if rows.is_empty() { return .None }
+    let c = rows[0]
+    .Some(Surface { body: cell_text(c, 0)?, content_type: cell_text(c, 1)?, version: cell_int(c, 2)?.to_u64(), updated_at: cell_int(c, 3)? })
 }
 
 // ---- In a file
 
 pub fn SqliteRegistry.open(dir: str) -> SqliteRegistry needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError } {
     std.sys.Fs.make_dir_all(dir) catch { _ => fail StoreError.Sqlite(.Io) }
-    let db = open_waiting("$dir/$REGISTRY_FILE.db", { mut d => try file_run<()>(mut d, "BEGIN IMMEDIATE", { mut c => try { let _ = ask_file(mut c, bare(create_registry(.Sqlite)))? } }) })?
+    let db = open_waiting("$dir/$REGISTRY_FILE.db", { mut d => try file_run<()>(mut d, "BEGIN IMMEDIATE", { mut c => try run_registry<StoreError>(.Sqlite, { q => ask_file(mut c, q)? }) }) })?
     SqliteRegistry { db: move db }
 }
 
@@ -97,11 +177,18 @@ pub fn SqliteRegistry.put(mut r: SqliteRegistry, a: Automaton, was: Option<u64>)
     file_run<bool>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_put<StoreError>(.Sqlite, a, was, { q => ask_file(mut c, q)? }) })?
 }
 
+/// Put a surface in place of the automaton's, and give its version. `.None` if there is no such automaton.
+pub fn SqliteRegistry.put_surface(mut r: SqliteRegistry, name: str, body: str, content_type: str, now_ms: i64) -> Option<u64> needs { std.sys.Fs } fails { StoreError } {
+    file_run<Option<u64>>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_put_surface<StoreError>(.Sqlite, name, body, content_type, now_ms, { q => ask_file(mut c, q)? }) })?
+}
+
+pub fn SqliteRegistry.surface(mut r: SqliteRegistry, name: str) -> Option<Surface> needs { std.sys.Fs } fails { StoreError } { first_surface(ask_file(mut r.db, surface_query(name, .Sqlite))?)? }
+
 // ---- On a server
 
 /// Use `conn` for the registry, and make its table if there is none.
 pub fn PgRegistry.open(move conn: pg.Conn) -> PgRegistry needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    let made = try server_run<()>(mut conn, "BEGIN", { mut c => try { let _ = ask_server(mut c, bare(create_registry(.Postgres)))? } })
+    let made = try server_run<()>(mut conn, "BEGIN", { mut c => try run_registry<StoreError>(.Postgres, { q => ask_server(mut c, q)? }) })
     if made is .Err(why) {
         conn.close()
         fail why
@@ -129,3 +216,10 @@ pub fn PgRegistry.standing(mut r: PgRegistry, name: str) -> Option<Automaton> ne
 pub fn PgRegistry.put(mut r: PgRegistry, a: Automaton, was: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     server_run<bool>(mut r.conn, "BEGIN", { mut c => try run_put<StoreError>(.Postgres, a, was, { q => ask_server(mut c, q)? }) })?
 }
+
+/// Put a surface in place of the automaton's, and give its version. `.None` if there is no such automaton.
+pub fn PgRegistry.put_surface(mut r: PgRegistry, name: str, body: str, content_type: str, now_ms: i64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_run<Option<u64>>(mut r.conn, "BEGIN", { mut c => try run_put_surface<StoreError>(.Postgres, name, body, content_type, now_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+pub fn PgRegistry.surface(mut r: PgRegistry, name: str) -> Option<Surface> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_surface(ask_server(mut r.conn, surface_query(name, .Postgres))?)? }

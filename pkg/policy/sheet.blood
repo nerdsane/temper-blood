@@ -35,20 +35,35 @@ pub fn summarize_policy(app: temper_ir.AppIr) -> PolicySummary {
             .KeyDoor { name } => sum.sealed_keys.push(name.clone()),
             .DestinationDoor {
                 name, scheme, host, port, path_prefix, deadline_ms,
-                honours_keys, may_carry_personal_data, at_most_once, middleware, keys,
+                honours_keys, may_carry_personal_data, at_most_once, middleware, keys, params,
             } => {
                 let through = if middleware is .Some(m) { "through $m" } else { "through no middleware" }
                 let once = yes_no(at_most_once)
                 let personal = yes_no(may_carry_personal_data)
                 let honours = yes_no(honours_keys)
-                sum.destinations.push("$name: $scheme://$host:$port$path_prefix, $through, ${key_list(keys)}, deadline $deadline_ms ms, at_most_once: $once, may_carry_personal_data: $personal, honours_keys: $honours")
+                sum.destinations.push("$name: $scheme://$host:$port$path_prefix, $through, ${key_list(keys)}${param_list(params)}, deadline $deadline_ms ms, at_most_once: $once, may_carry_personal_data: $personal, honours_keys: $honours")
             },
-            .RouteDoor { name, path, middleware, keys, target_record, target_move } => {
-                sum.routes.push("$name: $path makes $target_record.$target_move, checked by $middleware, ${key_list(keys)}")
+            .RouteDoor { name, path, middleware, keys, target_record, target_move, params, moves, .. } => {
+                let checked = "checked by $middleware, ${key_list(keys)}${param_list(params)}"
+                if moves.is_empty() { sum.routes.push("$name: $path makes $target_record.$target_move, $checked") }
+                for m in moves {
+                    let when = [" where ${part_text(w.0)} is ${w.1}" for w in m.when]
+                    sum.routes.push("$name: $path makes ${m.record}.${m.move_name}${std.text.join(when, " and")}, $checked")
+                }
             },
         }
     }
     sum
+}
+
+/// What a door tells its middleware, or nothing.
+priv fn param_list(params: Vec<temper_ir.DoorParam>) -> str {
+    if params.is_empty() { return "" }
+    ", told ${std.text.join(["${p.name}=${p.value}" for p in params], ", ")}"
+}
+
+priv fn part_text(part: temper_ir.RequestPart) -> str {
+    match part { .Header(name) => "the header $name", .Body(pointer) => "the body's $pointer" }
 }
 
 /// `summarize_policy` as text, a line for each thing. A line break inside a name or a path is

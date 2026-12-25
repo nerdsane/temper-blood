@@ -66,13 +66,17 @@ priv fn put_paths(mut paths: Vec<(str, str)>, app: temper_ir.AppIr, r: temper_ir
         parameter("$$top", "query", object([("type", quoted("integer")), ("minimum", "1"), ("maximum", "$TOP_MAX"), ("default", "$TOP_USUAL")])),
         parameter("$$filter", "query", typed("string")),
         parameter("$$orderby", "query", typed("string")),
+        parameter("$$skip", "query", object([("type", quoted("integer")), ("minimum", "0")])),
         parameter("$$cursor", "query", typed("string")),
     ])
     let list = object([("operationId", quoted("${app.name}.${r.name}.list")), ("parameters", options), ("responses", answers("The records this caller may read", page))])
     paths.push((at.clone(), path_item(server, "get", false, list)))
     let read = object([("operationId", quoted("${app.name}.${r.name}.read")), ("responses", answers("The fields of the record that this caller may read, under `fields`", if in_place { record } else { one.clone() }))])
     paths.push(("$at('{id}')", path_item(server, "get", true, read)))
+    if r.file_field().is_some() || r.file_move().is_some() { paths.push(("$at('{id}')/$$value", file_item(server, "${app.name}.${r.name}", one))) }
     for mv in r.moves {
+        // The move that takes the file is made by sending it.
+        if mv.inputs.any({ d => d.ty is .TBlob }) { continue }
         let input = object([("required", "${mv.inputs.any { d => !(d.ty is .TOpt(_)) }}"), ("content", json_content(input_schema(r, mv)))])
         let make = object([
             ("operationId", quoted("${app.name}.${r.name}.${mv.wire()}")),
@@ -82,6 +86,27 @@ priv fn put_paths(mut paths: Vec<(str, str)>, app: temper_ir.AppIr, r: temper_ir
         ])
         paths.push(("$at('{id}')/App.${mv.wire()}", path_item(server, "post", true, make)))
     }
+}
+
+/// The path of a record's file, to read it and to send another.
+priv fn file_item(server: str, name: str, moved: str) -> str {
+    let bytes = object([("application/octet-stream", object([("schema", object([("type", quoted("string")), ("format", quoted("binary"))]))]))])
+    let digest = object([("description", quoted("`sha-256=:<base64>:` of the file")), ("schema", typed("string"))])
+    let found = object([("description", quoted("The record's file")), ("headers", object([("Repr-Digest", digest)])), ("content", bytes.clone())])
+    let refused = object([("description", quoted("Refused: `code`, `names` and `why` say what for"))])
+    let read = object([("operationId", quoted("$name.file")), ("responses", object([("200", found), ("default", refused)]))])
+    let send = object([
+        ("operationId", quoted("$name.put_file")),
+        ("parameters", array([parameter("Repr-Digest", "header", typed("string")), parameter("Idempotency-Key", "header", typed("string"))])),
+        ("requestBody", object([("required", "true"), ("content", bytes)])),
+        ("responses", answers("The record as the move that takes the file left it", moved)),
+    ])
+    let members: Vec<(str, str)> = []
+    if !server.is_empty() { members.push(("servers", array([object([("url", quoted(server))])]))) }
+    members.push(("parameters", array([object([("name", quoted("id")), ("in", quoted("path")), ("required", "true"), ("schema", typed("string"))])])))
+    members.push(("get", read))
+    members.push(("put", send))
+    object(members)
 }
 
 /// One path with one operation. With `of_one` it is about one record, whose id is in the path.
@@ -128,11 +153,15 @@ priv fn status_schema(r: temper_ir.RecordIr) -> str {
 
 /// A move's inputs. One that may be left out is not required, and its schema is that of its value.
 priv fn input_schema(r: temper_ir.RecordIr, mv: temper_ir.MoveIr) -> str {
-    let properties = [(d.name.clone(), match d.ty { .TOpt(inner) => schema_of(r, inner), ty => schema_of(r, ty) }) for d in mv.inputs]
+    members_schema(r, [temper_ir.FieldDecl { name: d.name.clone(), ty: match d.ty { .TOpt(inner) => inner.clone(), ty => ty.clone() } } for d in mv.inputs], mv.inputs)
+}
+
+/// An object with `fields` and nothing else. Those that `given` says are optional may be left out.
+priv fn members_schema(r: temper_ir.RecordIr, fields: Vec<temper_ir.FieldDecl>, given: Vec<temper_ir.FieldDecl>) -> str {
     object([
         ("type", quoted("object")),
-        ("properties", object(properties)),
-        ("required", array([quoted(d.name) for d in mv.inputs if !(d.ty is .TOpt(_))])),
+        ("properties", object([(f.name.clone(), schema_of(r, f.ty)) for f in fields])),
+        ("required", array([quoted(d.name) for d in given if !(d.ty is .TOpt(_))])),
         ("additionalProperties", "false"),
     ])
 }
@@ -144,7 +173,7 @@ priv fn schema_of(r: temper_ir.RecordIr, ty: temper_ir.FieldType) -> str {
         .TBool => typed("boolean"),
         .TStr => typed("string"),
         .TStatus => status_schema(r),
-        .TId(_) | .TUser => object([("type", quoted("string")), ("description", quoted(type_words(ty)))]),
+        .TId(_) | .TUser | .TBlob => object([("type", quoted("string")), ("description", quoted(type_words(ty)))]),
         .TOpt(inner) => object([("anyOf", array([schema_of(r, inner), typed("null")]))]),
         .TList(item) => object([("type", quoted("array")), ("items", schema_of(r, item))]),
         .TSet(item) => object([("type", quoted("array")), ("items", schema_of(r, item)), ("uniqueItems", "true")]),
@@ -173,5 +202,6 @@ priv fn schema_of(r: temper_ir.RecordIr, ty: temper_ir.FieldType) -> str {
             }
             if ways.len() == 1 { ways[0].clone() } else { object([("oneOf", array(ways))]) }
         },
+        .TRecord(fields) => members_schema(r, fields, fields),
     }
 }

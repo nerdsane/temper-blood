@@ -1,0 +1,282 @@
+/// Schedules, records a move makes up, files, webhooks, reads for several callers and surfaces: what the
+/// tables hold of each, in a file and on a real Postgres if there is one.
+namespace temper_sqldb
+
+priv const DAY: i64 = 86_400_000
+
+/// 02:30 on 2 January 1970, when the yard makes its first round.
+priv const ROUND: i64 = DAY + 9_000_000
+
+priv fn spot(name: str) -> temper_ir.FieldVal {
+    input("spot", temper_ir.Value.record([input("row", .VInt(1)), words_in("name", name)]))
+}
+
+priv fn staff(now_ms: i64) -> temper_ir.Ctx {
+    let ctx = person("rita", now_ms, ["owner"])
+    ctx.groups = ["staff"]
+    ctx
+}
+
+priv fn in_group(name: str, group: str) -> temper_ir.Ctx {
+    let ctx = person(name, 9_000, [])
+    ctx.groups = [group.clone()]
+    ctx
+}
+
+test "a schedule goes on until it is cancelled, whatever becomes of its moves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(source("fixtures/yard.qnt")?))?
+        defer s.close()
+        let _ = s.apply_move("Gate", "g", "add", [spot("north"), input("next_to", .VNone)], owner(DAY), .None)?
+        assert [(t.name(), t.due_ms) for t in s.agenda(5)?.timers] == [("night", ROUND)]
+        assert came(s.fire_timer(s.agenda(5)?.timers[0], ROUND)?) == "made"
+        // Three days late, it makes one round, and the next is on time.
+        assert [t.due_ms for t in s.agenda(5)?.timers] == [ROUND + DAY]
+        assert came(s.fire_timer(s.agenda(5)?.timers[0], ROUND + 3 * DAY + 5)?) == "made"
+        assert [t.due_ms for t in s.agenda(5)?.timers] == [ROUND + 4 * DAY]
+        // A round that is refused is no reason to stop.
+        let _ = s.db.exec("UPDATE __timers SET fires = 'add'")?
+        let refused = came(s.fire_timer(s.agenda(5)?.timers[0], ROUND + 4 * DAY)?)
+        assert refused.starts_with("not made")
+        assert [t.due_ms for t in s.agenda(5)?.timers] == [ROUND + 5 * DAY]
+
+        // Two notes of each round under made-up ids, and one under the gate's own, from the first round alone.
+        let notes = look(mut s, "SELECT id, text FROM Note ORDER BY text, id")?
+        assert [n.split("|")[1].clone() for n in notes] == ["all well", "all well", "round north", "round north", "the first round"]
+        assert notes[4] == "g|the first round"
+        for i in 0..4 { assert notes[i].starts_with("~") && !notes[i + 1].starts_with(notes[i].split("|")[0]) }
+        assert look(mut s, "SELECT COUNT(*) FROM __outbox")? == ["0"]
+        assert outcome(try s.apply_move("Note", "~00", "write", [words_in("text", "mine")], owner(1_000), .None)) == "InputRefused ~00"
+
+        let _ = s.apply_move("Gate", "g", "shift", [], owner(DAY * 9), .None)?
+        assert s.read_record("Gate", "g", owner(DAY * 9))?.json().contains("\"spot\":{\"name\":\"north\",\"row\":2}")
+        let _ = s.apply_move("Gate", "g", "shut", [], owner(DAY * 9), .None)?
+        assert s.agenda(5)?.timers.is_empty()
+    }
+}
+
+test "a file is kept with the move that takes it, and only under its own record" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(source("fixtures/album.qnt")?))?
+        defer s.close()
+        assert std.text.join(files_story(mut s)?, "\n") == FILES_TOLD
+        assert look(mut s, "SELECT record_id, length(body) FROM __blobs ORDER BY rowid")? == ["p|300000", "p|0"]
+        // Bytes that something else put in their place are nobody's file.
+        let _ = s.db.exec("DELETE FROM __blobs")?
+        assert outcome(try s.read_file("Photo", "p", staff(9_000))) == "NotFound picture"
+    }
+}
+
+/// Every byte there is, many times over.
+priv fn big_file() -> Vec<u8> { [(i % 256).to_u8() for i in 0..300_000] }
+
+priv fn files_story(mut s: SqliteAppStore) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let said: Vec<str> = []
+    let big = big_file()
+    said.push(outcome(try s.upload("Photo", "p", big, staff(1_000), .None)))
+    let _ = s.apply_move("Photo", "p", "open", [words_in("title", "sea")], staff(1_000), .None)?
+    said.push(outcome(try s.read_file("Photo", "p", staff(9_000))))
+    said.push(outcome(try s.apply_move("Photo", "p", "show", [words_in("picture", file_digest(big))], staff(1_000), .None)))
+    said.push(outcome(try s.upload("Photo", "p", big, in_group("ann", "guests"), .None)))
+    said.push(outcome(try s.upload("Memo", "p", big, staff(1_000), .None)))
+    let first = s.upload("Photo", "p", big, staff(2_000), .Some("k"))?
+    let again = s.upload("Photo", "p", big, staff(3_000), .Some("k"))?
+    said.push("${first.event_seq} ${first.duplicate} ${again.event_seq} ${again.duplicate}")
+    said.push(outcome(try s.upload("Photo", "p", [7], staff(3_000), .Some("k"))))
+    said.push("${s.read_file("Photo", "p", staff(9_000))? == StoredFile { digest: file_digest(big), body: big }}")
+    said.push(outcome(try s.read_file("Photo", "p", in_group("ann", "guests"))))
+    said.push(outcome(try s.read_file("Photo", "p", staff(9_000), [in_group("ann", "guests")])))
+    let _ = s.upload("Photo", "p", [], staff(4_000), .None)?
+    said.push("${s.read_file("Photo", "p", staff(9_000))?.body.len()}")
+    said
+}
+
+priv const FILES_TOLD: str = "NotFound show\nNotFound picture\nInputRefused picture\nPolicyDenied show\nNotFound Memo\n2 false 2 true\nConflict k\ntrue\nPolicyDenied picture\nPolicyDenied picture\n0"
+
+priv fn hook(id: str, records: Vec<str>) -> Webhook { Webhook { id: id.clone(), url: "https://$id.test/", secret_key: "k", records: records.clone(), asked_by: "{\"who\":\"$id\"}" } }
+
+priv fn notices_say(all: Vec<Notice>) -> str { std.text.join(["${n.hook.id}: ${n.about.record} ${n.about.id} ${n.about.seq} ${n.about.move_name} tries=${n.tries}" for n in all], ", ") }
+
+test "a notice is written with its move, goes to each address in turn, and outlives whoever took it" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/album.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let other = SqliteAppStore.open(dir.path(), app)?
+        defer other.close()
+        let _ = s.apply_move("Memo", "old", "keep", [words_in("text", "x")], staff(500), .None)?
+        s.put_webhook(hook("a", []))?
+        s.put_webhook(hook("m", ["Memo"]))?
+        assert s.webhooks()? == [hook("a", []), hook("m", ["Memo"])] && s.agenda(1)?.notice_ms.is_none()
+        let _ = s.apply_move("Photo", "p", "open", [words_in("title", "sea")], staff(1_000), .None)?
+        let _ = s.apply_move("Memo", "n", "keep", [words_in("text", "x")], staff(2_000), .None)?
+        let _ = s.apply_move("Memo", "n", "drop", [], staff(3_000), .None)?
+        assert (try s.apply_move("Memo", "n", "drop", [], staff(3_000), .None)).is_err()
+        assert s.agenda(1)?.notice_ms == .Some(1_000)
+
+        let mine = s.claim_notices(4_000, 10_000)?
+        assert notices_say(mine) == "a: Photo p 1 open tries=0, m: Memo n 1 keep tries=0"
+        // Until its answer comes or its time is up, an address gets no other, from anyone.
+        assert other.claim_notices(5_000, 10_000)?.is_empty()
+        s.told(mine[0], .Some(60_000))?
+        s.told(mine[1], .None)?
+        let next = other.claim_notices(5_000, 10_000)?
+        assert notices_say(next) == "a: Memo n 1 keep tries=0, m: Memo n 2 drop tries=0"
+        let late = s.claim_notices(15_000, 10_000)?
+        assert notices_say(late) == notices_say(next)
+        // The one who was too slow has no more to say about it.
+        other.told(next[0], .None)?
+        s.told(late[0], .None)?
+        assert notices_say(s.claim_notices(16_000, 10_000)?) == "a: Memo n 2 drop tries=0"
+        assert notices_say(s.claim_notices(60_000, 10_000)?) == "a: Memo n 2 drop tries=0, m: Memo n 2 drop tries=0"
+
+        assert s.drop_webhook("a")? == .Some(hook("a", [])) && s.drop_webhook("a")? == .None
+        assert look(mut s, "SELECT hook, seq FROM __notices")? == ["m|2"]
+    }
+}
+
+test "a list for several callers holds what each may read, and its policy is asked of the database" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/notes.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let kim = person("kim", 1_000, ["scribe"])
+        for i in 0i64..5 { let _ = s.apply_move("Note", "n$i", "write", [words_in("title", "t$i"), input("mark", .VInt(i))], kim, .None)? }
+        for id in ["n1", "n3"] { let _ = s.apply_move("Note", id, "seal", [], kim, .None)? }
+
+        let judge = person("jo", 9_000, ["judge"])
+        let left = in_group("ann", "lefts")
+        let all = s.list_records("Note", "", "id asc", 9, .None, judge)?
+        assert (ids(all), all.count) == ("n0 n2 n4", 3)
+        let both = s.list_records("Note", "mark ge 0", "id desc", 2, .None, judge, [left.clone()])?
+        assert (ids(both), both.count) == ("n4 n2", 3)
+        assert both.rows[0].json() == "{\"title\":\"t4\",\"mark\":4,\"left\":\"L\"}" && both.rows[0].status.is_none()
+        assert ids(s.list_records("Note", "mark ge 0", "id desc", 2, both.next, judge, [left.clone()])?) == "n0"
+        assert ids(s.list_records("Note", "", "id asc", 2, .None, judge, [], 1)?) == "n2 n4"
+        // What one of them may not read can't be compared.
+        assert s.list_records("Note", "mark ge 0", "", 9, .None, judge, [in_group("lee", "rights")])? == ListPage { rows: [], next: .None, count: 0 }
+        assert outcome(try s.read_record("Note", "n1", judge, [left.clone()])) == "PolicyDenied "
+        assert s.read_record("Note", "n0", judge, [left.clone()])?.fields.len() == 3
+
+        // The rows that the judge may not see are left out by the database, in either one's words.
+        let ask = read_ask(app.records[0], "mark gt 1", "id", .None)?
+        let sight = temper_policy.compile_read_where(app, "Note", judge)
+        assert sight.exact
+        let .Some(narrowed) = ask.among(app.records[0], sight.visible()) else { std.test.fail_msg("a judge reads some"); return }
+        assert count_query("notes", app.records[0], .Postgres, narrowed) == SqlQuery { sql: "SELECT COUNT(*) FROM \"app_notes\".\"Note\" WHERE (\"mark\" > $$1 AND \"place\" = $$2)", params: [.Int(1), .Text("Open")] }
+    }
+}
+
+test "someone kept from reading is not shown how many records there are" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/notes.qnt")?)
+        app.statements.push(temper_ir.PolicyStmt { decide: .Forbid, who: .InGroup("others"), what: .ReadsOf { record: "Note", all_fields: true, fields: [] }, when: .Always })
+        app.statements = [st.clone() for st in app.statements if !(st.when is .WhenHolds(_))]
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let _ = s.apply_move("Note", "secret", "write", [words_in("title", "t"), input("mark", .VInt(1))], person("kim", 1_000, ["scribe"]), .None)?
+        assert s.list_records("Note", "", "", 9, .None, in_group("ann", "others"))? == ListPage { rows: [], next: .None, count: 0 }
+    }
+}
+
+test "a database and a registry of the version before get what they lack when they are opened" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/album.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let s = SqliteAppStore.open(dir.path(), app)?
+            defer s.close()
+            for sql in ["DROP TABLE __blobs", "DROP TABLE __webhooks", "DROP TABLE __notices", "DELETE FROM __meta WHERE key = 'own'"] { let _ = s.db.exec(sql)? }
+            let old = bsqlite.Database.open_rw("${dir.path()}/_registry.db")?
+            defer old.close()
+            let _ = old.exec(create_registry(.Sqlite))?
+            let _ = old.exec("INSERT INTO __temper_automatons VALUES ('album', 1, 'b', 'module album', 5, 0)")?
+        }
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let _ = s.apply_move("Memo", "n", "keep", [words_in("text", "x")], staff(2_000), .None)?
+        let r = SqliteRegistry.open(dir.path())?
+        defer r.close()
+        assert r.find("album")? == .Some(Automaton { name: "album", version: 1, bundle_hash: "b", quint_source: "module album", admitted_at: 5 })
+        assert surface_story(mut r)? == "none 1 2 2 text/css b{} 30 2 2 none none"
+    }
+}
+
+/// A surface is put on `album` twice, stays through a new version, and goes with the automaton.
+priv fn surface_story(mut r: SqliteRegistry) -> str needs { std.sys.Fs } fails { StoreError } {
+    let said: Vec<str> = [if r.surface("album")?.is_none() { "none" } else { "one" }]
+    said.push("${r.put_surface("album", "<p>1", "text/html", 20)? ?? 0} ${r.put_surface("album", "b{}", "text/css", 30)? ?? 0}")
+    if r.surface("album")? is .Some(it) { said.push("${it.version} ${it.content_type} ${it.body} ${it.updated_at}") }
+    let _ = r.put(Automaton { name: "album", version: 2, bundle_hash: "c", quint_source: "module album", admitted_at: 6, modules: "{\"m\":\"x\"}" }, .Some(1))?
+    said.push("${r.find("album")?.map({ move a => a.surface_version }) ?? 0} ${r.surface("album")?.map({ move it => it.version }) ?? 0}")
+    // Nobody takes another tenant's automaton over, whatever version they know.
+    if r.put(Automaton { name: "album", version: 3, bundle_hash: "d", quint_source: "", admitted_at: 7, tenant: "f00d" }, .Some(2))? { said.push("taken") }
+    let _ = r.put(Automaton { name: "album", version: 2, bundle_hash: "c", quint_source: "", admitted_at: 8, deleted: true }, .Some(2))?
+    said.push(if r.surface("album")?.is_none() { "none" } else { "one" })
+    said.push(if r.put_surface("album", "x", "text/html", 40)?.is_none() { "none" } else { "one" })
+    std.text.join(said, " ")
+}
+
+test "a real Postgres keeps schedules, files, notices and surfaces as a file does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        for name in ["yard", "album", "notes"] { clear(config, name)? }
+        {
+            let s = dial(config, parsed(source("fixtures/yard.qnt")?))?
+            defer s.close()
+            let _ = s.apply_move("Gate", "g", "add", [spot("north"), input("next_to", .VNone)], owner(DAY), .None)?
+            for day in 0i64..2 { assert came(s.fire_timer(s.agenda(5)?.timers[0], ROUND + day * DAY)?) == "made" }
+            assert [t.due_ms for t in s.agenda(5)?.timers] == [ROUND + 2 * DAY]
+            assert s.list_records("Note", "", "", 9, .None, owner(DAY))?.count == 5
+        }
+        {
+            let s = dial(config, parsed(source("fixtures/album.qnt")?))?
+            defer s.close()
+            s.put_webhook(hook("m", ["Memo"]))?
+            let _ = s.apply_move("Photo", "p", "open", [words_in("title", "sea")], staff(1_000), .None)?
+            let _ = s.upload("Photo", "p", big_file(), staff(2_000), .None)?
+            assert s.read_file("Photo", "p", staff(9_000))?.body == big_file()
+            let _ = s.upload("Photo", "p", [], staff(2_000), .None)?
+            assert s.read_file("Photo", "p", staff(9_000))?.body.is_empty()
+            for id in ["n", "o"] { let _ = s.apply_move("Memo", id, "keep", [words_in("text", "x")], staff(2_000), .None)? }
+            assert s.agenda(1)?.notice_ms == .Some(2_000)
+            let first = s.claim_notices(4_000, 10_000)?
+            assert notices_say(first) == "m: Memo n 1 keep tries=0" && s.claim_notices(4_001, 10_000)?.is_empty()
+            s.told(first[0], .Some(3_000))?
+            assert notices_say(s.claim_notices(4_002, 10_000)?) == "m: Memo o 1 keep tries=0"
+            assert s.drop_webhook("m")?.is_some() && s.agenda(1)?.notice_ms.is_none()
+        }
+        {
+            let s = dial(config, parsed(source("fixtures/notes.qnt")?))?
+            defer s.close()
+            let kim = person("kim", 1_000, ["scribe"])
+            for i in 0i64..4 { let _ = s.apply_move("Note", "n$i", "write", [words_in("title", "t$i"), input("mark", .VInt(i))], kim, .None)? }
+            let _ = s.apply_move("Note", "n1", "seal", [], kim, .None)?
+            let page = s.list_records("Note", "mark ge 0", "mark desc,id asc", 1, .None, person("jo", 9_000, ["judge"]), [in_group("ann", "lefts")], 1)?
+            assert (ids(page), page.count, page.next.is_some()) == ("n2", 3, true)
+        }
+        {
+            let conn = pg.connect(config)?
+            let r = PgRegistry.open(move conn)?
+            defer r.close()
+            let _ = ask_server(mut r.conn, bare("DELETE FROM ${registry_table(.Postgres)} WHERE \"name\" = 'album'"))?
+            assert r.put(Automaton { name: "album", version: 1, bundle_hash: "b", quint_source: "s", admitted_at: 5, tenant: "arni" }, .None)?
+            assert r.put_surface("album", "<p>é", "text/html", 20)? == .Some(1) && r.put_surface("album", "<p>2", "text/html", 21)? == .Some(2)
+            assert r.surface("album")? == .Some(Surface { body: "<p>2", content_type: "text/html", version: 2, updated_at: 21 })
+            assert !r.put(Automaton { name: "album", version: 2, bundle_hash: "b", quint_source: "s", admitted_at: 5, tenant: "f00d" }, .Some(1))?
+            assert r.find("album")? == .Some(Automaton { name: "album", version: 1, bundle_hash: "b", quint_source: "s", admitted_at: 5, tenant: "arni", surface_version: 2 })
+        }
+        for name in ["yard", "album", "notes"] { clear(config, name)? }
+    }
+}

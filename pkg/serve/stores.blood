@@ -131,6 +131,17 @@ pub fn Stores.put(mut s: Stores, a: temper_sqldb.Automaton, was: Option<u64>) ->
     if s.backend is .Files { .. } { s.book[0].put(a, was)? } else { s.line_book[0].put(a, was)? }
 }
 
+/// Put a surface in place of the automaton's, and give its version. `.None` if there is no such automaton.
+pub fn Stores.put_surface(mut s: Stores, name: str, body: str, content_type: str, now_ms: i64) -> Option<u64> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].put_surface(name, body, content_type, now_ms)? } else { s.line_book[0].put_surface(name, body, content_type, now_ms)? }
+}
+
+pub fn Stores.surface(mut s: Stores, name: str) -> Option<temper_sqldb.Surface> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].surface(name)? } else { s.line_book[0].surface(name)? }
+}
+
 // ---- One automaton
 
 /// Have the automaton's tables at hand, at the version `a`: made if they are not there, and brought to it if
@@ -184,24 +195,40 @@ pub fn Stores.apply_move(
     }
 }
 
-pub fn Stores.read_record(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, ctx: temper_ir.Ctx) -> temper_sqldb.RecordView needs { Outside } fails { temper_sqldb.StoreError } {
+/// `also` has everyone else who has to be allowed what this read shows, here and below.
+pub fn Stores.read_record(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> temper_sqldb.RecordView needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? {
-        .Some(i) => s.files[i].store.read_record(place.record, place.id, ctx)?,
-        .None => s.lines[0].read_record(place.record, place.id, ctx)?,
+        .Some(i) => s.files[i].store.read_record(place.record, place.id, ctx, also)?,
+        .None => s.lines[0].read_record(place.record, place.id, ctx, also)?,
     }
 }
 
-pub fn Stores.list_records(mut s: Stores, a: temper_admit.AdmittedApp, record: str, ask: ListAsk, ctx: temper_ir.Ctx) -> temper_sqldb.ListPage needs { Outside } fails { temper_sqldb.StoreError } {
+pub fn Stores.list_records(mut s: Stores, a: temper_admit.AdmittedApp, record: str, ask: ListAsk, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> temper_sqldb.ListPage needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? {
-        .Some(i) => s.files[i].store.list_records(record, ask.filter, ask.orderby, ask.top, ask.cursor, ctx)?,
-        .None => s.lines[0].list_records(record, ask.filter, ask.orderby, ask.top, ask.cursor, ctx)?,
+        .Some(i) => s.files[i].store.list_records(record, ask.filter, ask.orderby, ask.top, ask.cursor, ctx, also, ask.skip)?,
+        .None => s.lines[0].list_records(record, ask.filter, ask.orderby, ask.top, ask.cursor, ctx, also, ask.skip)?,
     }
 }
 
-pub fn Stores.read_history(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, top: u64, ctx: temper_ir.Ctx) -> temper_sqldb.History needs { Outside } fails { temper_sqldb.StoreError } {
+pub fn Stores.read_history(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, top: u64, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> temper_sqldb.History needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? {
-        .Some(i) => s.files[i].store.read_history(place.record, place.id, top, ctx)?,
-        .None => s.lines[0].read_history(place.record, place.id, top, ctx)?,
+        .Some(i) => s.files[i].store.read_history(place.record, place.id, top, ctx, also)?,
+        .None => s.lines[0].read_history(place.record, place.id, top, ctx, also)?,
+    }
+}
+
+/// Make the move that takes a record's file, with these bytes.
+pub fn Stores.upload(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, body: Vec<u8>, ctx: temper_ir.Ctx, key: Option<str>) -> temper_sqldb.MoveReceipt needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.upload(place.record, place.id, body, ctx, key)?,
+        .None => s.lines[0].upload(place.record, place.id, body, ctx, key)?,
+    }
+}
+
+pub fn Stores.read_file(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> temper_sqldb.StoredFile needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.read_file(place.record, place.id, ctx, also)?,
+        .None => s.lines[0].read_file(place.record, place.id, ctx, also)?,
     }
 }
 
@@ -233,6 +260,29 @@ pub fn Stores.claim(mut s: Stores, a: temper_admit.AdmittedApp, kinds: Vec<tempe
 
 pub fn Stores.carry_out(mut s: Stores, a: temper_admit.AdmittedApp, e: temper_sqldb.Effect, now_ms: i64) -> Option<temper_sqldb.Worked> needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? { .Some(i) => s.files[i].store.carry_out(e, now_ms)?, .None => s.lines[0].carry_out(e, now_ms)? }
+}
+
+pub fn Stores.webhooks(mut s: Stores, a: temper_admit.AdmittedApp) -> Vec<temper_sqldb.Webhook> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.webhooks()?, .None => s.lines[0].webhooks()? }
+}
+
+pub fn Stores.put_webhook(mut s: Stores, a: temper_admit.AdmittedApp, hook: temper_sqldb.Webhook) needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.put_webhook(hook)?, .None => s.lines[0].put_webhook(hook)? }
+}
+
+pub fn Stores.drop_webhook(mut s: Stores, a: temper_admit.AdmittedApp, id: str) -> Option<temper_sqldb.Webhook> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.drop_webhook(id)?, .None => s.lines[0].drop_webhook(id)? }
+}
+
+pub fn Stores.claim_notices(mut s: Stores, a: temper_admit.AdmittedApp, now_ms: i64, hold_ms: u64) -> Vec<temper_sqldb.Notice> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.claim_notices(now_ms, hold_ms.to_i64())?,
+        .None => s.lines[0].claim_notices(now_ms, hold_ms.to_i64())?,
+    }
+}
+
+pub fn Stores.told(mut s: Stores, a: temper_admit.AdmittedApp, notice: temper_sqldb.Notice, again_ms: Option<i64>) needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.told(notice, again_ms)?, .None => s.lines[0].told(notice, again_ms)? }
 }
 
 pub fn Stores.complete(

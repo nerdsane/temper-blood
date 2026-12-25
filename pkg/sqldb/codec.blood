@@ -3,7 +3,7 @@ namespace temper_sqldb
 
 /// One bound value, and one cell of an answer. `Json` is a text that holds JSON.
 @derive(Eq, Hash, Show)
-pub enum SqlParam { Null, Int(i64), Bool(bool), Text(str), Json(str) }
+pub enum SqlParam { Null, Int(i64), Bool(bool), Text(str), Json(str), Bytes(Vec<u8>) }
 
 /// One statement. `sql` has a placeholder for each of `params`, in their order.
 @derive(Eq, Show)
@@ -68,6 +68,7 @@ pub fn value_json(v: temper_ir.Value) -> str {
             .Some(inner) => object([(tag.clone(), value_json(inner))]),
             .None => std.json.encode(tag),
         },
+        .VRecord(fields) => fields_json(fields),
     }
 }
 
@@ -106,7 +107,7 @@ pub fn json_value(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper
         .TInt | .TMillis => .Some(.VInt(n.as_i64()?)),
         .TTime => .Some(.VTime(n.as_i64()?)),
         .TBool => .Some(.VBool(n.as_bool()?)),
-        .TStr => .Some(.VStr(n.as_str()?)),
+        .TStr | .TBlob => .Some(.VStr(n.as_str()?)),
         .TStatus => .Some(.VStatus(n.as_str()?)),
         .TId(_) => .Some(.VId(n.as_str()?)),
         .TUser => .Some(.VUser(n.as_str()?)),
@@ -120,7 +121,26 @@ pub fn json_value(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper
         .TSet(item) => .Some(temper_ir.Value.set(items_of(n, item)?)),
         .TMap(key, val) => map_of(n, key, val),
         .TSum { cases, .. } => case_of(n, cases),
+        .TRecord(fields) => record_of(n, fields),
     }
+}
+
+/// A record of values has its own members and no others. One that may be none can be left out.
+priv fn record_of(n: std.json.DocNode, fields: Vec<temper_ir.FieldDecl>) -> Option<temper_ir.Value> {
+    if !n.is_object() { return .None }
+    let made: Vec<temper_ir.FieldVal> = []
+    let found: u64 = 0
+    for f in fields {
+        if n.get(f.name) is .Some(member) {
+            found += 1
+            made.push(temper_ir.FieldVal { name: f.name.clone(), value: json_value(member, f.ty)? })
+        } else if f.ty is .TOpt(_) {
+            made.push(temper_ir.FieldVal { name: f.name.clone(), value: .VNone })
+        } else {
+            return .None
+        }
+    }
+    if found == n.len() { .Some(temper_ir.Value.record(made)) } else { .None }
 }
 
 priv fn items_of(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<Vec<temper_ir.Value>> {
@@ -189,8 +209,9 @@ priv fn from_param(cell: SqlParam, ty: temper_ir.FieldType) -> Option<temper_ir.
             _ => .None,
         },
         .Bool(b) => if ty is .TBool { .Some(.VBool(b)) } else { .None },
+        .Bytes(_) => .None,
         .Text(s) | .Json(s) => match ty {
-            .TStr => .Some(.VStr(s.clone())),
+            .TStr | .TBlob => .Some(.VStr(s.clone())),
             .TStatus => .Some(.VStatus(s.clone())),
             .TId(_) => .Some(.VId(s.clone())),
             .TUser => .Some(.VUser(s.clone())),

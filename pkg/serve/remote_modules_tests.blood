@@ -5,9 +5,9 @@ namespace temper_serve
 // ---- A server for one request at a time
 
 /// A request as a test's server read it.
-priv struct Asked { priv method: str, priv target: str, priv headers: Vec<(str, str)>, priv body: Vec<u8> }
+pub struct Asked { priv method: str, priv target: str, priv headers: Vec<(str, str)>, priv body: Vec<u8> }
 
-priv fn Asked.said(a: Asked, name: str) -> str {
+pub fn Asked.said(a: Asked, name: str) -> str {
     for (key, value) in a.headers { if is_header(key, name) { return value.clone() } }
     ""
 }

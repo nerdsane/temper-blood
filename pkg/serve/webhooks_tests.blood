@@ -1,0 +1,194 @@
+/// Addresses that hear of an automaton's moves: who may add one, what it hears, and that it hears it although it
+/// fails or the node that was to tell it dies.
+namespace temper_serve
+
+priv const SIGNER: str = "X-Caller-Person: rita\r\nX-Caller-Role: owner\r\nX-Caller-Group: staff"
+
+/// Ask for `/apps/album/webhooks`, or what is under it, on a node of the album.
+priv fn hooks(mut e: Engine, method: str, under: str, headers: str, body: str) -> Answer needs { Outside, std.test.Asserts } {
+    web(mut e, Gate {}, sent("$method /apps/album/webhooks$under", headers, body))
+}
+
+priv fn asks_for(url: str, more: str) -> str { "{\"url\":\"$url\",\"secret_key\":\"probe_token\"$more}" }
+
+priv fn album(mut e: Engine, path: str, inputs: str) needs { Outside, std.test.Asserts } {
+    let answer = web(mut e, Gate {}, sent("POST /apps/album/$path", STAFF, inputs))
+    std.test.assert_eq("$path: ${answer.body}", answer.status, 200)
+}
+
+/// Whether any notice of the album waits in the database.
+priv fn has_notices(mut e: Engine) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
+    let .Some(i) = e.place_of("album") else { return false }
+    e.stores.agenda(e.loaded[i].admitted, 1)?.notice_ms.is_some()
+}
+
+/// The requests a node would make once it has looked for work.
+priv fn next_tellings(mut e: Engine) -> Vec<Telling> needs { Outside, std.sys.Clock.TestControl } {
+    pass(mut e, 100)
+    e.take_tellings()
+}
+
+test "an owner adds, changes, lists and takes away an automaton's webhooks, and nobody else does" {
+    let source = provide { std.sys.Host } { fixture("album")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        let url = "https://hear.test/in"
+        for (headers, body, status) in [
+            (STAFF, asks_for(url, ""), 403u64)
+            // An owner who may read nothing of a record can't have it told to them.
+            (OWNER, asks_for(url, ""), 403)
+            (SIGNER, asks_for(url, ",\"records\":[\"Cat\"]"), 400)
+            (SIGNER, "{\"url\":\"$url\",\"secret_key\":\"no_such\"}", 400)
+            (SIGNER, "{\"url\":\"$url\"}", 400)
+            (SIGNER, asks_for("ftp://hear.test/in", ""), 400)
+            (SIGNER, asks_for("https://me:pass@hear.test/in", ""), 400)
+            (SIGNER, asks_for("https://hear.test/a/../b", ""), 400)
+        ] { std.test.assert_eq("$body", hooks(mut a, "POST", "", headers, body).status, status) }
+        assert hooks(mut a, "GET", "", SIGNER, "").body == "{\"ok\":true,\"webhooks\":[]}"
+
+        let added = hooks(mut a, "POST", "", SIGNER, asks_for(url, ""))
+        assert added.status == 200 && has(added.body, ["\"url\":\"$url\"", "\"secret_key\":\"probe_token\"", "\"records\":[]"])
+        assert hooks(mut a, "POST", "", SIGNER, asks_for(url, "")) == added
+        let id = member(under(added.body, ["webhook"]), "id")
+        let changed = hooks(mut a, "POST", "", SIGNER, asks_for(url, ",\"records\":[\"Memo\"]"))
+        assert member(under(changed.body, ["webhook"]), "id") == id
+        // Another node knows it from the database, and a new version of the automaton keeps it.
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert b.evolve("album", 1, source.replace("picture: Option[Blob] }", "picture: Option[Blob], }"), owner()).status == 200
+        for text in [hooks(mut a, "GET", "", SIGNER, "").body, hooks(mut b, "GET", "", SIGNER, "").body] {
+            assert has(text, ["{\"ok\":true,\"webhooks\":[{\"id\":\"$id\"", "\"records\":[\"Memo\"]"]) && !text.contains("s3cret")
+        }
+        assert hooks(mut a, "GET", "", STAFF, "").status == 403 && hooks(mut a, "DELETE", "/$id", STAFF, "").status == 403
+        assert hooks(mut a, "DELETE", "/$id", SIGNER, "").status == 200 && hooks(mut b, "DELETE", "/$id", SIGNER, "").status == 404
+        assert hooks(mut b, "GET", "", SIGNER, "").body == "{\"ok\":true,\"webhooks\":[]}"
+    }
+}
+
+test "a notice waits longer after each failure, and is gone once it is taken, dropped or a day old" {
+    let source = provide { std.sys.Host } { fixture("album")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200
+        // What was made before there was a webhook is no news.
+        album(mut a, "Memo('old')/App.keep", "{\"text\":\"x\"}")
+        assert hooks(mut a, "POST", "", SIGNER, asks_for("https://hear.test/in", ",\"records\":[\"Memo\"]")).status == 200
+        album(mut a, "Photo('p')/App.open", "{\"title\":\"sea\"}")
+        assert next_tellings(mut a).is_empty() && !has_notices(mut a)?
+
+        album(mut a, "Memo('m')/App.keep", "{\"text\":\"x\"}")
+        album(mut a, "Memo('m')/App.drop", "{}")
+        // One at a time for one address, in order.
+        let first = next_tellings(mut a)
+        assert first.len() == 1 && next_tellings(mut a).is_empty()
+        assert first[0].body == "{\"event_id\":\"${first[0].event_id}\",\"app\":\"album\",\"record\":\"Memo\",\"id\":\"m\",\"move\":\"keep\",\"status\":\"Kept\",\"seq\":1}"
+        assert first[0].signature == std.enc.hex_str(std.crypto.hmac_sha256(bytes("s3cret"), bytes(first[0].body))) && first[0].notice.hook.url == "https://hear.test/in"
+        a.told(first[0], .Some("it answered 500"))
+        assert has(std.text.join(a.take_troubles(), "\n"), ["a webhook of album, ", "it answered 500"])
+        // The next goes on meanwhile.
+        let second = next_tellings(mut a)
+        assert second.len() == 1 && has(second[0].body, ["\"move\":\"drop\"", "\"status\":\"Dropped\"", "\"seq\":2"]) && second[0].event_id != first[0].event_id
+        a.told(second[0], .None)
+        assert has_notices(mut a)?
+
+        let waited: Vec<u64> = []
+        for _ in 0..4 {
+            let start = a.now()
+            let again = a.take_tellings()
+            while again.is_empty() { pass(mut a, 100); again = a.take_tellings() }
+            waited.push((a.now() - start + 500) / 1_000)
+            assert again[0].body == first[0].body && again[0].event_id == first[0].event_id
+            a.told(again[0], .Some("it answered 500"))
+        }
+        assert waited == [1, 2, 4, 8]
+        std.sys.Clock.Test.advance(std.time.millis(GIVE_UP_MS.to_i64()))
+        let last = next_tellings(mut a)
+        a.told(last[0], .Some("it answered 500"))
+        assert has(std.text.join(a.take_troubles(), "\n"), ["did not take ${first[0].event_id} in a day"])
+        assert !has_notices(mut a)?
+
+        // Nobody is told once the address is taken away, or the automaton is.
+        album(mut a, "Memo('n')/App.keep", "{\"text\":\"x\"}")
+        let id = member(under(hooks(mut a, "POST", "", SIGNER, asks_for("https://hear.test/in", "")).body, ["webhook"]), "id")
+        assert hooks(mut a, "DELETE", "/$id", SIGNER, "").status == 200
+        assert next_tellings(mut a).is_empty() && !has_notices(mut a)?
+        assert hooks(mut a, "POST", "", SIGNER, asks_for("https://hear.test/in", "")).status == 200
+        album(mut a, "Memo('o')/App.keep", "{\"text\":\"x\"}")
+        assert web(mut a, Gate {}, sent("DELETE /apps/album", OWNER, "")).status == 200
+        assert next_tellings(mut a).is_empty() && !has_notices(mut a)?
+    }
+}
+
+test "what a dead node was to tell, another tells" {
+    let source = provide { std.sys.Host } { fixture("album")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        assert a.admit(source).status == 200
+        assert hooks(mut a, "POST", "", SIGNER, asks_for("https://hear.test/in", "")).status == 200
+        album(mut a, "Memo('m')/App.keep", "{\"text\":\"x\"}")
+        let lost = next_tellings(mut a)
+        Engine.close(move a)
+
+        let b = engine("b")?
+        defer Engine.close(move b)
+        // It may still be on its way, so nobody else sends it at once.
+        pass(mut b, NOTICE_MS)
+        assert b.take_tellings().is_empty()
+        let found: Vec<Telling> = []
+        for _ in 0..600 { if found.is_empty() { found = next_tellings(mut b) } }
+        assert found.len() == 1 && found[0].body == lost[0].body && found[0].event_id == lost[0].event_id
+        b.told(found[0], .None)
+        assert !has_notices(mut b)?
+    }
+}
+
+/// Take one request for each of these answers, and give back what was asked.
+priv fn keep_ear(door: std.os.Fd, answers: Vec<str>) -> Vec<Asked> needs { std.sys.Net, std.sys.Poll } {
+    let heard: Vec<Asked> = []
+    for answer in answers {
+        let .Some(caller) = next_caller(door) else { return heard }
+        if read_from(caller) is .Some(asked) { heard.push(asked) }
+        // One that hung up will ask again.
+        let _ = (try send_text(caller, "HTTP/1.1 $answer\r\nContent-Length: 0\r\n\r\n")).is_ok()
+        std.sys.Net.close_quiet(move caller)
+    }
+    heard
+}
+
+test "over real sockets, an address hears of each move until it says that it has" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-webhook")?
+        defer std.r#test.TempDir.close(move dir)?
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/in?from=album"
+        let edges = Edges.none()
+        edges.vault.insert("probe_token", "s3cret")
+        let lines: Vec<Line> = [
+            Line { text: sent("POST /apps", "", fixture("album")?) }
+            Line { text: sent("POST /apps/album/webhooks", SIGNER, asks_for(url, "")) }
+            Line { text: sent("POST /apps/album/Memo('m')/App.keep", STAFF, "{\"text\":\"x\"}") }
+            // The first request is refused. The node has to go on for as long as it takes to ask again.
+            Line { text: sent("GET /apps/album/webhooks", SIGNER, ""), want: "nothing has this" }
+        ]
+        let (heard, told) = scope {
+            let ear = fork { keep_ear(door, ["500 No", "204 Taken"]) }
+            let heard: Option<Vec<str>> = try converse(dir.path(), move edges, temper_modules.RunnerConfig.Disabled, lines)
+            (heard, std.tasks.Task.join_ok(move ear))
+        }
+        let .Some(said) = heard else { std.test.fail_msg("the node did not run"); return }
+        assert has(said[1], ["HTTP/1.1 200 "])
+        assert told.len() == 2 && told[0].body == told[1].body && told[0].headers == told[1].headers
+        let asked = told[0]
+        assert asked.method == "POST" && asked.target == "/in?from=album" && asked.said("content-type") == "application/json"
+        let body = std.text.from_utf8_lossy(asked.body)
+        assert has(body, ["\"record\":\"Memo\"", "\"move\":\"keep\"", "\"event_id\":\"${asked.said("x-temper-event-id")}\""])
+        assert asked.said("x-temper-signature") == "sha256=${std.enc.hex_str(std.crypto.hmac_sha256(bytes("s3cret"), asked.body))}"
+    }
+}

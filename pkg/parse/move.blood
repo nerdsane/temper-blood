@@ -319,14 +319,44 @@ priv fn lower_follow_on(site: Site, extra: Extra, mut b: Build, id: NodeId) -> t
             .ArmTimer { timer_name: timer, delay_ms: ms, inputs }
         },
         "CancelTimer" => .CancelTimer { timer_name: timer_at(here, extra, at)?.timer },
-        "SendToRecord" => {
-            let s = settings_at(here, mut b, at, "`SendToRecord`", ["to", "record", "msg", "paths"])?
+        "SendToRecord" | "SendToRecordIfAny" => {
+            let s = settings_at(here, mut b, at, "`${built.name}`", ["to", "record", "msg", "paths"])?
             let to = s.need("to")?
-            let target_id_expr = lower_expr(s.site, mut b, to)?
-            let target = target_record(s.site, b, to, target_id_expr, setting(s.entries.view_of(), "record"))?
+            let if_any = built.name == "SendToRecordIfAny"
+            let whole = lower_expr(wanting(s.site, if if_any { .Option } else { s.site.want }), mut b, to)?
+            let to_any = if if_any { once(mut b, whole, s.site.place.depth) } else { whole }
+            let target_id_expr = if if_any { b.pool.push(.Unwrap(to_any)) } else { whole }
+            let target = target_record(s.site, mut b, to, target_id_expr, setting(s.entries.view_of(), "record"), s.need("msg")?)?
             let Message { move_name, inputs } = lower_message(s.site, mut b, s.need("msg")?, target)?
             let paths = lower_paths(s.site, extra, mut b, s.need("paths")?)?
-            .SendToRecord { target_record: target.name.clone(), target_id_expr, move_name, inputs, paths }
+            let send = temper_ir.FollowOn.SendToRecord { target_record: target.name.clone(), target_id_expr, move_name, inputs, paths }
+            // With nobody to send it to, it is as if it was not written.
+            if if_any { .If { cond: b.pool.push(.Unary { op: .IsSome, arg: to_any }), then_f: [send], else_f: [] } } else { send }
+        },
+        "Make" | "MakeIfMissing" => {
+            let s = settings_at(here, mut b, at, "`${built.name}`", ["record", "id", "msg", "paths"])?
+            let named = s.need("record")?
+            let of = text_at(file, named)?
+            let .Some(target) = s.site.app.find_record(of) else { fail wrong(pos_of(file, named), "the automaton has no record `$of`") }
+            let id_node = s.need("id")?
+            let made_id = resolve(s.site, mut b, id_node)?.node
+            let node: temper_ir.ExprNode = match shape(file, made_id) {
+                .Call { name, args } if args.len() == 1 && name is "own_id" | "minted_id" => if name == "own_id" { .CtxOwnId } else { .CtxMintedId },
+                _ => fail wrong(pos_of(file, id_node), "a record is made under `minted_id(c)` or `own_id(c)`"),
+            }
+            let msg = s.need("msg")?
+            let Message { move_name, inputs } = lower_message(s.site, mut b, msg, target)?
+            if !target.moves.any({ m => m.name == move_name && m.from.starts() }) {
+                fail wrong(pos_of(file, msg), "this move makes no `${target.name}`: it needs one that is there")
+            }
+            .SendToRecord {
+                target_record: target.name.clone(),
+                target_id_expr: b.pool.push(node),
+                move_name,
+                inputs,
+                paths: lower_paths(s.site, extra, mut b, s.need("paths")?)?,
+                if_missing: built.name == "MakeIfMissing",
+            }
         },
         "SendToApp" => lower_send_to_app(here, extra, mut b, at)?,
         "CallOutside" => {
@@ -509,9 +539,10 @@ priv fn lower_paths(site: Site, extra: Extra, mut b: Build, id: NodeId) -> tempe
 }
 
 /// The record a message to the id `to` goes to: the one `to` is an id of, or the one `named` says
-/// where the type of `to` doesn't. `to_e` is what `to` came to.
+/// where the type of `to` doesn't. Where neither does, it is the one record that has the message's move.
+/// `to_e` is what `to` came to.
 priv fn target_record(
-    site: Site, b: Build, to: NodeId, to_e: temper_ir.ExprId, named: Option<NodeId>,
+    site: Site, mut b: Build, to: NodeId, to_e: temper_ir.ExprId, named: Option<NodeId>, msg: NodeId,
 ) -> view temper_ir.RecordIr from { site } fails { ParseError } {
     let at = named ?? to
     let name = if named is .Some(id) {
@@ -519,9 +550,17 @@ priv fn target_record(
         check_id_of(site, b, to, to_e, said)?
         said
     } else {
-        id_record(site, b, to_e) ?? fail wrong(pos_of(site.file, to), "say whose id this is, with `record: \"..\"`")
+        id_record(site, b, to_e) ?? only_taker(site, mut b, to_e, msg)? ?? fail wrong(pos_of(site.file, to), "say whose id this is, with `record: \"..\"`")
     }
     site.app.find_record(name) ?? fail wrong(pos_of(site.file, at), "the automaton has no record `$name`")
+}
+
+/// The record that has a move for the message at `msg`, if there is exactly one and `to_e` may be an id.
+priv fn only_taker(site: Site, mut b: Build, to_e: temper_ir.ExprId, msg: NodeId) -> Option<str> fails { ParseError } {
+    if type_of_field(site, b, to_e) is .Some(ty) && !(ty is .TId(_)) { return .None }
+    let built = built_at(site.file, resolve(site, mut b, msg)?.node, "a move and its input, as `DoSell({ seats: 1 })`")?
+    let takers = [r.name.clone() for r in site.app.records if r.moves.any({ m => makes_move(built.name, m.name) })]
+    if takers.len() == 1 { .Some(takers[0].clone()) } else { .None }
 }
 
 /// Refuses an id at `to` that is known to be of another record than `record`.

@@ -1,0 +1,158 @@
+/// Tests of the read policy as a test on a record's columns, and of what a caller can never do.
+namespace temper_policy
+
+/// An order that its owner may read, but not once it has expired, and that the desk may read all of.
+priv fn shop_app() -> temper_ir.AppIr {
+    let pool = temper_ir.ExprPool.new()
+    let owner = pool.push(.RowField("owner"))
+    let some_owner = pool.push(.Unary { op: .MakeSome, arg: owner })
+    let acting = pool.push(.CtxActingFor)
+    let is_owner = pool.push(.Binary { op: .Eq, left: some_owner, right: acting })
+    let status = pool.push(.RowStatus)
+    let expired = pool.push(.Lit(.VStatus("Expired")))
+    let is_expired = pool.push(.Binary { op: .Eq, left: status, right: expired })
+    // A sum isn't worked out in the database.
+    let total = pool.push(.RowField("total_cents"))
+    let one = pool.push(.Lit(.VInt(1)))
+    let more = pool.push(.Binary { op: .Add, left: total, right: one })
+    let limit = pool.push(.Lit(.VInt(100)))
+    let is_small = pool.push(.Binary { op: .Lt, left: more, right: limit })
+    let small_and_owner = pool.push(.Binary { op: .And, left: is_small, right: is_owner })
+    let not_owner = pool.push(.Unary { op: .Not, arg: small_and_owner })
+
+    let order = temper_ir.RecordIr {
+        module_name: "order_record",
+        name: "Order",
+        status_field: "status",
+        statuses: ["Draft", "Submitted", "Paid", "Expired"],
+        fields: [
+            temper_ir.FieldDecl { name: "owner", ty: .TUser },
+            temper_ir.FieldDecl { name: "total_cents", ty: .TInt },
+            temper_ir.FieldDecl { name: "internal_margin", ty: .TInt },
+        ],
+        initial_row: .None,
+        moves: [
+            temper_ir.MoveIr { name: "create", from: .FirstMove, inputs: [], guards: [], next_status: .None, updates: [], follow: [] },
+            temper_ir.MoveIr { name: "submit", from: .Statuses(["Draft"]), inputs: [], guards: [], next_status: .None, updates: [], follow: [] },
+        ],
+        predicates: [
+            temper_ir.PredicateIr { name: "is_owner", expr: is_owner },
+            temper_ir.PredicateIr { name: "is_expired", expr: is_expired },
+            temper_ir.PredicateIr { name: "small_and_owner", expr: small_and_owner },
+            temper_ir.PredicateIr { name: "not_small_or_owner", expr: not_owner },
+        ],
+        rules: [],
+        marks: [],
+        timers: [],
+        status_timers: [],
+    }
+    let app = temper_ir.AppIr.new("shop", "", 1)
+    app.roles = ["admin", "desk", "suspended"]
+    app.records = [order]
+    app.statements = [
+        order_reads(.Permit, .HasRole("admin"), [], .Always),
+        order_reads(.Permit, .CallerPerson, ["status", "owner", "total_cents"], .WhenHolds("is_owner")),
+        order_reads(.Forbid, .CallerPerson, [], .WhenHolds("is_expired")),
+        order_reads(.Forbid, .HasRole("suspended"), [], .Always),
+        order_moves(.Permit, .CallerPerson, .WhenHolds("is_owner")),
+        order_moves(.Forbid, .HasRole("suspended"), .Always),
+    ]
+    app.exprs = pool
+    app
+}
+
+/// A statement on reading the fields of an order, every one with none named.
+priv fn order_reads(decide: temper_ir.Decide, who: temper_ir.Who, fields: Vec<str>, when: temper_ir.When) -> temper_ir.PolicyStmt {
+    temper_ir.PolicyStmt { decide, who: who.clone(), what: .ReadsOf { record: "Order", all_fields: fields.is_empty(), fields: fields.clone() }, when: when.clone() }
+}
+
+priv fn order_moves(decide: temper_ir.Decide, who: temper_ir.Who, when: temper_ir.When) -> temper_ir.PolicyStmt {
+    temper_ir.PolicyStmt { decide, who: who.clone(), what: .MovesOf { record: "Order", moves: ["submit"] }, when: when.clone() }
+}
+
+priv fn shop_ctx(principal: temper_ir.Principal, roles: Vec<str>) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: principal.clone(), roles: roles.clone(), groups: [], now_ms: 1_700_000_000_000, cause: .ByRequest, own_id: "" }
+}
+
+priv fn owned_by(user: str) -> RowTest { .Is { field: "owner", op: .Eq, value: .VUser(user.clone()) } }
+
+priv const LIVE: RowTest = .Is { field: "status", op: .Ne, value: .VStatus("Expired") }
+
+test "a policy on who owns a record and on its status is a test of those two columns" {
+    let plan = compile_read_where(shop_app(), "Order", shop_ctx(.Person("alice"), []))
+    let hers: RowTest = .All([LIVE, owned_by("alice")])
+    assert [f.0.clone() for f in plan.fields] == ["status", "owner", "total_cents"]
+    assert plan.visible() == hers
+    assert plan.shows("owner") == hers
+    assert plan.shows("internal_margin") == .No
+    assert plan.shows("nothing_like_it") == .No
+}
+
+test "who may read every record is asked nothing of each, and who may read none is shown none" {
+    let app = shop_app()
+    let admin = compile_read_where(app, "Order", shop_ctx(.Agent { actor: "svc", acting_for: "root", kind: "ops" }, ["admin"]))
+    assert admin.visible() == .Yes
+    assert admin.shows("internal_margin") == .Yes
+    assert compile_read_where(app, "Order", shop_ctx(.Anonymous, [])).visible() == .No
+    assert compile_read_where(app, "Order", shop_ctx(.Person("mallory"), ["suspended"])).visible() == .No
+    assert compile_read_where(app, "Parcel", shop_ctx(.Person("alice"), [])).visible() == .No
+}
+
+test "a permit that an agent wasn't hired for lets it read nothing, and a forbid still counts" {
+    let app = shop_app()
+    let hired = shop_ctx(.Agent { actor: "svc", acting_for: "root", kind: "ops" }, ["admin", "desk"])
+    hired.only_roles = .Some(["desk"])
+    assert compile_read_where(app, "Order", hired).visible() == .No
+    hired.only_roles = .Some(["admin"])
+    assert compile_read_where(app, "Order", hired).visible() == .Yes
+    hired.roles.push("suspended")
+    assert compile_read_where(app, "Order", hired).visible() == .No
+}
+
+test "a part that a database isn't asked lets records through, and the plan says so" {
+    let app = shop_app()
+    app.statements = [order_reads(.Permit, .CallerPerson, [], .WhenHolds("small_and_owner"))]
+    let plan = compile_read_where(app, "Order", shop_ctx(.Person("alice"), []))
+    assert !plan.exact
+    assert plan.visible() == owned_by("alice")
+
+    // Under a `not`, what isn't known has to let through too.
+    app.statements = [order_reads(.Permit, .CallerPerson, [], .WhenHolds("not_small_or_owner"))]
+    assert compile_read_where(app, "Order", shop_ctx(.Person("alice"), [])).visible() == .Yes
+
+    // So has a forbid on it: it may not hold.
+    app.statements = [
+        order_reads(.Permit, .CallerPerson, [], .Always),
+        order_reads(.Forbid, .CallerPerson, [], .WhenHolds("small_and_owner")),
+    ]
+    assert compile_read_where(app, "Order", shop_ctx(.Person("alice"), [])).visible() == .Yes
+}
+
+test "a predicate too long to be worth asking lets every record through" {
+    let app = shop_app()
+    let part = app.exprs.push(.Lit(.VBool(true)))
+    let owner = app.records[0].predicates[0].expr
+    // Each is the one before it twice, so forty of them are a million million parts.
+    for _ in 0..40 { part = app.exprs.push(.Binary { op: .And, left: part, right: part }) }
+    app.records[0].predicates[0].expr = app.exprs.push(.Binary { op: .And, left: owner, right: part })
+    let plan = compile_read_where(app, "Order", shop_ctx(.Person("alice"), []))
+    assert !plan.exact
+    assert plan.visible() == .All([LIVE, owned_by("alice")])
+}
+
+test "what a caller can never read or do is told apart from what a predicate can let them" {
+    let app = shop_app()
+    let alice = shop_ctx(.Person("alice"), [])
+    assert assert_never_read_field(app, "Order", "internal_margin", alice).proved
+    assert assert_never_read_field(app, "Order", "total_cents", alice) == NeverProof { proved: false, unless: ["is_owner"] }
+    assert assert_never_move(app, "Order", "submit", alice) == NeverProof { proved: false, unless: ["is_owner"] }
+
+    let suspended = shop_ctx(.Person("mallory"), ["suspended"])
+    assert assert_never_read_field(app, "Order", "total_cents", suspended).proved
+    assert assert_never_move(app, "Order", "submit", suspended).proved
+    assert assert_never_move(app, "Order", "submit", shop_ctx(.Anonymous, [])).proved
+
+    // A permit whose own predicate also forbids lets nobody through.
+    app.statements.push(order_moves(.Forbid, .CallerPerson, .WhenHolds("is_owner")))
+    assert assert_never_move(app, "Order", "submit", alice).proved
+}

@@ -13,6 +13,13 @@
 //   alloc(len: i32) -> i32          room for the envelope
 //   run(ptr: i32, len: i32) -> i64  the answer's place, as ptr << 32 | len
 //
+// or, as `pkg/modules/build.blood` builds one from Blood,
+//
+//   memory
+//   blood_alloc(len: i32, align: i32) -> i32
+//   answer(ptr: i32, len: i32, room: i32, size: i32) -> i64
+//                                   the answer's length. It is in the room if it fits there
+//
 // and imports nothing: it has no clock, network, files or log. Every call gets a new instance, so a module
 // keeps nothing from one call to the next.
 //
@@ -88,12 +95,30 @@ class Modules {
 
 /// One call of a module that has been compiled.
 async function call(module, envelope) {
-  const { memory, alloc, run } = (await WebAssembly.instantiate(module)).exports
+  const { memory, alloc, run, blood_alloc: room, answer: say } = (await WebAssembly.instantiate(module)).exports
+  if (!run && say) return callBuilt(memory, room, say, envelope)
   const at = alloc(envelope.length) >>> 0
   new Uint8Array(memory.buffer, at, envelope.length).set(envelope)
   const answer = BigInt.asUintN(64, run(at, envelope.length))
   // `memory.buffer` is another one if the module has grown its memory.
   return new Uint8Array(memory.buffer, Number(answer >> 32n), Number(answer & 0xffff_ffffn)).slice()
+}
+
+/// One call of a module built from Blood. It says how long its answer is, and says it again to a larger room.
+function callBuilt(memory, room, say, envelope) {
+  const place = (length) => {
+    const at = room(length, 16) >>> 0
+    if (!at) throw failed()
+    return at
+  }
+  const at = place(envelope.length)
+  new Uint8Array(memory.buffer, at, envelope.length).set(envelope)
+  for (let size = 65536; ; ) {
+    const to = place(size)
+    const length = Number(say(at, envelope.length, to, size))
+    if (length <= size) return new Uint8Array(memory.buffer, to, length).slice()
+    size = length
+  }
 }
 
 // ---- One envelope on stdin

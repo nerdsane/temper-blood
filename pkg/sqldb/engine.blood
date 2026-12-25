@@ -71,17 +71,26 @@ priv struct Call {
     priv inputs: Vec<temper_ir.FieldVal>,
     priv ctx: temper_ir.Ctx,
     priv key: Option<str>,
+    /// The bytes the move takes, if it is one that takes a file. They are kept with it or not at all.
+    priv file: Option<Vec<u8>> = .None,
 }
 
 // ---- Callers
 
 /// Who a timer or an effect goes on as.
 @derive(std.Json)
-priv struct Caller { person: Option<str> = .None, agent: Option<str> = .None, agent_kind: Option<str> = .None, roles: Vec<str>, groups: Vec<str> }
+priv struct Caller {
+    person: Option<str> = .None,
+    agent: Option<str> = .None,
+    agent_kind: Option<str> = .None,
+    roles: Vec<str>,
+    groups: Vec<str>,
+    only_roles: Option<Vec<str>> = .None,
+}
 
 /// The caller as JSON, or NULL if it was an automaton, a hook or nobody.
 priv fn caller_json(ctx: temper_ir.Ctx) -> SqlParam {
-    let c = Caller { roles: ctx.roles.clone(), groups: ctx.groups.clone() }
+    let c = Caller { roles: ctx.roles.clone(), groups: ctx.groups.clone(), only_roles: ctx.only_roles.clone() }
     match ctx.principal {
         .Person(name) => { c.person = .Some(name.clone()) },
         .Agent { actor, acting_for, kind } => {
@@ -161,20 +170,20 @@ priv fn make(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, stored: Opt
     // An `Opening` move finds a record that isn't there as its type's `initial`.
     let before: Option<temper_ir.Row> = if row.is_none() && mv.from is .Opening(_) { rec.initial_row.clone() } else { row.clone() }
     allow(app, rec.name, mv.name, before, ctx)?
-    let outcome = match move temper_step.step_move(app, rec.name, row, mv.name, inputs, ctx) {
+    let seq: u64 = if stored is .Some(s) { s.seq + 1 } else { 1 }
+    let minting = temper_ir.Ctx { mint: "${rec.name}/$id/$seq", ..ctx.clone() }
+    let outcome = match move temper_step.step_move(app, rec.name, row, mv.name, inputs, minting) {
         .Ok(made) => made,
         .Err(why) => fail step_refusal(rec, mv.name, why),
     }
     hold(temper_step.check_invariants(app, rec.name, outcome.next_row))?
     if before is .Some(old) { hold(temper_step.check_step_rules(app, rec.name, old, outcome.next_row, ctx))? }
 
-    let seq: u64 = 1
     let head: str = ""
     let was: Option<str> = .None
     let created = ctx.now_ms
     let updated = ctx.now_ms
     if stored is .Some(s) {
-        seq = s.seq + 1
         head = s.head.clone()
         was = .Some(s.row.status.clone())
         created = s.created
@@ -413,10 +422,10 @@ fn Here.write(here: Here, rec: temper_ir.RecordIr, work: Work, made: Made, is_ne
         let parcel = match made.outcome.follow[i] {
             .ArmTimer { timer_name, delay_ms, fires, inputs } => { out.push(here.arm(rec, id, "timer/$timer_name", fires, delay_ms, fields_json(inputs), by)); continue },
             .CancelTimer { timer_name } => { out.push(here.drop_timer(rec.name, id, "timer/$timer_name")); continue },
-            .SendToRecord { target_record, target_id, move_name, inputs, paths } => {
+            .SendToRecord { target_record, target_id, move_name, inputs, paths, if_missing } => {
                 mail.push(Letter {
                     record: target_record.clone(), id: target_id.clone(), move_name: move_name.clone(), inputs: inputs.clone(), paths: paths.clone(),
-                    from: made.entry.clone(), n: i, by: by.clone(),
+                    from: made.entry.clone(), n: i, by: by.clone(), if_missing,
                 })
                 continue
             },
@@ -447,11 +456,13 @@ struct Letter {
     priv from: temper_ir.EventEntry,
     priv n: u64,
     priv by: temper_ir.Ctx,
+    /// Whether it makes a record, and one that is there already is as good and stays as it is.
+    priv if_missing: bool = false,
 }
 
 fn Letter.parcel(l: Letter, state: str, reason: str) -> Parcel {
     Parcel {
-        kind: "send_to_record", record: l.record.clone(), id: l.id.clone(), move_name: l.move_name.clone(), inputs: fields_json(l.inputs),
+        kind: (if l.if_missing { EffectKind.MakeIfMissing } else { EffectKind.SendToRecord }).word(), record: l.record.clone(), id: l.id.clone(), move_name: l.move_name.clone(), inputs: fields_json(l.inputs),
         paths: l.paths.clone(), state: state.clone(), reason: reason.clone(),
     }
 }
@@ -490,11 +501,12 @@ priv fn next_moves(rec: temper_ir.RecordIr, names: Vec<str>) -> Vec<(str, Vec<te
 
 /// What `apply_move` was asked, so its key can't stand for another request.
 priv fn asked_hash(call: Call) -> str {
-    let text = array([
+    let parts: Vec<str> = [
         std.json.encode(call.move_name), fields_json(call.inputs), std.json.encode(principal_text(call.ctx.principal)),
         std.json.encode(call.ctx.roles), std.json.encode(call.ctx.groups),
-    ])
-    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text).view_of()))
+    ]
+    if call.ctx.only_roles is .Some(hired) { parts.push(std.json.encode(hired)) }
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(array(parts)).view_of()))
 }
 
 /// The automaton that the database is for now, as `Here.version` gives it, and what was answered to this key before.
@@ -530,18 +542,53 @@ priv fn run_move<E>(here: Here, call: Call, ask: |SqlQuery| -> Vec<Vec<SqlParam>
     // The lock comes first, so whoever waited for it sees what the one before it left.
     let stored = read_first(rec, ask(here.load(rec, call.id, true))?)?
     if here.check_standing(call, ask(here.standing(call))?)? is .Some(before) { return before }
+    if check_call(rec, call, stored.is_none()) is .Some(why) { fail StoreError.Refused(why.clone()) }
     let work = Work { record: call.record.clone(), id: call.id.clone(), moves: [(call.move_name.clone(), call.inputs.clone())], ctx: temper_ir.Ctx { own_id: call.id.clone(), ..call.ctx.clone() } }
     let ran = run_all<E>(here, work, move stored, { q => ask(q)? })?
     if ran.refused is .Some(why) { fail StoreError.Refused(why.clone()) }
     let .Some(made) = ran.made else { fail StoreError.Corrupt { what: "a move that left nothing" } }
     let done = receipt_of(here.app, rec, call, made)
     done.notes = ran.notes.clone()
+    if call.file is .Some(body) {
+        let kept = here.insert("__blobs", "record record_id digest body now_ms", [
+            .Text(call.record.clone()), .Text(call.id.clone()), .Text(file_digest(body)), .Bytes(body.clone()), .Int(call.ctx.now_ms),
+        ])
+        kept.push(" ON CONFLICT (\"record\", \"record_id\", \"digest\") DO NOTHING")
+        let _ = ask(kept.done())?
+    }
     if call.key is .Some(key) {
         let _ = ask(here.insert("__idempotency", "record record_id key asked receipt now_ms", [
             .Text(call.record.clone()), .Text(call.id.clone()), .Text(key.clone()), .Text(asked_hash(call)), .Text(std.json.encode(done)), .Int(call.ctx.now_ms),
         ]).done())?
     }
     done
+}
+
+/// The move that puts a file on a record: the one move of its type that takes one.
+fn Here.upload_call(here: Here, record: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, key: Option<str>) -> Call fails { StoreError } {
+    let rec = here.record(record)?
+    let .Some((move_name, input)) = rec.file_move() else { fail .Refused(refusal(.NotFound, "a $record has no one file that this path could mean", record)) }
+    let named = temper_ir.Value.VStr(file_digest(body))
+    let value = if rec.find_move(move_name) is .Some(mv) && mv.inputs.any({ d => d.name == input && d.ty is .TOpt(_) }) { temper_ir.Value.VSome(named) } else { named }
+    Call { record: record.clone(), id: id.clone(), move_name, inputs: [temper_ir.FieldVal { name: input, value }], ctx: ctx.clone(), key: key.clone(), file: .Some(body.clone()) }
+}
+
+/// The name of a file: the SHA-256 of its bytes, in hex.
+pub fn file_digest(body: Vec<u8>) -> str { std.enc.hex_str(std.crypto.sha256(body)) }
+
+/// What someone outside may not ask for, whatever the policy says: an id that only the automaton makes up, and
+/// a file by its name, without its bytes.
+priv fn check_call(rec: temper_ir.RecordIr, call: Call, is_new: bool) -> Option<Refusal> {
+    if is_new && call.id.starts_with("~") { return .Some(refusal(.InputRefused, "an id that starts with `~` is one the automaton makes up", call.id)) }
+    let mv = rec.find_wire_move(call.move_name)?
+    for d in mv.inputs {
+        let .Some(given) = call.inputs.find({ i => i.name == d.name }) else { continue }
+        if !d.ty.is_file() || given.value is .VNone { continue }
+        let name: str = match given.value { .VStr(s) | .VSome(.VStr(s)) => s.clone(), _ => "" }
+        if call.file is .Some(body) && name == file_digest(body) { continue }
+        return .Some(refusal(.InputRefused, "`${d.name}` is a file. Send its bytes with PUT ${rec.name}('<id>')/$$value", d.name))
+    }
+    .None
 }
 
 /// Make the first of the moves in `first` that can be made, on a record that is locked and holds `held`, and
@@ -553,6 +600,7 @@ priv fn run_move<E>(here: Here, call: Call, ask: |SqlQuery| -> Vec<Vec<SqlParam>
 priv fn run_all<E>(here: Here, first: Work, move held: Option<Stored>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Ran fails { StoreError, E } {
     let queue: Vec<Work> = [first.clone()]
     let ran = Ran {}
+    let hooks: Option<Vec<(str, Vec<str>)>> = .None
     let at: u64 = 0
     while at < queue.len() {
         let work = queue[at].clone()
@@ -561,7 +609,9 @@ priv fn run_all<E>(here: Here, first: Work, move held: Option<Stored>, ask: |Sql
         let stored = if at == 1 { held.take() } else { read_first(rec, ask(here.load(rec, work.id, true))?)? }
         let made: Option<Made> = .None
         let refused: Option<Refusal> = .None
+        let is_there = work.letter is .Some(l) && l.if_missing && stored.is_some()
         for (name, inputs) in work.moves {
+            if is_there { break }
             match move (try make(here.app, rec, work.id, stored, name, inputs, work.ctx)) {
                 .Ok(m) => { made = .Some(m); break },
                 .Err(why) => { refused = .Some(why) },
@@ -570,6 +620,10 @@ priv fn run_all<E>(here: Here, first: Work, move held: Option<Stored>, ask: |Sql
         let mail: Vec<Letter> = []
         if made is .Some(m) {
             for q in here.write(rec, work, m, stored.is_none(), mut mail) { let _ = ask(q)? }
+            if hooks.is_none() { hooks = .Some(read_hooks(ask(here.hooks())?)?) }
+            for (hook, records) in hooks ?? [] {
+                if records.is_empty() || records.contains(rec.name) { let _ = ask(here.write_notice(hook, m.entry))? }
+            }
             if at == 1 { ran.made = .Some(m.clone()) }
         } else if refused is .Some(why) {
             if at == 1 { ran.refused = .Some(why.clone()) } else { ran.notes.push(work.refused_note(why)) }
@@ -584,10 +638,11 @@ priv fn run_all<E>(here: Here, first: Work, move held: Option<Stored>, ask: |Sql
         if work.letter is .Some(letter) {
             let paths = letter.paths
             let sender = here.record(letter.from.record)?
-            let names: Vec<str> = if made.is_some() { paths.applied.clone() } else if paths.refused.is_empty() { paths.failed.clone() } else { paths.refused.clone() }
+            let took = made.is_some() || is_there
+            let names: Vec<str> = if took { paths.applied.clone() } else if paths.refused.is_empty() { paths.failed.clone() } else { paths.refused.clone() }
             let moves = next_moves(sender, names)
             // An answer without what any next move needs is as good as none.
-            if made.is_some() && moves.is_empty() && !names.is_empty() { moves = next_moves(sender, paths.failed) }
+            if took && moves.is_empty() && !names.is_empty() { moves = next_moves(sender, paths.failed) }
             if refused is .Some(why) && made.is_none() { let _ = ask(here.post(letter.from, letter.n, letter.parcel("refused", why.reason), letter.by))? }
             if !moves.is_empty() {
                 queue.push(Work { record: letter.from.record.clone(), id: letter.from.record_id.clone(), moves, ctx: set_off(here.app, letter.by, .ByEffectAnswer, letter.from.record_id) })
@@ -638,12 +693,15 @@ priv fn run_open<E>(here: Here, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fa
     if known.len() == 0 {
         for sql in wanted { let _ = ask(bare(sql))? }
     } else {
+        // Tables of the package's own that came after this database was made.
+        let has_own = (known.get("own") ?? "") == OWN_TABLES
+        if !has_own { for sql in create_own(app.name, here.dialect) { let _ = ask(bare(sql))? } }
         let name = known.get("app") ?? ""
         // On a disk that takes `Foo.db` and `foo.db` for one file, two automatons could meet here.
         if name != app.name { fail StoreError.Corrupt { what: "the database is of the automaton `$name`" } }
         let stored = std.num.parse_u64(known.get("version") ?? "") ?? 0
         let same = (known.get("bundle") ?? "") == here.bundle
-        if same && stored >= app.version { return }
+        if same && stored >= app.version && has_own { return }
         if !same {
             if stored >= app.version { fail StoreError.Stale { opened: app.version, stored } }
             let .Some(before) = shape_app(app.name, known.get("shape") ?? "") else { fail StoreError.Corrupt { what: "the shape of the tables" } }
@@ -651,7 +709,8 @@ priv fn run_open<E>(here: Here, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fa
             for sql in changes { let _ = ask(bare(sql))? }
         }
     }
-    let facts: Vec<(str, str)> = [("app", app.name.clone()), ("version", "${app.version}"), ("bundle", here.bundle.to_owned()), ("shape", shape_json(app))]
+    let version = std.num.max(app.version, std.num.parse_u64(known.get("version") ?? "") ?? 0)
+    let facts: Vec<(str, str)> = [("app", app.name.clone()), ("version", "$version"), ("bundle", here.bundle.to_owned()), ("shape", shape_json(app)), ("own", OWN_TABLES)]
     for (key, value) in facts {
         let w = here.insert("__meta", "key value", [.Text(key.clone()), .Text(value.clone())])
         w.push(" ON CONFLICT (\"key\") DO UPDATE SET \"value\" = excluded.\"value\"")

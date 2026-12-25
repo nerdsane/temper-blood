@@ -1,0 +1,49 @@
+/// Modules that come with an app as source.
+///
+/// An app names one as `source_hash: "@<name>.blood"`, and its source comes beside the app's under that file
+/// name. What is admitted holds the hash of the source in place of the name, so that an app with another
+/// source is another app.
+namespace temper_admit
+
+/// `<name>.blood`, and what is in it.
+@derive(Eq, Hash, Show, std.Json)
+pub struct ModuleSource { pub file: str, pub source: str }
+
+priv const ENDING: str = ".blood"
+
+/// Whether a file could be a module's: a plain name and `.blood`.
+priv fn is_module_file(file: str) -> bool {
+    file.ends_with(ENDING) && file.len() > ENDING.len() && std.bytes.of_str(file[0..file.len() - ENDING.len()]).all { b =>
+        (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+    }
+}
+
+/// The source file that a module's declaration names, if it names one.
+pub fn source_file(decl: temper_ir.ModuleDecl) -> Option<str> {
+    if !decl.source_hash.starts_with("@") || !decl.source_hash.ends_with(ENDING) { return .None }
+    .Some(decl.source_hash[1..decl.source_hash.len()].clone())
+}
+
+/// Put the hash of its source in the place of each module's file name, and say what does not fit: a name with
+/// no source, a source that nobody names, and a file name that is none.
+priv fn bind_modules(mut app: temper_ir.AppIr, modules: Vec<ModuleSource>) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let named: Vec<str> = []
+    for i in 0..app.modules.len() {
+        let .Some(file) = source_file(app.modules[i]) else { continue }
+        named.push(file.clone())
+        if !is_module_file(file) { wrong.push("the module `${app.modules[i].name}` names `$file`, which should be a plain name and `$ENDING`"); continue }
+        if modules.find({ m => m.file == file }) is .Some(found) {
+            app.modules[i].source_hash = temper_ir.module_hash(found.source)
+        } else {
+            wrong.push("the module `${app.modules[i].name}` names `$file`, whose source did not come with the automaton")
+        }
+    }
+    for i in 0..modules.len() {
+        let m = modules[i]
+        if m.source.trim().is_empty() { wrong.push("`${m.file}` is empty") }
+        if !named.contains(m.file) { wrong.push("no module of the automaton names `${m.file}`") }
+        if modules.filter({ o => o.file == m.file }).len() > 1 { wrong.push("`${m.file}` came twice") }
+    }
+    wrong
+}

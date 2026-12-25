@@ -53,6 +53,12 @@ pub struct Edges {
     /// An address to use in place of the one a door declares, by the door's name.
     pub overrides: Map<str, Origin>,
     pub vault: Map<str, str>,
+    /// Where this node keeps its modules, if it runs any from files.
+    pub wasm_dir: str = "",
+    /// What builds the modules that come as source.
+    pub compiler: Option<temper_modules.Compiler> = .None,
+    /// The cvc5 or z3 that has to look at a version before it is deployed, if one has to.
+    pub solver: Option<str> = .None,
 }
 
 pub fn Edges.none() -> Edges { Edges { overrides: Map.new(), vault: Map.new() } }
@@ -83,11 +89,12 @@ priv struct Door {
     /// The module that signs its requests.
     middleware: Option<str>,
     keys: Vec<str>,
+    params: Vec<temper_ir.DoorParam>,
 }
 
 priv fn find_door(app: temper_ir.AppIr, name: str) -> Option<Door> {
     for d in app.doors {
-        let .DestinationDoor { name: door, scheme, host, port, path_prefix, deadline_ms, honours_keys, at_most_once, middleware, keys, .. } = d else { continue }
+        let .DestinationDoor { name: door, scheme, host, port, path_prefix, deadline_ms, honours_keys, at_most_once, middleware, keys, params, .. } = d else { continue }
         if door != name { continue }
         return .Some(Door {
             origin: Origin { scheme: scheme.clone(), host: host.clone(), port },
@@ -97,6 +104,7 @@ priv fn find_door(app: temper_ir.AppIr, name: str) -> Option<Door> {
             at_most_once,
             middleware: middleware.clone(),
             keys: keys.clone(),
+            params: params.clone(),
         })
     }
     .None
@@ -116,7 +124,7 @@ pub struct Outbound {
     pub deadline_ms: u64,
 }
 
-pub struct Signer { pub decl: temper_ir.ModuleDecl, pub keys: Map<str, str> }
+pub struct Signer { pub decl: temper_ir.ModuleDecl, pub keys: Map<str, str>, pub params: Map<str, str> }
 
 /// A module to run for an effect of the automaton `app`.
 pub struct ModuleRun { pub app: str, pub effect: temper_sqldb.Effect, pub decl: temper_ir.ModuleDecl }
@@ -151,7 +159,7 @@ pub fn outbound(app: temper_ir.AppIr, edges: Edges, effect: temper_sqldb.Effect)
     let signer: Option<Signer> = .None
     if door.middleware is .Some(by) {
         let .Some(decl) = find_module(app, by) else { fail CannotCall { why: "the automaton has no module `$by`" } }
-        signer = .Some(Signer { decl, keys })
+        signer = .Some(Signer { decl, keys, params: params_map(door.params) })
     } else {
         for key in door.keys { headers.push(temper_modules.Header { name: key_header(key), value: keys.lookup(key) ?? "" }) }
     }
@@ -182,6 +190,12 @@ priv fn keys_for(vault: Map<str, str>, names: Vec<str>) -> Map<str, str> fails {
         keys.insert(name.clone(), secret.to_owned())
     }
     keys
+}
+
+priv fn params_map(params: Vec<temper_ir.DoorParam>) -> Map<str, str> {
+    let all: Map<str, str> = Map.new()
+    for p in params { all.insert(p.name.clone(), p.value.clone()) }
+    all
 }
 
 /// The header a door's key goes in: `X-Key-probe-token` for `probe_token`.

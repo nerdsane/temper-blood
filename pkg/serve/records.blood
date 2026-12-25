@@ -19,13 +19,27 @@ priv fn is_id(id: str) -> bool { !id.is_empty() && id.len() <= ID_MAX && !std.by
 
 /// Who a request is from: what its verified token says, or on a node without a token secret what its
 /// headers say, which the server then believes.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Caller {
     pub person: Option<str> = .None,
     pub agent: Option<str> = .None,
     pub agent_kind: Option<str> = .None,
     pub roles: Vec<str> = [],
     pub groups: Vec<str> = [],
+    /// The roles an agent was hired for, if its token names them.
+    pub only_roles: Option<Vec<str>> = .None,
+    /// Who else has to be allowed what this caller is shown. Only a read has any.
+    pub also: Vec<Caller> = [],
+}
+
+/// Those this caller reads for besides themselves.
+pub fn Caller.others(c: Caller, now_ms: u64, id: str) -> Vec<temper_ir.Ctx> { [other.ctx(now_ms, id) for other in c.also] }
+
+/// Everyone this caller reads for, the caller first.
+pub fn Caller.readers(c: Caller, now_ms: u64, id: str) -> Vec<temper_ir.Ctx> {
+    let all: Vec<temper_ir.Ctx> = [c.ctx(now_ms, id)]
+    all.append_cloned(c.others(now_ms, id))
+    all
 }
 
 pub fn Caller.principal(c: Caller) -> temper_ir.Principal {
@@ -38,7 +52,7 @@ pub fn Caller.principal(c: Caller) -> temper_ir.Principal {
 }
 
 pub fn Caller.ctx(c: Caller, now_ms: u64, id: str) -> temper_ir.Ctx {
-    temper_ir.Ctx { principal: c.principal(), roles: c.roles.clone(), groups: c.groups.clone(), now_ms: now_ms.to_i64(), cause: .ByRequest, own_id: id.clone() }
+    temper_ir.Ctx { principal: c.principal(), roles: c.roles.clone(), groups: c.groups.clone(), only_roles: c.only_roles.clone(), now_ms: now_ms.to_i64(), cause: .ByRequest, own_id: id.clone() }
 }
 
 // ---- Requests and answers
@@ -48,6 +62,8 @@ pub fn Caller.ctx(c: Caller, now_ms: u64, id: str) -> temper_ir.Ctx {
 pub enum Command {
     /// `inputs` is a JSON object, here and below.
     Move { caller: Caller, move_name: str, req_id: Option<str>, inputs: str },
+    /// Make the move that takes the record's file, with these bytes.
+    Upload { caller: Caller, req_id: Option<str>, body: Vec<u8> },
     /// Make the move that the `RouteDoor` `route` leads to, for a request whose signature held.
     Hook { route: str, move_name: str, req_id: Option<str>, inputs: str },
     /// Make the move that record `sender` of the automaton `from_app` asks for. `key` is the message's own.

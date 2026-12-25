@@ -79,7 +79,7 @@ record Probe in probe_record: phase of [Idle, Checking, Escalated, Halted, Resol
   mark MoveSays { move_name: resume, says: Resume watchdog }
   mark MoveSays { move_name: resolve, says: Close watchdog }
 door KeyDoor { name: probe_token }
-door DestinationDoor { name: target_health, scheme: https, host: status.example.com, port: 443, path_prefix: /, deadline_ms: 10000, honours_keys: true, may_carry_personal_data: false, at_most_once: false, middleware: Some { value: door_auth }, keys: [probe_token] }
+door DestinationDoor { name: target_health, scheme: https, host: status.example.com, port: 443, path_prefix: /, deadline_ms: 10000, honours_keys: true, may_carry_personal_data: false, at_most_once: false, middleware: Some { value: door_auth }, keys: [probe_token], params: [] }
 roles [owner], groups [], agent kinds []
 module ModuleDecl { name: door_auth, source_hash: a7c91e04b51288f0, form: Signing }
 Permit HasRole { 0: owner } ChangesOfApp { 0: AppPropose } Always

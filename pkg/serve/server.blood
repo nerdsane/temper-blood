@@ -72,7 +72,7 @@ function refresh() {
       b.onclick = function () { choose(a.name); };
       return b;
     }));
-    if (!s.automatons.length) { at('sheet').textContent = 'No automaton is here yet. POST its Quint source to /automatons.'; }
+    if (!s.automatons.length) { at('sheet').textContent = 'No automaton is here yet. POST its source, in Blood or Quint, to /automatons.'; }
     else if (!chosen) { choose(s.automatons[0].name); }
   }).catch(function () { at('node').textContent = 'the node does not answer'; });
 }
@@ -97,30 +97,36 @@ pub enum Call {
     Index,
     Health,
     Status,
-    /// Deploy this Quint source as a new automaton.
-    Admit { source: str },
+    /// Deploy this source as a new automaton of `tenant`, with the modules that come as source.
+    Admit { source: str, modules: Vec<temper_admit.ModuleSource> = [], tenant: str = "" },
     /// Deploy it as the version of `app` after `base`.
-    Evolve { app: str, base: u64, source: str, caller: Caller },
+    Evolve { app: str, base: u64, source: str, caller: Caller, modules: Vec<temper_admit.ModuleSource> = [] },
     /// The proof sheet, as text or as JSON lines.
     Sheet { app: str, lines: bool = false },
     OpenApi { app: str },
     /// Retire the automaton for good.
     Retire { app: str, caller: Caller },
+    /// The page the automaton shows to people.
+    GetSurface { app: str },
+    PutSurface { app: str, caller: Caller, content_type: Option<str>, body: Vec<u8> },
+    Webhooks { app: str, caller: Caller, work: HookWork },
     /// Send the automaton's moves as they are made.
     Watch { app: str, caller: Caller },
     List { app: str, record: str, ask: ListAsk, caller: Caller },
     Knock { knock: Knock },
     /// With `unikon`, the answer is written the way UniKon reads a record.
     Tell { place: Place, command: Command, unikon: bool = false },
+    /// Send the record's file, or the part of it that `range` asks for.
+    GetFile { place: Place, caller: Caller, range: Option<str> = .None },
     /// Read a record for UniKon once it has reached move `min_position`.
     Await { place: Place, caller: Caller, min_position: u64 },
 }
 
 @derive(std.Json)
-priv struct SourceBody { source: str }
+priv struct SourceBody { source: str, modules: Option<Map<str, str>> = .None }
 
 @derive(std.Json)
-priv struct EvolveBody { base_version: u64, source: str }
+priv struct EvolveBody { base_version: u64, source: str, modules: Option<Map<str, str>> = .None }
 
 /// What this request asks for, by what its headers say of its caller.
 pub fn route(r: Request) -> Result<Call, Answer> { route_as(r, "", caller_of(r)) }
@@ -133,22 +139,26 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
         let .Some(text) = percent_decode(part) else { return .Err(Answer.refuse(400, "the path has a broken % in it")) }
         parts.push(text)
     }
-    // `parts[0]` is what comes before the first slash, which is nothing.
+    // `parts[0]` is what comes before the first slash, which is nothing. Whether the automaton is that
+    // tenant's is for the engine to say.
+    let tenant: str = ""
+    if parts.len() >= 4 && parts[1] == "tenants" && is_automatons(parts[3]) {
+        tenant = parts[2].clone()
+        parts = parts.slice(2, parts.len())
+    }
     if parts.len() == 2 && parts[1] == "health" { return if r.method == "GET" { .Ok(.Health) } else { .Err(wrong_method("GET")) } }
     if parts.len() == 2 && parts[1] == "status" { return if r.method == "GET" { .Ok(.Status) } else { .Err(wrong_method("GET")) } }
     if parts.len() >= 4 && parts[1] == "hooks" { return knock_in(r, parts) }
-    // One database is one tenant's, so which one is named changes nothing.
-    if parts.len() == 5 && parts[1] == "tenants" && is_automatons(parts[3]) { return retire_in(r, parts[4], caller) }
     if parts.len() < 2 || !is_automatons(parts[1]) { return .Err(no_path()) }
     if parts.len() == 2 {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
-        return match source_in(r.body) { .Ok(source) => .Ok(.Admit { source: source.clone() }), .Err(a) => .Err(a.clone()) }
+        return match source_in(r.body) { .Ok(b) => .Ok(.Admit { source: b.source.clone(), modules: modules_in(b.modules), tenant }), .Err(a) => .Err(a.clone()) }
     }
     // An automaton and a record type are named by identifiers. Anything else can't be in the database, and
     // must not reach the name of a file or a table.
     let app: str = parts[2].clone()
     if !is_name(app) { return .Err(Answer.refuse(404, "there is no automaton `$app`")) }
-    if parts.len() == 3 { return if r.method == "DELETE" { retire_in(r, app, caller) } else { .Err(no_path()) } }
+    if parts.len() == 3 { return if r.method == "DELETE" { .Ok(.Retire { app, caller: caller.clone() }) } else { .Err(if tenant.is_empty() { no_path() } else { wrong_method("DELETE") }) } }
     if parts.len() == 4 && parts[3] is "sheet" | "$$sheet" | "openapi.json" | "stream" {
         if r.method != "GET" { return .Err(wrong_method("GET")) }
         return .Ok(match parts[3] {
@@ -158,13 +168,21 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
             _ => .Sheet { app },
         })
     }
+    if parts.len() == 4 && parts[3] == "surface" {
+        if r.method == "GET" { return .Ok(.GetSurface { app }) }
+        if r.method != "POST" { return .Err(wrong_method("GET or POST")) }
+        // This one is what a client such as curl says when nobody told it what the body is.
+        let content_type = r.header("Content-Type").filter { t => !std.text.eq_ignore_ascii_case(t, "application/x-www-form-urlencoded") }
+        return .Ok(.PutSurface { app, caller: caller.clone(), content_type, body: r.body.clone() })
+    }
     if parts.len() == 4 && parts[3] == "evolve" {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
         let body: EvolveBody = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } =>
-            return .Err(Answer.refuse(400, "the body should be a JSON object with a base_version and a source"))
+            return .Err(Answer.refuse(400, "the body should be a JSON object with a base_version, a source and, for modules that come as source, their files as modules"))
         }
-        return .Ok(.Evolve { app, base: body.base_version, source: body.source, caller: caller.clone() })
+        return .Ok(.Evolve { app, base: body.base_version, source: body.source, caller: caller.clone(), modules: modules_in(body.modules) })
     }
+    if parts[3] == "webhooks" && parts.len() <= 5 { return webhooks_in(r, app, parts, caller) }
     if unikon_in(r, query, caller, app, parts) is .Some(found) { return found }
     if parts.len() != 5 && parts.len() != 6 { return .Err(no_path()) }
     if !is_name(parts[3]) { return .Err(Answer.refuse(404, "$app has no record type `${parts[3]}`")) }
@@ -182,10 +200,23 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
 /// Whether this part of a path stands for the automatons. `apps` is what clients from before that name say.
 priv fn is_automatons(part: str) -> bool { part is "automatons" | "apps" }
 
-priv fn retire_in(r: Request, app: str, caller: Caller) -> Result<Call, Answer> {
-    if r.method != "DELETE" { return .Err(wrong_method("DELETE")) }
-    if !is_name(app) { return .Err(Answer.refuse(404, "there is no automaton `$app`")) }
-    .Ok(.Retire { app: app.clone(), caller: caller.clone() })
+/// The tenant and the automaton that a path names together: `/tenants/<tenant>/automatons/<automaton>`, and
+/// all there is under it.
+priv fn tenant_and_app(path: str) -> Option<(str, str)> {
+    let parts = path.split("/")
+    if parts.len() < 5 || percent_decode(parts[1]) != .Some("tenants") || !is_automatons(percent_decode(parts[3])?) { return .None }
+    .Some((percent_decode(parts[2])?, percent_decode(parts[4])?))
+}
+
+/// `/automatons/<automaton>/webhooks`, and one of them under it by its id.
+priv fn webhooks_in(r: Request, app: str, parts: Vec<str>, caller: Caller) -> Result<Call, Answer> {
+    if parts.len() == 5 { return if r.method == "DELETE" { .Ok(.Webhooks { app: app.clone(), caller: caller.clone(), work: .Drop { id: parts[4].clone() } }) } else { .Err(wrong_method("DELETE")) } }
+    if r.method == "GET" { return .Ok(.Webhooks { app: app.clone(), caller: caller.clone(), work: .List }) }
+    if r.method != "POST" { return .Err(wrong_method("GET or POST")) }
+    let ask: HookAsk = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } =>
+        return .Err(Answer.refuse(400, "the body should be a JSON object with a url, a secret_key and, for some types of record only, their names as records"))
+    }
+    .Ok(.Webhooks { app: app.clone(), caller: caller.clone(), work: .Add { ask } })
 }
 
 /// `/hooks/<automaton>/<route>`. A route may be named by its path, which can have slashes in it.
@@ -196,8 +227,8 @@ priv fn knock_in(r: Request, parts: Vec<str>) -> Result<Call, Answer> {
     .Ok(.Knock { knock: Knock { app: parts[2].clone(), route, path: r.path.clone(), headers: r.headers.clone(), body: r.body.clone() } })
 }
 
-/// The paths UniKon calls: `<Record>`, `<Record>('<id>')` and `<Record>('<id>')/App.<move>`, under the
-/// automaton or under its `tdata`. `.None` for any other. Without `tdata` only a name with a capital is a
+/// The paths UniKon calls: `<Record>`, `<Record>('<id>')`, `<Record>('<id>')/App.<move>` and those that end in
+/// `$$history` and `$$value`, under the automaton or under its `tdata`. `.None` for any other. Without `tdata` only a name with a capital is a
 /// list's, because the small ones under an automaton are this server's own.
 priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<str>) -> Option<Result<Call, Answer>> {
     let under = parts[3] == "tdata"
@@ -225,6 +256,13 @@ priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<s
         if r.method != "GET" { return .Some(.Err(wrong_method("GET"))) }
         return .Some(match moves_asked(query) { .Ok(top) => .Ok(.Tell { place, command: .History { caller: caller.clone(), top } }), .Err(a) => .Err(a.clone()) })
     }
+    if rest[1] == "$$value" {
+        // Which version `If-Range` means is not for this server to tell, so the whole file is sent.
+        let range: Option<str> = if r.header("If-Range").is_some() { .None } else { r.header("Range") }
+        if r.method == "GET" { return .Some(.Ok(.GetFile { place, caller: caller.clone(), range })) }
+        if r.method != "PUT" { return .Some(.Err(wrong_method("GET or PUT"))) }
+        return .Some(put_in(r, place, caller))
+    }
     let before: str = "App."
     if !rest[1].starts_with(before) { return .None }
     if r.method != "POST" { return .Some(.Err(wrong_method("POST"))) }
@@ -237,6 +275,33 @@ priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<s
         .Err(a) => .Err(a.clone()),
     })
 }
+
+/// The header that says what a file's bytes come to (RFC 9530).
+priv const REPR_DIGEST: str = "Repr-Digest"
+
+/// A file as a request brings it, if it is the one its `Repr-Digest` says.
+priv fn put_in(r: Request, place: Place, caller: Caller) -> Result<Call, Answer> {
+    if r.header(REPR_DIGEST) is .Some(said) {
+        let .Some(wanted) = sha256_in(said) else { return .Err(bad_option(REPR_DIGEST, "`$REPR_DIGEST` should be `sha-256=:<base64>:`")) }
+        if wanted != hex_sha256(r.body) { return .Err(Refusal { status: 400, reason: "the bytes are not those that `$REPR_DIGEST` says", code: "digest_mismatch", names: REPR_DIGEST.clone() }.answer()) }
+    }
+    .Ok(.Tell { place: place.clone(), command: .Upload { caller: caller.clone(), req_id: r.header("Idempotency-Key"), body: r.body.clone() }, unikon: true })
+}
+
+/// The SHA-256 among a `Repr-Digest`'s digests, in hex.
+priv fn sha256_in(said: str) -> Option<str> {
+    for part in said.split(",") {
+        let one = part.trim()
+        let name: str = "sha-256=:"
+        if !one.starts_with(name) || !one.ends_with(":") || one.len() <= name.len() { continue }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(one[name.len()..one.len() - 1]).view_of(), .Standard) catch { std.Malformed { .. } => return .None }
+        return if raw.len() == 32 { .Some(std.enc.hex_str(raw)) } else { .None }
+    }
+    .None
+}
+
+/// `Repr-Digest` for the file with this SHA-256.
+priv fn digest_header(file: str) -> str { "sha-256=:${std.enc.base64_str(std.enc.hex_decode_vec(file) ?? [], .Standard)}:" }
 
 priv const MIN_POSITION: str = "x-temper-min-position"
 
@@ -271,12 +336,12 @@ priv fn is_name(text: str) -> bool {
     !text.is_empty() && std.bytes.of_str(text).all { b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
 }
 
-/// The Quint text of a body: all of it, or the `source` of a JSON object.
-priv fn source_in(body: Vec<u8>) -> Result<str, Answer> {
+/// The source a body brings: all of it, or the `source` of a JSON object with the modules it needs.
+priv fn source_in(body: Vec<u8>) -> Result<SourceBody, Answer> {
     let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return .Err(Answer.refuse(400, "the body is not UTF-8")) }
-    if !text.trim().starts_with("{") { return .Ok(text) }
-    let b: SourceBody = std.json.decode(text) catch { std.json.Bad { .. } => return .Err(Answer.refuse(400, "the body should be Quint text, or a JSON object with a source")) }
-    .Ok(b.source)
+    if !text.trim().starts_with("{") { return .Ok(SourceBody { source: text }) }
+    let b: SourceBody = std.json.decode(text) catch { std.json.Bad { .. } => return .Err(Answer.refuse(400, "the body should be the automaton's source, or a JSON object with a source and, for modules that come as source, their files as modules")) }
+    .Ok(b)
 }
 
 /// A move's inputs as a JSON object, and the `req_id` that may stand among them.
@@ -309,6 +374,8 @@ priv enum Wait {
     Verdict { id: u64, since_ms: u64, keep_alive: bool },
     /// Its record to reach a position, or the time to be up.
     Position { place: Place, caller: Caller, min_position: u64, until_ms: u64, keep_alive: bool },
+    /// The workers to build or prove what it would deploy.
+    Deploy { id: u64, candidate: Candidate, until_ms: u64, keep_alive: bool },
 }
 
 /// Whether a read that waits for `min_position` got this answer too early. A record that is not there yet is
@@ -363,8 +430,8 @@ pub linear struct Server {
     priv backlog: Backlog,
     priv next_token: u64,
     priv gate: Gate,
-    /// The number of the last request to a hook.
-    priv knocks: u64,
+    /// The number of the last request that was handed to a worker.
+    priv last_id: u64,
     /// When to look for the moves of other nodes next, for watchers and for waiting reads.
     priv look_ms: u64,
     priv peek_ms: u64,
@@ -389,7 +456,7 @@ pub fn Server.open_bound(
     let poller = std.sys.Poll.open()?
     errdefer close_poller(mut poller)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), backlog: Backlog.new(), next_token: BELL + 1, gate, knocks: 0, look_ms: 0, peek_ms: 0 }
+    Server { engine, listener, poller, conns: Vec.new_linear<Conn>(), backlog: Backlog.new(), next_token: BELL + 1, gate, last_id: 0, look_ms: 0, peek_ms: 0 }
 }
 
 pub fn Server.close(move s: Server) needs { Outside } {
@@ -484,7 +551,7 @@ priv fn Conn.receive(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
         return
     } }
     // One whole request may wait behind the one being answered. More than that is not a client's.
-    if n == 0 || c.received.len() > HEAD_MAX + BODY_MAX + 65_536 { c.broken = true }
+    if n == 0 || c.received.len() > HEAD_MAX + FILE_MAX + 65_536 { c.broken = true }
     c.active_ms = elapsed_ms()
 }
 
@@ -507,7 +574,13 @@ priv fn Server.answer_requests(mut s: Server, i: u64) needs { Outside } {
                     .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
                     .Ok(admitted) => match route_as(request, query, admitted.caller) {
                         .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
-                        .Ok(call) => s.start_on(i, call, request.keep_alive, admitted.until_ms),
+                        .Ok(call) => {
+                            if tenant_and_app(request.path) is .Some((tenant, app)) && s.engine.not_of(tenant, app) is .Some(answer) {
+                                s.conns[i].answer(answer, request.keep_alive)
+                            } else {
+                                s.start_on(i, call, request.keep_alive, admitted.until_ms)
+                            }
+                        },
                     },
                 }
             },
@@ -524,11 +597,27 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         .Index => Answer { status: 200, body: INDEX_HTML.clone(), html: true },
         .Health => Answer { status: 200, body: std.json.encode(s.engine.health()) },
         .Status => s.engine.status(),
-        .Admit { source } => s.engine.admit(source),
-        .Evolve { app, base, source, caller } => s.engine.evolve(app, base, source, caller),
+        .Admit { source, modules, tenant } => {
+            let considered = s.engine.consider(source, modules, tenant)
+            return s.go_on(i, considered, keep_alive)
+        },
+        .Evolve { app, base, source, caller, modules } => {
+            let considered = s.engine.consider_next(app, base, source, caller, modules)
+            return s.go_on(i, considered, keep_alive)
+        },
         .Sheet { app, lines } => s.engine.sheet(app, lines),
         .OpenApi { app } => s.engine.open_api(app),
         .Retire { app, caller } => s.retire(app, caller),
+        .GetSurface { app } => match s.engine.surface(app) {
+            .Ok(page) => {
+                write_surface(mut s.conns[i].sending, page.body, page.content_type, page.version, keep_alive)
+                if !keep_alive { s.conns[i].last = true }
+                return
+            },
+            .Err(answer) => answer.clone(),
+        },
+        .PutSurface { app, caller, content_type, body } => s.engine.put_surface(app, body, content_type, caller),
+        .Webhooks { app, caller, work } => s.engine.webhooks(app, caller, work),
         .List { app, record, ask, caller } => s.engine.list(app, record, ask, caller),
         .Watch { app, caller } => match s.engine.watch(app, caller) {
             .Some(answer) => answer,
@@ -540,9 +629,9 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         },
         .Knock { knock } => match s.engine.hear(knock) {
             .Ok(check) => {
-                s.knocks += 1
-                s.conns[i].waiting = .Some(.Verdict { id: s.knocks, since_ms: elapsed_ms(), keep_alive })
-                s.backlog.add(.Verify { id: s.knocks, check }, std.num.min(MODULE_MS, ANSWER_MS))
+                s.last_id += 1
+                s.conns[i].waiting = .Some(.Verdict { id: s.last_id, since_ms: elapsed_ms(), keep_alive })
+                s.backlog.add(.Verify { id: s.last_id, check }, std.num.min(MODULE_MS, ANSWER_MS))
                 return
             },
             .Err(answer) => answer.clone(),
@@ -550,6 +639,14 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         .Tell { place, command, unikon } => {
             let answer = s.engine.ask(place, command)
             if unikon { for_unikon(answer) } else { answer }
+        },
+        .GetFile { place, caller, range } => match s.engine.file(place, caller) {
+            .Ok(file) => {
+                write_file(mut s.conns[i].sending, file.body, digest_header(file.digest), range, keep_alive)
+                if !keep_alive { s.conns[i].last = true }
+                return
+            },
+            .Err(answer) => answer.clone(),
         },
         .Await { place, caller, min_position } => {
             let answer = s.engine.ask(place, .Read { caller: caller.clone(), brief: true })
@@ -563,6 +660,16 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         },
     }
     s.conns[i].answer(answer, keep_alive)
+}
+
+/// Deploy what connection `i` brought, or have it wait until a worker has built and proved what this node
+/// wants built and proved.
+priv fn Server.go_on(mut s: Server, i: u64, considered: Result<Candidate, Answer>, keep_alive: bool) needs { Outside } {
+    let candidate = match considered { .Ok(c) => c.clone(), .Err(answer) => { s.conns[i].answer(answer, keep_alive); return } }
+    let .Some(job) = s.engine.to_prepare(candidate, s.last_id + 1) else { s.conns[i].answer(s.engine.deploy(candidate), keep_alive); return }
+    s.last_id += 1
+    s.conns[i].waiting = .Some(.Deploy { id: s.last_id, candidate, until_ms: elapsed_ms() + temper_modules.BUILD_MS + ANSWER_MS, keep_alive })
+    s.backlog.add(job, temper_modules.BUILD_MS)
 }
 
 /// Retire an automaton, drop the work it asked for, and hang up on its watchers.
@@ -669,6 +776,10 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
             // The next turn sends it.
             s.conns[i].answer(Answer.retry("the request's signature was not checked in time"), keep_alive)
         }
+        if s.conns[i].waiting is .Some(.Deploy { until_ms, keep_alive, .. }) && now >= until_ms {
+            s.conns[i].waiting = .None
+            s.conns[i].answer(Answer.retry("its modules and proofs were not ready in time, and nothing was deployed"), keep_alive)
+        }
         let done = s.conns[i].last && s.conns[i].sending.is_empty()
         let quiet = s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && now >= s.conns[i].active_ms + QUIET_MS
         if !(s.conns[i].broken || done || quiet) { i += 1; continue }
@@ -686,12 +797,15 @@ priv fn Server.reach_out(mut s: Server, jobs: std.sync.Channel<Order>) needs { O
         s.backlog.add(.Call { call }, ms)
     }
     for run in move s.engine.take_runs() { s.backlog.add(.Run { run }, MODULE_MS) }
+    for telling in move s.engine.take_tellings() { s.backlog.add(.Tell { telling }, NOTICE_MS) }
     for order in s.backlog.hand_out(jobs) {
         let busy = "every worker was busy until its time was up"
         match order.job {
             .Call { call } => s.finish(ended(call, .Failed, "{}", .Some(busy))),
             .Run { run } => s.finish(run_failed(run, "`${run.decl.name}` did not run: $busy")),
             .Verify { id, check } => s.finish(.Verified { id, check: check.clone(), verdict: .Err(.Timeout { module: check.decl.name.clone(), after_ms: MODULE_MS }) }),
+            .Tell { telling } => s.finish(.Told { telling: telling.clone(), why: .Some(busy) }),
+            .Prepare { id, .. } => s.finish(.Prepared { id, said: .NotAsked { why: busy } }),
         }
     }
 }
@@ -712,6 +826,12 @@ priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
             let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(.Verdict { id: its, .. }) && its == id }) else { return }
             let .Some(.Verdict { keep_alive, .. }) = s.conns[i].waiting.take() else { return }
             s.conns[i].answer(s.engine.heard(check, verdict), keep_alive)
+        },
+        .Told { telling, why } => s.engine.told(telling, why),
+        .Prepared { id, said } => {
+            let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(.Deploy { id: its, .. }) && its == id }) else { return }
+            let .Some(.Deploy { candidate, keep_alive, .. }) = s.conns[i].waiting.take() else { return }
+            s.conns[i].answer(s.engine.deploy_prepared(candidate, said), keep_alive)
         },
     }
 }

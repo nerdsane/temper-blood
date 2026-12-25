@@ -1,0 +1,136 @@
+namespace temper_parse
+
+test "parse_blood lowers counter.blood fixture cleanly and passes static typecheck" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("fixtures/counter.blood")?
+        assert is_blood_spec(src)
+        let app = match move parse_spec(src, 1) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("parse_blood failed: ${std.text.show(e)}"); return },
+        }
+        assert app.name == "counter"
+        assert app.records.len() == 1
+        assert app.records[0].name == "Counter"
+        assert app.records[0].status_field == "phase"
+        assert app.records[0].statuses == ["Active", "Frozen"]
+        assert app.records[0].moves.len() == 4
+        assert app.records[0].rules.len() == 1
+        assert app.statements.len() == 6
+        let issues = check_types(app)
+        assert issues.is_empty()
+    }
+}
+
+test "parse_blood lowers order.blood fixture with predicate, timer, policies, and invariants" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("fixtures/order.blood")?
+        assert is_blood_spec(src)
+        let app = match move parse_spec(src, 1) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("parse_blood failed: ${std.text.show(e)}"); return },
+        }
+        assert app.name == "shop"
+        assert app.records.len() == 1
+        let order = app.records[0]
+        assert order.name == "Order"
+        assert order.status_field == "status"
+        assert order.statuses == ["Draft", "Submitted", "Paid", "Expired"]
+        assert order.fields.len() == 3
+        assert order.predicates.len() == 1
+        assert order.predicates[0].name == "is_owner"
+        assert order.timers.len() == 1
+        assert order.timers[0].name == "expire_draft"
+        assert order.rules.len() == 2
+        let issues = check_types(app)
+        assert issues.is_empty()
+    }
+}
+
+test "parse_blood rejects unknown field and first-move self references" {
+    let bad = """
+    app broken {
+        roles: ["owner"]
+        record Item {
+            status { Open }
+            qty: i64
+            move create() from FirstMove -> Open {
+                set qty = self.qty + 1
+            }
+        }
+        policy {
+            permit role("owner") on app deploy
+        }
+    }
+    """
+    assert parse_blood(bad, 1) is .Err(_)
+}
+
+/// A spec of one record type with `inside` in it.
+priv fn spec_with(inside: str) -> str {
+    """
+    app small {
+        roles: ["owner"]
+        record Item {
+            status { Open, Shut }
+            qty: i64
+            $inside
+        }
+        policy { permit role("owner") on Item read * }
+    }
+    """
+}
+
+/// What is said of a spec that isn't read, or nothing of one that is.
+priv fn trouble_with(inside: str) -> str {
+    match move parse_spec(spec_with(inside), 1) { .Ok(_) => "", .Err(e) => e.message }
+}
+
+priv const MAKE: str = "move create(qty: i64) from FirstMove -> Open { set qty = qty }"
+
+test "a spec is told from a Quint file by its first word" {
+    assert is_blood_spec("// one\n/* two */ app x {}")
+    assert !is_blood_spec("module app { }")
+    assert !is_blood_spec("application x {}")
+    assert !is_blood_spec("// app")
+    assert !is_blood_spec("/* app")
+    assert !is_blood_spec("")
+}
+
+test "a move that leaves out what its record needs is refused by name" {
+    assert trouble_with(MAKE) == ""
+    assert trouble_with("move create() from FirstMove -> Open { }").contains("has to set `qty`")
+    assert trouble_with("move create(qty: i64) from FirstMove { set qty = qty }").contains("says its status")
+    assert trouble_with("$MAKE move shut() from [Closed] -> Shut { }").contains("Closed")
+    assert trouble_with("$MAKE move shut() from [Open] -> Shut { set size = 1 }").contains("size")
+    assert trouble_with("$MAKE move shut() from Opening([Open]) -> Shut { }").contains("needs `initial")
+    assert trouble_with("initial { qty: 0 } $MAKE move shut() from Opening([Open]) -> Shut { }") == ""
+    assert !trouble_with("$MAKE $MAKE").is_empty()
+}
+
+test "an arm_timer that says no time waits as long as its timer says" {
+    let source = spec_with("$MAKE timer t fires shut after 2m\n move wait() from [Open] { arm_timer t } move shut() from [Open] -> Shut { }")
+    let app = (move parse_spec(source, 1))?
+    assert app.records[0].moves[1].follow[0] is .ArmTimer { delay_ms: 120_000, .. }
+    assert trouble_with("$MAKE timer t fires shut\n move wait() from [Open] { arm_timer t } move shut() from [Open] -> Shut { }").contains("how long it waits")
+}
+
+test "a timer may come round by a cron line, which is read when the spec is" {
+    let source = spec_with("$MAKE timer t fires tick cron \"0 4 * * *\" move tick() from [Open] { arm_timer t }")
+    let app = (move parse_spec(source, 1))?
+    assert app.records[0].timers[0].when == .CronAt { schedule: "0 4 * * *", zone: "UTC" }
+    assert !trouble_with("$MAKE timer t fires tick cron \"0 25 * * *\" move tick() from [Open] { arm_timer t }").is_empty()
+}
+
+test "numbers and nesting past what fits are refused, not wrapped round" {
+    assert trouble_with("$MAKE timer t fires create after 9223372036854775807s").contains("out of range")
+    assert trouble_with("$MAKE timer t fires create after 9223372036854775808").contains("out of range")
+    let deep = "(".repeat(5_000)
+    let shut = ")".repeat(5_000)
+    assert !trouble_with("$MAKE invariant deep { ${deep}true$shut }").is_empty()
+    let nots = "!".repeat(5_000)
+    assert !trouble_with("$MAKE invariant deep { ${nots}true }").is_empty()
+    let long = " && true".repeat(5_000)
+    assert !trouble_with("$MAKE invariant deep { true$long }").is_empty()
+    let options = "Option<".repeat(5_000)
+    assert !trouble_with("$MAKE field x: $options").is_empty()
+}

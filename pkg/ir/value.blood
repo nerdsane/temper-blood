@@ -21,6 +21,8 @@ pub enum Value {
     VMap(Vec<(Value, Value)>),
     /// A value of a sum type: its case, and what the case carries.
     VSum { tag: str, payload: Option<Value> },
+    /// Named values held as one, sorted by name. `Value.record` makes it.
+    VRecord(Vec<FieldVal>),
 }
 
 /// The set of `items`: sorted, and each once.
@@ -42,6 +44,12 @@ pub fn Value.map(move entries: Vec<(Value, Value)>) -> Value {
     .VMap(kept)
 }
 
+/// The record of `fields`. Two that hold the same are `==`, whatever order they are written in.
+pub fn Value.record(move fields: Vec<FieldVal>) -> Value {
+    fields.sort_by { a, b => a.name.cmp(b.name) }
+    .VRecord(fields)
+}
+
 /// The type a field or input declares. `TId` names the record type its id is of.
 /// `TMillis` is a length of time, held as `VInt`.
 @derive(Eq, Hash, Show)
@@ -54,13 +62,19 @@ pub enum FieldType {
     TUser,
     TTime,
     TMillis,
+    /// A file kept beside its record. Its value is a `VStr`: the SHA-256 of its bytes, in hex.
+    TBlob,
     TOpt(FieldType),
     TList(FieldType),
     TSet(FieldType),
     TMap(FieldType, FieldType),
     /// One of several cases, such as `Human(User) | Bot`. Every type in it is written out.
     TSum { name: str, cases: Vec<SumCase> },
+    /// Named values held as one, such as `{ team: str, project: str }`.
+    TRecord(Vec<FieldDecl>),
 }
+
+pub fn FieldType.is_file(ty: FieldType) -> bool { ty is .TBlob || ty is .TOpt(.TBlob) }
 
 /// One case of a sum type, and the type of what it carries.
 @derive(Eq, Hash, Show)
@@ -71,7 +85,7 @@ pub fn Value.fits(v: Value, ty: FieldType) -> bool {
     match ty {
         .TInt => v is .VInt(_),
         .TBool => v is .VBool(_),
-        .TStr => v is .VStr(_),
+        .TStr | .TBlob => v is .VStr(_),
         .TStatus => v is .VStatus(_),
         .TId(_) => v is .VId(_),
         .TUser => v is .VUser(_),
@@ -109,13 +123,17 @@ pub fn Value.fits(v: Value, ty: FieldType) -> bool {
             }
             false
         },
+        .TRecord(fields) => {
+            let .VRecord(held) = v else { return false }
+            held.len() == fields.len() && fields.all({ f => held.any({ h => h.name == f.name && h.value.fits(f.ty) }) })
+        },
     }
 }
 
 @derive(Eq, Hash, Show)
 pub struct FieldDecl { pub name: str, pub ty: FieldType }
 
-@derive(Eq, Hash, Show)
+@derive(Eq, Ord, Hash, Show)
 pub struct FieldVal { pub name: str, pub value: Value }
 
 /// One record's state: its status, and its other fields sorted by name with no name twice.
@@ -189,9 +207,13 @@ pub struct Ctx {
     pub principal: Principal,
     pub roles: Vec<str>,
     pub groups: Vec<str>,
+    /// The only roles an agent was hired for, if it was hired for some. It holds none by this.
+    pub only_roles: Option<Vec<str>> = .None,
     pub now_ms: i64,
     pub cause: Cause,
     pub own_id: str,
     /// The id of the record whose message this is, or nothing.
     pub sender: str = "",
+    /// What the ids of the records this move makes are made from: no other move of the app has the same.
+    pub mint: str = "",
 }

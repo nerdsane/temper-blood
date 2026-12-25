@@ -128,6 +128,52 @@ test "nothing is signed without a key, or with one that would break the request"
     assert error_in(try sign_builtin("auth", WireRequest { path: "/a b", ..order() }, keys_of([("a", SECRET)]))) is .ExecutionFailed { .. }
 }
 
+/// The parameters of a door, as its declaration has them.
+priv fn told(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let all: Map<str, str> = Map.new()
+    for (name, value) in pairs { all.insert(name.clone(), value.clone()) }
+    all
+}
+
+test "a request is signed as its door says, and one that takes the app's own module isn't" {
+    let keys = keys_of([("token", SECRET), ("hook_key", "b")])
+    let tag = std.enc.hex_str(std.crypto.hmac_sha256(b"b", std.bytes.of_str(order().body)))
+    let signed = sign_by_params("auth", order(), keys, told([("header_token", "Authorization"), ("prefix_token", "Bearer "), ("hmac_hook_key", "X-Tag"), ("prefix_hook_key", "sha256=")]))?
+    assert signed.headers == [
+        Header { name: "Accept", value: "application/json" },
+        Header { name: "Authorization", value: "Bearer $SECRET" },
+        Header { name: "X-Tag", value: "sha256=$tag" },
+    ]
+    assert sign_by_params("auth", order(), keys, Map.new())? == sign_builtin("auth", order(), keys)?
+    for name in ["env_token", "hmac_time_token", "header_none", "header", "token"] {
+        assert error_in(try sign_by_params("auth", order(), keys, told([(name.clone(), "X")]))) is .NotConfigured { .. }
+    }
+    assert error_in(try sign_by_params("auth", order(), keys, told([("header_token", "A\r\nB")]))) is .ExecutionFailed { .. }
+}
+
+test "a request is checked as its door says: by a key alone, or by a digest of its body" {
+    let keys = keys_of([("old", "o1d"), ("new", SECRET), ("none", "")])
+    let plain = told([("header", "X-Token"), ("prefix", "Bearer ")])
+    assert verify_by_params("check", with_header(order(), "x-token", "Bearer $SECRET"), keys, plain)? == VerifyOutcome { ok: true, reason: "", inputs_json: order().body }
+    assert verify_by_params("check", with_header(order(), "x-token", "Bearer o1d"), keys, plain)?.ok
+    for said in ["", "Bearer ", SECRET.clone(), "Bearer $SECRET ", "bearer $SECRET"] { assert !verify_by_params("check", with_header(order(), "X-Token", said), keys, plain)?.ok }
+    assert !verify_by_params("check", order(), keys, plain)?.ok
+
+    let digest = told([("header", "X-Tag"), ("digest", "sha256")])
+    let tag = std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(SECRET), std.bytes.of_str(order().body)))
+    assert verify_by_params("check", with_header(order(), "X-Tag", tag), keys, digest)?.ok
+    assert !verify_by_params("check", with_header(WireRequest { body: "{}", ..order() }, "X-Tag", tag), keys, digest)?.ok
+    assert !verify_by_params("check", with_header(order(), "X-Tag", SECRET), keys, digest)?.ok
+    // Some senders still sign with SHA-1.
+    let jefe = with_header(WireRequest { body: "{\"what do ya want for nothing?\":0}", ..order() }, "X-Tag", std.enc.hex_str(std.crypto.hmac_sha1(b"Jefe", b"{\"what do ya want for nothing?\":0}")))
+    assert verify_by_params("check", jefe, keys_of([("k", "Jefe")]), told([("header", "X-Tag"), ("digest", "sha1")]))?.ok
+    // What only the app's own module knows is never taken for a check that passed.
+    let unknown: Vec<Vec<(str, str)>> = [[("header", "X-Tag"), ("digest", "md5")], [("header", "X-Tag"), ("tolerance", "300")], [("prefix", "v1=")]]
+    for odd in unknown {
+        assert error_in(try verify_by_params("check", with_header(order(), "X-Tag", tag), keys, told(odd))) is .NotConfigured { .. }
+    }
+}
+
 test "with no runner, only signing and checking work" {
     provide { std.sys.Host } {
         let keys = keys_of([("hook_key", SECRET)])
@@ -147,7 +193,7 @@ test "an envelope reads back, with its keys in order" {
     let e = RunnerEnvelope { kind: .Sign, module: "auth", source_hash: "a7c9", input: "null", request: .Some(order()), keys: keys_of([("z", SECRET), ("a", "1")]) }
     let text = e.encode()
     assert text == """
-        {"kind":"sign","module":"auth","source_hash":"a7c9","input":null,"request":{"method":"POST","path":"/v1/orders?x=1","headers":[{"name":"Accept","value":"application/json"}],"body":"{\\"id\\":\\"p7\\",\\"n\\":3}"},"keys":{"z":"s3cr3t-\\"k\\"-5521","a":"1"}}
+        {"kind":"sign","module":"auth","source_hash":"a7c9","input":null,"request":{"method":"POST","path":"/v1/orders?x=1","headers":[{"name":"Accept","value":"application/json"}],"body":"{\\"id\\":\\"p7\\",\\"n\\":3}"},"keys":{"z":"s3cr3t-\\"k\\"-5521","a":"1"},"params":{}}
         """
     assert RunnerEnvelope.decode(text) is .Some(back) && back == e && back.keys.keys_view()[0] == "z"
     assert RunnerEnvelope.decode("{\"kind\":\"sign\"}").is_none()
@@ -173,7 +219,7 @@ priv fn real_modules_work(
     config: RunnerConfig, keys: Map<str, str>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.test.Asserts } fails { ModuleError } {
     let pure = run_pure(config, module_of("echo", hash_of(echo_guest()), .Pure), "{ \"x\": \"é\" }")?
-    assert pure.output_json == "{\"heard\":{\"kind\":\"pure\",\"module\":\"echo\",\"source_hash\":\"${hash_of(echo_guest())}\",\"input\":{\"x\":\"é\"},\"request\":null,\"keys\":{}}}"
+    assert pure.output_json == "{\"heard\":{\"kind\":\"pure\",\"module\":\"echo\",\"source_hash\":\"${hash_of(echo_guest())}\",\"input\":{\"x\":\"é\"},\"request\":null,\"keys\":{},\"params\":{}}}"
     assert run_pure(config, module_of("echo", "", .Calling(["shop"])), "{}")?.output_json.starts_with("{\"heard\":")
 
     let signed = run_signing(config, module_of("bearer", hash_of(bearer_guest()), .Signing), order(), keys)?

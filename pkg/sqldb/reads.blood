@@ -55,6 +55,21 @@ priv fn readable(app: temper_ir.AppIr, rec: temper_ir.RecordIr, row: temper_ir.R
     temper_policy.allowed_read_fields(app, rec.name, ctx, names)
 }
 
+/// Everyone who has to be let read what is read.
+priv fn readers(ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> Vec<temper_ir.Ctx> {
+    let all = [ctx.clone()]
+    for c in also { all.push(c.clone()) }
+    all
+}
+
+/// The fields of record `id` that every one of `readers` may read.
+priv fn readable_by(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, row: temper_ir.Row, readers: Vec<temper_ir.Ctx>) -> Vec<str> {
+    in_all([readable(app, rec, row, temper_ir.Ctx { own_id: id.clone(), ..ctx.clone() }) for ctx in readers])
+}
+
+/// The names that every one of `lists` has.
+priv fn in_all(lists: Vec<Vec<str>>) -> Vec<str> { [n.clone() for n in lists[0] if lists.all({ names => names.contains(n) })] }
+
 priv fn shown(rec: temper_ir.RecordIr, row: temper_ir.Row, allowed: Vec<str>) -> Vec<temper_ir.FieldVal> {
     let out: Vec<temper_ir.FieldVal> = []
     for f in rec.fields {
@@ -78,21 +93,47 @@ priv fn view_of(rec: temper_ir.RecordIr, s: Stored, allowed: Vec<str>) -> Record
 
 priv fn no_reading() -> StoreError { .Refused(refusal(.PolicyDenied, "NoMatchingPermit: nothing lets this caller read this.", "")) }
 
-/// The record and what of it the caller may read. Someone who may read nothing isn't told whether it is there.
-priv fn seen(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, ctx: temper_ir.Ctx) -> Vec<str> fails { StoreError } {
-    let allowed = if stored is .Some(s) { readable(app, rec, s.row, ctx) } else { temper_policy.allowed_read_fields(app, rec.name, ctx, []) }
+/// What of the record all the readers may read. Those who may read nothing together aren't told whether it is there.
+priv fn seen(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, readers: Vec<temper_ir.Ctx>) -> Vec<str> fails { StoreError } {
+    let .Some(s) = stored else {
+        if in_all([temper_policy.allowed_read_fields(app, rec.name, ctx, []) for ctx in readers]).is_empty() { fail no_reading() }
+        fail .Refused(refusal(.NotFound, "there is no ${rec.name} `$id`", id))
+    }
+    let allowed = readable_by(app, rec, id, s.row, readers)
     if allowed.is_empty() { fail no_reading() }
-    if stored.is_none() { fail .Refused(refusal(.NotFound, "there is no ${rec.name} `$id`", id)) }
     allowed
 }
 
-priv fn run_read<E>(here: Here, record: str, id: str, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> RecordView fails { StoreError, E } {
+priv fn run_read<E>(here: Here, record: str, id: str, readers: Vec<temper_ir.Ctx>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> RecordView fails { StoreError, E } {
     here.check_version(ask(here.version())?)?
     let rec = here.record(record)?
     let stored = read_first(rec, ask(here.load(rec, id, false))?)?
-    let allowed = seen(here.app, rec, id, stored, temper_ir.Ctx { own_id: id.clone(), ..ctx.clone() })?
+    let allowed = seen(here.app, rec, id, stored, readers)?
     let .Some(s) = stored else { fail no_reading() }
     view_of(rec, s, allowed)
+}
+
+/// The file a record holds. `digest` is the SHA-256 of its bytes, in hex.
+@derive(Eq, Show)
+pub struct StoredFile { pub digest: str, pub body: Vec<u8> }
+
+priv fn run_file<E>(here: Here, record: str, id: str, readers: Vec<temper_ir.Ctx>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> StoredFile fails { StoreError, E } {
+    let view_ = run_read<E>(here, record, id, readers, { q => ask(q)? })?
+    let rec = here.record(record)?
+    let field: str = if rec.file_field() is .Some(name) { name.to_owned() } else { fail StoreError.Refused(refusal(.NotFound, "a $record has no one file that this path could mean", record)) }
+    let digest: str = match view_.get(field) {
+        .None => fail StoreError.Refused(refusal(.PolicyDenied, "NoMatchingPermit: nothing lets this caller read this file.", field)),
+        .Some(.VStr(name)) | .Some(.VSome(.VStr(name))) => name.clone(),
+        .Some(_) => fail StoreError.Refused(refusal(.NotFound, "$record `$id` has no file yet", field)),
+    }
+    let w = here.about("SELECT \"body\" FROM ${here.table("__blobs")}", record, id)
+    w.push(" AND \"digest\" = ")
+    w.bind(.Text(digest.clone()))
+    let rows = ask(w.done())?
+    // A message may have carried the name of another record's file here.
+    if rows.is_empty() { fail StoreError.Refused(refusal(.NotFound, "the file of $record `$id` is not in the store", field)) }
+    let .Bytes(body) = rows[0][0] else { fail StoreError.Corrupt { what: "a file" } }
+    StoredFile { digest, body: body.clone() }
 }
 
 // ---- Lists
@@ -102,38 +143,52 @@ priv const SCAN_ROWS: u64 = 256
 
 /// One page of a record type's list. All of its statements should see the database at one moment.
 ///
-/// If the policy says the same of every record, the database picks and counts the page by itself. If a
-/// statement of it rests on a condition of the record, every record that the filter takes is asked about.
+/// What the policy asks of a record goes into the `WHERE`, so the database leaves out what the readers may not
+/// see. If it could be asked all of it, the database picks and counts the page by itself. If not, the policy
+/// is asked about every record that is left.
 priv fn run_list<E>(
-    here: Here, record: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
+    here: Here, record: str, filter: str, orderby: str, top: u64, skip: u64, cursor: Option<str>, readers: Vec<temper_ir.Ctx>,
     ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E,
 ) -> ListPage fails { StoreError, E } {
     here.check_version(ask(here.version())?)?
     let rec = here.record(record)?
-    if !may_read_some(here.app, rec, ctx) { fail no_reading() }
-    let wanted = read_ask(rec, filter, orderby, cursor) catch { QueryError { reason, names } => fail StoreError.Refused(refusal(.InputRefused, reason, names)) }
-    let named = wanted.names()
+    if !readers.all({ ctx => may_read_some(here.app, rec, ctx) }) { fail no_reading() }
+    let asked = read_ask(rec, filter, orderby, cursor) catch { QueryError { reason, names } => fail StoreError.Refused(refusal(.InputRefused, reason, names)) }
+    let named = asked.names()
+    let plan: Option<temper_policy.ReadPlan> = .None
+    for ctx in readers {
+        let its = temper_policy.compile_read_where(here.app, rec.name, ctx)
+        plan = .Some(if plan is .Some(p) { p.with(its) } else { its })
+    }
+    let nothing = ListPage { rows: [], next: .None, count: 0 }
+    let .Some(sight) = plan else { return nothing }
+    let tests: Vec<temper_policy.RowTest> = [sight.visible()]
+    // A record is not told of by a field of it that the readers may not read.
+    for n in named { tests.push(sight.shows(n)) }
+    let .Some(wanted) = asked.among(rec, temper_policy.every_test(tests)) else { return nothing }
+    let to_skip = if wanted.after.is_some() { 0 } else { skip }
     let rows: Vec<RecordView> = []
     let last: Vec<SqlParam> = []
     let more = false
     let count: u64 = 0
 
-    if temper_policy.needed_predicates(here.app, rec.name).is_empty() {
-        let allowed = temper_policy.allowed_read_fields(here.app, rec.name, ctx, [])
-        if !named.all({ n => allowed.contains(n) }) { return ListPage { rows: [], next: .None, count: 0 } }
-        let page = page_query(here.app.name, rec, here.dialect, wanted, std.u64.saturating_add(top, 1))
+    if sight.exact {
+        let page = page_query(here.app.name, rec, here.dialect, wanted, std.u64.saturating_add(top, 1), to_skip)
         let counted = ask(count_query(here.app.name, rec, here.dialect, wanted))?
         count = cell_int(counted[0], 0)?.to_u64()
         let found = ask(page)?
         more = found.len() > top
         for cells in found {
             if rows.len() == top { break }
-            rows.push(view_of(rec, read_stored(rec, cells)?, allowed))
+            let s = read_stored(rec, cells)?
+            let allowed = readable_by(here.app, rec, s.id, s.row, readers)
             last = cells.clone()
+            if !allowed.is_empty() { rows.push(view_of(rec, s, allowed)) }
         }
     } else {
         // Twice over the same rows if there is a cursor: the count starts from the first of them.
         let turns: Vec<bool> = if wanted.after.is_some() { [true, false] } else { [true] }
+        let passed: u64 = 0
         for counting in turns {
             let taking = !counting || turns.len() == 1
             let scan = wanted.clone()
@@ -142,10 +197,11 @@ priv fn run_list<E>(
                 let found = ask(page_query(here.app.name, rec, here.dialect, scan, SCAN_ROWS))?
                 for cells in found {
                     let s = read_stored(rec, cells)?
-                    let allowed = readable(here.app, rec, s.row, temper_ir.Ctx { own_id: s.id.clone(), ..ctx.clone() })
+                    let allowed = readable_by(here.app, rec, s.id, s.row, readers)
                     if allowed.is_empty() || !named.all({ n => allowed.contains(n) }) { continue }
                     if counting { count += 1 }
                     if !taking || more { continue }
+                    if passed < to_skip { passed += 1; continue }
                     if rows.len() == top { more = true; continue }
                     rows.push(view_of(rec, s, allowed))
                     last = cells.clone()
@@ -172,7 +228,7 @@ priv fn place_of(rec: temper_ir.RecordIr, order: Vec<Order>, cells: Vec<SqlParam
 /// Whether some statement lets this caller read some record of the type. With none, the answer is a
 /// refusal and not a list with nothing in it.
 priv fn may_read_some(app: temper_ir.AppIr, rec: temper_ir.RecordIr, ctx: temper_ir.Ctx) -> bool {
-    app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, .. } && record == rec.name && temper_policy.who_matches(s.who, ctx) }
+    app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, .. } && record == rec.name && temper_policy.who_permits(s.who, ctx) }
 }
 
 // ---- History
@@ -218,12 +274,11 @@ priv fn chain_holds(events: Vec<temper_ir.EventEntry>, seq: u64, head: str) -> b
 }
 
 /// The last `top` moves. A past row shows the fields the caller may read both now and as the record was then.
-priv fn run_history<E>(here: Here, record: str, id: str, top: u64, asked_by: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> History fails { StoreError, E } {
+priv fn run_history<E>(here: Here, record: str, id: str, top: u64, readers: Vec<temper_ir.Ctx>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> History fails { StoreError, E } {
     here.check_version(ask(here.version())?)?
     let rec = here.record(record)?
-    let ctx = temper_ir.Ctx { own_id: id.clone(), ..asked_by.clone() }
     let stored = read_first(rec, ask(here.load(rec, id, false))?)?
-    let allowed = seen(here.app, rec, id, stored, ctx)?
+    let allowed = seen(here.app, rec, id, stored, readers)?
     let .Some(s) = stored else { fail no_reading() }
 
     let log = here.about("SELECT $EVENT_COLUMNS FROM ${here.table("__events")}", record, id)
@@ -233,12 +288,12 @@ priv fn run_history<E>(here: Here, record: str, id: str, top: u64, asked_by: tem
 
     let latest = here.about("SELECT $EVENT_COLUMNS, \"principal\", \"row\" FROM ${here.table("__events")}", record, id)
     latest.push(" ORDER BY \"seq\" DESC LIMIT ")
-    latest.bind(.Int(std.num.min(top, std.i64.MAX.to_u64()).to_i64()))
+    latest.bind(limit(top))
     let moves: Vec<PastMove> = []
     for cells in ask(latest.done())? {
         let e = read_event(here, record, id, cells)?
         let old = past_row(rec, e.to_status, cell_text(cells, 9)?)?
-        let both = [name.clone() for name in readable(here.app, rec, old, ctx) if allowed.contains(name)]
+        let both = [name.clone() for name in readable_by(here.app, rec, id, old, readers) if allowed.contains(name)]
         let status_shows = both.contains(rec.status_field)
         moves.push(PastMove {
             seq: e.seq,

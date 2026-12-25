@@ -1,0 +1,153 @@
+/// Addresses that hear of an automaton's moves, and the notices that wait for them.
+///
+/// A notice is written in the transaction of its move, so it is there if the move is, and it stays until its
+/// address has taken it. It names the event and holds nothing of it: what an address may hear is worked out
+/// from the event when the notice goes. An address may hear of a move twice, never of one that wasn't made.
+namespace temper_sqldb
+
+/// An address, and what it hears of.
+@derive(Eq, Show)
+pub struct Webhook {
+    pub id: str,
+    pub url: str,
+    /// The name of the key that signs what is sent. The key itself is never here.
+    pub secret_key: str,
+    /// None means every type of record.
+    pub records: Vec<str>,
+    /// Who asked for it, as JSON that only the server reads.
+    pub asked_by: str,
+}
+
+/// A notice that one server is to send, before anyone else sends this address another.
+@derive(Eq, Show)
+pub struct Notice {
+    pub hook: Webhook,
+    /// The move it is about.
+    pub about: Happened,
+    pub tries: u64,
+    pub since_ms: i64,
+    /// When this server took it. If another one did after that, the notice is that one's.
+    pub claimed_ms: i64,
+}
+
+priv const HOOK_COLUMNS: str = "\"id\", \"url\", \"secret_key\", \"records\", \"asked_by\""
+
+priv fn read_webhook(c: Vec<SqlParam>) -> Webhook fails { StoreError } {
+    Webhook { id: cell_text(c, 0)?, url: cell_text(c, 1)?, secret_key: cell_text(c, 2)?, records: read_texts(cell_text(c, 3)?)?, asked_by: cell_text(c, 4)? }
+}
+
+priv fn read_texts(text: str) -> Vec<str> fails { StoreError } {
+    std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail StoreError.Corrupt { what: "a list of names" } }
+}
+
+/// Every address, with the types of record it hears of.
+fn Here.hooks(here: Here) -> SqlQuery { bare("SELECT \"id\", \"records\" FROM ${here.table("__webhooks")} ORDER BY \"id\" ASC") }
+
+priv fn read_hooks(rows: Vec<Vec<SqlParam>>) -> Vec<(str, Vec<str>)> fails { StoreError } {
+    let out: Vec<(str, Vec<str>)> = []
+    for c in rows { out.push((cell_text(c, 0)?, read_texts(cell_text(c, 1)?)?)) }
+    out
+}
+
+fn Here.write_notice(here: Here, hook: str, e: temper_ir.EventEntry) -> SqlQuery {
+    here.insert("__notices", "hook record record_id seq tries since_ms due_ms", [
+        .Text(hook.clone()), .Text(e.record.clone()), .Text(e.record_id.clone()), .Int(e.seq.to_i64()), .Int(0), .Int(e.now_ms), .Int(e.now_ms),
+    ]).done()
+}
+
+/// Every address, by its id.
+priv fn run_webhooks<E>(here: Here, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Webhook> fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let out: Vec<Webhook> = []
+    for c in ask(bare("SELECT $HOOK_COLUMNS FROM ${here.table("__webhooks")} ORDER BY \"id\" ASC"))? { out.push(read_webhook(c)?) }
+    out
+}
+
+/// Add an address, or put `hook` in place of the one with its id.
+priv fn run_put_webhook<E>(here: Here, hook: Webhook, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let w = here.insert("__webhooks", "id url secret_key records asked_by claimed_ms", [
+        .Text(hook.id.clone()), .Text(hook.url.clone()), .Text(hook.secret_key.clone()), .Json(std.json.encode(hook.records)), .Json(hook.asked_by.clone()), .Int(0),
+    ])
+    w.push(" ON CONFLICT (\"id\") DO UPDATE SET \"url\" = excluded.\"url\", \"secret_key\" = excluded.\"secret_key\", \"records\" = excluded.\"records\", \"asked_by\" = excluded.\"asked_by\"")
+    let _ = ask(w.done())?
+}
+
+/// Take an address away, with the notices it has not had. `.None` if there is none of this id.
+priv fn run_drop_webhook<E>(here: Here, id: str, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Webhook> fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let there = ask(here.about_hook("SELECT $HOOK_COLUMNS FROM ${here.table("__webhooks")} WHERE \"id\" = ", id).done())?
+    if there.is_empty() { return .None }
+    let _ = ask(here.about_hook("DELETE FROM ${here.table("__webhooks")} WHERE \"id\" = ", id).done())?
+    let _ = ask(here.about_hook("DELETE FROM ${here.table("__notices")} WHERE \"hook\" = ", id).done())?
+    .Some(read_webhook(there[0])?)
+}
+
+fn Here.about_hook(here: Here, start: str, id: str) -> Writer {
+    let w = Writer { dialect: here.dialect }
+    w.push(start)
+    w.bind(.Text(id.clone()))
+    w
+}
+
+/// Take the notice that is due longest for each address that nobody sends one now, so that no one else sends
+/// that address any for `hold_ms`. A slow address keeps no other waiting.
+priv fn run_claim_notices<E>(here: Here, now_ms: i64, hold_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Notice> fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let free = Writer { dialect: here.dialect }
+    free.push("SELECT $HOOK_COLUMNS FROM ${here.table("__webhooks")} WHERE \"claimed_ms\" = 0 OR \"claimed_ms\" <= ")
+    free.bind(.Int(std.i64.saturating_sub(now_ms, hold_ms)))
+    free.push(" ORDER BY \"id\" ASC")
+    if here.dialect is .Postgres { free.push(" FOR UPDATE SKIP LOCKED") }
+    let out: Vec<Notice> = []
+    for c in ask(free.done())? {
+        let hook = read_webhook(c)?
+        let next = here.about_hook("SELECT \"record\", \"record_id\", \"seq\", \"tries\", \"since_ms\" FROM ${here.table("__notices")} WHERE \"hook\" = ", hook.id)
+        next.push(" AND \"due_ms\" <= ")
+        next.bind(.Int(now_ms))
+        next.push(" ORDER BY \"due_ms\" ASC, \"record\" ASC, \"record_id\" ASC, \"seq\" ASC LIMIT 1")
+        for n in ask(next.done())? {
+            let (record, id) = (cell_text(n, 0)?, cell_text(n, 1)?)
+            let event = here.about("SELECT $HAPPENED_COLUMNS FROM ${here.table("__events")}", record, id)
+            event.push(" AND \"seq\" = ")
+            event.bind(n[2].clone())
+            let found = ask(event.done())?
+            if found.is_empty() { fail StoreError.Corrupt { what: "a notice without its move" } }
+            let taken = Writer { dialect: here.dialect }
+            taken.push("UPDATE ${here.table("__webhooks")} SET \"claimed_ms\" = ")
+            taken.bind(.Int(now_ms))
+            taken.push(" WHERE \"id\" = ")
+            taken.bind(.Text(hook.id.clone()))
+            let _ = ask(taken.done())?
+            out.push(Notice { hook: hook.clone(), about: read_happened(here, found[0])?, tries: cell_int(n, 3)?.to_u64(), since_ms: cell_int(n, 4)?, claimed_ms: now_ms })
+        }
+    }
+    out
+}
+
+/// A notice was sent, or won't be: it goes, or with `again_ms` it is due once more then. Nothing happens if
+/// another server has taken over this address.
+priv fn run_told<E>(here: Here, n: Notice, again_ms: Option<i64>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    let its = here.about_hook("SELECT \"id\" FROM ${here.table("__webhooks")} WHERE \"id\" = ", n.hook.id)
+    its.push(" AND \"claimed_ms\" = ")
+    its.bind(.Int(n.claimed_ms))
+    if here.dialect is .Postgres { its.push(" FOR UPDATE") }
+    if ask(its.done())?.is_empty() { return }
+    let w = Writer { dialect: here.dialect }
+    if again_ms is .Some(due) {
+        w.push("UPDATE ${here.table("__notices")} SET \"tries\" = \"tries\" + 1, \"due_ms\" = ")
+        w.bind(.Int(due))
+    } else {
+        w.push("DELETE FROM ${here.table("__notices")}")
+    }
+    w.push(" WHERE \"hook\" = ")
+    w.bind(.Text(n.hook.id.clone()))
+    w.push(" AND \"record\" = ")
+    w.bind(.Text(n.about.record.clone()))
+    w.push(" AND \"record_id\" = ")
+    w.bind(.Text(n.about.id.clone()))
+    w.push(" AND \"seq\" = ")
+    w.bind(.Int(n.about.seq.to_i64()))
+    let _ = ask(w.done())?
+    let _ = ask(here.about_hook("UPDATE ${here.table("__webhooks")} SET \"claimed_ms\" = 0 WHERE \"id\" = ", n.hook.id).done())?
+}

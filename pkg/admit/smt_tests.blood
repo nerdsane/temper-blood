@@ -2,14 +2,21 @@ namespace temper_admit
 
 // ---- Helpers
 
-/// The two solvers, by where they are on the machine. A test that needs one fails without it.
-priv fn solvers() -> Vec<str> needs { std.sys.Env } {
+/// The cvc5 and the z3 of this machine, where they are usually installed. A test that needs one fails with neither.
+priv fn solvers() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
     let home = std.sys.Env.var("HOME") ?? ""
-    ["$home/opt/solvers/cvc5", "/opt/homebrew/bin/z3"]
+    let found: Vec<str> = []
+    for name in ["cvc5", "z3"] {
+        for dir in ["$home/opt/solvers", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            if std.sys.Fs.exists("$dir/$name") ?? false { found.push("$dir/$name"); break }
+        }
+    }
+    assert !found.is_empty()
+    found
 }
 
 priv fn parsed(source: str) -> Option<temper_ir.AppIr> needs { std.test.Asserts } {
-    match move temper_parse.parse_quint(source, 1) {
+    match move temper_parse.parse_spec(source, 1) {
         .Ok(app) => .Some(app),
         .Err(e) => { std.test.fail_msg("not read: ${std.text.show(e)}"); .None },
     }
@@ -39,7 +46,7 @@ priv fn verdicts(proofs: Vec<SmtRuleProof>) -> str {
     std.text.join(says, " ")
 }
 
-priv fn assert_verdicts(source: str, want: str) needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
+priv fn assert_verdicts(source: str, want: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } {
     for solver in solvers() { std.test.assert_eq(solver, verdicts(rule_proofs(source, solver)), want) }
 }
 

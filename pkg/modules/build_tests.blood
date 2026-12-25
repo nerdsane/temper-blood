@@ -1,0 +1,92 @@
+/// Modules that come as source. A line of shell stands in for the compiler, whose WebAssembly is put together
+/// here, because the real one needs a linker that not every machine has.
+namespace temper_modules
+
+priv const SOURCE: str = "namespace module\npub fn call(envelope: str) -> str { envelope }\n"
+
+priv fn from_source(source: str) -> temper_ir.ModuleDecl { module_of("echo", temper_ir.module_hash(source), .Pure) }
+
+/// What `blood` makes of a module that answers with its envelope: `blood_alloc(len, align)`, and
+/// `answer(at, len, room, size)`, which gives back the answer's length and writes one only if it fits.
+priv fn blood_guest() -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    push_section(mut out, 1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7e])
+    push_section(mut out, 3, [2, 0, 1])
+    push_section(mut out, 5, [1, 0, 32])
+    let next: Vec<u8> = [1, 0x7f, 1]
+    push_code(mut next, "const:$ENVELOPE_AT end", [])
+    push_section(mut out, 6, next)
+    let exports: Vec<u8> = [3, 6]
+    for b in std.bytes.of_str("memory") { exports.push(b) }
+    for b in [2u8, 0, 11] { exports.push(b) }
+    for b in std.bytes.of_str("blood_alloc") { exports.push(b) }
+    for b in [0u8, 0, 6] { exports.push(b) }
+    for b in std.bytes.of_str("answer") { exports.push(b) }
+    for b in [0u8, 1] { exports.push(b) }
+    push_section(mut out, 7, exports)
+    let code: Vec<u8> = [2]
+    for body in ["next next get:0 add set_next", "get:3 get:1 ge if get:2 get:0 get:1 copy end get:1 extend"] {
+        let one: Vec<u8> = [0]
+        push_code(mut one, "$body end", [])
+        push_leb(mut code, one.len())
+        for b in one { code.push(b) }
+    }
+    push_section(mut out, 10, code)
+    out
+}
+
+/// A compiler at `dir` that does this line of shell in the workspace it is given.
+priv fn stand_in(dir: str, line: str) -> Compiler needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bin = "$dir/compiler"
+    std.sys.Fs.write(bin, std.bytes.of_str("#!/bin/sh\n$line\n"))?
+    let _ = std.sys.Process.run_status(std.sys.Command { program: "/bin/chmod", args: ["700", bin.clone()], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 })?
+    Compiler { bin, env: ["PATH=/usr/bin:/bin", "KNOWN=yes"] }
+}
+
+test "a module's source is built once, and what is built runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("build")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        std.sys.Fs.write("$at/ready", blood_guest())?
+        let decl = from_source(SOURCE)
+        let compiler = stand_in(at, "echo \"$$*\" >> $at/log; cat module/module.blood > $at/seen; cp $at/ready out.wasm")?
+        keep_source(at, decl, SOURCE)?
+        build_module(compiler, at, decl)?
+        build_module(compiler, at, decl)?
+        // Built once, from this source, and for WebAssembly.
+        let log = std.sys.Fs.read_text("$at/log")?
+        assert log.lines().len() == 1 && log.contains("--target wasm32-unknown-unknown")
+        assert std.sys.Fs.read_text("$at/seen")? == SOURCE
+
+        // An answer longer than its first room comes whole.
+        let config: RunnerConfig = .Process { cmd: ["node", RUNNER], wasm_dir: at.clone(), timeout_ms: 20_000, max_output_bytes: 200_000 }
+        for word in ["kelp", "s".repeat(70_000)] {
+            let said = run_pure(config, decl, "{\"word\":\"$word\"}")?.output_json
+            assert said.contains("\"input\":{\"word\":\"$word\"}") && said.ends_with("}")
+        }
+    }
+}
+
+test "a module that can't be built says why, and leaves nothing that runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("build")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let decl = from_source(SOURCE)
+        // It gets the environment it was given, and nothing else of this process's.
+        let fails = stand_in(at, "echo \"module.blood:2: no such type, known=$$KNOWN home=[$$HOME]\"; exit 1")?
+        assert error_in(try build_module(fails, at, decl)) == .UnknownModule { module: "echo" }
+        keep_source(at, decl, SOURCE)?
+        assert error_in(try build_module(fails, at, decl)) == .NotBuilt { module: "echo", said: "module.blood:2: no such type, known=yes home=[]" }
+        assert error_in(try build_module(stand_in(at, "true")?, at, decl)) is .ExecutionFailed { .. }
+        assert error_in(try build_module(Compiler { bin: "$at/none" }, at, decl)) is .ExecutionFailed { .. }
+        assert error_in(try run_pure(processes(at), decl, "{}")) == .UnknownModule { module: "echo" }
+        // Nothing of a try stays behind.
+        assert std.sys.Fs.list(at)?.len() == 2
+
+        // A source that was changed where it lies is not the declared one.
+        std.sys.Fs.write("$at/${decl.built_name() ?? ""}.blood", std.bytes.of_str("$SOURCE "))?
+        assert error_in(try build_module(stand_in(at, "echo > out.wasm")?, at, decl)) == .HashMismatch { module: "echo", declared: decl.source_hash.clone() }
+    }
+}

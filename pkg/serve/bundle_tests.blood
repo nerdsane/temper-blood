@@ -1,0 +1,56 @@
+/// Automatons that come with the source of a module, on a node whose compiler is a line of shell.
+namespace temper_serve
+
+@derive(std.Json)
+priv struct WithModules { source: str, modules: Map<str, str>, base_version: u64 = 1 }
+
+/// The request that deploys or evolves an automaton that comes with one module's source.
+priv fn deploying(path: str, source: str, file: str, module: str) -> Line {
+    let modules: Map<str, str> = Map.new()
+    modules.insert(file.clone(), module.clone())
+    Line { text: sent("POST $path", OWNER, std.json.encode(WithModules { source: source.clone(), modules })) }
+}
+
+test "an automaton that comes with a module's source is deployed once that is built, and keeps it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-bundle")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = dir.path()
+        // The other modules come as WebAssembly, as before.
+        let source = with_modules(at)?.replace(std.enc.hex_str(std.hash.blake3(letters_guest())[0..8]), "@letters.blood")
+        std.sys.Fs.make_dir_all("$at/bin")?
+        std.sys.Fs.write("$at/bin/ready", letters_guest())?
+        let bin = "$at/bin/compiler"
+        std.sys.Fs.write(bin, bytes("#!/bin/sh\nif grep -q broken module/module.blood; then echo 'module.blood:1: nonsense'; exit 1; fi\necho built >> $at/bin/log\ncp $at/bin/ready out.wasm\n"))?
+        let _ = std.sys.Process.run_status(std.sys.Command { program: "/bin/chmod", args: ["700", bin.clone()], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 })?
+        let compiler = temper_modules.Compiler { bin, env: ["PATH=/usr/bin:/bin"] }
+        let runner: temper_modules.RunnerConfig = .Process { cmd: ["node", RUNNER], wasm_dir: at.clone(), timeout_ms: MODULE_MS, max_output_bytes: BODY_MAX, compiler: .Some(compiler.clone()) }
+        let edges = Edges { wasm_dir: at.clone(), compiler: .Some(compiler.clone()), ..Edges.none() }
+
+        let open = Line { text: sent("POST /apps/orders/Order/o1/open", OWNER, "{\"word\":\"seaweed\"}") }
+        let evolve = sent("POST /apps/orders/evolve", OWNER, std.json.encode(EvolveBody { base_version: 1, source: source.replace("An order needs a word.", "An order wants a word.") }))
+        let heard = converse(dir.join("one")?, move edges, runner, [
+            Line { text: sent("POST /apps", OWNER, source) }
+            deploying("/apps", source, "letters.blood", "broken")
+            deploying("/apps", source, "letters.blood", "namespace module")
+            open
+            read_order("o1", "\"stage\":\"Counted\"")
+            // The next version keeps the source it does not send again.
+            Line { text: evolve }
+            Line { text: sent("POST /apps/orders/Order/o2/open", OWNER, "{\"word\":\"kelp\"}") }
+            read_order("o2", "\"stage\":\"Counted\"")
+            deploying("/apps/orders/evolve", source, "letters.blood", "broken")
+        ])?
+        assert has(heard[0], ["HTTP/1.1 422 ", "did not come with the automaton"])
+        assert has(heard[1], ["HTTP/1.1 422 ", "module.blood:1: nonsense"])
+        assert has(heard[2], ["HTTP/1.1 200 ", "\"version\":1"])
+        assert has(heard[4], ["\"stage\":\"Counted\"", "\"letters\":7"])
+        assert has(heard[5], ["HTTP/1.1 200 ", "\"version\":2"])
+        assert has(heard[7], ["\"stage\":\"Counted\"", "\"letters\":4"])
+        assert !heard[8].contains("HTTP/1.1 200 ")
+        std.test.assert_eq("troubles", heard[9], "")
+        assert std.sys.Fs.read_text("$at/bin/log")? == "built\n"
+        // The sources that were refused are not kept.
+        assert std.sys.Fs.list(at)?.filter({ f => f.name.ends_with(".blood") }).len() == 1
+    }
+}

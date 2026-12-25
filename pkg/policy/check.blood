@@ -136,10 +136,11 @@ priv fn check_doors(mut out: Vec<PolicyIssue>, app: temper_ir.AppIr) {
                 if middleware is .Some(m) { check_middleware(mut out, app, name, m) }
                 check_keys(mut out, app, name, keys)
             },
-            .RouteDoor { name, middleware, keys, target_record, target_move, .. } => {
+            .RouteDoor { name, middleware, keys, target_record, target_move, moves, .. } => {
                 check_middleware(mut out, app, name, middleware)
                 check_keys(mut out, app, name, keys)
-                check_target(mut out, app, target_record, target_move, "Door `$name`")
+                if moves.is_empty() { check_target(mut out, app, target_record, target_move, "Door `$name`") }
+                for m in moves { check_target(mut out, app, m.record, m.move_name, "Door `$name`") }
             },
         }
     }

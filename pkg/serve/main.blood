@@ -2,12 +2,12 @@
 namespace temper_serve
 
 priv const HELP: str = """
-temper-blood: runs automatons written in Quint
+temper-blood: runs automatons written in Blood or Quint
 
-  temper-blood admit [--smt] <automaton.qnt>
+  temper-blood admit [--smt] <automaton.blood | automaton.qnt>
       Check an automaton. Prints its policy and what was proved of it, or the run that breaks a rule.
       --smt also has cvc5 or z3, whichever is first on the PATH, look for any value at all that breaks
-      a rule.
+      a rule. A module whose source_hash is "@<name>.blood" is read from that file beside the automaton.
 
   temper-blood serve --node <name> --port <port>
                      (--postgres-url <url> | --sql-dir <dir> | --data <dir>)
@@ -15,6 +15,7 @@ temper-blood: runs automatons written in Quint
                      [--egress-override <destination>=http[s]://<host>:<port>]
                      [--vault-key <key>=<value>] [--vault-file <path>]
                      [--wasm-dir <dir>] [--module-runner-cmd <path>] [--module-runner-url <url>]
+                     [--blood-bin <path>] [--jwt-issuer <url>] [--smt-on-admit]
       Run one node, serving HTTP. Its automatons and their records are in a SQL database, a table for each
       record type. Any number of nodes may share one: each answers any request, and when one dies the others
       do the work it left. Each node needs a name of its own, and all of them the same overrides, keys,
@@ -31,13 +32,19 @@ temper-blood: runs automatons written in Quint
       `node tools/wasm_runner.mjs`, or the command --module-runner-cmd names. --module-runner-url asks a
       runner that stays up on this machine, at an address such as http://127.0.0.1:8099/run.
 
+      --blood-bin (or BLOOD_BIN) names the blood command, which builds modules that come as Blood source
+      into --wasm-dir. It needs a clang and a wasm-ld that know wasm32: BLOOD_CC and BLOOD_WASM_LD name them.
+
+      --smt-on-admit has cvc5 or z3 look at each automaton and each new version before it is deployed. One
+      whose rules any values at all can break is refused, with those values.
+
       --vault-file (or TEMPER_VAULT_FILE) names a file of KEY=VALUE lines that only its owner can read.
       A --vault-key is used in place of the file's key of that name.
       TEMPER_JWT_SECRET makes callers prove who they are, with HS256 tokens signed with it, and so does
       TEMPER_JWT_ES256_PUBLIC_KEY, with ES256 tokens signed with that P-256 key's private half. It is a
       PEM public key, or its uncompressed point in hex. TEMPER_JWT_AUDIENCE says who those tokens have
-      to be for. Without either key the X-Caller-* headers are believed. TEMPER_AUTH_TOKEN is a bearer
-      token that every write has to bring.
+      to be for, and --jwt-issuer (or TEMPER_JWT_ISSUER) who has to have issued them. Without either key the
+      X-Caller-* headers are believed. TEMPER_AUTH_TOKEN is a bearer token that every write has to bring.
 
   temper-blood --help
 """
@@ -54,12 +61,16 @@ priv struct Serve {
     wasm_dir: str = "",
     runner_cmd: str = "",
     runner_url: Option<temper_modules.RunnerConfig> = .None,
+    blood_bin: str = "",
+    jwt_issuer: str = "",
+    smt_on_admit: bool = false,
 }
 
 @derive(Eq, Show)
 priv struct BadArgs { why: str }
 
-/// Read `serve`'s flags, each of which is `--name value`. What is wrong with a key is said without its value.
+/// Read `serve`'s flags, each of which is `--name value` but for `--smt-on-admit`. What is wrong with a key is
+/// said without its value.
 priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
     let s = Serve {}
     let has_port = false
@@ -67,6 +78,7 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
+        if flag == "--smt-on-admit" { s.smt_on_admit = true; i += 1; continue }
         if i + 1 == args.len() { fail BadArgs { why: "$flag needs a value" } }
         let value: str = args[i + 1].clone()
         let number = (try std.num.parse_u64(value)).ok()
@@ -80,6 +92,8 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
             "--data" => { data = value },
             "--wasm-dir" => { s.wasm_dir = value },
             "--module-runner-cmd" => { s.runner_cmd = value },
+            "--blood-bin" => { s.blood_bin = value },
+            "--jwt-issuer" => { s.jwt_issuer = value },
             "--module-runner-url" => {
                 let .Some(runner) = runner_at(value) else { fail BadArgs { why: "--module-runner-url should be on this machine, like http://127.0.0.1:8099/run" } }
                 s.runner_url = .Some(runner)
@@ -108,6 +122,7 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
     if s.sql_dir.is_empty() && !data.is_empty() { s.sql_dir = "$data/sql" }
     if !s.postgres_url.is_empty() && !s.sql_dir.is_empty() { fail BadArgs { why: "serve takes one database: --postgres-url, or a directory" } }
     if s.runner_url.is_some() && !(s.wasm_dir.is_empty() && s.runner_cmd.is_empty()) { fail BadArgs { why: "--module-runner-url takes no --wasm-dir and no --module-runner-cmd" } }
+    if !s.blood_bin.is_empty() && s.wasm_dir.is_empty() { fail BadArgs { why: "--blood-bin builds modules into a --wasm-dir" } }
     s
 }
 
@@ -172,8 +187,9 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 /// and one that finds a broken rule, or can't be asked, makes this fail.
 priv fn admit(path: str, smt: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let source = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return complain("cannot read $path as text") }
+    let modules = modules_beside(path, source)
     let start = std.sys.Clock.now()
-    let admitted = temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default())
+    let admitted = temper_admit.admit_quint(source, 1, admit_with(modules))
     let took = ms_since(start)
     match admitted {
         .Ok(a) => {
@@ -185,6 +201,22 @@ priv fn admit(path: str, smt: bool) -> u8 needs { std.sys.Clock, std.sys.Env, st
             1
         },
     }
+}
+
+/// The sources that this automaton's modules name, from the directory it is in. One that is missing is
+/// told of by its admission.
+priv fn modules_beside(path: str, source: str) -> Vec<temper_admit.ModuleSource> needs { std.sys.Fs } {
+    let .Ok(app) = temper_parse.parse_spec(source, 1) else { return [] }
+    let parts = path.split("/")
+    let dir = if parts.len() == 1 { "" } else { "${std.text.join(parts.slice(0, parts.len() - 1), "/")}/" }
+    let found: Vec<temper_admit.ModuleSource> = []
+    for decl in app.modules {
+        let .Some(file) = temper_admit.source_file(decl) else { continue }
+        if file.contains("/") || found.any({ m => m.file == file }) { continue }
+        let read: Option<str> = try std.sys.Fs.read_text("$dir$file")
+        if read is .Some(text) { found.push(temper_admit.ModuleSource { file, source: text }) }
+    }
+    found
 }
 
 /// Print what a solver proves of an automaton that is admitted.
@@ -219,13 +251,22 @@ priv fn open_backend(s: Serve) -> Backend needs { std.sys.Env, std.sys.TlsRoots 
 }
 
 /// What runs this node's modules, or why nothing can.
-priv fn Serve.runner(s: Serve) -> temper_modules.RunnerConfig needs { std.sys.Fs } fails { BadArgs } {
+priv fn Serve.runner(s: Serve) -> temper_modules.RunnerConfig needs { std.sys.Env, std.sys.Fs } fails { BadArgs } {
     if s.runner_url is .Some(at) { return at.clone() }
     if s.wasm_dir.is_empty() && s.runner_cmd.is_empty() { return .Disabled }
     if !s.wasm_dir.is_empty() && !(std.sys.Fs.exists(s.wasm_dir) ?? false) { fail BadArgs { why: "there is no --wasm-dir ${s.wasm_dir}" } }
     let cmd: Vec<str> = if s.runner_cmd.is_empty() { ["node", RUNNER] } else { [s.runner_cmd.clone()] }
     if !(std.sys.Fs.exists(cmd[cmd.len() - 1]) ?? false) { fail BadArgs { why: "there is no module runner at ${cmd[cmd.len() - 1]}. Name one with --module-runner-cmd" } }
-    .Process { cmd, wasm_dir: s.wasm_dir.clone(), timeout_ms: MODULE_MS, max_output_bytes: BODY_MAX }
+    .Process { cmd, wasm_dir: s.wasm_dir.clone(), timeout_ms: MODULE_MS, max_output_bytes: BODY_MAX, compiler: s.compiler() }
+}
+
+/// What builds this node's modules, if anything does. It starts in a directory of its own, so its path is a whole one.
+priv fn Serve.compiler(s: Serve) -> Option<temper_modules.Compiler> needs { std.sys.Env, std.sys.Fs } {
+    if s.wasm_dir.is_empty() { return .None }
+    let bin = if s.blood_bin.is_empty() { std.sys.Env.var_non_empty("BLOOD_BIN")? } else { s.blood_bin.clone() }
+    let env: Vec<str> = []
+    for name in ["PATH", "HOME", "BLOOD_HOME", "BLOOD_CC", "BLOOD_WASM_LD"] { if std.sys.Env.var_non_empty(name) is .Some(value) { env.push("$name=$value") } }
+    .Some(temper_modules.Compiler { bin: std.sys.Fs.resolve(bin) ?? bin, env })
 }
 
 priv const RUNNER: str = "tools/wasm_runner.mjs"
@@ -248,10 +289,19 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
         jwt_secret: std.sys.Env.var_non_empty("TEMPER_JWT_SECRET"),
         es256_key,
         audience: std.sys.Env.var_non_empty("TEMPER_JWT_AUDIENCE"),
+        issuer: if s.jwt_issuer.is_empty() { std.sys.Env.var_non_empty("TEMPER_JWT_ISSUER") } else { .Some(s.jwt_issuer.clone()) },
     }
+    if gate.issuer.is_some() && gate.jwt_secret.is_none() && gate.es256_key.is_none() { return complain("--jwt-issuer does nothing without TEMPER_JWT_SECRET or TEMPER_JWT_ES256_PUBLIC_KEY") }
     if gate.audience.is_some() && gate.jwt_secret.is_none() && gate.es256_key.is_none() { return complain("TEMPER_JWT_AUDIENCE does nothing without TEMPER_JWT_SECRET or TEMPER_JWT_ES256_PUBLIC_KEY") }
     let backend = open_backend(s) catch { BadArgs { why } => return complain(why) }
-    let Serve { node, bind, port, edges, .. } = move s
+    let solver: Option<str> = if s.smt_on_admit { find_solver() } else { .None }
+    // Going on without one would deploy what nobody has proved.
+    if s.smt_on_admit && solver.is_none() { return complain("--smt-on-admit needs cvc5 or z3 on the PATH") }
+    let compiler = s.compiler()
+    let Serve { node, bind, port, edges, wasm_dir, .. } = move s
+    edges.wasm_dir = wasm_dir
+    edges.compiler = compiler
+    edges.solver = solver
     for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
     let place = backend.place()
     let engine = Engine.open(node, move backend, move edges) catch { why => return complain("cannot use the database at $place: ${std.text.show(why)}") }

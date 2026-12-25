@@ -1,0 +1,139 @@
+/// Records that have a file: its bytes go in and come out by `$value`, and the policy decides who may send
+/// and read them.
+namespace temper_serve
+
+priv const GUEST: str = "X-Caller-Person: ann\r\nX-Caller-Group: guests"
+
+/// A photo's path.
+priv fn picture_of(id: str) -> str { "/apps/album/tdata/Photo('$id')/$$value" }
+
+/// A request whose body is these bytes.
+priv fn sending(line: str, headers: str, body: Vec<u8>) -> Vec<u8> {
+    let out = bytes("$line HTTP/1.1\r\n$headers\r\nContent-Length: ${body.len()}\r\n\r\n")
+    for b in body { out.push(b) }
+    out
+}
+
+/// The answer to one request, its head and its body, however long it takes up to ten seconds.
+priv fn swap(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, client: std.os.Fd, request: Vec<u8>) -> (str, Vec<u8>) needs { Outside } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.from_vec(request.clone())
+    let got = std.bytes.Bytes.new()
+    let gone: u64 = 0
+    let until = elapsed_ms() + 10_000
+    while elapsed_ms() < until {
+        if gone < out.len() { gone += std.sys.Net.send_from(client, out, gone) catch { e => { if would_block(e) { 0 } else { fail e } } } }
+        s.turn(jobs, done, 1)?
+        let _ = std.sys.Net.recv_upto(client, mut got, 65_536) catch { e => { if would_block(e) { continue } else { fail e } } }
+        // An answer reads like a request but for its first line.
+        if read_asked(got.view_of()) is .Some(answer) {
+            let head = std.text.from_utf8_lossy(got.view_of()[0..got.len() - answer.body.len()])
+            return (head, answer.body.clone())
+        }
+    }
+    ("nothing", [])
+}
+
+/// `Repr-Digest` for these bytes.
+priv fn digest_of(body: Vec<u8>) -> str { "Repr-Digest: sha-256=:${std.enc.base64_str(std.crypto.sha256(body), .Standard)}:" }
+
+test "a record's file goes in by one move, and comes out as it went in" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-files")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", .Files { dir: dir.path() }, Edges.none())?
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        // Nobody takes these jobs, and files ask for none.
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let admitted = server.engine.admit(fixture("album")?)
+        std.test.assert_eq("${admitted.body}", admitted.status, 200)
+
+        // Every byte there is, and more than one read of the socket brings.
+        let picture: Vec<u8> = []
+        for i in 0..200_000 { picture.push((i % 256).to_u8()) }
+        let at = picture_of("p/1".replace("/", "%2F"))
+        assert has(swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.0, ["HTTP/1.1 404 "])
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", STAFF, picture))?.0, ["HTTP/1.1 400 "])
+        assert has(swap(mut server, jobs, done, client, sending("POST /apps/album/tdata/Photo('p%2F1')/App.open", STAFF, bytes("{\"title\":\"sea\"}")))?.0, ["HTTP/1.1 200 "])
+        assert has(swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.0, ["HTTP/1.1 404 "])
+
+        // What is not as it says, or comes from someone who may not send it, leaves nothing behind.
+        let (head, body) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\n${digest_of([1])}", picture))?
+        assert has(head, ["HTTP/1.1 400 "]) && has(std.text.from_utf8_lossy(body), ["\"code\":\"digest_mismatch\""])
+        for said in ["sha-256=nonsense", "sha-256=:AAAA:", "md5=:AAAA:"] {
+            assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nRepr-Digest: $said", picture))?.0, ["HTTP/1.1 400 "])
+        }
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", GUEST, picture))?.0, ["HTTP/1.1 403 "])
+        assert has(swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.0, ["HTTP/1.1 404 "])
+
+        let (stored, row) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\n${digest_of(picture)}\r\nIdempotency-Key: k1", picture))?
+        assert has(stored, ["HTTP/1.1 200 "]) && has(std.text.from_utf8_lossy(row), ["\"place\":\"Shown\"", "\"picture\":\"${hex_sha256(picture)}\"", "\"position\":2"])
+        let (read, same) = swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?
+        assert has(read, ["HTTP/1.1 200 OK\r\n", "\r\nContent-Type: application/octet-stream\r\n", "\r\nX-Content-Type-Options: nosniff\r\n", "\r\n${digest_of(picture)}\r\n"])
+        assert same == picture
+
+        // Part of it, for a client that asks for part.
+        for (range, line, bounds, from, to) in [
+            ("bytes=0-1", "206 Partial Content", "0-1", 0u64, 2u64)
+            ("bytes=199998-", "206 Partial Content", "199998-199999", 199_998, 200_000)
+            ("bytes=199998-900000", "206 Partial Content", "199998-199999", 199_998, 200_000)
+            ("bytes=-3", "206 Partial Content", "199997-199999", 199_997, 200_000)
+            ("bytes=200000-", "416 Range Not Satisfiable", "*", 0, 0)
+        ] {
+            let (head, part) = swap(mut server, jobs, done, client, sending("GET $at", "$STAFF\r\nRange: $range", []))?
+            assert has(head, ["HTTP/1.1 $line\r\n", "\r\nContent-Range: bytes $bounds/200000\r\n", "\r\nAccept-Ranges: bytes\r\n", "\r\n${digest_of(picture)}\r\n"])
+            assert part == std.slice.to_vec(picture[from..to])
+        }
+        for more in ["Range: bytes=0-1,4-5", "Range: lines=1-2", "Range: bytes=5-2", "Range: bytes=0-1\r\nIf-Range: \"x\""] {
+            let (head, whole) = swap(mut server, jobs, done, client, sending("GET $at", "$STAFF\r\n$more", []))?
+            assert has(head, ["HTTP/1.1 200 OK\r\n"]) && whole == picture
+        }
+        // The same request again is the same move, and the same key with other bytes is not.
+        let (_, twice) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1", picture))?
+        assert has(std.text.from_utf8_lossy(twice), ["\"duplicate\":true", "\"position\":2"])
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1", [7]))?.0, ["HTTP/1.1 400 "])
+
+        // Nobody has the bytes who may not read the field, alone or along with another.
+        assert has(swap(mut server, jobs, done, client, sending("GET $at", GUEST, []))?.0, ["HTTP/1.1 403 "])
+        assert has(swap(mut server, jobs, done, client, sending("GET $at", "$STAFF\r\nX-Temper-Also-Authorize: {\"person\":\"ann\",\"groups\":[\"guests\"]}", []))?.0, ["HTTP/1.1 403 "])
+
+        // Another file takes its place.
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", STAFF, [0]))?.0, ["HTTP/1.1 200 "])
+        assert swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.1 == [0]
+
+        // A record type without a file has no such path.
+        for verb in ["GET", "PUT"] { assert has(swap(mut server, jobs, done, client, sending("$verb /apps/album/tdata/Memo('m')/$$value", STAFF, [1]))?.0, ["HTTP/1.1 404 "]) }
+        assert has(swap(mut server, jobs, done, client, sending("POST $at", STAFF, [1]))?.0, ["HTTP/1.1 405 "])
+        assert server.take_troubles().is_empty()
+    }
+}
+
+test "only a file's own path takes a file, and openapi.json says where that is" {
+    let source = provide { std.sys.Host } { fixture("album")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert turned_back("PUT ${picture_of("p")} HTTP/1.1\r\nContent-Length: ${FILE_MAX}\r\n\r\n") == 0
+        assert turned_back("PUT ${picture_of("p")} HTTP/1.1\r\nContent-Length: ${FILE_MAX + 1}\r\n\r\n") == 413
+        assert turned_back("POST /apps/album/Photo('p')/App.show HTTP/1.1\r\nContent-Length: $FILE_MAX\r\n\r\n") == 413
+        assert a.admit(source).status == 200
+        assert web(mut a, Gate {}, sent("POST /apps/album/Photo('p')/App.open", STAFF, "{\"title\":\"sea\"}")).status == 200
+        // Naming a file that another record has would show it to whoever may read this one.
+        let named = web(mut a, Gate {}, sent("POST /apps/album/Photo('p')/App.show", STAFF, "{\"picture\":\"${hex_sha256([1])}\"}"))
+        assert named.status == 400 && has(named.body, ["Send its bytes with PUT"])
+
+        let api = web(mut a, Gate {}, sent("GET /apps/album/openapi.json", "", "")).body
+        let paths = under(api, ["paths"])
+        // Every path is there under the address of this app, and under that of the server.
+        let of_file = paths.split("Photo('{id}')/$$value").len() - 1
+        assert of_file == 2 && !paths.contains("Memo('{id}')/$$value") && !paths.contains("App.show") && paths.contains("App.shut")
+        assert has(paths, ["album.Photo.file", "album.Photo.put_file", "Repr-Digest", "\"format\":\"binary\""])
+    }
+}

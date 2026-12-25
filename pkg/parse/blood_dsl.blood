@@ -1,0 +1,1408 @@
+/// Reads an automaton written as a Blood spec, `app <name> { .. }`, into the same IR as a Quint file. What
+/// is checked of one after that is checked of the other.
+///
+/// A record's status and fields come before what uses them. A spec has no records inside records, sums,
+/// lambdas, messages to other records or routes with several moves: an automaton that needs those is
+/// written in Quint.
+namespace temper_parse
+
+// ---- Words and signs
+
+@derive(Copy, Eq)
+priv enum BsTokKind { Word, Int, Text, Sign, End }
+
+priv struct BsTok { priv kind: BsTokKind, priv text: str, priv pos: Pos }
+
+const BS_SIGNS: [str; 30] = [
+    "&&", "||", "==", "!=", "<=", ">=", "=>", "->", "::", "..",
+    "{", "}", "(", ")", "[", "]", ",", ":", ";", "=", "<", ">",
+    "+", "-", "*", "/", "%", ".", "!", "|"
+]
+
+priv fn bs_lex(source: str) -> Vec<BsTok> fails { ParseError } {
+    let tokens: Vec<BsTok> = []
+    let c = Cursor { at: 0, pos: Pos { line: 1, col: 1 } }
+    while c.at < source.len() {
+        let b = source.byte(c.at)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            advance(mut c, source, 1)
+        } else if starts(source, c.at, "//") {
+            while c.at < source.len() && source.byte(c.at) != '\n' { advance(mut c, source, 1) }
+        } else if starts(source, c.at, "/*") {
+            skip_block_comment(mut c, source)?
+        } else {
+            tokens.push(bs_next_tok(mut c, source, b)?)
+        }
+    }
+    tokens.push(BsTok { kind: .End, text: "", pos: c.pos })
+    tokens
+}
+
+priv fn bs_next_tok(mut c: Cursor, source: str, first: u8) -> BsTok fails { ParseError } {
+    let pos = c.pos
+    let from = c.at
+    if is_word_start(first) {
+        skip_word(mut c, source)
+        return BsTok { kind: .Word, text: source[from..c.at].clone(), pos }
+    }
+    if is_digit(first) {
+        while c.at < source.len() && (is_digit(source.byte(c.at)) || source.byte(c.at) == '_') {
+            advance(mut c, source, 1)
+        }
+        return BsTok { kind: .Int, text: source[from..c.at].clone().replace("_", ""), pos }
+    }
+    if first == '"' {
+        let t = text_token(mut c, source)?
+        return BsTok { kind: .Text, text: t.text, pos: t.pos }
+    }
+    for s in BS_SIGNS {
+        if starts(source, c.at, s) {
+            advance(mut c, source, s.len())
+            return BsTok { kind: .Sign, text: s.clone(), pos }
+        }
+    }
+    fail wrong(pos, "unexpected character in Blood spec")
+}
+
+// ---- Parser state
+
+priv struct BsParser {
+    priv toks: Vec<BsTok>,
+    priv at: u64 = 0,
+    priv pool: temper_ir.ExprPool,
+    /// How deep each expression of the pool goes.
+    priv depths: Vec<u64> = [],
+    /// How deep the parser is now.
+    priv level: u64 = 0,
+    /// What each timer of the record being read says it waits.
+    priv waits: Vec<Wait> = [],
+}
+
+/// Adds an expression, and refuses one that nests deeper than a Quint file's may.
+priv fn BsParser.push(mut p: BsParser, move node: temper_ir.ExprNode) -> temper_ir.ExprId fails { ParseError } {
+    let depth: u64 = 1
+    for o in node.operands() { depth = std.num.max(depth, p.depths[o.index()] + 1) }
+    if depth > MAX_DEPTH { fail too_deep(p.peek().pos) }
+    let id = p.pool.push(node)
+    if id.index() == p.depths.len() { p.depths.push(depth) }
+    id
+}
+
+/// Goes one level down. Whoever calls this comes up again, or fails.
+priv fn BsParser.descend(mut p: BsParser) fails { ParseError } {
+    p.level += 1
+    if p.level > MAX_DEPTH { fail too_deep(p.peek().pos) }
+}
+
+priv fn BsParser.peek(p: BsParser) -> view BsTok {
+    if p.at < p.toks.len() { p.toks[p.at] } else { p.toks[p.toks.len() - 1] }
+}
+
+priv fn BsParser.peek_at(p: BsParser, off: u64) -> view BsTok {
+    let idx = p.at + off
+    if idx < p.toks.len() { p.toks[idx] } else { p.toks[p.toks.len() - 1] }
+}
+
+priv fn BsParser.bump(mut p: BsParser) -> BsTok {
+    let v = p.peek()
+    let tok = BsTok { kind: v.kind, text: v.text.clone(), pos: v.pos }
+    if p.at + 1 < p.toks.len() { p.at += 1 }
+    tok
+}
+
+priv fn BsParser.at_word(p: BsParser, w: str) -> bool { p.peek().kind == .Word && p.peek().text == w }
+
+priv fn BsParser.at_sign(p: BsParser, s: str) -> bool { p.peek().kind == .Sign && p.peek().text == s }
+
+priv fn BsParser.eat_word(mut p: BsParser, w: str) -> bool {
+    if p.at_word(w) { let _ = p.bump(); true } else { false }
+}
+
+priv fn BsParser.eat_sign(mut p: BsParser, s: str) -> bool {
+    if p.at_sign(s) { let _ = p.bump(); true } else { false }
+}
+
+priv fn BsParser.expect_word(mut p: BsParser, w: str) fails { ParseError } {
+    if !p.eat_word(w) { fail wrong(p.peek().pos, "expected `$w`, found `${p.peek().text}`") }
+}
+
+priv fn BsParser.expect_sign(mut p: BsParser, s: str) fails { ParseError } {
+    if !p.eat_sign(s) { fail wrong(p.peek().pos, "expected `$s`, found `${p.peek().text}`") }
+}
+
+priv fn BsParser.expect_ident(mut p: BsParser) -> str fails { ParseError } {
+    let tok = p.bump()
+    if tok.kind != .Word { fail wrong(tok.pos, "expected identifier, found `${tok.text}`") }
+    tok.text
+}
+
+priv fn BsParser.expect_text(mut p: BsParser) -> str fails { ParseError } {
+    let tok = p.bump()
+    if tok.kind != .Text { fail wrong(tok.pos, "expected string literal, found `${tok.text}`") }
+    tok.text
+}
+
+priv fn BsParser.expect_i64(mut p: BsParser) -> i64 fails { ParseError } {
+    let neg = p.eat_sign("-")
+    let tok = p.bump()
+    if tok.kind != .Int { fail wrong(tok.pos, "expected integer, found `${tok.text}`") }
+    let raw = if neg { "-${tok.text}" } else { tok.text.clone() }
+    std.num.parse_i64(raw) catch { _ => fail wrong(tok.pos, "integer `$raw` is out of range") }
+}
+
+priv fn BsParser.expect_u64(mut p: BsParser) -> u64 fails { ParseError } {
+    let tok = p.bump()
+    if tok.kind != .Int { fail wrong(tok.pos, "expected non-negative integer, found `${tok.text}`") }
+    std.num.parse_u64(tok.text) catch { _ => fail wrong(tok.pos, "integer `${tok.text}` is out of range") }
+}
+
+priv fn BsParser.skip_sep(mut p: BsParser) {
+    while p.eat_sign(",") || p.eat_sign(";") {}
+}
+
+// ---- What an expression may name
+
+@derive(Copy, Eq)
+priv enum BsExprScope {
+    Predicate,
+    Move { has_row: bool },
+    Invariant,
+    StepRule,
+}
+
+priv struct BsEnv {
+    priv record: temper_ir.RecordIr,
+    priv inputs: Vec<str>,
+    priv scope: BsExprScope,
+}
+
+// ---- The whole spec
+
+/// Whether `source` is a Blood spec: its first word is `app`. A Quint file starts with `module`.
+pub fn is_blood_spec(source: str) -> bool {
+    let c = Cursor { at: 0, pos: Pos { line: 1, col: 1 } }
+    while c.at < source.len() {
+        let b = source.byte(c.at)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            advance(mut c, source, 1)
+        } else if starts(source, c.at, "//") {
+            while c.at < source.len() && source.byte(c.at) != '\n' { advance(mut c, source, 1) }
+        } else if starts(source, c.at, "/*") {
+            try { skip_block_comment(mut c, source)? } catch { ParseError { .. } => return false }
+        } else {
+            let from = c.at
+            if is_word_start(b) { skip_word(mut c, source) }
+            return source[from..c.at] == "app"
+        }
+    }
+    false
+}
+
+/// Reads a Blood spec as version `version` of an automaton.
+pub fn parse_blood(source: str, version: u64) -> Result<temper_ir.AppIr, ParseError> {
+    try { bs_parse_app(source, version)? }
+}
+
+priv fn bs_parse_app(source: str, version: u64) -> temper_ir.AppIr fails { ParseError } {
+    let toks = bs_lex(source)?
+    let p = BsParser { toks, at: 0, pool: temper_ir.ExprPool.new() }
+    p.expect_word("app")?
+    let app_name = p.expect_ident()?
+    let summary: str = ""
+    if p.peek().kind == .Text { summary = p.expect_text()? }
+    p.expect_sign("{")?
+
+    let app = temper_ir.AppIr.new(app_name, summary, version)
+    let taken_records: Vec<str> = []
+
+    while !p.at_sign("}") && p.peek().kind != .End {
+        if p.eat_word("roles") {
+            let _ = p.eat_sign(":")
+            app.roles = bs_parse_str_list(mut p)?
+        } else if p.eat_word("groups") {
+            let _ = p.eat_sign(":")
+            app.groups = bs_parse_str_list(mut p)?
+        } else if p.eat_word("agent_kinds") {
+            let _ = p.eat_sign(":")
+            app.agent_kinds = bs_parse_str_list(mut p)?
+        } else if p.eat_word("summary") {
+            let _ = p.eat_sign(":")
+            app.summary = p.expect_text()?
+        } else if p.eat_word("record") || p.eat_word("entity") {
+            let rec_pos = p.peek().pos
+            let rec = bs_parse_record(mut p)?
+            claim(mut taken_records, rec.name, rec_pos, "record")?
+            app.records.push(rec)
+        } else if p.eat_word("door") {
+            app.doors.push(bs_parse_door(mut p)?)
+        } else if p.eat_word("module") {
+            app.modules.push(bs_parse_module(mut p)?)
+        } else if p.eat_word("import") {
+            app.imports.push(bs_parse_import(mut p)?)
+        } else if p.eat_word("policy") {
+            p.expect_sign("{")?
+            while !p.at_sign("}") && p.peek().kind != .End {
+                app.statements.push(bs_parse_policy_stmt(mut p)?)
+                p.skip_sep()
+            }
+            p.expect_sign("}")?
+        } else if p.at_word("permit") || p.at_word("forbid") {
+            app.statements.push(bs_parse_policy_stmt(mut p)?)
+        } else {
+            fail wrong(p.peek().pos, "unexpected item `${p.peek().text}` in app block")
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    if p.peek().kind != .End {
+        fail wrong(p.peek().pos, "unexpected trailing token `${p.peek().text}` after app block")
+    }
+
+    let BsParser { pool, .. } = move p
+    app.exprs = pool
+    app
+}
+
+priv fn bs_parse_str_list(mut p: BsParser) -> Vec<str> fails { ParseError } {
+    p.expect_sign("[")?
+    let out: Vec<str> = []
+    while !p.at_sign("]") && p.peek().kind != .End {
+        if p.peek().kind == .Text {
+            out.push(p.expect_text()?)
+        } else {
+            out.push(p.expect_ident()?)
+        }
+        if !p.eat_sign(",") { break }
+    }
+    p.expect_sign("]")?
+    out
+}
+
+// ---- Record declarations
+
+priv fn bs_parse_record(mut p: BsParser) -> temper_ir.RecordIr fails { ParseError } {
+    let name = p.expect_ident()?
+    p.expect_sign("{")?
+
+    let moves_at: Vec<Pos> = []
+    let taken: Vec<str> = []
+    p.waits = []
+    let rec = temper_ir.RecordIr {
+        module_name: "${name.lower()}_record",
+        name: name.clone(),
+        status_field: "status",
+        statuses: [],
+        fields: [],
+        initial_row: .None,
+        moves: [],
+        predicates: [],
+        rules: [],
+        marks: [],
+        timers: [],
+        status_timers: [],
+    }
+
+    while !p.at_sign("}") && p.peek().kind != .End {
+        if p.eat_word("status") {
+            // `status { Draft, Paid }`, `status phase { .. }`, `status OrderStatus { .. }` or `status phase: [..]`
+            if p.peek().kind == .Word {
+                let first_word = p.expect_ident()?
+                if p.eat_sign(":") {
+                    rec.status_field = first_word
+                    if p.at_sign("{") {
+                        rec.statuses = bs_parse_brace_ident_list(mut p)?
+                    } else {
+                        rec.statuses = bs_parse_str_list(mut p)?
+                    }
+                } else if p.at_sign("{") {
+                    // A small first letter names the field, and a capital the type, which nothing here needs.
+                    let b0 = first_word.byte(0)
+                    if b0 >= 'a' && b0 <= 'z' { rec.status_field = first_word }
+                    rec.statuses = bs_parse_brace_ident_list(mut p)?
+                } else {
+                    fail wrong(p.peek().pos, "expected `{` or `:` after status declaration")
+                }
+            } else if p.at_sign("{") {
+                rec.statuses = bs_parse_brace_ident_list(mut p)?
+            } else {
+                rec.statuses = bs_parse_str_list(mut p)?
+            }
+        } else if p.eat_word("field") {
+            rec.fields.push(bs_parse_field(mut p, mut taken)?)
+        } else if p.eat_word("initial") {
+            rec.initial_row = .Some(bs_parse_initial_row(mut p, rec)?)
+        } else if p.eat_word("mark") {
+            let pos = p.peek().pos
+            let mark = bs_parse_mark(mut p)?
+            match mark {
+                .Indexed(field) | .FieldSays { field, .. } => if field != rec.status_field { check_field(rec, field, pos)? },
+                .StatusSays { status, .. } => check_status(rec, status, pos)?,
+                .MoveSays { .. } => {},
+            }
+            rec.marks.push(mark)
+        } else if p.eat_word("timer") {
+            rec.timers.push(bs_parse_timer(mut p)?)
+        } else if p.eat_word("status_timer") {
+            rec.status_timers.push(bs_parse_status_timer(mut p)?)
+        } else if p.eat_word("predicate") {
+            rec.predicates.push(bs_parse_predicate(mut p, rec)?)
+        } else if p.eat_word("move") || p.eat_word("action") {
+            moves_at.push(p.peek().pos)
+            rec.moves.push(bs_parse_move(mut p, rec)?)
+        } else if p.eat_word("invariant") || p.eat_word("rule") {
+            rec.rules.push(bs_parse_rule(mut p, rec, .Invariant)?)
+        } else if p.eat_word("step_rule") {
+            rec.rules.push(bs_parse_rule(mut p, rec, .StepRule)?)
+        } else if p.peek().kind == .Word && p.peek_at(1).kind == .Sign && p.peek_at(1).text == ":" {
+            // Shorthand field declaration: `<name>: <Type>`
+            rec.fields.push(bs_parse_field(mut p, mut taken)?)
+        } else {
+            fail wrong(p.peek().pos, "unexpected item `${p.peek().text}` in record `${rec.name}`")
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+
+    if rec.statuses.is_empty() {
+        fail wrong(p.peek().pos, "record `${rec.name}` must declare at least one status")
+    }
+    if rec.find_field(rec.status_field).is_some() { fail wrong(p.peek().pos, "a second field is named `${rec.status_field}`") }
+    bs_finish_moves(p, mut rec, moves_at)?
+    rec
+}
+
+/// `<name>: <type>`
+priv fn bs_parse_field(mut p: BsParser, mut taken: Vec<str>) -> temper_ir.FieldDecl fails { ParseError } {
+    let pos = p.peek().pos
+    let name = p.expect_ident()?
+    claim(mut taken, name, pos, "field")?
+    p.expect_sign(":")?
+    temper_ir.FieldDecl { name, ty: bs_parse_type(mut p)? }
+}
+
+/// The length of an `arm_timer` that says none, until the record is read and its timers are known.
+const UNSAID_MS: u64 = 18_446_744_073_709_551_615
+
+/// Checks what only a whole record shows, and gives each `arm_timer` the time its timer waits.
+priv fn bs_finish_moves(p: BsParser, mut rec: temper_ir.RecordIr, moves_at: Vec<Pos>) fails { ParseError } {
+    let taken: Vec<str> = []
+    for i in 0..rec.moves.len() {
+        let pos = moves_at[i]
+        let m = rec.moves[i].clone()
+        claim(mut taken, m.name, pos, "move")?
+        let from: Vec<str> = match m.from { .Statuses(all) | .Opening(all) => all.clone(), _ => [] }
+        for s in from { check_status(rec, s, pos)? }
+        let set: Vec<str> = []
+        for u in m.updates {
+            check_field(rec, u.field, pos)?
+            claim(mut set, u.field, pos, "`set` in `${m.name}`")?
+        }
+        if !m.from.has_row() {
+            if m.next_status.is_none() { fail wrong(pos, "`${m.name}` makes a record, so it says its status, as `from FirstMove -> ${rec.statuses[0]}`") }
+            for f in rec.fields { if !set.contains(f.name) { fail wrong(pos, "`${m.name}` makes a record, so it has to set `${f.name}`") } }
+        }
+        if m.from is .Opening(_) {
+            let .Some(row) = rec.initial_row else { fail wrong(pos, "a move from `Opening([..])` needs `initial { .. }`, the record it finds where there is none") }
+            for f in rec.fields { if row.get(f.name).is_none() { fail wrong(pos, "`initial` has to say `${f.name}`, since `${m.name}` opens a record with it") } }
+        }
+        for n in 0..m.follow.len() {
+            let .ArmTimer { timer_name, delay_ms, inputs } = m.follow[n] else { continue }
+            if delay_ms != UNSAID_MS { continue }
+            let .Some(w) = p.waits.find({ w => w.timer == timer_name }) else { fail wrong(pos, "`${m.name}` arms `$timer_name` with no `after`, and that timer doesn't say how long it waits") }
+            rec.moves[i].follow[n] = .ArmTimer { timer_name: timer_name.clone(), delay_ms: w.ms, inputs: inputs.clone() }
+        }
+    }
+    for m in rec.marks { if m is .MoveSays { move_name, .. } && !taken.contains(move_name) { fail wrong(p.peek().pos, "`${rec.name}` has no move `$move_name`") } }
+}
+
+priv fn bs_parse_brace_ident_list(mut p: BsParser) -> Vec<str> fails { ParseError } {
+    p.expect_sign("{")?
+    let out: Vec<str> = []
+    while !p.at_sign("}") && p.peek().kind != .End {
+        out.push(p.expect_ident()?)
+        if !p.eat_sign(",") { break }
+    }
+    p.expect_sign("}")?
+    out
+}
+
+priv fn bs_parse_type(mut p: BsParser) -> temper_ir.FieldType fails { ParseError } {
+    p.descend()?
+    let ty = bs_type_inside(mut p)?
+    p.level -= 1
+    ty
+}
+
+/// The type inside `Option<..>` and its like, or the argument in `Id<..>`.
+priv fn bs_type_arg(mut p: BsParser) -> temper_ir.FieldType fails { ParseError } {
+    let angle = p.eat_sign("<")
+    if !angle { p.expect_sign("[")? }
+    let inner = bs_parse_type(mut p)?
+    if angle { p.expect_sign(">")? } else { p.expect_sign("]")? }
+    inner
+}
+
+priv fn bs_type_inside(mut p: BsParser) -> temper_ir.FieldType fails { ParseError } {
+    let tok = p.bump()
+    if tok.kind != .Word { fail wrong(tok.pos, "expected type name, found `${tok.text}`") }
+    match tok.text {
+        "int" | "i64" | "Int" => .TInt,
+        "bool" | "Bool" => .TBool,
+        "str" | "String" => .TStr,
+        "Status" => .TStatus,
+        "User" => .TUser,
+        "Time" => .TTime,
+        "Millis" => .TMillis,
+        "Blob" => .TBlob,
+        "Id" => {
+            let angle = p.eat_sign("<")
+            if !angle && !p.eat_sign("[") { return .TId("") }
+            let target = p.expect_ident()?
+            p.expect_sign(if angle { ">" } else { "]" })?
+            .TId(target)
+        },
+        "Option" | "Opt" => .TOpt(bs_type_arg(mut p)?),
+        "List" | "Vec" => .TList(bs_type_arg(mut p)?),
+        "Set" => .TSet(bs_type_arg(mut p)?),
+        "Map" => {
+            let angle = p.eat_sign("<")
+            if !angle { p.expect_sign("[")? }
+            let k = bs_parse_type(mut p)?
+            p.expect_sign(",")?
+            let v = bs_parse_type(mut p)?
+            if angle { p.expect_sign(">")? } else { p.expect_sign("]")? }
+            .TMap(k, v)
+        },
+        _ => fail wrong(tok.pos, "unknown field type `${tok.text}`"),
+    }
+}
+
+priv fn bs_parse_initial_row(mut p: BsParser, rec: temper_ir.RecordIr) -> temper_ir.Row fails { ParseError } {
+    p.expect_sign("{")?
+    let status: str = if rec.statuses.is_empty() { "" } else { rec.statuses[0].clone() }
+    let vals: Vec<(str, temper_ir.Value)> = []
+    while !p.at_sign("}") && p.peek().kind != .End {
+        let fname = p.expect_ident()?
+        p.expect_sign(":")?
+        if fname == rec.status_field || fname == "status" {
+            let pos = p.peek().pos
+            status = p.expect_ident()?
+            check_status(rec, status, pos)?
+        } else {
+            let .Some(fd) = rec.find_field(fname) else {
+                fail wrong(p.peek().pos, "initial row references unknown field `$fname`")
+            }
+            let v = bs_parse_const_value(mut p, fd.ty)?
+            vals.push((fname, v))
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    let row = temper_ir.Row.new(status)
+    for (k, v) in vals { row.set(k, v.clone()) }
+    row
+}
+
+priv fn bs_parse_const_value(mut p: BsParser, ty: temper_ir.FieldType) -> temper_ir.Value fails { ParseError } {
+    match ty {
+        .TInt | .TMillis => .VInt(p.expect_i64()?),
+        .TTime => .VTime(p.expect_i64()?),
+        .TBool => {
+            .VBool(bs_parse_flag(mut p)?)
+        },
+        .TStr | .TBlob => .VStr(p.expect_text()?),
+        .TUser => .VUser(p.expect_text()?),
+        .TId(_) => .VId(p.expect_text()?),
+        .TStatus => .VStatus(p.expect_ident()?),
+        .TOpt(inner) => {
+            if p.eat_word("None") { .VNone }
+            else {
+                p.expect_word("Some")?
+                p.expect_sign("(")?
+                let v = bs_parse_const_value(mut p, inner)?
+                p.expect_sign(")")?
+                .VSome(v)
+            }
+        },
+        .TList(inner) => {
+            p.expect_sign("[")?
+            let items: Vec<temper_ir.Value> = []
+            while !p.at_sign("]") && p.peek().kind != .End {
+                items.push(bs_parse_const_value(mut p, inner)?)
+                if !p.eat_sign(",") { break }
+            }
+            p.expect_sign("]")?
+            .VList(items)
+        },
+        .TSet(inner) => {
+            p.expect_word("Set")?
+            p.expect_sign("(")?
+            let items: Vec<temper_ir.Value> = []
+            while !p.at_sign(")") && p.peek().kind != .End {
+                items.push(bs_parse_const_value(mut p, inner)?)
+                if !p.eat_sign(",") { break }
+            }
+            p.expect_sign(")")?
+            temper_ir.Value.set(items)
+        },
+        .TMap(kt, vt) => {
+            p.expect_word("Map")?
+            p.expect_sign("(")?
+            let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
+            while !p.at_sign(")") && p.peek().kind != .End {
+                let k = bs_parse_const_value(mut p, kt)?
+                p.expect_sign("->")?
+                let v = bs_parse_const_value(mut p, vt)?
+                entries.push((k, v))
+                if !p.eat_sign(",") { break }
+            }
+            p.expect_sign(")")?
+            temper_ir.Value.map(entries)
+        },
+        .TSum { .. } | .TRecord(_) => fail wrong(p.peek().pos, "a Blood spec has no value of this type"),
+    }
+}
+
+priv fn bs_parse_mark(mut p: BsParser) -> temper_ir.MarkIr fails { ParseError } {
+    if p.eat_word("indexed") {
+        p.expect_sign("(")?
+        let field = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+        p.expect_sign(")")?
+        .Indexed(field)
+    } else if p.eat_word("status_says") {
+        p.expect_sign("(")?
+        let status = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+        p.expect_sign(",")?
+        let says = p.expect_text()?
+        p.expect_sign(")")?
+        .StatusSays { status, says }
+    } else if p.eat_word("move_says") {
+        p.expect_sign("(")?
+        let move_name = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+        p.expect_sign(",")?
+        let says = p.expect_text()?
+        p.expect_sign(")")?
+        .MoveSays { move_name, says }
+    } else if p.eat_word("field_says") {
+        p.expect_sign("(")?
+        let field = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+        p.expect_sign(",")?
+        let says = p.expect_text()?
+        p.expect_sign(")")?
+        .FieldSays { field, says }
+    } else {
+        fail wrong(p.peek().pos, "expected `indexed`, `status_says`, `move_says`, or `field_says`")
+    }
+}
+
+/// `n` of a unit of `ms` milliseconds, if that fits a length of time.
+priv fn bs_length(n: i64, ms: i64, pos: Pos) -> i64 fails { ParseError } {
+    if n > std.i64.MAX / ms || n < std.i64.MIN / ms { fail wrong(pos, "this length of time is out of range") }
+    n * ms
+}
+
+/// The milliseconds in one of what `word` counts, or `.None` if it counts no time.
+priv fn bs_unit(word: str) -> Option<i64> {
+    match word {
+        "milliseconds" | "ms" => .Some(1),
+        "seconds" | "s" => .Some(1_000),
+        "minutes" | "m" => .Some(60_000),
+        _ => .None,
+    }
+}
+
+/// `seconds(30)`, or `30s`. A number alone is milliseconds.
+priv fn bs_parse_duration_ms(mut p: BsParser) -> u64 fails { ParseError } {
+    let pos = p.peek().pos
+    let in_words = p.peek_at(1).kind == .Sign && p.peek_at(1).text == "("
+    let unit: Option<i64> = if p.peek().kind == .Word && in_words { bs_unit(p.expect_ident()?) } else { .None }
+    if unit.is_some() { p.expect_sign("(")? }
+    let n = p.expect_i64()?
+    if n < 0 { fail wrong(pos, "a length of time is not below zero") }
+    if unit is .Some(ms) {
+        p.expect_sign(")")?
+        return bs_length(n, ms, pos)?.to_u64()
+    }
+    let after: Option<i64> = if p.peek().kind == .Word { bs_unit(p.peek().text) } else { .None }
+    let .Some(ms) = after else { return n.to_u64() }
+    let _ = p.bump()
+    bs_length(n, ms, pos)?.to_u64()
+}
+
+/// `timer t fires m after 30s`, or `timer t fires m cron "0 4 * * *"`, which comes round in UTC. An
+/// `arm_timer` may say another length.
+priv fn bs_parse_timer(mut p: BsParser) -> temper_ir.TimerDecl fails { ParseError } {
+    let name = p.expect_ident()?
+    p.expect_word("fires")?
+    let fires = p.expect_ident()?
+    if p.eat_word("cron") {
+        let pos = p.peek().pos
+        let schedule = p.expect_text()?
+        if temper_ir.cron_trouble(schedule) is .Some(why) { fail wrong(pos, why) }
+        p.waits.push(Wait { timer: name.clone(), ms: 0 })
+        return temper_ir.TimerDecl { name, fires, when: .CronAt { schedule, zone: "UTC" } }
+    }
+    if p.eat_word("after") { p.waits.push(Wait { timer: name.clone(), ms: bs_parse_duration_ms(mut p)? }) }
+    temper_ir.TimerDecl { name, fires }
+}
+
+priv fn bs_parse_status_timer(mut p: BsParser) -> temper_ir.StatusTimer fails { ParseError } {
+    let name = p.expect_ident()?
+    p.expect_word("while_in")?
+    let while_in = p.expect_ident()?
+    p.expect_word("after")?
+    let after_ms = bs_parse_duration_ms(mut p)?
+    p.expect_word("fires")?
+    let fires = p.expect_ident()?
+    temper_ir.StatusTimer { name, while_in, after_ms, fires }
+}
+
+priv fn bs_parse_predicate(mut p: BsParser, rec: temper_ir.RecordIr) -> temper_ir.PredicateIr fails { ParseError } {
+    let name = p.expect_ident()?
+    // Optional `(self, ctx) -> bool` signature
+    if p.eat_sign("(") {
+        while !p.at_sign(")") && p.peek().kind != .End { let _ = p.bump() }
+        p.expect_sign(")")?
+    }
+    if p.eat_sign("->") {
+        let _ = p.expect_ident()?
+    }
+    p.expect_sign("{")?
+    let env = BsEnv { record: rec.clone(), inputs: [], scope: .Predicate }
+    let expr = bs_parse_expr(mut p, env)?
+    p.expect_sign("}")?
+    temper_ir.PredicateIr { name, expr }
+}
+
+priv fn bs_parse_rule(mut p: BsParser, rec: temper_ir.RecordIr, kind: temper_ir.RuleKind) -> temper_ir.RuleIr fails { ParseError } {
+    let name = p.expect_ident()?
+    let sentence: str = if p.peek().kind == .Text { p.expect_text()? } else { name.clone() }
+    p.expect_sign("{")?
+    let env = BsEnv {
+        record: rec.clone(),
+        inputs: [],
+        scope: if kind is .Invariant { .Invariant } else { .StepRule },
+    }
+    let expr = bs_parse_expr(mut p, env)?
+    p.expect_sign("}")?
+    temper_ir.RuleIr { name, sentence, record_name: rec.name.clone(), kind, expr }
+}
+
+priv fn bs_parse_move(mut p: BsParser, rec: temper_ir.RecordIr) -> temper_ir.MoveIr fails { ParseError } {
+    let name = p.expect_ident()?
+    let wire_name: Option<str> = .None
+    if p.eat_word("as") { wire_name = .Some(p.expect_text()?) }
+
+    // Parameter list: `(a: i64, b: str)`
+    let inputs: Vec<temper_ir.FieldDecl> = []
+    p.expect_sign("(")?
+    while !p.at_sign(")") && p.peek().kind != .End {
+        let pname = p.expect_ident()?
+        p.expect_sign(":")?
+        let pty = bs_parse_type(mut p)?
+        inputs.push(temper_ir.FieldDecl { name: pname, ty: pty })
+        if !p.eat_sign(",") { break }
+    }
+    p.expect_sign(")")?
+
+    // `from FirstMove | [S1, S2] | Opening([S1]) | Imported`
+    p.expect_word("from")?
+    let from = if p.eat_word("FirstMove") {
+        temper_ir.MoveFrom.FirstMove
+    } else if p.eat_word("Imported") {
+        temper_ir.MoveFrom.Imported
+    } else if p.eat_word("Opening") {
+        p.expect_sign("(")?
+        let sts = bs_parse_str_list(mut p)?
+        p.expect_sign(")")?
+        temper_ir.MoveFrom.Opening(sts)
+    } else if p.at_sign("[") {
+        temper_ir.MoveFrom.Statuses(bs_parse_str_list(mut p)?)
+    } else {
+        temper_ir.MoveFrom.Statuses([p.expect_ident()?])
+    }
+
+    let input_names = [d.name.clone() for d in inputs]
+    let env = BsEnv { record: rec.clone(), inputs: input_names, scope: .Move { has_row: from.has_row() } }
+
+    // Optional `-> NextStatus` or `-> <expr>`
+    let next_status: Option<temper_ir.ExprId> = .None
+    if p.eat_sign("->") {
+        let st_expr = bs_parse_expr(mut p, env)?
+        next_status = .Some(st_expr)
+    }
+
+    let guards: Vec<temper_ir.GuardCheck> = []
+    let updates: Vec<temper_ir.FieldAssign> = []
+    let follow: Vec<temper_ir.FollowOn> = []
+
+    p.expect_sign("{")?
+    while !p.at_sign("}") && p.peek().kind != .End {
+        if p.eat_word("guard") || p.eat_word("require") {
+            let cond = bs_parse_expr(mut p, env)?
+            let msg: str = if p.eat_word("else") || p.eat_sign(",") {
+                p.expect_text()?
+            } else {
+                "Guard refused move `$name`."
+            }
+            guards.push(temper_ir.GuardCheck { expr: cond, message: msg })
+        } else if p.eat_word("set") {
+            let fname = p.expect_ident()?
+            p.expect_sign("=")?
+            let expr = bs_parse_expr(mut p, env)?
+            if fname == rec.status_field || fname == "status" {
+                next_status = .Some(expr)
+            } else {
+                updates.push(temper_ir.FieldAssign { field: fname, expr })
+            }
+        } else if p.eat_word("arm_timer") {
+            let tname = p.expect_ident()?
+            let delay_ms: u64 = if p.eat_word("after") { bs_parse_duration_ms(mut p)? } else { UNSAID_MS }
+            let finputs = if p.at_sign("{") { bs_parse_assign_block(mut p, env)? } else { [] }
+            follow.push(.ArmTimer { timer_name: tname, delay_ms, inputs: finputs })
+        } else if p.eat_word("cancel_timer") {
+            let tname = p.expect_ident()?
+            follow.push(.CancelTimer { timer_name: tname })
+        } else if p.eat_word("intent") {
+            let mname = p.expect_ident()?
+            let finputs = if p.at_sign("{") { bs_parse_assign_block(mut p, env)? } else { [] }
+            follow.push(.Intent { move_name: mname, inputs: finputs })
+        } else if p.eat_word("call") {
+            let dest = p.expect_ident()?
+            let finputs = if p.at_sign("{") { bs_parse_assign_block(mut p, env)? } else { [] }
+            let paths = if p.eat_word("on") { bs_parse_effect_paths(mut p)? } else { temper_ir.EffectPaths.none() }
+            follow.push(.CallOutside { destination: dest, inputs: finputs, paths })
+        } else if p.eat_word("run") {
+            let mod_name = p.expect_ident()?
+            let finputs = if p.at_sign("{") { bs_parse_assign_block(mut p, env)? } else { [] }
+            let paths = if p.eat_word("on") { bs_parse_effect_paths(mut p)? } else { temper_ir.EffectPaths.none() }
+            follow.push(.RunModule { mod_name, inputs: finputs, paths })
+        } else {
+            fail wrong(p.peek().pos, "unexpected statement `${p.peek().text}` in move `$name`")
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+
+    temper_ir.MoveIr { name, from, inputs, guards, next_status, updates, follow, wire_name }
+}
+
+priv fn bs_parse_assign_block(mut p: BsParser, env: BsEnv) -> Vec<temper_ir.FieldAssign> fails { ParseError } {
+    p.expect_sign("{")?
+    let out: Vec<temper_ir.FieldAssign> = []
+    while !p.at_sign("}") && p.peek().kind != .End {
+        let fname = p.expect_ident()?
+        let _ = p.eat_sign(":") || p.eat_sign("=")
+        let expr = bs_parse_expr(mut p, env)?
+        out.push(temper_ir.FieldAssign { field: fname, expr })
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    out
+}
+
+priv fn bs_parse_effect_paths(mut p: BsParser) -> temper_ir.EffectPaths fails { ParseError } {
+    p.expect_sign("{")?
+    let paths = temper_ir.EffectPaths.none()
+    while !p.at_sign("}") && p.peek().kind != .End {
+        let k = p.expect_ident()?
+        p.expect_sign(":")?
+        let targets: Vec<str> = if p.at_sign("[") { bs_parse_str_list(mut p)? } else { [p.expect_ident()?] }
+        match k {
+            "applied" | "ok" => paths.applied = targets,
+            "failed" | "err" => paths.failed = targets,
+            "unknown" => paths.unknown = targets,
+            "refused" => paths.refused = targets,
+            _ => fail wrong(p.peek().pos, "unknown effect path `$k`"),
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    paths
+}
+
+// ---- Doors, modules, imports, policies
+
+priv fn bs_parse_door(mut p: BsParser) -> temper_ir.DoorDecl fails { ParseError } {
+    if p.eat_word("key") {
+        let name = p.expect_ident()?
+        return .KeyDoor { name }
+    }
+    if p.eat_word("route") {
+        let name = p.expect_ident()?
+        p.expect_sign("{")?
+        let path: str = "/$name"
+        let middleware: str = ""
+        let keys: Vec<str> = []
+        let target_record: str = ""
+        let target_move: str = ""
+        let params: Vec<temper_ir.DoorParam> = []
+        while !p.at_sign("}") && p.peek().kind != .End {
+            let k = p.expect_ident()?
+            p.expect_sign(":")?
+            match k {
+                "path" => path = p.expect_text()?,
+                "middleware" => middleware = p.expect_text()?,
+                "keys" => keys = bs_parse_str_list(mut p)?,
+                "params" => params = bs_parse_params(mut p)?,
+                "record" | "target_record" => target_record = p.expect_ident()?,
+                "move" | "target_move" => target_move = p.expect_ident()?,
+                _ => fail wrong(p.peek().pos, "unknown route door field `$k`"),
+            }
+            p.skip_sep()
+        }
+        p.expect_sign("}")?
+        return .RouteDoor { name, path, middleware, keys, target_record, target_move, params }
+    }
+    let _ = p.eat_word("destination")
+    let name = p.expect_ident()?
+    p.expect_sign("{")?
+    let scheme: str = "https"
+    let host: str = ""
+    let port: u16 = 443
+    let path_prefix: str = "/"
+    let deadline_ms: u64 = 5_000
+    let honours_keys = true
+    let may_carry_personal_data = false
+    let at_most_once = false
+    let middleware: Option<str> = .None
+    let keys: Vec<str> = []
+    let params: Vec<temper_ir.DoorParam> = []
+    while !p.at_sign("}") && p.peek().kind != .End {
+        let pos = p.peek().pos
+        let k = p.expect_ident()?
+        p.expect_sign(":")?
+        match k {
+            "scheme" => {
+                scheme = p.expect_text()?
+                if !(scheme is "http" | "https") { fail wrong(pos, "a scheme is \"https\" or \"http\"") }
+            },
+            "host" => host = p.expect_text()?,
+            "port" => {
+                let n = p.expect_u64()?
+                if n < 1 || n > 65_535 { fail wrong(pos, "a port is a number from 1 to 65535") }
+                port = n.to_u16()
+            },
+            "path_prefix" => path_prefix = p.expect_text()?,
+            "deadline_ms" => deadline_ms = p.expect_u64()?,
+            "honours_keys" => honours_keys = bs_parse_flag(mut p)?,
+            "may_carry_personal_data" => may_carry_personal_data = bs_parse_flag(mut p)?,
+            "at_most_once" => at_most_once = bs_parse_flag(mut p)?,
+            "middleware" => middleware = .Some(p.expect_text()?),
+            "keys" => keys = bs_parse_str_list(mut p)?,
+            "params" => params = bs_parse_params(mut p)?,
+            _ => fail wrong(p.peek().pos, "unknown destination door field `$k`"),
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    if host.is_empty() { fail wrong(p.peek().pos, "the door `$name` needs a `host`") }
+    .DestinationDoor { name, scheme, host, port, path_prefix, deadline_ms, honours_keys, may_carry_personal_data, at_most_once, middleware, keys, params }
+}
+
+/// `{ header: "X-Sig", digest: "hex" }`, what a door tells its middleware in the clear.
+priv fn bs_parse_params(mut p: BsParser) -> Vec<temper_ir.DoorParam> fails { ParseError } {
+    p.expect_sign("{")?
+    let params: Vec<temper_ir.DoorParam> = []
+    let taken: Vec<str> = []
+    while !p.at_sign("}") && p.peek().kind != .End {
+        let pos = p.peek().pos
+        let name = p.expect_ident()?
+        claim(mut taken, name, pos, "parameter")?
+        p.expect_sign(":")?
+        params.push(temper_ir.DoorParam { name, value: p.expect_text()? })
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    params
+}
+
+priv fn bs_parse_flag(mut p: BsParser) -> bool fails { ParseError } {
+    let tok = p.bump()
+    match tok.text { "true" => true, "false" => false, _ => fail wrong(tok.pos, "expected true or false") }
+}
+
+priv fn bs_parse_module(mut p: BsParser) -> temper_ir.ModuleDecl fails { ParseError } {
+    let name = p.expect_ident()?
+    p.expect_sign("{")?
+    let source_hash: str = ""
+    let form = temper_ir.ModuleForm.Pure
+    while !p.at_sign("}") && p.peek().kind != .End {
+        let k = p.expect_ident()?
+        p.expect_sign(":")?
+        match k {
+            "source_hash" => source_hash = p.expect_text()?,
+            "form" => {
+                let w = p.expect_ident()?
+                form = match w {
+                    "Pure" => .Pure,
+                    "Signing" => .Signing,
+                    "Verifying" => .Verifying,
+                    "Calling" => {
+                        p.expect_sign("(")?
+                        let dests = bs_parse_str_list(mut p)?
+                        p.expect_sign(")")?
+                        .Calling(dests)
+                    },
+                    _ => fail wrong(p.peek().pos, "unknown module form `$w`"),
+                }
+            },
+            _ => fail wrong(p.peek().pos, "unknown module field `$k`"),
+        }
+        p.skip_sep()
+    }
+    p.expect_sign("}")?
+    if source_hash.is_empty() { fail wrong(p.peek().pos, "the module `$name` needs a `source_hash`") }
+    temper_ir.ModuleDecl { name, source_hash, form }
+}
+
+priv fn bs_parse_import(mut p: BsParser) -> temper_ir.ImportDecl fails { ParseError } {
+    let alias = p.expect_ident()?
+    p.expect_word("from")?
+    let app = p.expect_ident()?
+    let moves: Vec<temper_ir.ImportedMove> = []
+    if p.eat_sign("{") {
+        while !p.at_sign("}") && p.peek().kind != .End {
+            let record = p.expect_ident()?
+            let _ = p.eat_sign(".") || p.eat_sign("::")
+            let move_name = p.expect_ident()?
+            moves.push(temper_ir.ImportedMove { record, move_name })
+            p.skip_sep()
+        }
+        p.expect_sign("}")?
+    }
+    temper_ir.ImportDecl { alias, app, moves }
+}
+
+priv fn bs_parse_policy_stmt(mut p: BsParser) -> temper_ir.PolicyStmt fails { ParseError } {
+    let decide = if p.eat_word("permit") {
+        temper_ir.Decide.Permit
+    } else if p.eat_word("forbid") {
+        temper_ir.Decide.Forbid
+    } else {
+        fail wrong(p.peek().pos, "expected `permit` or `forbid`")
+    }
+
+    let who = bs_parse_who(mut p)?
+    p.expect_word("on")?
+    let what = bs_parse_what(mut p)?
+    let when = if p.eat_word("when") {
+        if p.eat_word("always") || p.eat_word("Always") {
+            temper_ir.When.Always
+        } else {
+            temper_ir.When.WhenHolds(p.expect_ident()?)
+        }
+    } else {
+        temper_ir.When.Always
+    }
+    temper_ir.PolicyStmt { decide, who, what, when }
+}
+
+priv fn bs_parse_who(mut p: BsParser) -> temper_ir.Who fails { ParseError } {
+    let w = p.expect_ident()?
+    match w {
+        "role" | "HasRole" => {
+            p.expect_sign("(")?
+            let r = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+            p.expect_sign(")")?
+            .HasRole(r)
+        },
+        "group" | "InGroup" => {
+            p.expect_sign("(")?
+            let g = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+            p.expect_sign(")")?
+            .InGroup(g)
+        },
+        "agent_kind" | "CallerAgentOfKind" => {
+            p.expect_sign("(")?
+            let k = if p.peek().kind == .Text { p.expect_text()? } else { p.expect_ident()? }
+            p.expect_sign(")")?
+            .CallerAgentOfKind(k)
+        },
+        "person" | "CallerPerson" => .CallerPerson,
+        "agent" | "CallerAgent" => .CallerAgent,
+        "app" | "CallerApp" => .CallerApp,
+        "platform" | "CallerPlatform" => .CallerPlatform,
+        "hook" | "CallerHook" => .CallerHook,
+        "anonymous" | "CallerAnonymous" => .CallerAnonymous,
+        _ => fail wrong(p.peek().pos, "unknown policy subject `$w`"),
+    }
+}
+
+priv fn bs_parse_what(mut p: BsParser) -> temper_ir.What fails { ParseError } {
+    if p.eat_word("app") {
+        if p.eat_word("read") {
+            let part = bs_parse_app_part(mut p)?
+            return .ReadsOfApp(part)
+        }
+        let _ = p.eat_word("change")
+        let kind = bs_parse_app_change(mut p)?
+        return .ChangesOfApp(kind)
+    }
+    let record = p.expect_ident()?
+    if p.eat_word("read") {
+        if p.eat_sign("*") || p.eat_word("all") {
+            return .ReadsOf { record, all_fields: true, fields: [] }
+        }
+        let fields: Vec<str> = if p.at_sign("[") { bs_parse_str_list(mut p)? } else { [p.expect_ident()?] }
+        return .ReadsOf { record, all_fields: false, fields }
+    }
+    if p.eat_word("move") || p.eat_word("moves") {
+        let moves: Vec<str> = if p.at_sign("[") { bs_parse_str_list(mut p)? } else { [p.expect_ident()?] }
+        return .MovesOf { record, moves }
+    }
+    fail wrong(p.peek().pos, "expected `read` or `move` after record `$record`")
+}
+
+priv fn bs_parse_app_change(mut p: BsParser) -> temper_ir.AppChangeKind fails { ParseError } {
+    let w = p.expect_ident()?
+    match w {
+        "propose" | "AppPropose" => .AppPropose,
+        "deploy" | "AppDeploy" => .AppDeploy,
+        "give_grant" | "AppGiveGrant" => .AppGiveGrant,
+        "take_grant" | "AppTakeGrant" => .AppTakeGrant,
+        "read_proposals" | "AppReadProposals" => .AppReadProposals,
+        "set_approver" | "AppSetApprover" => .AppSetApprover,
+        "set_envelope" | "AppSetEnvelope" => .AppSetEnvelope,
+        "set_standing_policy" | "AppSetStandingPolicy" => .AppSetStandingPolicy,
+        "hold" | "AppHold" => .AppHold,
+        "rename" | "AppRename" => .AppRename,
+        "delete" | "AppDelete" => .AppDelete,
+        "write_vault_key" | "AppWriteVaultKey" => .AppWriteVaultKey,
+        _ => fail wrong(p.peek().pos, "unknown app change `$w`"),
+    }
+}
+
+priv fn bs_parse_app_part(mut p: BsParser) -> temper_ir.AppPart fails { ParseError } {
+    let w = p.expect_ident()?
+    match w {
+        "grants" | "AppGrants" => .AppGrants,
+        "stream" | "event_stream" | "AppEventStream" => .AppEventStream,
+        "pending_work" | "AppPendingWork" => .AppPendingWork,
+        "vault_keys" | "AppVaultKeys" => .AppVaultKeys,
+        "status" | "AppStatus" => .AppStatus,
+        "commits" | "AppCommits" => .AppCommits,
+        _ => fail wrong(p.peek().pos, "unknown app part `$w`"),
+    }
+}
+
+// ---- Expressions
+
+priv fn bs_parse_expr(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    p.descend()?
+    let id = bs_parse_implies(mut p, env)?
+    p.level -= 1
+    id
+}
+
+priv fn bs_parse_implies(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let left = bs_parse_or(mut p, env)?
+    if p.eat_sign("=>") {
+        let right = bs_parse_expr(mut p, env)?
+        return p.push(.Binary { op: .Implies, left, right })?
+    }
+    left
+}
+
+priv fn bs_parse_or(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let left = bs_parse_and(mut p, env)?
+    while p.eat_sign("||") || p.eat_word("or") {
+        let right = bs_parse_and(mut p, env)?
+        left = p.push(.Binary { op: .Or, left, right })?
+    }
+    left
+}
+
+priv fn bs_parse_and(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let left = bs_parse_cmp(mut p, env)?
+    while p.eat_sign("&&") || p.eat_word("and") {
+        let right = bs_parse_cmp(mut p, env)?
+        left = p.push(.Binary { op: .And, left, right })?
+    }
+    left
+}
+
+priv fn bs_parse_cmp(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let left = bs_parse_add(mut p, env)?
+    let op: Option<temper_ir.BinaryOp> = if p.eat_sign("==") { .Some(.Eq) }
+        else if p.eat_sign("!=") { .Some(.Ne) }
+        else if p.eat_sign("<=") { .Some(.Le) }
+        else if p.eat_sign(">=") { .Some(.Ge) }
+        else if p.eat_sign("<") { .Some(.Lt) }
+        else if p.eat_sign(">") { .Some(.Gt) }
+        else { .None }
+    if op is .Some(bop) {
+        let right = bs_parse_add(mut p, env)?
+        return p.push(.Binary { op: bop, left, right })?
+    }
+    left
+}
+
+priv fn bs_parse_add(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let left = bs_parse_mul(mut p, env)?
+    loop {
+        if p.eat_sign("+") {
+            let right = bs_parse_mul(mut p, env)?
+            left = p.push(.Binary { op: .Add, left, right })?
+        } else if p.eat_sign("-") {
+            let right = bs_parse_mul(mut p, env)?
+            left = p.push(.Binary { op: .Sub, left, right })?
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn bs_parse_mul(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let left = bs_parse_unary(mut p, env)?
+    loop {
+        if p.eat_sign("*") {
+            let right = bs_parse_unary(mut p, env)?
+            left = p.push(.Binary { op: .Mul, left, right })?
+        } else if p.eat_sign("/") {
+            let right = bs_parse_unary(mut p, env)?
+            left = p.push(.Binary { op: .Div, left, right })?
+        } else if p.eat_sign("%") {
+            let right = bs_parse_unary(mut p, env)?
+            left = p.push(.Binary { op: .Mod, left, right })?
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn bs_parse_unary(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    if p.eat_sign("!") || p.eat_word("not") {
+        p.descend()?
+        let arg = bs_parse_unary(mut p, env)?
+        p.level -= 1
+        return p.push(.Unary { op: .Not, arg })?
+    }
+    if p.eat_sign("-") {
+        p.descend()?
+        let arg = bs_parse_unary(mut p, env)?
+        p.level -= 1
+        return p.push(.Unary { op: .Neg, arg })?
+    }
+    bs_parse_postfix(mut p, env)?
+}
+
+priv fn bs_parse_postfix(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    let expr = bs_parse_primary(mut p, env)?
+    while p.eat_sign(".") {
+        let method = p.expect_ident()?
+        let args: Vec<temper_ir.ExprId> = []
+        if p.eat_sign("(") {
+            while !p.at_sign(")") && p.peek().kind != .End {
+                args.push(bs_parse_expr(mut p, env)?)
+                if !p.eat_sign(",") { break }
+            }
+            p.expect_sign(")")?
+        }
+        expr = bs_lower_method(mut p, expr, method, args)?
+    }
+    expr
+}
+
+priv fn bs_lower_method(mut p: BsParser, recv: temper_ir.ExprId, method: str, args: Vec<temper_ir.ExprId>) -> temper_ir.ExprId fails { ParseError } {
+    match method {
+        "len" | "length" | "size" => p.push(.CollLen(recv))?,
+        "is_some" => p.push(.Unary { op: .IsSome, arg: recv })?,
+        "is_none" => {
+            let s = p.push(.Unary { op: .IsSome, arg: recv })?
+            p.push(.Unary { op: .Not, arg: s })?
+        },
+        "unwrap" => p.push(.Unwrap(recv))?,
+        "head" => p.push(.ListHead(recv))?,
+        "tail" => p.push(.ListTail(recv))?,
+        "keys" => p.push(.MapKeys(recv))?,
+        "contains" | "has" if args.len() == 1 => p.push(.CollContains { coll: recv, item: args[0] })?,
+        "append" if args.len() == 1 => p.push(.ListAppend { list: recv, item: args[0] })?,
+        "add" if args.len() == 1 => p.push(.SetAdd { set: recv, item: args[0] })?,
+        "union" if args.len() == 1 => p.push(.SetUnion { left: recv, right: args[0] })?,
+        "exclude" if args.len() == 1 => p.push(.SetDiff { left: recv, right: args[0] })?,
+        "get" if args.len() == 1 => p.push(.MapGet { map: recv, key: args[0] })?,
+        "remove" if args.len() == 1 => p.push(.MapRemove { map: recv, key: args[0] })?,
+        "put" if args.len() == 2 => p.push(.MapPut { map: recv, key: args[0], val: args[1] })?,
+        "or_else" if args.len() == 1 => p.push(.OrElse { opt: recv, fallback: args[0] })?,
+        _ => fail wrong(p.peek().pos, "unsupported method `.$method` with ${args.len()} args in Blood spec"),
+    }
+}
+
+priv fn bs_parse_primary(mut p: BsParser, env: BsEnv) -> temper_ir.ExprId fails { ParseError } {
+    if p.eat_sign("(") {
+        let e = bs_parse_expr(mut p, env)?
+        p.expect_sign(")")?
+        return e
+    }
+    if p.eat_word("if") {
+        let cond = bs_parse_expr(mut p, env)?
+        p.expect_sign("{")?
+        let then_e = bs_parse_expr(mut p, env)?
+        p.expect_sign("}")?
+        p.expect_word("else")?
+        p.expect_sign("{")?
+        let else_e = bs_parse_expr(mut p, env)?
+        p.expect_sign("}")?
+        return p.push(.If { cond, then_e, else_e })?
+    }
+    if p.eat_sign("[") {
+        let items: Vec<temper_ir.ExprId> = []
+        while !p.at_sign("]") && p.peek().kind != .End {
+            items.push(bs_parse_expr(mut p, env)?)
+            if !p.eat_sign(",") { break }
+        }
+        p.expect_sign("]")?
+        return p.push(.MakeList(items))?
+    }
+
+    let tok = p.bump()
+    match tok.kind {
+        .Int => {
+            let n = std.num.parse_i64(tok.text) catch { _ => fail wrong(tok.pos, "integer `${tok.text}` is out of range") }
+            p.push(.Lit(.VInt(n)))?
+        },
+        .Text => p.push(.Lit(.VStr(tok.text)))?,
+        .Word => bs_parse_word_expr(mut p, env, tok)?,
+        _ => fail wrong(tok.pos, "unexpected token `${tok.text}` in expression"),
+    }
+}
+
+priv fn bs_parse_word_expr(mut p: BsParser, env: BsEnv, tok: BsTok) -> temper_ir.ExprId fails { ParseError } {
+    match tok.text {
+        "true" => return p.push(.Lit(.VBool(true)))?,
+        "false" => return p.push(.Lit(.VBool(false)))?,
+        "None" => return p.push(.Lit(.VNone))?,
+        "Some" => {
+            p.expect_sign("(")?
+            let inner = bs_parse_expr(mut p, env)?
+            p.expect_sign(")")?
+            return p.push(.Unary { op: .MakeSome, arg: inner })?
+        },
+        "is_some" => {
+            p.expect_sign("(")?
+            let inner = bs_parse_expr(mut p, env)?
+            p.expect_sign(")")?
+            return p.push(.Unary { op: .IsSome, arg: inner })?
+        },
+        "milliseconds" | "seconds" | "minutes" if p.at_sign("(") => {
+            p.expect_sign("(")?
+            let n = p.expect_i64()?
+            p.expect_sign(")")?
+            return p.push(.Lit(.VInt(bs_length(n, bs_unit(tok.text) ?? 1, tok.pos)?)))?
+        },
+        "Set" => {
+            p.expect_sign("(")?
+            let items: Vec<temper_ir.ExprId> = []
+            while !p.at_sign(")") && p.peek().kind != .End {
+                items.push(bs_parse_expr(mut p, env)?)
+                if !p.eat_sign(",") { break }
+            }
+            p.expect_sign(")")?
+            return p.push(.MakeSet(items))?
+        },
+        "Map" => {
+            p.expect_sign("(")?
+            let entries: Vec<(temper_ir.ExprId, temper_ir.ExprId)> = []
+            while !p.at_sign(")") && p.peek().kind != .End {
+                let k = bs_parse_expr(mut p, env)?
+                p.expect_sign("->")?
+                let v = bs_parse_expr(mut p, env)?
+                entries.push((k, v))
+                if !p.eat_sign(",") { break }
+            }
+            p.expect_sign(")")?
+            return p.push(.MakeMap(entries))?
+        },
+        "self" => {
+            p.expect_sign(".")?
+            let field = p.expect_ident()?
+            return bs_row_ref(mut p, env, field, tok.pos, false)?
+        },
+        "old" => {
+            p.expect_sign(".")?
+            let field = p.expect_ident()?
+            if !(env.scope is .StepRule) { fail wrong(tok.pos, "`old` is only valid in a `step_rule`") }
+            if field == env.record.status_field || field == "status" { return p.push(.OldStatus)? }
+            check_field(env.record, field, tok.pos)?
+            return p.push(.OldField(field))?
+        },
+        "new" => {
+            p.expect_sign(".")?
+            let field = p.expect_ident()?
+            if !(env.scope is .StepRule) { fail wrong(tok.pos, "`new` is only valid in a `step_rule`") }
+            if field == env.record.status_field || field == "status" { return p.push(.NewStatus)? }
+            check_field(env.record, field, tok.pos)?
+            return p.push(.NewField(field))?
+        },
+        "ctx" => {
+            p.expect_sign(".")?
+            let member = p.expect_ident()?
+            let has_parens = p.eat_sign("(")
+            let arg_text: Option<str> = .None
+            if has_parens {
+                if !p.at_sign(")") { arg_text = .Some(p.expect_text()?) }
+                p.expect_sign(")")?
+            }
+            return match member {
+                "acting_for" => p.push(.CtxActingFor)?,
+                "user" => p.push(.CtxUser)?,
+                "now" => p.push(.CtxNow)?,
+                "own_id" => p.push(.CtxOwnId)?,
+                "sender" => p.push(.CtxSender)?,
+                "by_request" => p.push(.CtxCauseIs(.ByRequest))?,
+                "by_timer" => p.push(.CtxCauseIs(.ByTimer))?,
+                "by_intent" => p.push(.CtxCauseIs(.ByIntent))?,
+                "by_message" => p.push(.CtxCauseIs(.ByMessage))?,
+                "by_effect_answer" => p.push(.CtxCauseIs(.ByEffectAnswer))?,
+                "is_person" => p.push(.CtxIsPerson)?,
+                "is_agent" => p.push(.CtxIsAgent)?,
+                "agent_kind" => match arg_text {
+                    .Some(k) => p.push(.CtxAgentKindIs(k))?,
+                    .None => fail wrong(tok.pos, "`ctx.agent_kind` takes a string argument"),
+                },
+                _ => fail wrong(tok.pos, "unknown ctx member `ctx.$member`"),
+            }
+        },
+        _ => {},
+    }
+
+    // Status literal (bare or qualified `StatusEnum::Variant`)
+    if env.record.statuses.contains(tok.text) {
+        return p.push(.Lit(.VStatus(tok.text.clone())))?
+    }
+    if p.eat_sign("::") {
+        let variant = p.expect_ident()?
+        if env.record.statuses.contains(variant) {
+            return p.push(.Lit(.VStatus(variant)))?
+        }
+        fail wrong(tok.pos, "unknown status `${tok.text}::$variant`")
+    }
+
+    // Move input parameter
+    if env.inputs.contains(tok.text) {
+        return p.push(.InputField(tok.text.clone()))?
+    }
+
+    // Bare field reference on `self` when in predicate/invariant/move-with-row
+    if tok.text == env.record.status_field || env.record.find_field(tok.text).is_some() {
+        return bs_row_ref(mut p, env, tok.text, tok.pos, true)?
+    }
+
+    fail wrong(tok.pos, "unknown identifier `${tok.text}` in Blood spec")
+}
+
+priv fn bs_row_ref(mut p: BsParser, env: BsEnv, field: str, pos: Pos, bare: bool) -> temper_ir.ExprId fails { ParseError } {
+    if env.scope is .Move { has_row: false } {
+        fail wrong(pos, "first move has no existing row to read `${if bare { "" } else { "self." }}$field`")
+    }
+    if field == env.record.status_field || field == "status" {
+        return p.push(.RowStatus)?
+    }
+    if env.record.find_field(field).is_none() {
+        fail wrong(pos, "record `${env.record.name}` has no field `$field`")
+    }
+    p.push(.RowField(field.clone()))?
+}

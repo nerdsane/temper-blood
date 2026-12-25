@@ -1,0 +1,46 @@
+// Pure-Blood automaton specification for a bounded counter (zero Quint).
+app counter {
+    roles: ["owner", "viewer"]
+
+    record Counter {
+        status phase { Active, Frozen }
+
+        value: i64
+        max_value: i64
+
+        mark indexed(value)
+
+        move create(max_value: i64) from FirstMove -> Active {
+            guard max_value >= 1 else "max_value must be at least 1."
+            set value = 0
+            set max_value = max_value
+        }
+
+        move increment(delta: i64) from [Active] {
+            guard delta > 0 else "delta must be positive."
+            guard self.value + delta <= self.max_value else "Counter would exceed max_value."
+            set value = self.value + delta
+        }
+
+        move decrement(delta: i64) from [Active] {
+            guard delta > 0 else "delta must be positive."
+            guard self.value - delta >= 0 else "Counter cannot go below zero."
+            set value = self.value - delta
+        }
+
+        move freeze() from [Active] -> Frozen {}
+
+        invariant within_bounds "Counter stays within [0, max_value]." {
+            self.value >= 0 && self.value <= self.max_value
+        }
+    }
+
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("owner") on Counter read *
+        permit role("owner") on Counter move [create, increment, decrement, freeze]
+        permit role("viewer") on Counter read [phase, value]
+    }
+}

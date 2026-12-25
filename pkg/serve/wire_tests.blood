@@ -82,14 +82,19 @@ priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std
     let .Whole { request, .. } = parse_request(bytes) else { std.test.fail_msg("not a request: $text"); return Answer.refuse(500, "") }
     let admitted = match gate.check(request, wall_ms()) { .Ok(a) => a.clone(), .Err(answer) => return answer.clone() }
     let call = match route_as(request, query_of(bytes), admitted.caller) { .Ok(c) => c.clone(), .Err(answer) => return answer.clone() }
+    if tenant_and_app(request.path) is .Some((tenant, app)) && e.not_of(tenant, app) is .Some(answer) { return answer }
     match call {
-        .Admit { source } => e.admit(source),
+        .Admit { source, modules, tenant } => e.admit(source, modules, tenant),
+        .Evolve { app, base, source, caller, modules } => e.evolve(app, base, source, caller, modules),
+        .Webhooks { app, caller, work } => e.webhooks(app, caller, work),
+        .PutSurface { app, caller, content_type, body } => e.put_surface(app, body, content_type, caller),
+        .Status => e.status(),
         .Sheet { app, lines } => e.sheet(app, lines),
         .OpenApi { app } => e.open_api(app),
         .Retire { app, caller } => e.retire(app, caller),
         .List { app, record, ask, caller } => e.list(app, record, ask, caller),
         .Knock { knock } => match e.hear(knock) {
-            .Ok(check) => e.heard(check, .Ok(temper_modules.verify_builtin(check.request, check.keys))),
+            .Ok(check) => e.heard(check, try temper_modules.verify_by_params(check.decl.name, check.request, check.keys, check.params)),
             .Err(answer) => answer.clone(),
         },
         .Tell { place, command, unikon } => {
@@ -211,11 +216,50 @@ test "a list is a page of the rows, in the order and with the fields that were a
         let chosen = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$$top=1&$$select=label,status&$$count=true", STAFF, ""))
         assert has(chosen.body, ["{\"id\":\"c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"created\":"]) && !chosen.body.contains("weight")
 
-        for wrong in ["$$top=0", "$$top=201", "$$top=x", "$$filter=label%20nt%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or", "$$orderby=nope", "$$orderby=label%20down", "$$skip=1", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
+        for wrong in ["$$top=0", "$$top=201", "$$top=x", "$$filter=label%20nt%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or", "$$orderby=nope", "$$orderby=label%20down", "$$skip=-1", "$$skip=x", "$$orderby=tags", "$$orderby=label,,id", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
             assert ids_of(mut a, STAFF, "?$wrong") == ["400"]
         }
         assert web(mut a, Gate {}, sent("GET /apps/inbox/Nope", STAFF, "")).status == 404
         assert ids_of(mut a, STAFF, "?$$top=200").len() == 4
+    }
+}
+
+test "a list is sorted by any fields that hold one value, and compared in every way" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        for (id, label, weight) in [("a", "tea", 10u64), ("b", "ink", 9), ("c", "tea", 9), ("d", "pen", 100)] { file(mut a, id, label, weight) }
+        // Numbers are sorted as numbers, and what is left equal is settled by the next field, then the id.
+        assert ids_of(mut a, STAFF, "?$$orderby=weight") == ["b", "c", "a", "d"]
+        assert ids_of(mut a, STAFF, "?$$orderby=weight%20desc") == ["d", "a", "c", "b"]
+        assert ids_of(mut a, STAFF, "?$$orderby=label%20desc,weight%20asc") == ["c", "a", "d", "b"]
+        assert ids_of(mut a, STAFF, "?$$orderby=label+asc,%20id+desc") == ["b", "d", "c", "a"]
+        assert ids_of(mut a, STAFF, "?$$orderby=updated%20asc,id%20asc") == ["a", "b", "c", "d"]
+        assert ids_of(mut a, STAFF, "?$$orderby=status,created%20desc") == ["d", "c", "b", "a"]
+
+        let compared: Vec<(str, Vec<str>)> = [
+            ("weight%20gt%209", ["a", "d"]), ("weight%20ge%2010", ["a", "d"]), ("weight%20lt%2010", ["b", "c"]), ("weight%20le%2010", ["a", "b", "c"]),
+            ("label%20ne%20'tea'", ["b", "d"]), ("label%20gt%20'ink'%20and%20weight%20lt%2050", ["a", "c"]), ("id%20ge%20'c'", ["c", "d"]),
+            ("due%20eq%20null%20and%20label%20ne%20null%20and%20id%20le%20'b'", ["a", "b"]),
+        ]
+        for (filter, ids) in compared { std.test.assert_eq("$filter", ids_of(mut a, STAFF, "?$$filter=$filter"), ids) }
+        assert ids_of(mut a, STAFF, "?$$filter=label%20eq%20null").is_empty()
+        // A value of another kind is a mistake, and nothing is more or less than null.
+        for odd in ["weight%20gt%20'1'", "label%20ge%201", "due%20ge%20null", "due%20lt%205", "tags%20gt%201"] { std.test.assert_eq(odd, ids_of(mut a, STAFF, "?$$filter=$odd"), ["400"]) }
+
+        // The pages of a list in two orders hold each record once. What a page skipped stays skipped.
+        let by: str = "$$top=2&$$orderby=label%20desc,weight%20asc"
+        let first = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel?$by&$$skip=1", STAFF, ""))
+        assert ids_of(mut a, STAFF, "?$by&$$skip=1") == ["a", "d"] && has(first.body, ["\"count\":4"])
+        assert ids_of(mut a, STAFF, "${member(first.body, "next")}&$by&$$skip=1") == ["b"]
+        assert ids_of(mut a, STAFF, "${member(first.body, "next")}&$$orderby=label%20desc") == ["400"]
+        assert ids_of(mut a, STAFF, "?$$skip=9").is_empty()
+
+        // To a caller who is shown no `secret`, no order and no comparison says anything of it.
+        assert ids_of(mut a, "X-Caller-Person: ada", "?$$orderby=secret%20desc,id").is_empty()
+        for guess in ["secret%20ne%20'x'", "secret%20gt%20''", "secret%20ne%20null"] { assert ids_of(mut a, "X-Caller-Person: ada", "?$$filter=$guess").is_empty() }
     }
 }
 
@@ -302,8 +346,8 @@ test "UniKon's paths mean one thing each, and the others keep theirs" {
     assert meaning("DELETE", "/tenants/t/apps/w", [], "") == .Ok(.Retire { app: "w", caller: Caller {} }) && meaning("DELETE", "/apps/w", [], "") == .Ok(.Retire { app: "w", caller: Caller {} })
     assert meaning("GET", "/apps/w/stream", [], "") == .Ok(.Watch { app: "w", caller: Caller {} })
     assert meaning("GET", "/apps/w/Probe('')", [], "") == .Err(400)
-    for path in ["/apps/w/x('p')/y", "/apps/w/Pr:obe('p')", "/tenants/t/apps", "/tenants/t/other/w", "/apps/w/tdata", "/apps/w/Probe(p)", "/hooks/w"] { assert meaning("GET", path, [], "") == .Err(404) }
-    for path in ["/apps/w/Probe('p')/App.go", "/tenants/t/apps/w", "/hooks/w/r"] { assert meaning("GET", path, [], "") == .Err(405) }
+    for path in ["/apps/w/x('p')/y", "/apps/w/Pr:obe('p')", "/tenants/t/other/w", "/apps/w/tdata", "/apps/w/Probe(p)", "/hooks/w"] { assert meaning("GET", path, [], "") == .Err(404) }
+    for path in ["/apps/w/Probe('p')/App.go", "/tenants/t/apps", "/tenants/t/apps/w", "/hooks/w/r"] { assert meaning("GET", path, [], "") == .Err(405) }
     for path in ["/apps/w/Probe", "/apps/w/Probe('p')", "/apps/w/openapi.json", "/apps/w/stream", "/apps/w/$$sheet"] { assert meaning("POST", path, [], "") == .Err(405) }
 }
 
@@ -499,7 +543,7 @@ test "a retired automaton is gone on every node, and its timers end" {
         defer Engine.close(move a)
         let b = engine("b")?
         defer Engine.close(move b)
-        assert a.admit(INBOX).status == 200 && a.admit(NOTES).status == 200
+        assert a.admit(INBOX, [], "t").status == 200 && a.admit(NOTES).status == 200
         file(mut a, "on-a", "one", 1)
         file(mut b, "on-b", "two", 2)
         for _ in 0..40 { pass(mut a, 50); pass(mut b, 50) }
@@ -648,7 +692,8 @@ test "a stream ends with the token it came with, and one that nobody reads is cu
         let long = token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 600}}", "k")
         let deaf = open_stream(mut server, jobs, done, "Authorization: Bearer $long")?
         defer std.sys.Net.close_quiet(move deaf)
-        for _ in 0..BACKLOG_MAX + 1 { server.conns[0].sending.push_str("x") }
+        // Far more than the system itself holds for it.
+        for _ in 0..BACKLOG_MAX { server.conns[0].sending.push_str("xxxxxxxxxxxxxxxx") }
         server.turn(jobs, done, 1)?
         assert server.conns.is_empty_linear()
     }

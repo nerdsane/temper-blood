@@ -17,7 +17,7 @@ pub fn EffectPaths.none() -> EffectPaths {
 }
 
 /// `field` takes the value of `expr`, read on the record before the move.
-@derive(Show)
+@derive(Eq, Hash, Show)
 pub struct FieldAssign { pub field: str, pub expr: ExprId }
 
 /// `inputs` is what the move, the destination or the module is given.
@@ -34,6 +34,8 @@ pub enum FollowOn {
         move_name: str,
         inputs: Vec<FieldAssign>,
         paths: EffectPaths,
+        /// The move makes a record, and one that is there already is as good and stays as it is.
+        if_missing: bool = false,
     },
     /// `alias` names one of the automaton's `imports`.
     SendToApp {
@@ -129,10 +131,19 @@ pub enum MarkIr {
     FieldSays { field: str, says: str },
 }
 
-/// A timer a move arms by name with `ArmTimer`, which says how long it waits. With `wait` the record
-/// says it instead, as the move leaves it: a length of time.
+/// A timer a move arms by name with `ArmTimer`.
 @derive(Eq, Hash, Show)
-pub struct TimerDecl { pub name: str, pub fires: str, pub wait: Option<ExprId> = .None }
+pub struct TimerDecl { pub name: str, pub fires: str, pub when: TimerWhen = .WaitFor }
+
+@derive(Eq, Hash, Show)
+pub enum TimerWhen {
+    /// After the length of time its `ArmTimer` gives.
+    WaitFor,
+    /// After the length of time this comes to, read from the record as the move leaves it.
+    WaitFromRecord(ExprId),
+    /// Each time the schedule comes round, until something cancels it. The zone is always `UTC`.
+    CronAt { schedule: str, zone: str },
+}
 
 /// Armed when a record enters `while_in` and cancelled when it leaves. A move from that
 /// status back to itself leaves it running.
@@ -174,6 +185,30 @@ pub fn RecordIr.find_field(r: RecordIr, name: str) -> Option<view FieldDecl> {
     .None
 }
 
+/// The one field that holds a file. A record type with more than one has none that a file's path could mean.
+pub fn RecordIr.file_field(r: RecordIr) -> Option<view str> {
+    let found: Option<u64> = .None
+    for i in 0..r.fields.len() {
+        if !r.fields[i].ty.is_file() { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    .Some(r.fields[found?].name)
+}
+
+/// The names of the one move that takes a file, and of the input it takes it in.
+pub fn RecordIr.file_move(r: RecordIr) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for m in r.moves {
+        for d in m.inputs {
+            if !d.ty.is_file() { continue }
+            if found.is_some() { return .None }
+            found = .Some((m.name.clone(), d.name.clone()))
+        }
+    }
+    found
+}
+
 pub fn RecordIr.find_predicate(r: RecordIr, name: str) -> Option<view PredicateIr> {
     for i in 0..r.predicates.len() { if r.predicates[i].name == name { return .Some(r.predicates[i]) } }
     .None
@@ -198,7 +233,10 @@ pub enum DoorDecl {
         at_most_once: bool,
         middleware: Option<str>,
         keys: Vec<str>,
+        params: Vec<DoorParam> = [],
     },
+    /// Where a request comes in. It makes the move `target_move` of `target_record`, or with `moves` the first
+    /// of those whose conditions hold, and then the two targets are empty.
     RouteDoor {
         name: str,
         path: str,
@@ -206,7 +244,32 @@ pub enum DoorDecl {
         keys: Vec<str>,
         target_record: str,
         target_move: str,
+        params: Vec<DoorParam> = [],
+        /// What names one delivery, so that it counts once however often it comes. With `moves` and no name
+        /// it is the body.
+        event_id: Option<RequestPart> = .None,
+        moves: Vec<RouteMove> = [],
     },
+}
+
+/// What a door tells its middleware in the clear, such as the header a key goes in.
+@derive(Eq, Hash, Show)
+pub struct DoorParam { pub name: str, pub value: str }
+
+/// Where a value is in a request that came in: a header by its name, or a value of its JSON body by its
+/// pointer, as `/payload/id`.
+@derive(Eq, Hash, Show)
+pub enum RequestPart { Header(str), Body(str) }
+
+/// A move that a request makes where each of `when` holds: the part, and the text it has to be. `id` is
+/// where the record's id is, and `inputs` where each input of the move is.
+@derive(Eq, Hash, Show)
+pub struct RouteMove {
+    pub when: Vec<(RequestPart, str)>,
+    pub record: str,
+    pub move_name: str,
+    pub id: RequestPart,
+    pub inputs: Vec<(str, RequestPart)>,
 }
 
 /// What a module may do. `Calling` lists the only destinations it may reach.
@@ -216,6 +279,19 @@ pub enum ModuleForm { Pure, Calling(Vec<str>), Signing, Verifying }
 /// `source_hash` is the digest of the module's source, so one verified once stays verified.
 @derive(Eq, Hash, Show)
 pub struct ModuleDecl { pub name: str, pub source_hash: str, pub form: ModuleForm }
+
+/// What the hash of a module that comes as source begins with. Any other is the hash of what was built.
+priv const FROM_SOURCE: str = "blood:"
+
+/// How an app that was admitted declares the module built from this source.
+pub fn module_hash(source: str) -> str { "$FROM_SOURCE${std.enc.hex_str(std.hash.blake3(std.bytes.of_str(source)))}" }
+
+/// The name of what is built from a module's source, or `.None` for a module that does not come as source.
+/// It is the hash of the source, so two apps never mix up modules of one name.
+pub fn ModuleDecl.built_name(m: ModuleDecl) -> Option<str> {
+    if !m.source_hash.starts_with(FROM_SOURCE) || m.source_hash.len() < FROM_SOURCE.len() + 32 { return .None }
+    .Some("built-${m.source_hash[FROM_SOURCE.len()..FROM_SOURCE.len() + 32]}")
+}
 
 @derive(Eq, Hash, Show)
 pub struct ImportedMove { pub record: str, pub move_name: str }

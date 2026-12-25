@@ -115,7 +115,7 @@ priv fn destination_door(file: File, at: NodeId, key_doors: Vec<str>) -> temper_
         "name", "deadline", "honours_keys", "may_carry_personal_data", "keeps_keys_for", "status_query",
         "at_most_once", "reach", "middleware", "params", "keys",
     ])?
-    for name in ["keeps_keys_for", "status_query", "params"] { unset(file, entries, name)? }
+    for name in ["keeps_keys_for", "status_query"] { unset(file, entries, name)? }
     let reach_node = need(file, at, entries, "reach")?
     let .Some(endpoint) = arg_of(file, reach_node, "ReachEndpoint") else {
         fail wrong(pos_of(file, reach_node), "a door reaches a `ReachEndpoint({ .. })`: nothing else is supported")
@@ -147,26 +147,103 @@ priv fn destination_door(file: File, at: NodeId, key_doors: Vec<str>) -> temper_
         at_most_once: bool_at(file, need(file, at, entries, "at_most_once")?)?,
         middleware,
         keys: keys_at(file, need(file, at, entries, "keys")?, key_doors)?,
+        params: params_of_door(file, entries)?,
     }
 }
 
-/// A `RouteDoor` runs one move, `target_move` of `target_record`.
+/// What a door's `params` tell its middleware, each name once.
+priv fn params_of_door(file: File, entries: [Entry]) -> Vec<temper_ir.DoorParam> fails { ParseError } {
+    let params: Vec<temper_ir.DoorParam> = []
+    let .Some(list) = setting(entries, "params") else { return params }
+    let taken: Vec<str> = []
+    for id in list_at(file, list)? {
+        let its = settings(file, id, "a door's parameter", ["name", "value"])?
+        let name = text_at(file, need(file, id, its, "name")?)?
+        claim(mut taken, name, pos_of(file, id), "parameter")?
+        params.push(temper_ir.DoorParam { name, value: text_at(file, need(file, id, its, "value")?)? })
+    }
+    params
+}
+
+/// A `RouteDoor` runs one move, `target_move` of `target_record`, or picks one of `moves` by what the
+/// request says.
 priv fn route_door(
     file: File, at: NodeId, key_doors: Vec<str>, app: temper_ir.AppIr,
 ) -> temper_ir.DoorDecl fails { ParseError } {
     let entries = settings(file, at, "`RouteDoor`", [
         "name", "path", "middleware", "params", "keys", "event_id", "moves", "target_record", "target_move",
     ])?
-    for name in ["params", "event_id", "moves"] { unset(file, entries, name)? }
-    let record = record_at(file, app, need(file, at, entries, "target_record")?)?
+    let moves: Vec<temper_ir.RouteMove> = []
+    if setting(entries, "moves") is .Some(list) { for id in list_at(file, list)? { moves.push(route_move(file, app, id)?) } }
+    let target_record = ""
+    let target_move = ""
+    if moves.is_empty() {
+        let record = record_at(file, app, need(file, at, entries, "target_record")?)?
+        target_record = record.name.clone()
+        target_move = move_at(file, record, need(file, at, entries, "target_move")?)?
+    } else {
+        for name in ["target_record", "target_move"] {
+            if setting(entries, name) is .Some(id) { fail wrong(pos_of(file, id), "a door with `moves` has no `$name`: each of them says its own") }
+        }
+    }
+    let event_id: Option<temper_ir.RequestPart> = .None
+    if setting(entries, "event_id") is .Some(id) && option_at(file, id)? is .Some(part) { event_id = .Some(part_at(file, part)?) }
     .RouteDoor {
         name: text_at(file, need(file, at, entries, "name")?)?,
         path: text_at(file, need(file, at, entries, "path")?)?,
         middleware: text_at(file, need(file, at, entries, "middleware")?)?,
         keys: keys_at(file, need(file, at, entries, "keys")?, key_doors)?,
-        target_record: record.name.clone(),
-        target_move: move_at(file, record, need(file, at, entries, "target_move")?)?,
+        target_record,
+        target_move,
+        params: params_of_door(file, entries)?,
+        event_id,
+        moves,
     }
+}
+
+/// `{ when: [{ part: FromBody("/type"), is: "paid" }], move: "pay", id: FromBody("/id"), inputs: [{ field: "sum", part: FromBody("/sum") }] }`.
+/// `record` says whose move it is, where several records have one of that name.
+priv fn route_move(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.RouteMove fails { ParseError } {
+    let entries = settings(file, id, "a door's move", ["when", "record", "move", "id", "inputs"])?
+    let when: Vec<(temper_ir.RequestPart, str)> = []
+    for w in list_at(file, need(file, id, entries, "when")?)? {
+        let its = settings(file, w, "a condition", ["part", "is"])?
+        when.push((part_at(file, need(file, w, its, "part")?)?, text_at(file, need(file, w, its, "is")?)?))
+    }
+    let move_node = need(file, id, entries, "move")?
+    let name = text_at(file, move_node)?
+    let record = if setting(entries, "record") is .Some(said) {
+        record_at(file, app, said)?.name.clone()
+    } else {
+        let havers = [r.name.clone() for r in app.records if r.find_move(name).is_some()]
+        if havers.is_empty() { fail wrong(pos_of(file, move_node), "no record has a move `$name`") }
+        if havers.len() > 1 { fail wrong(pos_of(file, move_node), "${std.text.join(havers, " and ")} each have a move `$name`: say which with `record: \"..\"`") }
+        havers[0].clone()
+    }
+    let .Some(its_record) = app.find_record(record) else { fail wrong(pos_of(file, id), "the automaton has no record `$record`") }
+    let .Some(made) = its_record.find_move(name) else { fail wrong(pos_of(file, move_node), "`$record` has no move `$name`") }
+    let inputs: Vec<(str, temper_ir.RequestPart)> = []
+    let taken: Vec<str> = []
+    for i in list_at(file, need(file, id, entries, "inputs")?)? {
+        let its = settings(file, i, "an input of the move", ["field", "part"])?
+        let field = text_at(file, need(file, i, its, "field")?)?
+        claim(mut taken, field, pos_of(file, i), "input")?
+        if !made.inputs.any({ f => f.name == field }) { fail wrong(pos_of(file, i), "the move `$name` takes no `$field`") }
+        inputs.push((field, part_at(file, need(file, i, its, "part")?)?))
+    }
+    for f in made.inputs {
+        if !(f.ty is .TOpt(_)) && !taken.contains(f.name) { fail wrong(pos_of(file, id), "the move `$name` needs `${f.name}`") }
+    }
+    temper_ir.RouteMove { when, record, move_name: name, id: part_at(file, need(file, id, entries, "id")?)?, inputs }
+}
+
+/// `FromHeader("X-Kind")` or `FromBody("/type")`.
+priv fn part_at(file: File, id: NodeId) -> temper_ir.RequestPart fails { ParseError } {
+    if arg_of(file, id, "FromHeader") is .Some(name) { return .Header(text_at(file, name)?) }
+    let .Some(at) = arg_of(file, id, "FromBody") else { fail wrong(pos_of(file, id), "expected `FromHeader(\"..\")` or `FromBody(\"/..\")`") }
+    let pointer = text_at(file, at)?
+    if !pointer.is_empty() && !pointer.starts_with("/") { fail wrong(pos_of(file, at), "a place in the body starts with a slash, as `/payload/id`") }
+    .Body(pointer)
 }
 
 priv fn keys_at(file: File, id: NodeId, key_doors: Vec<str>) -> Vec<str> fails { ParseError } {

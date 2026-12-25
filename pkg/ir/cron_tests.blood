@@ -1,0 +1,72 @@
+namespace temper_ir
+
+/// Milliseconds since 1970 of a minute in UTC.
+priv fn at(year: i32, month: i32, day: i32, hour: i64, minute: i64) -> u64 {
+    let days: i64 = 0
+    // Counted from the calendar itself, a day at a time, so this doesn't lean on what it tests.
+    let (y, m, d) = (1970i32, 1i32, 1i32)
+    let lengths: Vec<i32> = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    while (y, m, d) != (year, month, day) {
+        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+        let most = if m == 2 && leap { 29 } else { lengths[(m - 1).to_u64()] }
+        d += 1
+        if d > most { d = 1; m += 1 }
+        if m > 12 { m = 1; y += 1 }
+        days += 1
+    }
+    ((days * 1_440 + hour * 60 + minute) * 60_000).to_u64()
+}
+
+/// The next times after `from`, one after the other.
+priv fn next_times(schedule: str, from: u64, count: u64) -> Vec<u64> {
+    let times: Vec<u64> = []
+    let now = from
+    for _ in 0..count {
+        let .Some(next) = next_cron_ms(schedule, now) else { return times }
+        times.push(next)
+        now = next
+    }
+    times
+}
+
+test "a schedule comes round at the next minute that fits it, and never at the one it is" {
+    let noon = at(2026, 12, 25, 12, 0)
+    assert next_times("* * * * *", noon, 2) == [noon + 60_000, noon + 120_000]
+    assert next_times("* * * * *", noon - 1, 1) == [noon]
+    assert next_times("*/15 * * * *", noon + 1, 3) == [at(2026, 12, 25, 12, 15), at(2026, 12, 25, 12, 30), at(2026, 12, 25, 12, 45)]
+    assert next_times("0 3 * * *", noon, 2) == [at(2026, 12, 26, 3, 0), at(2026, 12, 27, 3, 0)]
+    assert next_times("5,10-12 9-17/4 * * *", noon, 5) == [
+        at(2026, 12, 25, 13, 5), at(2026, 12, 25, 13, 10), at(2026, 12, 25, 13, 11), at(2026, 12, 25, 13, 12), at(2026, 12, 25, 17, 5)
+    ]
+    assert next_times("59 23 31 12 *", noon, 2) == [at(2026, 12, 31, 23, 59), at(2027, 12, 31, 23, 59)]
+}
+
+test "days follow the calendar: weeks, months of every length and leap years" {
+    // 25 December 2026 is a Friday.
+    let noon = at(2026, 12, 25, 12, 0)
+    assert next_times("0 0 * * 1", noon, 2) == [at(2026, 12, 28, 0, 0), at(2027, 1, 4, 0, 0)]
+    assert next_times("0 0 * * 0", noon, 1) == next_times("0 0 * * 7", noon, 1)
+    assert next_times("0 0 * * 0", noon, 1) == [at(2026, 12, 27, 0, 0)]
+    assert next_times("0 0 31 * *", noon, 3) == [at(2026, 12, 31, 0, 0), at(2027, 1, 31, 0, 0), at(2027, 3, 31, 0, 0)]
+    assert next_times("0 0 29 2 *", noon, 2) == [at(2028, 2, 29, 0, 0), at(2032, 2, 29, 0, 0)]
+    // 2100 is no leap year.
+    assert next_times("0 0 29 2 *", at(2096, 3, 1, 0, 0), 1) == [at(2104, 2, 29, 0, 0)]
+}
+
+test "a day of the month and one of the week are either, unless one is any day" {
+    let noon = at(2026, 12, 25, 12, 0)
+    assert next_times("0 0 28 * 6", noon, 3) == [at(2026, 12, 26, 0, 0), at(2026, 12, 28, 0, 0), at(2027, 1, 2, 0, 0)]
+    // The first Monday that is an odd day of its month.
+    assert next_times("0 0 */2 * 1", noon, 1) == [at(2027, 1, 11, 0, 0)]
+}
+
+test "what is no schedule is refused with what is wrong" {
+    for good in ["* * * * *", "0 0 1 1 0", "0-59/5 0,12 1-31 */3 1-5", "  0   4 * * * "] { assert cron_trouble(good).is_none() }
+    for bad in [
+        "", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * 32 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *",
+        "a * * * *", "-1 * * * *", "1, * * * *", "1/2 * * * *", "@daily", "* * * jan *", "0 0 30 2 *", "0 0 31 4,6,9,11 *",
+    ] {
+        assert cron_trouble(bad).is_some()
+        assert next_cron_ms(bad, 0).is_none()
+    }
+}

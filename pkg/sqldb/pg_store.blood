@@ -41,24 +41,38 @@ pub fn PgAppStore.apply_move(
     server_run<MoveReceipt>(mut s.conn, "BEGIN", { mut c => try run_move<StoreError>(here, call, { q => ask_server(mut c, q)? }) })?
 }
 
-/// The record as `ctx` may see it.
-pub fn PgAppStore.read_record(mut s: PgAppStore, record_name: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+/// The record as `ctx` may see it, and every caller in `also`.
+pub fn PgAppStore.read_record(mut s: PgAppStore, record_name: str, id: str, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> RecordView needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
-    server_run<RecordView>(mut s.conn, BEGIN_READING, { mut c => try run_read<StoreError>(here, record_name, id, ctx, { q => ask_server(mut c, q)? }) })?
+    server_run<RecordView>(mut s.conn, BEGIN_READING, { mut c => try run_read<StoreError>(here, record_name, id, readers(ctx, also), { q => ask_server(mut c, q)? }) })?
 }
 
-/// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`.
+/// Make the one move of record `id` that takes a file, with these bytes. The file is kept if the move is made.
+pub fn PgAppStore.upload(mut s: PgAppStore, record_name: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, idempotency_key: Option<str>) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    let call = here.upload_call(record_name, id, body, ctx, idempotency_key)?
+    server_run<MoveReceipt>(mut s.conn, "BEGIN", { mut c => try run_move<StoreError>(here, call, { q => ask_server(mut c, q)? }) })?
+}
+
+/// The file the record holds, for a caller who may read it.
+pub fn PgAppStore.read_file(mut s: PgAppStore, record_name: str, id: str, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> StoredFile needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<StoredFile>(mut s.conn, BEGIN_READING, { mut c => try run_file<StoreError>(here, record_name, id, readers(ctx, also), { q => ask_server(mut c, q)? }) })?
+}
+
+/// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`. Without a cursor
+/// it starts `skip` records further on.
 pub fn PgAppStore.list_records(
-    mut s: PgAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
+    mut s: PgAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = [], skip: u64 = 0,
 ) -> ListPage needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
-    server_run<ListPage>(mut s.conn, BEGIN_READING, { mut c => try run_list<StoreError>(here, record_name, filter, orderby, top, cursor, ctx, { q => ask_server(mut c, q)? }) })?
+    server_run<ListPage>(mut s.conn, BEGIN_READING, { mut c => try run_list<StoreError>(here, record_name, filter, orderby, top, skip, cursor, readers(ctx, also), { q => ask_server(mut c, q)? }) })?
 }
 
 /// The record's last `top` moves, and whether its whole log is as it was written.
-pub fn PgAppStore.read_history(mut s: PgAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+pub fn PgAppStore.read_history(mut s: PgAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> History needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
-    server_run<History>(mut s.conn, BEGIN_READING, { mut c => try run_history<StoreError>(here, record_name, id, top, ctx, { q => ask_server(mut c, q)? }) })?
+    server_run<History>(mut s.conn, BEGIN_READING, { mut c => try run_history<StoreError>(here, record_name, id, top, readers(ctx, also), { q => ask_server(mut c, q)? }) })?
 }
 
 /// What the record still waits for.
@@ -91,7 +105,7 @@ pub fn PgAppStore.claim_outbox(mut s: PgAppStore, kinds: Vec<EffectKind>, top: u
     server_run<Vec<Effect>>(mut s.conn, "BEGIN", { mut c => try run_claim<StoreError>(here, kinds, top, now_ms, hold_ms, { q => ask_server(mut c, q)? }) })?
 }
 
-/// Carry out an `Intent` or a `SendToRecord`. `.None` if that was done before.
+/// Carry out an `Intent`, a `SendToRecord` or a `MakeIfMissing`. `.None` if that was done before.
 pub fn PgAppStore.carry_out(mut s: PgAppStore, effect: Effect, now_ms: i64) -> Option<Worked> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
     server_run<Option<Worked>>(mut s.conn, "BEGIN", { mut c => try run_effect<StoreError>(here, effect, .None, now_ms, { q => ask_server(mut c, q)? }) })?
@@ -104,6 +118,36 @@ pub fn PgAppStore.complete_outbox(
 ) -> Option<Worked> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
     server_run<Option<Worked>>(mut s.conn, "BEGIN", { mut c => try run_effect<StoreError>(here, effect, .Some(moves.clone()), now_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// The addresses that hear of the automaton's moves.
+pub fn PgAppStore.webhooks(mut s: PgAppStore) -> Vec<Webhook> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Webhook>>(mut s.conn, BEGIN_READING, { mut c => try run_webhooks<StoreError>(here, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Add an address, or put `hook` in place of the one with its id.
+pub fn PgAppStore.put_webhook(mut s: PgAppStore, hook: Webhook) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<()>(mut s.conn, "BEGIN", { mut c => try run_put_webhook<StoreError>(here, hook, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Take an address away, with the notices it has not had.
+pub fn PgAppStore.drop_webhook(mut s: PgAppStore, id: str) -> Option<Webhook> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Option<Webhook>>(mut s.conn, "BEGIN", { mut c => try run_drop_webhook<StoreError>(here, id, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Take a notice that is due for each address that nobody sends one. Nobody else then sends it any for `hold_ms`.
+pub fn PgAppStore.claim_notices(mut s: PgAppStore, now_ms: i64, hold_ms: i64) -> Vec<Notice> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Notice>>(mut s.conn, "BEGIN", { mut c => try run_claim_notices<StoreError>(here, now_ms, hold_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// A notice goes from the outbox, or is due again at `again_ms`.
+pub fn PgAppStore.told(mut s: PgAppStore, notice: Notice, again_ms: Option<i64>) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<()>(mut s.conn, "BEGIN", { mut c => try run_told<StoreError>(here, notice, again_ms, { q => ask_server(mut c, q)? }) })?
 }
 
 /// Go on with a later version of the automaton. Every record, event and timer stays.
@@ -195,6 +239,7 @@ priv fn server_value(p: SqlParam) -> pg.Param {
         .Int(n) => server_text("$n"),
         .Bool(b) => server_text("$b"),
         .Text(s) | .Json(s) => server_text(s),
+        .Bytes(b) => pg.Param.ext(pg.BYTEA, true, .Some(b.clone())),
     }
 }
 
@@ -204,6 +249,11 @@ priv fn server_cell(oid: u32, cell: Option<Vec<u8>>) -> SqlParam fails { StoreEr
     let .Some(bytes) = cell else { return .Null }
     let text = std.Vec.to_str(bytes) catch { _ => fail .Corrupt { what: "a cell that isn't text" } }
     if oid == pg.INT8 { return .Int(std.num.parse_i64(text) catch { _ => fail .Corrupt { what: "a number that isn't one" } }) }
+    if oid == pg.BYTEA {
+        // `\x`, and then each byte in hex.
+        if !text.starts_with("\\x") { fail .Corrupt { what: "bytes that aren't in hex" } }
+        return .Bytes(std.enc.hex_decode_vec(text[2..text.len()]) catch { _ => fail .Corrupt { what: "bytes that aren't in hex" } })
+    }
     if oid == pg.BOOL { return .Bool(text == "t") }
     .Text(text)
 }

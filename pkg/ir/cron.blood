@@ -1,0 +1,108 @@
+/// Cron schedules, in UTC: when `min hour dom month dow` comes round next.
+///
+/// A field is `*`, a number, a range `a-b`, either `*` or a range with a step as in `*/15`, or several of
+/// those with commas between. Sunday is 0 or 7. Where the day of the month and the day of the week are both
+/// given, a day that is either of them counts, as in every cron.
+namespace temper_ir
+
+priv const MINUTE_MS: u64 = 60_000
+priv const DAY_MINUTES: u64 = 1_440
+/// The calendar repeats itself after 400 years, weekdays included. A day not found in that many never comes.
+priv const CALENDAR_DAYS: u64 = 146_097
+
+/// Bit `n` of each of the first five is set where `n` is one of the field's numbers.
+@derive(Copy, Eq, Show)
+priv struct Cron {
+    minutes: u64,
+    hours: u64,
+    days: u64,
+    months: u64,
+    weekdays: u64,
+    /// Whether either field for the day starts with `*`. Then a day has to be right by both.
+    by_both: bool,
+}
+
+/// What is wrong with a cron schedule, or `.None` if it is one that comes round.
+pub fn cron_trouble(schedule: str) -> Option<str> {
+    let cron = match move (try cron_from(schedule)) { .Ok(c) => c, .Err(e) => return .Some(e.why.clone()) }
+    // From here the whole calendar lies ahead.
+    if cron.next(0) is .None { return .Some("`$schedule` never comes round") }
+    .None
+}
+
+/// The first time after `now_ms` that `schedule` comes round, both in milliseconds since 1970 and in UTC.
+/// `.None` if it never does, or isn't a schedule.
+pub fn next_cron_ms(schedule: str, now_ms: u64) -> Option<u64> { (try cron_from(schedule)).ok()?.next(now_ms) }
+
+priv struct BadCron { why: str }
+
+priv fn cron_from(schedule: str) -> Cron fails { BadCron } {
+    let fields = [f.clone() for f in schedule.split(" ") if !f.is_empty()]
+    if fields.len() != 5 { fail BadCron { why: "a schedule has five fields, `minute hour day month weekday`, and `$schedule` has ${fields.len()}" } }
+    let weekdays = numbers_in(fields[4], "weekday", 0, 7)?
+    Cron {
+        minutes: numbers_in(fields[0], "minute", 0, 59)?,
+        hours: numbers_in(fields[1], "hour", 0, 23)?,
+        days: numbers_in(fields[2], "day", 1, 31)?,
+        months: numbers_in(fields[3], "month", 1, 12)?,
+        weekdays: if has(weekdays, 7) { weekdays | 1 } else { weekdays },
+        by_both: fields[2].starts_with("*") || fields[4].starts_with("*"),
+    }
+}
+
+/// The numbers of one field, each as its bit.
+priv fn numbers_in(field: str, what: str, low: u64, high: u64) -> u64 fails { BadCron } {
+    let wrong = BadCron { why: "`$field` is not a $what: write `*`, a number from $low to $high, a range, a step like `*/2`, or several with commas" }
+    let bits: u64 = 0
+    for item in field.split(",") {
+        let parts = item.split("/")
+        let ends = parts[0].split("-")
+        let is_whole = parts[0] == "*"
+        // A step takes some of several numbers, so one number alone has none.
+        if parts.len() > 2 || ends.len() > 2 || (parts.len() == 2 && !is_whole && ends.len() == 1) { fail wrong }
+        let step: u64 = if parts.len() == 2 { cron_number(parts[1]) ?? 0 } else { 1 }
+        let first = if is_whole { low } else { cron_number(ends[0]) ?? fail wrong }
+        let last = if is_whole { high } else { cron_number(ends[ends.len() - 1]) ?? fail wrong }
+        if step == 0 || first < low || last > high || first > last { fail wrong }
+        let n = first
+        while n <= last {
+            bits |= 1u64 << n
+            // A step longer than the field takes its first number only.
+            n += std.num.min(step, high + 1)
+        }
+    }
+    bits
+}
+
+/// A number of digits alone, and no more of them than any field needs.
+priv fn cron_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 4 || !std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) { return .None }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn has(bits: u64, n: u64) -> bool { bits & (1u64 << n) != 0 }
+
+priv fn Cron.next(c: Cron, now_ms: u64) -> Option<u64> {
+    let from = now_ms / MINUTE_MS + 1
+    let first_day = from / DAY_MINUTES
+    for day in first_day..=first_day + CALENDAR_DAYS {
+        if !c.is_on(day)? { continue }
+        let start: u64 = if day == first_day { from % DAY_MINUTES } else { 0 }
+        for minute in start..DAY_MINUTES {
+            if has(c.hours, minute / 60) && has(c.minutes, minute % 60) { return .Some((day * DAY_MINUTES + minute) * MINUTE_MS) }
+        }
+    }
+    .None
+}
+
+/// Whether the schedule has the day `day` days after 1970-01-01. `.None` past the end of the calendar.
+priv fn Cron.is_on(c: Cron, day: u64) -> Option<bool> {
+    let n = day.to_i64()
+    if n > std.time.CIVIL_MAX_DAY { return .None }
+    let date = std.time.civil_from_days(n)
+    if !has(c.months, date.month.to_u64()) { return .Some(false) }
+    let by_day = has(c.days, date.day.to_u64())
+    // 1970 began on a Thursday.
+    let by_weekday = has(c.weekdays, (day + 4) % 7)
+    .Some(if c.by_both { by_day && by_weekday } else { by_day || by_weekday })
+}

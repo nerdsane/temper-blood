@@ -5,8 +5,8 @@
 /// | `kind` | The envelope has | The answer is |
 /// | --- | --- | --- |
 /// | `pure` | `input`, an object | an object, which the move that hears it takes its inputs from |
-/// | `sign` | `request`, `keys` | the whole request to send: `method`, `path`, `headers`, `body` |
-/// | `verify` | `request`, `keys` | `ok`, `reason`, and `inputs_json`, a text that holds a JSON object |
+/// | `sign` | `request`, `keys`, `params` | the whole request to send: `method`, `path`, `headers`, `body` |
+/// | `verify` | `request`, `keys`, `params` | `ok`, `reason`, and `inputs_json`, a text that holds a JSON object |
 ///
 /// An envelope holds the values of keys, and so may a signed request. None of the types that can hold one
 /// has a `Show`, so no log line, failed assert or error can print it by accident.
@@ -42,6 +42,8 @@ pub enum ModuleError {
     UnknownModule { module: str },
     /// The module's file is not the one the automaton declares. It was not run.
     HashMismatch { module: str, declared: str },
+    /// Its source does not compile. `said` is the compiler's word on it.
+    NotBuilt { module: str, said: str },
     Timeout { module: str, after_ms: u64 },
     OutputTooLarge { module: str, max_bytes: u64 },
     ExecutionFailed { module: str, why: str },
@@ -57,6 +59,7 @@ pub fn ModuleError.message(e: ModuleError) -> str {
         .Timeout { module, after_ms } => "the module `$module` gave no answer in $after_ms ms",
         .OutputTooLarge { module, max_bytes } => "the module `$module` answered with more than $max_bytes bytes",
         .ExecutionFailed { module, why } => "the module `$module` failed: $why",
+        .NotBuilt { module, said } => "the module `$module` does not compile: $said",
         .BadResponse { module, why } => "the module `$module` gave an answer that can't be used: $why",
     }
 }
@@ -68,7 +71,7 @@ pub enum ModuleKind {
     @std.Json(rename: "verify") Verify,
 }
 
-/// Everything a module is told. `keys` keeps the order the automaton names them in.
+/// Everything a module is told. `keys` and `params` keep the order the automaton names them in.
 @derive(Eq, std.Json)
 pub struct RunnerEnvelope {
     pub kind: ModuleKind,
@@ -78,6 +81,8 @@ pub struct RunnerEnvelope {
     @std.Json(raw) pub input: str,
     pub request: Option<WireRequest>,
     pub keys: Map<str, str>,
+    /// What the door tells the module in the clear.
+    pub params: Map<str, str> = Map.new(),
 }
 
 pub fn RunnerEnvelope.encode(e: RunnerEnvelope) -> str { std.json.encode(e) }

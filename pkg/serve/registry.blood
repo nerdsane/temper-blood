@@ -15,7 +15,12 @@ priv struct Deployed {
     admit_ms: f64,
     proofs: Vec<ShownProof>,
     advisories: Vec<str>,
+    /// What a solver says of each rule for any values at all, on a node that asks one.
+    unbounded: Vec<ShownVerdict>,
 }
+
+@derive(std.Json)
+priv struct ShownVerdict { record: str, rule: str, proved: bool, said: str }
 
 @derive(std.Json)
 priv struct ShownProof {
@@ -33,7 +38,18 @@ priv struct ShownProof {
 priv struct ShownRule { name: str, kind: str, sentence: str, checked: u64, exhaustive: bool }
 
 @derive(std.Json)
-priv struct NotAdmitted { ok: bool = false, code: str, error: str, issues: Vec<Issue>, counterexample: Option<ShownRun> }
+priv struct NotAdmitted { ok: bool = false, code: str, error: str, issues: Vec<Issue>, counterexample: Option<ShownRun> = .None, smt_counterexample: Option<ShownCase> = .None }
+
+/// The values a solver found with which a move breaks a rule.
+@derive(std.Json)
+priv struct ShownCase {
+    record: str,
+    @std.Json(rename: "move")
+    move_name: str,
+    rule: str,
+    sentence: str,
+    model: str,
+}
 
 @derive(std.Json)
 priv struct Issue { code: str, message: str }
@@ -52,7 +68,18 @@ priv struct ShownStep {
     status: str,
 }
 
-priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64) -> Answer {
+priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64, smt: Vec<temper_admit.SmtRecordProof>) -> Answer {
+    let unbounded: Vec<ShownVerdict> = []
+    for p in smt {
+        for r in p.rules {
+            let said: str = match r.verdict {
+                .ProvedUnbounded { solver, obligations_proved, elapsed_ms } => "$solver proved it on $obligations_proved moves in $elapsed_ms ms",
+                .Counterexample { model, .. } => model.clone(),
+                .Unknown { reason } => reason.clone(),
+            }
+            unbounded.push(ShownVerdict { record: p.record_name.clone(), rule: r.name.clone(), proved: r.verdict is .ProvedUnbounded { .. }, said })
+        }
+    }
     let proofs = [ShownProof {
         record: p.record_name.clone(),
         states: p.states_explored,
@@ -76,6 +103,7 @@ priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64) -> Answer {
         admit_ms,
         proofs,
         advisories: a.advisories.clone(),
+        unbounded,
     }) }
 }
 
@@ -83,6 +111,7 @@ priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64) -> Answer {
 pub fn admit_error_text(e: temper_admit.AdmitError) -> str {
     match e {
         .Parse(p) => "line ${p.line}, column ${p.col}: ${p.message}",
+        .Modules(all) => std.text.join(all, "\n"),
         .PolicyIssues(issues) => std.text.join(["${i.code}: ${i.message}" for i in issues], "\n"),
         .TypeErrors(issues) => std.text.join(["${i.record_name}, ${i.place}: ${i.message}" for i in issues], "\n"),
         .EmptyPolicy => "the automaton has no policy statement, so nobody could do anything with it",
@@ -114,6 +143,7 @@ priv fn not_admitted(e: temper_admit.AdmitError) -> Answer {
     let stale = e is .Evolution(errors) && errors.any({ v => v is .StaleBaseVersion { .. } })
     let issues: Vec<Issue> = match e {
         .PolicyIssues(found) => [Issue { code: i.code.clone(), message: i.message.clone() } for i in found],
+        .Modules(found) => [Issue { code: "Module", message: why.clone() } for why in found],
         .TypeErrors(found) => [Issue { code: "TypeError", message: "${i.record_name}, ${i.place}: ${i.message}" } for i in found],
         _ => [],
     }
@@ -127,6 +157,7 @@ priv fn not_admitted(e: temper_admit.AdmitError) -> Answer {
     } else { .None }
     let code: str = match e {
         .Parse(_) => "Parse",
+        .Modules(_) => "Modules",
         .PolicyIssues(_) => "PolicyIssues",
         .TypeErrors(_) => "TypeErrors",
         .EmptyPolicy => "EmptyPolicy",
@@ -138,40 +169,174 @@ priv fn not_admitted(e: temper_admit.AdmitError) -> Answer {
     Answer { status: if stale { 409 } else { 422 }, body: std.json.encode(NotAdmitted { code, error, issues, counterexample: run }) }
 }
 
+/// The answer to an automaton whose modules can't be built.
+priv fn not_built(why: str) -> Answer {
+    Answer { status: 422, body: std.json.encode(NotAdmitted { code: "Modules", error: why.lines()[0].clone(), issues: [Issue { code: "Module", message: why.clone() }] }) }
+}
+
+/// The first rule that some values break, as a solver found them, with the answer that says so.
+fn first_break(proofs: Vec<temper_admit.SmtRecordProof>) -> Option<Answer> {
+    let issues: Vec<Issue> = []
+    let first: Option<ShownCase> = .None
+    for p in proofs {
+        for r in p.rules {
+            let .Counterexample { record_name, move_name, rule_name, sentence, model } = r.verdict else { continue }
+            issues.push(Issue { code: "SmtCounterexample", message: "`$move_name` of $record_name can break `$rule_name` with $model" })
+            if first.is_none() { first = .Some(ShownCase { record: record_name.clone(), move_name: move_name.clone(), rule: rule_name.clone(), sentence: sentence.clone(), model: model.clone() }) }
+        }
+    }
+    let .Some(found) = first else { return .None }
+    let error = "the rule ${found.rule} of ${found.record} can break: ${found.sentence}"
+    .Some(Answer { status: 422, body: std.json.encode(NotAdmitted { code: "SmtCounterexample", error, issues, smt_counterexample: .Some(found) }) })
+}
+
 /// Milliseconds since `start`, to the microsecond.
 pub fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
     ((std.sys.Clock.now() - start) / 1_000).to_f64() / 1_000.0
 }
 
-/// Admit an automaton that is new to the database and deploy it as version 1. The same one sent again gets the
-/// same answer.
-pub fn Engine.admit(mut e: Engine, source: str) -> Answer needs { Outside } {
+// ---- Deploying
+
+/// How an automaton is admitted that comes with these modules.
+priv fn admit_with(modules: Vec<temper_admit.ModuleSource>) -> temper_admit.AdmitConfig { temper_admit.AdmitConfig { modules: modules.clone(), ..temper_admit.AdmitConfig.default() } }
+
+/// The modules that came with an automaton as source, as its row in the registry has them.
+priv fn modules_of(row: temper_sqldb.Automaton) -> Vec<temper_admit.ModuleSource> {
+    let held: Map<str, str> = std.json.decode(row.modules) catch { std.json.Bad { .. } => return [] }
+    modules_in(.Some(held))
+}
+
+/// A body's `modules`, each source by its file's name, in the order of their names.
+priv fn modules_in(sent: Option<Map<str, str>>) -> Vec<temper_admit.ModuleSource> {
+    let .Some(all) = sent else { return [] }
+    let modules = [temper_admit.ModuleSource { file: file.clone(), source: source.clone() } for (file, source) in all.entries()]
+    modules.sort_by_key { m => m.file.clone() }
+    modules
+}
+
+/// A version that is admitted and has yet to be deployed. What else has to be so of it, a worker finds out
+/// meanwhile, because a build or a proof can take a minute.
+pub struct Candidate {
+    priv admitted: temper_admit.AdmittedApp,
+    priv admit_ms: f64,
+    /// What the registry gets if it is deployed, and the version that it replaces there.
+    priv row: temper_sqldb.Automaton,
+    priv was: Option<u64>,
+    /// The modules that this request brought, for whoever builds them.
+    priv sent: Vec<temper_admit.ModuleSource>,
+    /// What a solver found, or `.None` if nobody has asked one.
+    priv proofs: Option<Vec<temper_admit.SmtRecordProof>> = .None,
+}
+
+/// Admit an automaton that is new to the database and deploy it as version 1, unless a worker has to look at it
+/// first. The same one sent again gets the same answer.
+pub fn Engine.admit(mut e: Engine, source: str, modules: Vec<temper_admit.ModuleSource> = [], tenant: str = "") -> Answer needs { Outside } {
+    match e.consider(source, modules, tenant) { .Ok(c) => e.deploy(c), .Err(answer) => answer.clone() }
+}
+
+/// Deploy a source as the version after `base`, if that is still the current one. Only a caller the
+/// automaton's own policy lets propose and deploy may.
+pub fn Engine.evolve(mut e: Engine, name: str, base: u64, source: str, caller: Caller, modules: Vec<temper_admit.ModuleSource> = []) -> Answer needs { Outside } {
+    match e.consider_next(name, base, source, caller, modules) { .Ok(c) => e.deploy(c), .Err(answer) => answer.clone() }
+}
+
+/// Admit an automaton as version 1, of whichever tenant is named.
+pub fn Engine.consider(mut e: Engine, source: str, modules: Vec<temper_admit.ModuleSource>, tenant: str) -> Result<Candidate, Answer> needs { Outside } {
     let start = std.sys.Clock.now()
-    let admitted = match move temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) {
+    let admitted = match move temper_admit.admit_quint(source, 1, admit_with(modules)) {
         .Ok(a) => a,
-        .Err(why) => return not_admitted(why),
+        .Err(why) => return .Err(not_admitted(why)),
     }
     let admit_ms = ms_since(start)
-    e.deploy(admitted, admit_ms, source) catch { Turned { answer } => answer, why => e.answer_for(admitted.app.name, why) }
+    if (try temper_sqldb.schema_ddl(admitted.app, e.stores.backend.dialect())) is .Err(why) { return .Err(no_tables(why)) }
+    .Ok(e.candidate(admitted, admit_ms, source, tenant, .None, modules, modules))
 }
 
-priv fn Engine.deploy(mut e: Engine, admitted: temper_admit.AdmittedApp, admit_ms: f64, source: str) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+/// Admit a source as the version after `base`. A module that it names and that is not sent again stays as it was.
+pub fn Engine.consider_next(mut e: Engine, name: str, base: u64, source: str, caller: Caller, sent: Vec<temper_admit.ModuleSource>) -> Result<Candidate, Answer> needs { Outside } {
+    e.next_version(name, base, source, caller, sent) catch { Turned { answer } => .Err(answer), why => .Err(e.answer_for(name, why)) }
+}
+
+priv fn Engine.next_version(mut e: Engine, name: str, base: u64, source: str, caller: Caller, sent: Vec<temper_admit.ModuleSource>) -> Result<Candidate, Answer> needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(name)?
+    let old = e.loaded[i].admitted.clone()
+    let ctx = caller.ctx(0, "")
+    if temper_policy.decide_app_change(old.app, .AppPropose, ctx) is .Deny { reason } { return .Err(Answer.refuse(403, reason)) }
+    if temper_policy.decide_app_change(old.app, .AppDeploy, ctx) is .Deny { reason } { return .Err(Answer.refuse(403, reason)) }
+    let .Some(row) = e.stores.find(name)? else { return .Err(no_automaton(name)) }
+    let modules = sent.clone()
+    for m in modules_of(row) { if !sent.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
+    let start = std.sys.Clock.now()
+    let admitted = match move temper_admit.admit_evolution(old.app, source, base, admit_with(modules)) {
+        .Ok(a) => a,
+        .Err(why) => return .Err(not_admitted(why)),
+    }
+    let admit_ms = ms_since(start)
+    if admitted.app.name != name { return .Err(Answer.refuse(422, "the source is of the automaton `${admitted.app.name}`, not of `$name`")) }
+    if (try temper_sqldb.evolve_ddl(old.app, admitted.app, e.stores.backend.dialect())) is .Err(why) { return .Err(no_tables(why)) }
+    .Ok(e.candidate(admitted, admit_ms, source, row.tenant, .Some(old.app.version), modules, sent))
+}
+
+priv fn Engine.candidate(
+    mut e: Engine, admitted: temper_admit.AdmittedApp, admit_ms: f64, source: str, tenant: str, was: Option<u64>, modules: Vec<temper_admit.ModuleSource>, sent: Vec<temper_admit.ModuleSource>,
+) -> Candidate needs { std.sys.Clock } {
+    let row = temper_sqldb.Automaton {
+        name: admitted.app.name.clone(),
+        version: admitted.app.version,
+        bundle_hash: admitted.bundle_hash.clone(),
+        quint_source: source.clone(),
+        admitted_at: e.now().to_i64(),
+        tenant: tenant.clone(),
+        modules: object([(m.file.clone(), std.json.encode(m.source)) for m in modules]),
+    }
+    Candidate { admitted: admitted.clone(), admit_ms, row, was, sent: sent.clone() }
+}
+
+/// What a worker has to do before `c` can be deployed, if anything. The connection waiting on `id` brought it.
+pub fn Engine.to_prepare(e: Engine, c: Candidate, id: u64) -> Option<Job> {
+    if e.edges.solver.is_none() && (e.edges.compiler.is_none() || c.sent.is_empty()) { return .None }
+    let proof: Option<ProofAsk> = if e.edges.solver is .Some(solver) { .Some(ProofAsk { app: c.admitted.app.clone(), solver: solver.clone() }) } else { .None }
+    .Some(.Prepare { id, modules: c.sent.clone(), proof })
+}
+
+/// Deploy a version that a worker has looked at, or say why not.
+pub fn Engine.deploy_prepared(mut e: Engine, c: Candidate, said: Prepared) -> Answer needs { Outside } {
+    match said {
+        .Ready { proofs } => e.deploy(Candidate { proofs: .Some(proofs.clone()), ..c.clone() }),
+        .NotBuilt { why } => not_built(why),
+        .NotAsked { why } => Answer.retry(why),
+    }
+}
+
+/// Deploy a version, or say why not.
+pub fn Engine.deploy(mut e: Engine, c: Candidate) -> Answer needs { Outside } {
+    e.deploy_now(c) catch { Turned { answer } => answer, why => e.answer_for(c.admitted.app.name, why) }
+}
+
+priv fn Engine.deploy_now(mut e: Engine, c: Candidate) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let admitted = c.admitted
     let name = admitted.app.name
-    if (try temper_sqldb.schema_ddl(admitted.app, e.stores.backend.dialect())) is .Err(why) { return no_tables(why) }
+    // Nothing gets by a node that asks for proofs without one.
+    if e.edges.solver.is_some() && c.proofs.is_none() { return Answer.retry("no solver has looked at $name yet") }
+    let proofs = c.proofs ?? []
+    if first_break(proofs) is .Some(refused) { return refused }
+    if c.was is .Some(_) {
+        if !e.stores.put(c.row, c.was)? { return Answer.refuse(409, "StaleBaseVersion: another version of $name was deployed meanwhile") }
+        e.keep(admitted, modules_of(c.row))
+        return deployed(admitted, c.admit_ms, proofs)
+    }
     // Some disks take `Desk.db` and `desk.db` for one file, and a database may move to one.
     for a in e.stores.all()? { if a.name != name && std.text.eq_ignore_ascii_case(a.name, name) { return Answer.refuse(409, "the automaton ${a.name} is here already, and its name differs from $name only in its capitals") } }
-    if e.stores.put(row_of(admitted, source, e.now()), .None)? {
-        e.keep(admitted)
-        return deployed(admitted, admit_ms)
+    if e.stores.put(c.row, .None)? {
+        e.keep(admitted, modules_of(c.row))
+        return deployed(admitted, c.admit_ms, proofs)
     }
     let i = e.load(name)?
+    // A name is one automaton's, whichever tenant has it.
+    if e.stores.standing(name)? is .Some(row) && row.tenant != c.row.tenant { return Answer.refuse(409, "the name $name is taken") }
     let there = e.loaded[i].admitted
-    if there.app.version == 1 && there.bundle_hash == admitted.bundle_hash { return deployed(there, admit_ms) }
+    if there.app.version == 1 && there.bundle_hash == admitted.bundle_hash { return deployed(there, c.admit_ms, proofs) }
     Answer.refuse(409, "the automaton $name is here already, at version ${there.app.version}. Change it with POST /automatons/$name/evolve")
-}
-
-priv fn row_of(a: temper_admit.AdmittedApp, source: str, now_ms: u64) -> temper_sqldb.Automaton {
-    temper_sqldb.Automaton { name: a.app.name.clone(), version: a.app.version, bundle_hash: a.bundle_hash.clone(), quint_source: source.clone(), admitted_at: now_ms.to_i64() }
 }
 
 /// Why an automaton that is admitted can't have tables.
@@ -181,33 +346,44 @@ priv fn no_tables(why: temper_sqldb.SchemaError) -> Answer {
         .BadInitial { record, field } => "the value `initial` gives `$field` of $record can't be written into a table",
         .NotAdditive { errors } => std.text.join([evolve_error_text(v) for v in errors], "\n"),
     }
-    Answer { status: 422, body: std.json.encode(NotAdmitted { code: "NoTables", error, issues: [], counterexample: .None }) }
+    Answer { status: 422, body: std.json.encode(NotAdmitted { code: "NoTables", error, issues: [] }) }
 }
 
-/// Deploy a source as the version after `base`, if that is still the current one. Only a caller the
-/// automaton's own policy lets propose and deploy may.
-pub fn Engine.evolve(mut e: Engine, name: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } {
-    e.deploy_next(name, base, source, caller) catch { Turned { answer } => answer, why => e.answer_for(name, why) }
+// ---- Surfaces
+
+/// What a page is if whoever puts it there does not say.
+priv const PAGE_TYPE: str = "text/html; charset=utf-8"
+
+@derive(std.Json)
+priv struct SurfaceNow { ok: bool = true, automaton: str, surface_version: u64 }
+
+/// Put a page in place of the one the automaton shows. Only a caller who may deploy the automaton may, and the
+/// automaton itself stays as it is.
+pub fn Engine.put_surface(mut e: Engine, name: str, body: Vec<u8>, content_type: Option<str>, caller: Caller) -> Answer needs { Outside } {
+    try {
+        let i = e.load(name)?
+        if temper_policy.decide_app_change(e.loaded[i].admitted.app, .AppDeploy, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
+        let page = std.Vec.to_str(body) catch { std.Malformed { .. } => return Answer.refuse(400, "the surface is not UTF-8") }
+        // Postgres has no text with a zero byte.
+        if page.is_empty() || body.contains(0) { return Answer.refuse(400, "the surface is empty or has a zero byte") }
+        let kind = content_type ?? PAGE_TYPE
+        // Whoever asks for the page gets this among the headers.
+        if !fits_header(kind) { return bad_option("Content-Type", "`Content-Type` has a character that can't go in a header") }
+        let .Some(version) = e.stores.put_surface(name, page, kind, e.now().to_i64())? else { return no_automaton(name) }
+        Answer { status: 200, body: std.json.encode(SurfaceNow { automaton: name.clone(), surface_version: version }) }
+    } catch { Turned { answer } => answer, why => e.answer_for(name, why) }
 }
 
-priv fn Engine.deploy_next(mut e: Engine, name: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
-    let i = e.load(name)?
-    let old = e.loaded[i].admitted.clone()
-    let ctx = caller.ctx(0, "")
-    if temper_policy.decide_app_change(old.app, .AppPropose, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
-    if temper_policy.decide_app_change(old.app, .AppDeploy, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
-    let start = std.sys.Clock.now()
-    let admitted = match move temper_admit.admit_evolution(old.app, source, base, temper_admit.AdmitConfig.default()) {
-        .Ok(a) => a,
-        .Err(why) => return not_admitted(why),
-    }
-    let admit_ms = ms_since(start)
-    if admitted.app.name != name { return Answer.refuse(422, "the source is of the automaton `${admitted.app.name}`, not of `$name`") }
-    if (try temper_sqldb.evolve_ddl(old.app, admitted.app, e.stores.backend.dialect())) is .Err(why) { return no_tables(why) }
-    if !e.stores.put(row_of(admitted, source, e.now()), .Some(old.app.version))? { return Answer.refuse(409, "StaleBaseVersion: another version of $name was deployed meanwhile") }
-    e.keep(admitted)
-    deployed(admitted, admit_ms)
+/// The page the automaton shows. Anyone may ask for it, as for its sheet.
+pub fn Engine.surface(mut e: Engine, name: str) -> Result<temper_sqldb.Surface, Answer> needs { Outside } {
+    try {
+        let _ = e.load(name)?
+        let .Some(page) = e.stores.surface(name)? else { return .Err(Answer.refuse(404, "the automaton $name shows no surface yet")) }
+        .Ok(page)
+    } catch { Turned { answer } => .Err(answer), why => .Err(e.answer_for(name, why)) }
 }
+
+// ---- Retiring
 
 @derive(std.Json)
 priv struct RetiredNow { ok: bool = true, app: str, version: u64, retired: bool = true }

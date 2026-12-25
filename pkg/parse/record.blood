@@ -109,6 +109,15 @@ priv fn type_inside(
         let key_ty = type_inside(file, home, status_name, key, inner)?
         return .TMap(key_ty, type_inside(file, home, status_name, value, inner)?)
     }
+    if shape(file, id) is .Record { base, entries } && base.is_none() {
+        let fields: Vec<temper_ir.FieldDecl> = []
+        let taken: Vec<str> = []
+        for e in entries {
+            claim(mut taken, e.name, e.pos, "field")?
+            fields.push(temper_ir.FieldDecl { name: e.name.clone(), ty: type_inside(file, home, status_name, e.value, inner)? })
+        }
+        return .TRecord(fields)
+    }
     let name = name_at(file, id, "a type a field can have")?
     match name {
         "int" => .TInt,
@@ -117,6 +126,7 @@ priv fn type_inside(
         "User" => .TUser,
         "Time" => .TTime,
         "Millis" => .TMillis,
+        "Blob" => .TBlob,
         "Id" => .TId(""),
         _ if name == status_name => .TStatus,
         _ => {
@@ -125,7 +135,6 @@ priv fn type_inside(
             if !(d.kind is .Type) { fail wrong(pos, "unknown type `$name`") }
             // `type ShowId = Id` is an id of a `Show`.
             if is_name(file, d.body, "Id") && d.name.ends_with("Id") { return .TId(d.name[0..d.name.len() - 2].clone()) }
-            if shape(file, d.body) is .Record { .. } { fail wrong(pos, "a field can't hold a record, and `$name` is one") }
             if shape(file, d.body) is .Sum(_) { return sum_inside(file, f, inner)? }
             type_inside(file, f.home, "", d.body, inner)?
         },
@@ -257,15 +266,20 @@ priv fn declare_timers(file: File, module: Module, mut record: temper_ir.RecordI
         let name = text_at(file, need(file, id, entries, "name")?)?
         claim(mut taken, name, pos_of(file, id), "timer")?
         let when = need(file, id, entries, "when")?
+        let timer = temper_ir.TimerDecl { name: name.clone(), fires: "" }
         let ms: u64 = if arg_of(file, when, "WaitFor") is .Some(length) {
             duration_at(file, length)?.to_u64()
+        } else if arg_of(file, when, "CronAt") is .Some(cron) {
+            timer.when = cron_at(file, cron)?
+            0
         } else if is_name(file, when, "WaitFromRecord") && decl_of(module, "${name}_wait").is_some() {
             0
         } else {
-            fail wrong(pos_of(file, when), "the timer `$name` can only wait a set time, as `WaitFor(seconds(5))`, or with `pure def ${name}_wait(t: Row): Millis` a time its record gives, as `WaitFromRecord`")
+            fail wrong(pos_of(file, when), "the timer `$name` can only wait a set time, as `WaitFor(seconds(5))`, follow a schedule, as `CronAt({ schedule: \"0 4 * * *\", zone: \"UTC\" })`, or with `pure def ${name}_wait(t: Row): Millis` wait a time its record gives, as `WaitFromRecord`")
         }
-        waits.push(Wait { timer: name.clone(), ms })
-        record.timers.push(temper_ir.TimerDecl { name, fires: move_at(file, record, need(file, id, entries, "fires")?)? })
+        waits.push(Wait { timer: name, ms })
+        timer.fires = move_at(file, record, need(file, id, entries, "fires")?)?
+        record.timers.push(timer)
     }
     for id in listed(file, module, "status_timers")? {
         let entries = settings(file, id, "a status timer", ["name", "while_in", "after", "fires"])?
@@ -279,6 +293,18 @@ priv fn declare_timers(file: File, module: Module, mut record: temper_ir.RecordI
         })
     }
     waits
+}
+
+/// The schedule at `id`, which comes round in UTC. No zone's rules are kept here, so no other is known.
+priv fn cron_at(file: File, id: NodeId) -> temper_ir.TimerWhen fails { ParseError } {
+    let entries = settings(file, id, "`CronAt`", ["schedule", "zone"])?
+    let schedule_at = need(file, id, entries, "schedule")?
+    let schedule = text_at(file, schedule_at)?
+    if temper_ir.cron_trouble(schedule) is .Some(why) { fail wrong(pos_of(file, schedule_at), why) }
+    let zone_at = need(file, id, entries, "zone")?
+    let zone = text_at(file, zone_at)?
+    if zone != "UTC" { fail wrong(pos_of(file, zone_at), "a schedule's zone is `UTC`, and `$zone` is not known here") }
+    .CronAt { schedule, zone }
 }
 
 /// The move of `record` named by the text at `id`.
@@ -395,6 +421,7 @@ priv fn constant(at: Constants, ty: temper_ir.FieldType, id: NodeId) -> temper_i
         .TStr => .VStr(text_at(file, id)?),
         .TId(_) => .VId(text_at(file, id)?),
         .TUser => .VUser(text_at(file, id)?),
+        .TBlob => fail wrong(pos, "a file comes with a request, and can't be written here"),
         .TStatus => .VStatus(status_at(file, at.record, id)?),
         .TTime => .VTime(whole_number(file, id) ?? fail wrong(pos, "expected a time in milliseconds")),
         .TInt => .VInt(whole_number(file, id) ?? fail wrong(pos, "expected a whole number")),
@@ -424,6 +451,12 @@ priv fn constant(at: Constants, ty: temper_ir.FieldType, id: NodeId) -> temper_i
                 }
             }
             fail wrong(pos, "expected a `$sum`")
+        },
+        .TRecord(fields) => {
+            let entries = settings(file, id, "a record", [f.name.clone() for f in fields])?
+            let held: Vec<temper_ir.FieldVal> = []
+            for f in fields { held.push(temper_ir.FieldVal { name: f.name.clone(), value: constant(at, f.ty, need(file, id, entries, f.name)?)? }) }
+            temper_ir.Value.record(held)
         },
     }
 }

@@ -1,17 +1,20 @@
 /// The workers that wait for the world outside, so that the loop in `server.blood` never does.
 ///
 /// The loop hands a worker one job at a time, and the worker's answer wakes the loop. Only the loop
-/// touches the engine. A worker writes no record, so one that hangs costs the node a worker and nothing else. Jobs that no worker is free for wait in the loop, where they can still be
-/// dropped.
+/// touches the engine. A worker writes no record, so one that hangs costs the node a worker and nothing else. Jobs
+/// that no worker is free for wait in the loop, where they can still be dropped.
 ///
 /// The channels between the two are the caller's, because a task may look at a channel and not at what
 /// holds one.
 namespace temper_serve
 
-/// How many requests through doors, and how many modules, one node has under way at most. Each has its
-/// own share of the workers, so that slow doors never keep a webhook from being checked.
+/// How many requests through doors, how many modules, and how many notices to webhooks one node has under way
+/// at most. Each has its own share of the workers, so that slow doors never keep a request from being checked.
 priv const CALLERS: u64 = 16
 priv const RUNNERS: u64 = 4
+priv const TELLERS: u64 = 4
+/// A build or a proof takes seconds of a whole processor.
+priv const BUILDERS: u64 = 1
 
 /// What a worker is asked to do. It may hold keys, so it has no `Show`.
 pub enum Job {
@@ -19,6 +22,22 @@ pub enum Job {
     Run { run: ModuleRun },
     /// Check a request that the connection waiting on `id` has brought.
     Verify { id: u64, check: Check },
+    Tell { telling: Telling },
+    /// Get ready what the connection waiting on `id` would deploy.
+    Prepare { id: u64, modules: Vec<temper_admit.ModuleSource>, proof: Option<ProofAsk> },
+}
+
+/// Have the solver at `solver` look for any values at all that break a rule of `app`.
+pub struct ProofAsk { pub app: temper_ir.AppIr, pub solver: str }
+
+/// What came of getting an automaton ready.
+@derive(Eq, Show)
+pub enum Prepared {
+    /// Its modules are built. `proofs` has what a solver found, if one was to be asked.
+    Ready { proofs: Vec<temper_admit.SmtRecordProof> },
+    NotBuilt { why: str },
+    /// The solver gave no answer that could be read, so nobody knows.
+    NotAsked { why: str },
 }
 
 /// A job, and when its time is up by the clock that only goes forward.
@@ -28,6 +47,9 @@ pub enum Finished {
     /// What came of an effect, for `Engine.settle`.
     Settled { app: str, effect: temper_sqldb.Effect, outcome: Outcome, answer: str, trouble: Option<str> },
     Verified { id: u64, check: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError> },
+    /// What came of a notice, for `Engine.told`.
+    Told { telling: Telling, why: Option<str> },
+    Prepared { id: u64, said: Prepared },
 }
 
 /// What a worker's job needs from the system.
@@ -38,7 +60,7 @@ pub bundle Abroad = { Outside, std.sys.Process, std.sys.TlsRoots }
 pub fn do_jobs(jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, bell: std.sys.Waker, runner: temper_modules.RunnerConfig) needs { Abroad, std.tasks.Tasks } {
     scope {
         let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..CALLERS + RUNNERS { hands.push_linear(fork { take_jobs(jobs, done, bell, runner) }) }
+        for _ in 0..CALLERS + RUNNERS + TELLERS + BUILDERS { hands.push_linear(fork { take_jobs(jobs, done, bell, runner) }) }
         Vec.drain_with(move hands) { move hand => std.tasks.Task.join_ok(move hand) }
     }
 }
@@ -57,17 +79,63 @@ priv fn carry_out(runner: temper_modules.RunnerConfig, order: Order) -> Finished
     match order.job {
         .Call { call } => make_call(runner, call, order.until_ms),
         .Run { run } => {
-            let made = try temper_modules.run_pure(within(runner, left_ms(order.until_ms)), run.decl, run.effect.inputs)
+            let made = try {
+                let until_ms = order.until_ms + built(runner, run.decl)?
+                temper_modules.run_pure(within(runner, left_ms(until_ms)), run.decl, run.effect.inputs)?
+            }
             match made {
                 .Ok(out) => .Settled { app: run.app.clone(), effect: run.effect.clone(), outcome: .Applied, answer: out.output_json.clone(), trouble: .None },
                 .Err(e) => run_failed(run, e.message()),
             }
         },
         .Verify { id, check } => {
-            let verdict = try temper_modules.run_verifying(within(runner, left_ms(order.until_ms)), check.decl, check.request, check.keys)
+            let verdict = try {
+                let until_ms = order.until_ms + built(runner, check.decl)?
+                temper_modules.run_verifying(within(runner, left_ms(until_ms)), check.decl, check.request, check.keys, check.params)?
+            }
             .Verified { id, check: check.clone(), verdict }
         },
+        .Prepare { id, modules, proof } => .Prepared { id, said: prepare(runner, modules, proof) },
+        .Tell { telling } => .Told { telling: telling.clone(), why: tell_address(telling, left_ms(order.until_ms)) },
     }
+}
+
+/// Build a module that comes as source, if no worker of this node has. Gives back how many milliseconds that
+/// took, which are not the module's own.
+priv fn built(runner: temper_modules.RunnerConfig, decl: temper_ir.ModuleDecl) -> u64 needs { Abroad } fails { temper_modules.ModuleError } {
+    let start = elapsed_ms()
+    if runner is .Process { wasm_dir, compiler: .Some(compiler), .. } { temper_modules.build_module(compiler, wasm_dir, decl)? }
+    elapsed_ms() - start
+}
+
+/// Build these modules and have a solver look at the automaton, as far as either is asked for.
+priv fn prepare(runner: temper_modules.RunnerConfig, modules: Vec<temper_admit.ModuleSource>, proof: Option<ProofAsk>) -> Prepared needs { Abroad } {
+    // A proof is the cheaper of the two to do in vain.
+    let proofs: Vec<temper_admit.SmtRecordProof> = []
+    if proof is .Some(ask) {
+        match temper_admit.verify_smt(ask.app, ask.solver) {
+            .Ok(all) => { proofs = all.clone() },
+            .Err(why) => return .NotAsked { why: "${ask.solver} could not be asked: $why" },
+        }
+        if first_break(proofs).is_some() { return .Ready { proofs } }
+    }
+    if build_all(runner, modules) is .Some(why) { return .NotBuilt { why } }
+    .Ready { proofs }
+}
+
+/// Build these modules, and say why one of them can't be.
+priv fn build_all(runner: temper_modules.RunnerConfig, modules: Vec<temper_admit.ModuleSource>) -> Option<str> needs { Abroad } {
+    let .Process { wasm_dir, compiler: .Some(compiler), .. } = runner else { return .None }
+    for m in modules {
+        let decl = temper_ir.ModuleDecl { name: m.file.replace(".blood", ""), source_hash: temper_ir.module_hash(m.source), form: .Pure }
+        temper_modules.keep_source(wasm_dir, decl, m.source) catch { std.sys.IoError { .. } => return .Some("the directory of modules can't be written") }
+        temper_modules.build_module(compiler, wasm_dir, decl) catch { e => {
+            // Its automaton is refused, so nobody asks for it again.
+            std.sys.Fs.remove(temper_modules.source_path(wasm_dir, decl)) ?? ()
+            return .Some(e.message())
+        } }
+    }
+    .None
 }
 
 priv fn left_ms(until_ms: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_sub(until_ms, elapsed_ms()) }
@@ -80,16 +148,18 @@ priv fn run_failed(run: ModuleRun, why: str) -> Finished {
 priv fn within(runner: temper_modules.RunnerConfig, ms: u64) -> temper_modules.RunnerConfig {
     match runner {
         .Disabled => .Disabled,
-        .Process { cmd, wasm_dir, timeout_ms, max_output_bytes } => .Process { cmd: cmd.clone(), wasm_dir: wasm_dir.clone(), timeout_ms: std.num.min(timeout_ms, ms), max_output_bytes },
+        .Process { cmd, wasm_dir, timeout_ms, max_output_bytes, compiler } => .Process { cmd: cmd.clone(), wasm_dir: wasm_dir.clone(), timeout_ms: std.num.min(timeout_ms, ms), max_output_bytes, compiler: compiler.clone() },
         .Http { host, port, path, timeout_ms, max_output_bytes } => .Http { host: host.clone(), port, path: path.clone(), timeout_ms: std.num.min(timeout_ms, ms), max_output_bytes },
     }
 }
 
 /// Have the request signed if its door wants that, send it, and say what came of it.
-priv fn make_call(runner: temper_modules.RunnerConfig, call: Outbound, until_ms: u64) -> Finished needs { Abroad } {
+priv fn make_call(runner: temper_modules.RunnerConfig, call: Outbound, end_ms: u64) -> Finished needs { Abroad } {
+    let until_ms = end_ms
     let request = call.request.clone()
     if call.signer is .Some(signer) {
-        let signed = temper_modules.run_signing(within(runner, left_ms(until_ms)), signer.decl, call.request, signer.keys) catch { e =>
+        until_ms += built(runner, signer.decl) catch { e => return ended(call, .Failed, "{}", .Some(e.message())) }
+        let signed = temper_modules.run_signing(within(runner, left_ms(until_ms)), signer.decl, call.request, signer.keys, signer.params) catch { e =>
             // Nothing has been sent.
             return ended(call, .Failed, "{}", .Some(e.message()))
         }
@@ -132,17 +202,32 @@ pub struct Backlog { priv waiting: Vec<Order>, priv busy: Vec<Tag> }
 
 /// Which job a worker has.
 @derive(Eq)
-priv enum Tag { Effect { name: str, is_call: bool }, Knocked { id: u64 } }
+priv enum Tag { Effect { name: str, is_call: bool }, Knocked { id: u64 }, Notice { name: str }, Deploy { id: u64 } }
+
+/// The workers that do one kind of job.
+@derive(Copy, Eq)
+priv enum Share { Callers, Runners, Tellers, Builders }
 
 priv fn Job.tag(j: Job) -> Tag {
     match j {
         .Call { call } => .Effect { name: effect_name(call.app, call.effect), is_call: true },
         .Run { run } => .Effect { name: effect_name(run.app, run.effect), is_call: false },
         .Verify { id, .. } => .Knocked { id },
+        .Tell { telling } => .Notice { name: telling.name() },
+        .Prepare { id, .. } => .Deploy { id },
     }
 }
 
-priv fn Tag.is_call(t: Tag) -> bool { t is .Effect { is_call: true, .. } }
+priv fn Tag.share(t: Tag) -> Share {
+    match t {
+        .Effect { is_call: true, .. } => .Callers,
+        .Notice { .. } => .Tellers,
+        .Deploy { .. } => .Builders,
+        _ => .Runners,
+    }
+}
+
+priv fn Share.size(s: Share) -> u64 { match s { .Callers => CALLERS, .Runners => RUNNERS, .Tellers => TELLERS, .Builders => BUILDERS } }
 
 pub fn Backlog.new() -> Backlog { Backlog { waiting: [], busy: [] } }
 
@@ -163,9 +248,12 @@ pub struct Room { pub calls: u64, pub runs: u64 }
 pub fn Room.all() -> Room { Room { calls: CALLERS, runs: RUNNERS } }
 
 pub fn Backlog.room(b: Backlog) -> Room {
-    let calls = b.busy.filter({ t => t.is_call() }).len() + b.waiting.filter({ o => o.job is .Call { .. } }).len()
-    let runs = b.busy.len() + b.waiting.len() - calls
-    Room { calls: std.u64.saturating_sub(CALLERS, calls), runs: std.u64.saturating_sub(RUNNERS, runs) }
+    Room { calls: b.free(.Callers), runs: b.free(.Runners) }
+}
+
+priv fn Backlog.free(b: Backlog, share: Share) -> u64 {
+    let taken = b.busy.filter({ t => t.share() == share }).len() + b.waiting.filter({ o => o.job.tag().share() == share }).len()
+    std.u64.saturating_sub(share.size(), taken)
 }
 
 /// Drop the jobs of an automaton that is retired. Those that a worker has go on, and nobody hears their end.
@@ -175,6 +263,8 @@ pub fn Backlog.drop_app(mut b: Backlog, app: str) {
         .Run { run } => run.app != app,
         // Its connection still waits to hear that the automaton is gone.
         .Verify { .. } => true,
+        .Tell { telling } => telling.app != app,
+        .Prepare { .. } => true,
     } }
 }
 
@@ -182,14 +272,11 @@ pub fn Backlog.drop_app(mut b: Backlog, app: str) {
 pub fn Backlog.hand_out(mut b: Backlog, jobs: std.sync.Channel<Order>) -> Vec<Order> needs { std.sys.Clock } {
     let now = elapsed_ms()
     let late: Vec<Order> = []
-    let calls = b.busy.filter({ t => t.is_call() }).len()
-    let modules = b.busy.len() - calls
     for order in move std.mem.replace(mut b.waiting, []) {
         let tag = order.job.tag()
-        let is_call = tag.is_call()
+        let share = tag.share()
         if now >= order.until_ms { late.push(order); continue }
-        if if is_call { calls >= CALLERS } else { modules >= RUNNERS } { b.waiting.push(order); continue }
-        if is_call { calls += 1 } else { modules += 1 }
+        if b.busy.filter({ t => t.share() == share }).len() >= share.size() { b.waiting.push(order); continue }
         b.busy.push(tag)
         // It has room for any number, and it is open for as long as the loop runs.
         let _ = jobs.send(order).is_ok()
@@ -204,6 +291,8 @@ pub fn Backlog.collect(mut b: Backlog, finished: std.sync.Channel<Finished>) -> 
         b.busy.retain { t => match (t, done) {
             (.Effect { name, .. }, .Settled { app, effect, .. }) => name != effect_name(app, effect),
             (.Knocked { id }, .Verified { id: its, .. }) => id != its,
+            (.Notice { name }, .Told { telling, .. }) => name != telling.name(),
+            (.Deploy { id }, .Prepared { id: its, .. }) => id != its,
             _ => true,
         } }
         all.push(done)

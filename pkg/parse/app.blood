@@ -112,7 +112,7 @@ priv fn lower_record_decl(
         let site = site_in(file, app, record, home)
         let place = bind(mut b, site.place, params[0].name, .Role(.Row))
         let wait = lower_expr(seeing(site, place), mut b, d.body)?
-        app.records[r].timers[t].wait = .Some(wait)
+        app.records[r].timers[t].when = .WaitFromRecord(wait)
         return
     }
     if lower_rule(file, app, home, d, mut b)? is .Some(rule) {

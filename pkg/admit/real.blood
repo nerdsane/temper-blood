@@ -1,0 +1,165 @@
+namespace temper_admit
+
+// A record's own walk lets a timer, an intent, an answer or a message come at any time, and a message
+// say anything. What holds then always holds. A rule that breaks then may still hold of what the
+// automaton does, since nothing may ever send that message. So a broken rule is looked for again in the
+// runs where something set off every move, and only a run like that refuses an automaton.
+
+/// The rounds of walks, each with the messages the round before it sent.
+priv const ROUNDS: u64 = 12
+
+/// How many different messages to one move are tried.
+priv const MESSAGES_PER_MOVE: u64 = 64
+
+/// What a walk of real runs knows of the other records.
+priv struct Real {
+    /// The inputs that some record sends a move, by the record and the move as `Task.close`.
+    priv messages: Map<str, Vec<Vec<temper_ir.FieldVal>>>,
+    /// The inputs that what they carry can matter to, as `Task.close.by`.
+    priv wanted: Set<str>,
+    /// Whether another automaton may send anything too.
+    priv open: bool,
+}
+
+/// One message a walk saw sent.
+priv struct Sent { priv to: str, priv record: str, priv inputs: Vec<temper_ir.FieldVal> }
+
+/// Looks for a real run that breaks a rule of the records in `broken`, and gives their proofs over the
+/// real runs if there is none.
+priv fn prove_by_real_runs(
+    app: temper_ir.AppIr, broken: Vec<Counterexample>, config: AdmitConfig, mut advisories: Vec<str>,
+) -> Vec<RecordProof> fails { AdmitError } {
+    let known = Real {
+        messages: Map.new(),
+        wanted: carried_far(app),
+        open: app.statements.any { s => s.decide is .Permit && s.who is .CallerApp },
+    }
+    let involved = senders_to(app, [c.record_name.clone() for c in broken])
+    let again = involved.clone()
+    let proofs: Map<str, RecordProof> = Map.new()
+    let notes: Map<str, Vec<str>> = Map.new()
+    let rounds: u64 = 0
+    while !again.is_empty() && rounds < ROUNDS {
+        rounds += 1
+        let sent: Vec<Sent> = []
+        let real: Option<Real> = .Some(known.clone())
+        for name in again {
+            let .Some(rec) = app.find_record(name) else { continue }
+            let its: Vec<str> = []
+            proofs.insert(name.clone(), walk_record(app, rec, config, real, mut its, mut sent)?)
+            notes.insert(name.clone(), its)
+        }
+        again = []
+        for s in sent {
+            let have = known.messages.get_cloned(s.to) ?? []
+            if have.len() >= MESSAGES_PER_MOVE || have.contains(s.inputs) { continue }
+            have.push(s.inputs.clone())
+            known.messages.insert(s.to.clone(), have)
+            if involved.contains(s.record) && !again.contains(s.record) { again.push(s.record.clone()) }
+        }
+    }
+    for c in broken {
+        advisories.push("${c.record_name}: the rule ${c.rule_name} would break if ${unsent_of(c)} came with what no run that was tried sends it. The server refuses a move that breaks a rule.")
+        for note in notes.get_cloned(c.record_name) ?? [] { advisories.push(note.clone()) }
+    }
+    let out: Vec<RecordProof> = []
+    for c in broken { if proofs.lookup(c.record_name) is .Some(p) { out.push(p) } }
+    out
+}
+
+/// The last move of the run in `c` that was not asked for, which is what makes the run unlikely.
+priv fn unsent_of(c: Counterexample) -> str {
+    let last = "a move"
+    for s in c.trace { if !(s.cause is .ByRequest) { last = "`${s.move_name}`" } }
+    last
+}
+
+/// `records` and every record type whose messages can lead to a move of one of them.
+priv fn senders_to(app: temper_ir.AppIr, move records: Vec<str>) -> Vec<str> {
+    loop {
+        let known = records.len()
+        for r in app.records {
+            if records.contains(r.name) { continue }
+            if r.moves.any({ m => m.follow.any({ f => reaches(f, records) }) }) { records.push(r.name.clone()) }
+        }
+        if records.len() == known { return records }
+    }
+}
+
+priv fn reaches(f: temper_ir.FollowOn, records: Vec<str>) -> bool {
+    match f {
+        .SendToRecord { target_record, .. } => records.contains(target_record),
+        .If { then_f, else_f, .. } => then_f.any({ g => reaches(g, records) }) || else_f.any({ g => reaches(g, records) }),
+        _ => false,
+    }
+}
+
+/// The inputs whose value can matter, here or in a record that they are sent on to.
+priv fn carried_far(app: temper_ir.AppIr) -> Set<str> {
+    let wanted = Set.new<str>()
+    loop {
+        let known = wanted.len()
+        for rec in app.records {
+            let reads = reads_of_record(app, rec, wanted)
+            for m in 0..rec.moves.len() {
+                for name in reads[m].inputs.items_view() { wanted.insert("${rec.name}.${rec.moves[m].name}.$name") }
+            }
+        }
+        if wanted.len() == known { return wanted }
+    }
+}
+
+/// Whether something has set off a move with `cause` by the time the record is as `old` says. A message
+/// is asked about apart, since what it says counts too.
+priv fn set_off(real: Option<Real>, owed: Vec<str>, cause: temper_ir.Cause, move_name: str) -> bool {
+    let .Some(known) = real else { return true }
+    match cause {
+        .ByRequest => true,
+        .ByTimer => owed.contains("timer/$move_name"),
+        .ByIntent => owed.contains("intent/$move_name"),
+        .ByEffectAnswer => owed.contains("answer/$move_name"),
+        .ByMessage => known.open,
+    }
+}
+
+/// What `done` sets off in its own record, added to what was. A timer that is cancelled stays, as one
+/// that fires just before would.
+priv fn owed_after(owed: Vec<str>, done: temper_step.StepOutcome) -> Vec<str> {
+    let all = owed.clone()
+    for t in done.arm_status_timers { add_owed(mut all, "timer/${t.fires}") }
+    for f in done.follow {
+        match f {
+            .Intent { move_name, .. } => add_owed(mut all, "intent/$move_name"),
+            .ArmTimer { fires, .. } => add_owed(mut all, "timer/$fires"),
+            .CancelTimer { .. } => {},
+            .SendToRecord { paths, .. } | .SendToApp { paths, .. } | .CallOutside { paths, .. } | .RunModule { paths, .. } => {
+                for names in [paths.applied.clone(), paths.failed.clone(), paths.unknown.clone(), paths.refused.clone()] {
+                    for name in names { add_owed(mut all, "answer/$name") }
+                }
+            },
+        }
+    }
+    all.sort()
+    all
+}
+
+priv fn add_owed(mut all: Vec<str>, move what: str) { if !all.contains(what) { all.push(what) } }
+
+/// Adds the messages `done` sends to records of this automaton, each with every input its move takes.
+priv fn add_sent(app: temper_ir.AppIr, done: temper_step.StepOutcome, mut sent: Vec<Sent>) {
+    for f in done.follow {
+        let .SendToRecord { target_record, move_name, inputs, .. } = f else { continue }
+        let to = "$target_record.$move_name"
+        let .Some(rec) = app.find_record(target_record) else { continue }
+        let .Some(mv) = rec.find_move(move_name) else { continue }
+        let whole = [
+            temper_ir.FieldVal { name: d.name.clone(), value: value_named(inputs, d.name) } for d in mv.inputs
+        ]
+        if !sent.any({ s => s.to == to && s.inputs == whole }) { sent.push(Sent { to, record: target_record.clone(), inputs: whole }) }
+    }
+}
+
+priv fn value_named(given: Vec<temper_ir.FieldVal>, name: str) -> temper_ir.Value {
+    for v in given { if v.name == name { return v.value.clone() } }
+    .VNone
+}

@@ -62,24 +62,38 @@ pub fn SqliteAppStore.apply_move(
     file_run<MoveReceipt>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_move<StoreError>(here, call, { q => ask_file(mut db, q)? }) })?
 }
 
-/// The record as `ctx` may see it.
-pub fn SqliteAppStore.read_record(mut s: SqliteAppStore, record_name: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Fs } fails { StoreError } {
+/// The record as `ctx` may see it, and every caller in `also`.
+pub fn SqliteAppStore.read_record(mut s: SqliteAppStore, record_name: str, id: str, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> RecordView needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
-    file_run<RecordView>(mut s.db, "BEGIN", { mut db => try run_read<StoreError>(here, record_name, id, ctx, { q => ask_file(mut db, q)? }) })?
+    file_run<RecordView>(mut s.db, "BEGIN", { mut db => try run_read<StoreError>(here, record_name, id, readers(ctx, also), { q => ask_file(mut db, q)? }) })?
 }
 
-/// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`.
+/// Make the one move of record `id` that takes a file, with these bytes. The file is kept if the move is made.
+pub fn SqliteAppStore.upload(mut s: SqliteAppStore, record_name: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, idempotency_key: Option<str>) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    let call = here.upload_call(record_name, id, body, ctx, idempotency_key)?
+    file_run<MoveReceipt>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_move<StoreError>(here, call, { q => ask_file(mut db, q)? }) })?
+}
+
+/// The file the record holds, for a caller who may read it.
+pub fn SqliteAppStore.read_file(mut s: SqliteAppStore, record_name: str, id: str, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> StoredFile needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<StoredFile>(mut s.db, "BEGIN", { mut db => try run_file<StoreError>(here, record_name, id, readers(ctx, also), { q => ask_file(mut db, q)? }) })?
+}
+
+/// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`. Without a cursor
+/// it starts `skip` records further on.
 pub fn SqliteAppStore.list_records(
-    mut s: SqliteAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
+    mut s: SqliteAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = [], skip: u64 = 0,
 ) -> ListPage needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
-    file_run<ListPage>(mut s.db, "BEGIN", { mut db => try run_list<StoreError>(here, record_name, filter, orderby, top, cursor, ctx, { q => ask_file(mut db, q)? }) })?
+    file_run<ListPage>(mut s.db, "BEGIN", { mut db => try run_list<StoreError>(here, record_name, filter, orderby, top, skip, cursor, readers(ctx, also), { q => ask_file(mut db, q)? }) })?
 }
 
 /// The record's last `top` moves, and whether its whole log is as it was written.
-pub fn SqliteAppStore.read_history(mut s: SqliteAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Fs } fails { StoreError } {
+pub fn SqliteAppStore.read_history(mut s: SqliteAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> History needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
-    file_run<History>(mut s.db, "BEGIN", { mut db => try run_history<StoreError>(here, record_name, id, top, ctx, { q => ask_file(mut db, q)? }) })?
+    file_run<History>(mut s.db, "BEGIN", { mut db => try run_history<StoreError>(here, record_name, id, top, readers(ctx, also), { q => ask_file(mut db, q)? }) })?
 }
 
 /// What the record still waits for.
@@ -112,7 +126,7 @@ pub fn SqliteAppStore.claim_outbox(mut s: SqliteAppStore, kinds: Vec<EffectKind>
     file_run<Vec<Effect>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_claim<StoreError>(here, kinds, top, now_ms, hold_ms, { q => ask_file(mut db, q)? }) })?
 }
 
-/// Carry out an `Intent` or a `SendToRecord`. `.None` if that was done before.
+/// Carry out an `Intent`, a `SendToRecord` or a `MakeIfMissing`. `.None` if that was done before.
 pub fn SqliteAppStore.carry_out(mut s: SqliteAppStore, effect: Effect, now_ms: i64) -> Option<Worked> needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
     file_run<Option<Worked>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_effect<StoreError>(here, effect, .None, now_ms, { q => ask_file(mut db, q)? }) })?
@@ -125,6 +139,36 @@ pub fn SqliteAppStore.complete_outbox(
 ) -> Option<Worked> needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
     file_run<Option<Worked>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_effect<StoreError>(here, effect, .Some(moves.clone()), now_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// The addresses that hear of the automaton's moves.
+pub fn SqliteAppStore.webhooks(mut s: SqliteAppStore) -> Vec<Webhook> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<Webhook>>(mut s.db, "BEGIN", { mut db => try run_webhooks<StoreError>(here, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Add an address, or put `hook` in place of the one with its id.
+pub fn SqliteAppStore.put_webhook(mut s: SqliteAppStore, hook: Webhook) needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<()>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_put_webhook<StoreError>(here, hook, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Take an address away, with the notices it has not had.
+pub fn SqliteAppStore.drop_webhook(mut s: SqliteAppStore, id: str) -> Option<Webhook> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Option<Webhook>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_drop_webhook<StoreError>(here, id, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Take a notice that is due for each address that nobody sends one. Nobody else then sends it any for `hold_ms`.
+pub fn SqliteAppStore.claim_notices(mut s: SqliteAppStore, now_ms: i64, hold_ms: i64) -> Vec<Notice> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<Notice>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_claim_notices<StoreError>(here, now_ms, hold_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// A notice goes from the outbox, or is due again at `again_ms`.
+pub fn SqliteAppStore.told(mut s: SqliteAppStore, notice: Notice, again_ms: Option<i64>) needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<()>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_told<StoreError>(here, notice, again_ms, { q => ask_file(mut db, q)? }) })?
 }
 
 /// Go on with a later version of the automaton. Every record, event and timer stays.
@@ -192,6 +236,7 @@ priv fn file_value(p: SqlParam) -> bsqlite.OwnedVal {
         .Int(n) => .Int(n),
         .Bool(b) => bsqlite.OwnedVal.bool(b),
         .Text(s) | .Json(s) => bsqlite.OwnedVal.text(s),
+        .Bytes(b) => bsqlite.OwnedVal.blob(b),
     }
 }
 
@@ -199,5 +244,6 @@ priv fn file_cell(v: bsqlite.OwnedVal) -> SqlParam fails { StoreError } {
     if v.is_null() { return .Null }
     if v.as_i64() is .Some(n) { return .Int(n) }
     if v.as_str() is .Some(s) { return .Text(s) }
-    fail .Corrupt { what: "a cell that is neither a whole number nor a text" }
+    if v.as_blob() is .Some(b) { return .Bytes(std.slice.to_vec(b)) }
+    fail .Corrupt { what: "a cell that is none of a whole number, a text and bytes" }
 }

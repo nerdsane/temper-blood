@@ -2,13 +2,13 @@
 
 A Blood-native implementation of Temper: a governed state machine for each kind of record, checked before it is deployed and kept in SQL. It is all Blood `v0.0.20`: the checker is `vendor/verify`, and the drivers are `vendor/bsqlite` for SQLite and `vendor/pg` for Postgres.
 
-What Temper deploys is an **automaton**: record types, their moves, the policy that says who may make them, and the doors, timers and modules they use, in one Quint file. An automaton has a schema of its own in Postgres, or a file of its own in SQLite, with a typed table for each record type.
+What Temper deploys is an **automaton**: record types, their moves, the policy that says who may make them, and the doors, timers and modules they use, in one file of Blood or Quint. An automaton has a schema of its own in Postgres, or a file of its own in SQLite, with a typed table for each record type.
 
 ## Packages
 
 - `pkg/ir` — Immutable Temper IR, value model, bundle digest, and optimistic evolution compatibility checks.
-- `pkg/parse` — Direct Quint (`.qnt`) parser and lowering to IR (no `// temper:generated` text-pasting), and the static type checker.
-- `pkg/policy` — Default-deny Cedar-style policy evaluator (`Permit` / `Forbid`) and sealed door non-disclosure boundary.
+- `pkg/parse` — Direct parsers of Blood (`.blood`) and Quint (`.qnt`) automatons and their lowering to IR (no `// temper:generated` text-pasting), and the static type checker.
+- `pkg/policy` — Default-deny Cedar-style policy evaluator (`Permit` / `Forbid`), the same policy for one caller as a SQL `WHERE`, and sealed door non-disclosure boundary.
 - `pkg/step` — Deterministic guard/apply evaluator, follow-ons, and hash-chained per-record event log.
 - `pkg/admit` — Millisecond admission using Blood's `pkg/verify` BFS directly over `temper_step` + Policy & Proof Sheet output.
 - `pkg/remote` — An HTTP client over TLS 1.3, for doors.
@@ -26,6 +26,7 @@ blood build pkg/serve --release -o /tmp/temper-blood
 
 # Check an automaton: its policy and proofs (exit 0), or the run that breaks a rule (exit 1)
 /tmp/temper-blood admit fixtures/watchloop.qnt
+/tmp/temper-blood admit fixtures/order.blood
 
 # The same, and then ask cvc5 or z3 to prove each rule for every value, not only the sampled ones
 /tmp/temper-blood admit --smt fixtures/watchloop.qnt
@@ -52,6 +53,8 @@ Start a second node with another `--node` and `--port`, and the same database, d
 
 `admit --smt` uses the first `cvc5` on the `PATH`, or else the first `z3`. It exits 1 if the solver finds values that break a rule, and 2 if there is no solver. A rule the solver can't decide is printed as not proved and is no failure.
 
+With `--smt-on-admit` a node asks that solver about each automaton and each new version before it deploys it. The answer says in `unbounded` what was proved of each rule. One that some values break is a 422 with the code `SmtCounterexample` and those values, and it is not deployed. If there is no solver it is a 503. The solver may take any message at any time with any values, also ones that nothing in the automaton sends, so it refuses more than the walk does.
+
 ### Where records are kept
 
 | Flag | Database |
@@ -75,7 +78,18 @@ export TEMPER_PG_URL='postgres://temper:<password>@db.example.com/temper'
 - A `RunModule` hands the module its input, and the module's output is what the `applied` move takes its inputs from. A module that fails goes to `failed`.
 - A door's `middleware` signs its requests, with the keys that door names and no others. The path it gives back has to stay under the door's `path_prefix`.
 - Without a runner a `RunModule` fails. Signing and checking are then done by the node itself, whatever the module would have done: each key in `X-Key-<name>`, and an HMAC-SHA256 of the method, the path and the body in `X-Temper-Signature`.
-- 16 calls and 4 modules are under way at once, and the rest wait their turn. They never hold up another request.
+- 16 calls, 4 modules, 4 webhook notices and 1 build are under way at once, and the rest wait their turn. They never hold up another request.
+- A door may have `params`, a list of `{ name, value }` that its middleware is told in the clear. A node that checks by itself knows `header`, `prefix` and `digest`.
+- A module may come as Blood source. Its declaration then says `source_hash: "@<name>.blood"`, and the source comes with the automaton: as `modules` in the body of `POST /automatons`, or in `<name>.blood` beside the automaton for `temper-blood admit`. The automaton is bound to the hash of that source. The source is one file:
+
+  ```
+  namespace module
+
+  /// `envelope` and the answer are the JSON that `pkg/modules/protocol.blood` describes.
+  pub fn call(envelope: str) -> str { .. }
+  ```
+
+  `--blood-bin <path>` or `BLOOD_BIN` names the `blood` that builds it into `--wasm-dir`, before the automaton is deployed. A source that does not compile, or that asks for files, the network or a clock, is a 422 with the compiler's words. Another node builds it when it first runs it. Building needs a `clang` and a `wasm-ld` that know wasm32, which `BLOOD_CC` and `BLOOD_WASM_LD` can name. A node without `--blood-bin` keeps the source and does not build it.
 
 ## Collections, times and types
 
@@ -93,6 +107,35 @@ Each word works as a call and after a dot: `append(xs, x)` is `xs.append(x)`. `l
 - **The caller's user.** `acting_for(c)` is an `Option[User]`. `caller_user(c)` is a `User`, for a move that needs one, and refuses the move when no person is behind the call. A predicate or a rule can't use it: there, write `Some(t.owner) == acting_for(c)`.
 - **Types are checked before anything runs.** A text plus a number, a field given another type, a guard that is no `bool` or a comparison of two types is a 422 with the code `TypeErrors` and every place that is wrong.
 
+## Automatons in Blood
+
+`fixtures/counter.blood`, `fixtures/order.blood` and `fixtures/caller.blood` are whole automatons in this form. It is read into the same automaton as Quint is, and checked and served alike.
+
+```
+app counter {
+    roles: ["owner"]
+
+    record Counter {
+        status CounterStatus { Active, Locked }
+        value: int
+        move create() from FirstMove -> Active { set value = 0 }
+        move add(by: int) from [Active] {
+            guard by > 0 else "Add at least one."
+            set value = self.value + by
+        }
+        invariant not_negative "The value is never negative." { self.value >= 0 }
+    }
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit person on Counter read *
+        permit person on Counter move [create, add]
+    }
+}
+```
+
+`order.blood` also has a predicate, a timer, indexed fields and moves for the owner of a record alone. `caller.blood` has the doors, a route and the modules.
+
 ## The language
 
 `pkg/parse/testdata/arena.qnt` uses what this part describes.
@@ -101,10 +144,17 @@ Each word works as a call and after a dot: `append(xs, x)` is `xs.append(x)`. `l
 - **Types.** `Opt[T]` is `Option[T]`. A sum may begin with `|`, and each of its cases may carry something: `Human(User) | Bot`. `Millis` is an `int`, and `milliseconds`, `seconds` and `minutes` make one. `other::Name` is a type, a case, a constant or a helper of an imported module.
 - **Expressions.** Constants, `val` in a block, `match`, helpers of your own (with type parameters too), and `map`, `filter`, `exists`, `forall`, `fold` and `mapBy` with a lambda. A helper can't call itself.
 - **Names for callers.** `wire_names` gives a move the name it has over HTTP. `openapi.json` shows that one, and the move's own name works too. The log has the move's own name.
-- **Timers** wait a set time, `WaitFor(seconds(5))`, or one the record gives, `WaitFromRecord` with `<timer>_wait(t)`. There are no cron schedules.
+- **Timers** wait a set time, `WaitFor(seconds(5))`, or one the record gives, `WaitFromRecord` with `<timer>_wait(t)`.
+- **Schedules** are timers too: `CronAt({ schedule: "30 2 * * *", zone: "UTC" })`. The five fields are the minute, hour, day of the month, month and day of the week. Each is `*`, a number, a range `1-5`, a step `*/15`, or several with commas. If both days are given, either will do. The zone is `UTC`, because the kernel knows no other. It fires each time until the record leaves its status or cancels it. Times that passed while no node was up fire once.
+- **Records inside records.** A field may be a record type of its own. `{ ...t.spot, name: "x" }` changes a part of it, and in JSON it is an object with exactly its members.
+- **Making records.** `Make({ record, id, msg, paths })` sends a move that makes a record. `MakeIfMissing` leaves one that is there as it is. `minted_id(c)` is a new id, which starts with `~`, and no caller may make a record with an id like that. `own_id(c)` is the record's own.
+- **Routes.** A `RouteDoor` may have `moves`, each with what the request has to say (a header, or a place in the JSON body like `/payload/id`), the record's id and the inputs. The first that fits is made, and a request that fits none is a 200 that changes nothing. `event_id` says where the event's name is, so that one event counts once.
+- **Files.** A field of the type `Blob` or `Option[Blob]` is a file, which goes in and out by `$value` below.
 - **Sums in JSON.** A case that carries nothing is `"Bot"`, and one that carries something is `{"Human":"u1"}`.
 - **What an automaton does by itself** (a timer, a message, the answer to an effect) is done as whoever set it off. The policy has to permit that caller or the automaton itself, and a `Forbid` for either one stops it. If an effect's answer may go on to several moves, the first whose guard holds is made.
 - **The stream** is for anyone, unless a statement names `ReadsOfApp(AppEventStream)`. Then it is for whom the policy permits.
+
+A record's own walk lets a message, a timer or an answer come at any time and say anything. If a rule breaks that way, it is looked for again in the runs where something in the automaton set off every move. Only a run like that refuses the automaton. Without one the sheet says `Real runs only` and names what would break the rule, and the server still refuses any move that breaks it.
 
 Admission stops at 4,096 states, runs of 12 moves, 60,000 tries or 50,000,000 steps of expressions for each record type, whichever comes first, and the sheet says which. If half of a bound is used up and a status or a move hasn't been reached, the walk goes round the statuses until it has been. One guard or rule that takes more than 10,000,000 steps is a fault, and the automaton is refused.
 
@@ -112,13 +162,15 @@ Admission stops at 4,096 states, runs of 12 moves, 60,000 tries or 50,000,000 st
 
 | Request | Answer |
 | --- | --- |
-| `GET /status` | `{"ok","node","backend","automatons"}`. `backend` is `postgres` or `sqlite` |
+| `GET /status` | `{"ok","node","backend","automatons"}`. `backend` is `postgres` or `sqlite`, and each automaton has its `version` and `surface_version` |
 | `GET /health` | This node and the automatons in the database, as `automatons` and once more as `apps` |
-| `POST /automatons` | Quint text, or `{"source"}`. 200 with the proofs, 422 with the counterexample, 409 if another automaton has the name |
-| `POST /automatons/<name>/evolve` | `{"base_version","source"}`. 200, 409 for a stale base, 422, or 403 unless the caller may both propose and deploy |
+| `POST /automatons` | The automaton as text, in Blood or Quint, or `{"source","modules"}`, where `modules` is `{"<name>.blood":"<source>"}` and may be left out. 200 with the proofs, 422 with the counterexample, 409 if another automaton has the name |
+| `POST /automatons/<name>/evolve` | `{"base_version","source","modules"}`. A module's source that is not sent again stays. 200, 409 for a stale base, 422, or 403 unless the caller may both propose and deploy |
 | `GET /automatons/<name>/sheet` or `/$sheet` | The policy and proof sheet as text, with a state diagram for each record type. `/$sheet` with `Accept: application/json` gives `{"lines":[..]}` |
 | `GET /automatons/<name>/openapi.json` | The automaton as OpenAPI 3.1: its records, its moves with their inputs, and which doors read which keys |
 | `GET /automatons/<name>/stream` | The automaton's moves as server-sent events, for as long as the connection stands |
+| `POST /automatons/<name>/surface` | The automaton's page, as it is. 200 with its `surface_version`, or 403 unless the caller may deploy the automaton |
+| `GET /automatons/<name>/surface` | That page, with its version in `X-Temper-Surface-Version`. 404 if there is none |
 | `DELETE /automatons/<name>` or `/tenants/<tenant>/automatons/<name>` | Retire the automaton for good. 403 unless the caller may delete it. After it, every request for the automaton is a 410 |
 | `POST /automatons/<name>/<record>/<id>/<move>` | The move's inputs, with an optional `req_id`. 200, 400 with the automaton's own refusal, 403, 404, or 503 while the database can't be reached |
 | `GET /automatons/<name>/<record>/<id>` | The fields this caller may read |
@@ -126,27 +178,39 @@ Admission stops at 4,096 states, runs of 12 moves, 60,000 tries or 50,000,000 st
 | `GET /automatons/<name>/<Record>` | `{"rows":[{"id","fields"}],"next","count"}`, of what this caller may read |
 | `GET /automatons/<name>/<Record>('<id>')` | `{"id","fields"}`. The fields have `created` and `updated` among them, in milliseconds |
 | `POST /automatons/<name>/<Record>('<id>')/App.<move>` | The move's inputs. An `Idempotency-Key` header does what `req_id` does, and comes before it |
+| `PUT /automatons/<name>/<Record>('<id>')/$value` | The bytes of the record's file, as they are. It makes the one move that takes a file |
+| `GET /automatons/<name>/<Record>('<id>')/$value` | Those bytes, for a caller who may read the field. With `Range: bytes=<from>-<to>` a part of them, as a 206 |
+| `POST /automatons/<name>/webhooks` | `{"url","secret_key","records"}`. Have an address hear of the automaton's moves |
+| `GET /automatons/<name>/webhooks`, `DELETE /automatons/<name>/webhooks/<id>` | The addresses, and an end to one |
 | `POST /hooks/<name>/<route>` | Make the move of a `RouteDoor`, for a request whose signature holds |
 
 `/apps` is the same as `/automatons` in every path. Clients that know the older word go on working, and answers still call the automaton's name `app`.
 
-The three `<Record>` paths are UniKon's, and also work with `tdata/` before the record type. Without it, a list needs a record type that starts with a capital.
+Each path that starts with `/automatons` also works after `/tenants/<tenant>`. An automaton deployed that way is that tenant's, and under another tenant's path it is a 404, whatever is asked of it. So is one that was deployed for no tenant. A path without a tenant reaches every automaton, and the policy says who may do what there. A name is one automaton's in the whole database.
+
+The `<Record>` paths are UniKon's, and also work with `tdata/` before the record type. Without it, a list needs a record type that starts with a capital.
 
 A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"}`. `why` and `reason` are the same sentence. `names` is the move, field or rule it is about. The code is `PlaceRefused` (with the statuses that would do in `would_pass`), `GuardRefused`, `RuleRefused`, `InputRefused`, `PolicyDenied`, `Unauthorized`, `NotFound`, `Conflict`, `Gone` or `Unavailable`.
 
 ### Lists
 
 - `$top` is 1 to 200, and 50 if it is left out.
-- `$filter` compares a plain field with a value, as `field eq 'text'` or `spent gt 10`, with `eq`, `ne`, `gt`, `ge`, `lt` and `le`, and with `and`, `or` and brackets. `status` stands for the status field, and `id`, `created` and `updated` work too. A quote in a text is written twice. A value of another type than the field's is a 400. A field the caller may not read matches nothing.
+- `$filter` compares a plain field with a value, as `field eq 'text'` or `spent gt 10`, or with `null` by `eq` and `ne`. It takes `eq`, `ne`, `gt`, `ge`, `lt` and `le`, and `and`, `or` and brackets. `status` stands for the status field, and `id`, `created` and `updated` work too. A quote in a text is written twice. A value of another type than the field's is a 400. A field the caller may not read matches nothing.
 - `$orderby` is any of these fields, with `asc` (as it is without) or `desc`, and commas between several. Without it a list is in the order the records were made.
+- An optional field can be compared by `eq` and `ne` alone, and a list can't be sorted by it.
+- `$skip` leaves out so many records.
 - `next` is a query for the page after, `?$skiptoken=<cursor>`. Send it with the same `$orderby`. `$cursor` takes it too, whole or only the cursor.
 - `$select` names the fields to show. Any other option is a 400.
 
 ### Callers
 
-Set `TEMPER_JWT_SECRET`, or `TEMPER_JWT_ES256_PUBLIC_KEY` for tokens signed with ES256, and a caller is who their `Authorization: Bearer <jwt>` says, and no one else. The token has an `exp`, which holds to the second. `sub` is the person, `agent` and `agent_kind` the agent, and `roles` and `groups` are lists. With `TEMPER_JWT_AUDIENCE` it also has to name that audience in `aud`. A request with no token is anonymous, one with a bad token is a 401, and deploying a new automaton needs a token.
+Set `TEMPER_JWT_SECRET`, or `TEMPER_JWT_ES256_PUBLIC_KEY` for tokens signed with ES256, and a caller is who their `Authorization: Bearer <jwt>` says, and no one else. The token has an `exp`, which holds to the second. `sub` is the person, `agent` and `agent_kind` the agent, and `roles` and `groups` are lists. With `TEMPER_JWT_AUDIENCE` it also has to name that audience in `aud`, and with `--jwt-issuer` or `TEMPER_JWT_ISSUER` that issuer in `iss`. A request with no token is anonymous, one with a bad token is a 401, and deploying a new automaton needs a token.
 
 Without either the caller is named by `X-Caller-Role` and `X-Caller-Group` (several with commas), `X-Caller-Person`, `X-Caller-Agent` and `X-Caller-Agent-Kind`, and these are believed. With none of them the caller is anonymous.
+
+**An agent's cap.** `allowed_roles`, `hired_roles` or `only_roles` in a token is a list of roles, and that caller is then allowed nothing but by these. With several, a role has to be in each. A statement for a group, a person or anyone at all does not permit them. An empty list allows nothing. `"only_roles": "all"` caps nothing.
+
+**Two readers at once.** With `X-Temper-Also-Authorize`, a read of a record, a list, a log or a file shows only what both callers may read, and is a 403 if that is nothing. With any other request than a `GET` it is a 400. Where callers have tokens the header takes a token, or several with commas between. Elsewhere it takes a JSON object with a token's claims, or `person=kim; group=staff`.
 
 `TEMPER_AUTH_TOKEN` is one bearer token for the whole node. Every request but a `GET` has to bring it, or a caller's token if there is a key to check those with.
 
@@ -161,6 +225,18 @@ Without either the caller is named by `X-Caller-Role` and `X-Caller-Group` (seve
 Without a runner the node checks by itself. It takes `X-Temper-Signature: sha256=<hex>`, or `X-Signature-256: sha256=<hex>` with the HMAC-SHA256 of the body alone, as GitHub signs it. Any of the route's keys will do.
 
 The record is the body's `id`, or else the `X-Event-Id` header. With that header the same event is done once. The caller is `CallerHook`, so the policy has to permit the move.
+
+### Files
+
+A file is at most 8 MiB, and is kept in the automaton's own table `__blobs`. The record's field holds its SHA-256 in hex. A `PUT` with `Repr-Digest: sha-256=:<base64>:` is a 400 if the bytes are others, and nothing is kept of it. The answer to a `GET` has the same header. Earlier files of a record stay in the database. A record type with no `Blob` field, or with more than one, has no such path.
+
+### Webhooks
+
+Whoever may deploy the automaton may name an address. `secret_key` is the name of a key in the node's vault, not the key, and `records` is every type if it is left out. For each move the address gets a `POST` with the move and what the one who named it may read of the record, `X-Temper-Event-Id`, and `X-Temper-Signature: sha256=<hex>`, the HMAC-SHA256 of the body.
+
+Any 2xx is an answer. Otherwise it is sent again after a second, then after twice as long each time and an hour at most, and is given up after a day. An address can get the same event twice, and knows it by its `event_id`.
+
+A notice is saved with its move and leaves after the commit, so it is sent although the node that made the move is gone.
 
 ### The stream
 
@@ -189,6 +265,10 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | `kill -9` to the other node's call to the target | about 5 s. The timer was itself due 5 s after the last check |
 | The whole demo | 31 s |
 | A hook checked by a WebAssembly module | 33 ms with a runner that stays up, 84 ms with a process for each run |
+| Admission of `counter.blood` and of `order.blood` | 0.2 ms and 1.9 ms |
+| Admission of an automaton of 18 record types and 4,019 lines | 8.0 to 8.7 s. Bounded for the larger records |
+| Deploying an automaton with one small Blood module | 0.5 to 1.1 s, nearly all of it the compiler. Other requests took 3 to 30 ms meanwhile |
+| All packages | 461 tests pass, 0 lint findings, no `unsafe` |
 
 How long one request takes over HTTP, for a `GameRoom` of the Castle Siege automaton, in milliseconds as median / 95th percentile. Each row is 100 to 1,000 requests of one run. Other runs of the same rows came out up to three times faster or slower, but for the moves in SQLite.
 
@@ -208,7 +288,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - `GET /health`, the sheet and `openapi.json` ask for no caller. They show the types, the policy and the names of keys, and no record. The page at `/` names its caller in headers, so where tokens are asked for it shows no record either.
 - Any valid token can deploy a new automaton. Whoever can check an HS256 token can make one, which is not so for ES256. A token can't be taken back before its `exp`.
 - `X-Event-Id` is not signed. Someone who holds a signed request can send it again under another event id, so a hook's move should be one that does no harm twice, or take its `id` from the body.
-- One database is one tenant's. The tenant in `DELETE /tenants/<tenant>/automatons/<name>` is not checked.
+- Tenants share the names of automatons and the keys of the node. A token does not say whose tenant its caller is: the policy of each automaton has to.
 - **A node does one thing at a time.** It talks to its database on the thread that serves requests, so a slow query holds up every request of that node. More nodes on one Postgres share the work.
 - A Postgres that goes away without closing its connection can hold a node up for as long as the system keeps the connection open, because a query has no time limit of its own. One that closes it is a 503 until it is back.
 - Every move of an automaton in SQLite waits for the one before it, whichever records they are on.
@@ -222,8 +302,13 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - A key given with `--vault-key` can be read in the process list, and one in a vault file can't. Neither is in a log, a record or an answer.
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
 - The event hash covers the move, statuses, cause and time. It does not cover the caller or the row, so a change to those alone is not found.
-- The SMT proof is made by `admit --smt` alone. A node does not ask a solver when an automaton is deployed. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
+- The SMT proof is made by `admit --smt`, and by a node with `--smt-on-admit`. The node answers other requests while the solver works. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
 - The walk tries small collections as inputs: none, one item and two. A record type with many inputs or states is walked in part, and the sheet then says `Bounded`: its rules held on what was reached, which is no proof for the rest.
 - A door may be called more than once for one effect, with the same `Idempotency-Key` each time if it `honours_keys`. A door with `at_most_once` is not called again: the outcome is unknown.
 - An answer that comes late can be taken by a later check that waits for the same move. The automaton has to tell them apart if that matters.
-- Events and `req_id`s are kept for ever, and reading a log reads all of it. Admission runs on the serving thread, so a node answers nothing else while it checks an automaton.
+- Events and `req_id`s are kept for ever, and reading a log reads all of it. Admission runs on the serving thread, so a node answers nothing else while it checks an automaton. That is about 8 s for the largest one tried, and as long again on each other node when it first needs it.
+- Files go through the serving thread too, which is why they are small.
+- A webhook goes on with the roles its owner had when they named it. Delete it when they lose them. It may name a private address, as a door may.
+- A module that comes as source gets and gives JSON as text. What it gives is checked when it runs, and not when it is deployed. Tests in its source are not run.
+- `--module-runner-url` does not build modules: its runner has a directory of its own.
+- Anyone may `GET` a surface. A page that is not for everyone should not hold what is private, and read it from the records instead.

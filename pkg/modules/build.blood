@@ -1,0 +1,99 @@
+/// Modules that come as Blood source, and the WebAssembly this node builds from them.
+///
+/// An automaton names one by the hash of its source. The source lies beside the module that is built from it,
+/// both under that hash, so two automatons never mix up modules of one name.
+///
+/// A module's source is one file:
+///
+///     namespace module
+///
+///     pub fn call(envelope: str) -> str { ... }
+///
+/// `envelope` and what it returns are the JSON of `protocol.blood`. It is built in a package that is allowed
+/// nothing: no files, no network, no clock, and no function of the host's or C's.
+namespace temper_modules
+
+/// What builds modules: the `blood` command, and the environment it gets, as `NAME=value`. It gets nothing
+/// else of this server's, whose own may hold keys.
+@derive(Eq, Show)
+pub struct Compiler { pub bin: str, pub env: Vec<str> = [] }
+
+/// How long one build may take. A small module took 2 s on an Apple laptop, and five times that when busy.
+pub const BUILD_MS: u64 = 120_000
+
+/// Where a module that comes as source has it in `wasm_dir`.
+pub fn source_path(wasm_dir: str, decl: temper_ir.ModuleDecl) -> str { "$wasm_dir/${decl.built_name() ?? decl.name}.blood" }
+
+/// Keep a module's source in `wasm_dir`, for whoever builds it there.
+pub fn keep_source(wasm_dir: str, decl: temper_ir.ModuleDecl, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if decl.built_name().is_none() { return }
+    let path = source_path(wasm_dir, decl)
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_atomic(path, std.bytes.of_str(source))? }
+}
+
+/// Build a module from its source in `wasm_dir`, unless that was done before.
+pub fn build_module(compiler: Compiler, wasm_dir: str, decl: temper_ir.ModuleDecl) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ModuleError } {
+    let .Some(name) = decl.built_name() else { return }
+    let built = "$wasm_dir/$name.wasm"
+    if std.sys.Fs.exists(built) ?? false { return }
+    let source = std.sys.Fs.read_text(source_path(wasm_dir, decl)) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail .UnknownModule { module: decl.name.clone() } }
+    if temper_ir.module_hash(source) != decl.source_hash { fail .HashMismatch { module: decl.name.clone(), declared: decl.source_hash.clone() } }
+    // Two builds of one module may run at once, and the last to end replaces the same bytes by themselves.
+    let work = "$wasm_dir/$name.${std.sys.Clock.now()}.build"
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    try { write_workspace(work, source)? } catch { std.sys.IoError { .. } => fail .ExecutionFailed { module: decl.name.clone(), why: "it can't be built, because the directory of modules can't be written" } }
+    let done = std.sys.Process.run_status(std.sys.Command {
+        program: compiler.bin.clone(),
+        args: ["build", "glue", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--db", "db", "--no-color", "-o", "out.wasm"],
+        cwd: work.clone(),
+        env: .Some(compiler.env.clone()),
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: BUILD_MS * 1_000_000,
+    }) catch { std.sys.IoError { .. } => fail .ExecutionFailed { module: decl.name.clone(), why: "the compiler that builds it can't be run" } }
+    if done.timed_out { fail .Timeout { module: decl.name.clone(), after_ms: BUILD_MS } }
+    // What the compiler says is of the source alone, which holds no key.
+    if !(done.status is .Code { code: 0 }) { fail .NotBuilt { module: decl.name.clone(), said: first_lines(done.stdout) } }
+    std.sys.Fs.rename("$work/out.wasm", built) catch { std.sys.IoError { .. } => fail .ExecutionFailed { module: decl.name.clone(), why: "its compiler said it was built, and wrote nothing" } }
+}
+
+/// As much of what a compiler said as a person reads.
+priv fn first_lines(said: str) -> str {
+    let lines = said.lines()
+    std.text.join(lines.slice(0, std.num.min(lines.len(), 20)), "\n")
+}
+
+priv fn write_workspace(work: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for part in ["module", "glue"] { std.sys.Fs.make_dir_all("$work/$part")? }
+    for (path, text) in [
+        ("workspace.blood", WORKSPACE)
+        ("module/package.blood", MODULE_PACKAGE)
+        ("module/module.blood", source.clone())
+        ("glue/package.blood", GLUE_PACKAGE)
+        ("glue/glue.blood", GLUE)
+    ] { std.sys.Fs.write("$work/$path", std.bytes.of_str(text))? }
+}
+
+priv const WORKSPACE: str = "Workspace { members: [\"module\", \"glue\"] }\n"
+priv const MODULE_PACKAGE: str = "Package { name: \"module\", caps: [] }\n"
+priv const GLUE_PACKAGE: str = """
+Package {
+    name: "glue"
+    entry: "glue.answer"
+    caps: []
+    deps: [Dep { name: "module", caps: [] }]
+    ffi: Ffi { symbols: ["answer"] }
+}
+"""
+
+/// The way in, which `tools/wasm_runner.mjs` knows. An answer longer than its room is asked for again.
+priv const GLUE: str = """
+namespace glue
+
+@export("answer")
+pub fn answer(envelope: [u8], mut room: [u8]) -> u64 {
+    let said = std.bytes.of_str(module.call(std.text.from_utf8_lossy(envelope)))
+    if said.len() <= room.len() { for i in 0..said.len() { room[i] = said[i] } }
+    said.len()
+}
+"""

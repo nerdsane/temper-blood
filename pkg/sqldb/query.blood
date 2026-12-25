@@ -37,6 +37,31 @@ pub fn compile_list(
     page_query(app.name, rec, dialect, read_ask(rec, filter, orderby, cursor)?, top)
 }
 
+/// The records of a list that pass `test` too. `.None` if none can.
+fn Ask.among(a: Ask, rec: temper_ir.RecordIr, test_: temper_policy.RowTest) -> Option<Ask> {
+    if test_ is .No { return .None }
+    let narrowed = a.clone()
+    if test_ is .Yes { return .Some(narrowed) }
+    let more = filter_from(rec, test_)
+    narrowed.filter = .Some(if a.filter is .Some(f) { .And([f.clone(), more]) } else { more })
+    .Some(narrowed)
+}
+
+/// What the read policy asks of a record, as a filter. `Yes` and `No` are never within another test.
+priv fn filter_from(rec: temper_ir.RecordIr, test_: temper_policy.RowTest) -> Filter {
+    match test_ {
+        .Yes => .And([]),
+        .No => .Or([]),
+        .All(sides) => .And([filter_from(rec, s) for s in sides]),
+        .Any(sides) => .Or([filter_from(rec, s) for s in sides]),
+        .Is { field, op, value } => {
+            let ty: temper_ir.FieldType = if rec.find_field(field) is .Some(f) { f.ty.clone() } else { .TStatus }
+            let how: Compare = match op { .Ne => .Differs, .Gt => .Over, .Ge => .AtLeast, .Lt => .Under, .Le => .AtMost, _ => .Same }
+            .Test { on: Named { name: field.clone(), column: column_name(field), ty: ty.clone() }, op: how, value: to_param(value, ty) }
+        },
+    }
+}
+
 priv fn wrong(reason: str, names: str = "") -> QueryError { QueryError { reason: reason.clone(), names: names.clone() } }
 
 // ---- Reading what was asked for
@@ -149,6 +174,7 @@ priv fn read_test(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter f
     }
     if !(op is .Same | .Differs) && held(on.ty) is .Json | .Truth { fail wrong("`${on.name}` can only be compared with eq and ne", on.name) }
     let value = read_value(mut w, on)?
+    if value is .Null && !(op is .Same | .Differs) { fail wrong("null can only be compared with eq and ne", on.name) }
     .Test { on, op, value }
 }
 
@@ -168,7 +194,7 @@ priv fn read_value(mut w: Words, on: Named) -> SqlParam fails { QueryError } {
         return to_param(value, on.ty)
     }
     let word = w.next()
-    if word == "null" { if on.ty is .TOpt(_) { return .Null } else { fail misfit(on) } }
+    if word == "null" { return .Null }
     let .Some(value) = word_as(word, on.ty) else { fail misfit(on) }
     to_param(value, on.ty)
 }
@@ -178,7 +204,7 @@ priv fn misfit(on: Named) -> QueryError { wrong("`${on.name}` is compared with s
 /// The value of type `ty` that a quoted text stands for: the text itself, or the case of a sum type.
 priv fn text_as(text: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
     match ty {
-        .TStr => .Some(.VStr(text.clone())),
+        .TStr | .TBlob => .Some(.VStr(text.clone())),
         .TStatus => .Some(.VStatus(text.clone())),
         .TId(_) => .Some(.VId(text.clone())),
         .TUser => .Some(.VUser(text.clone())),
@@ -229,6 +255,8 @@ priv fn cursor_text(order: Vec<Order>, at: Vec<SqlParam>) -> str {
             .Int(n) => "$n",
             .Bool(b) => "$b",
             .Text(s) | .Json(s) => std.json.encode(s),
+            // No list is sorted by bytes.
+            .Bytes(_) => "null",
         })
     }
     std.enc.base64_str(std.bytes.of_str(array(parts)).view_of(), .UrlNoPad)
@@ -259,7 +287,7 @@ priv fn stored_columns(rec: temper_ir.RecordIr) -> Vec<str> {
 
 priv fn column_list(names: Vec<str>, dialect: Dialect) -> str { std.text.join([quoted(n, dialect) for n in names], ", ") }
 
-priv fn page_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, list: Ask, top: u64) -> SqlQuery {
+priv fn page_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, list: Ask, top: u64, skip: u64 = 0) -> SqlQuery {
     let w = Writer { dialect }
     w.push("SELECT ${column_list(stored_columns(rec), dialect)} FROM ${table_name(app_name, rec.name, dialect)}")
     if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, f) }
@@ -270,7 +298,11 @@ priv fn page_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, lis
     w.push(" ORDER BY ")
     w.push(std.text.join(["${quoted(o.by.column, dialect)} ${if o.down { "DESC" } else { "ASC" }}" for o in list.order], ", "))
     w.push(" LIMIT ")
-    w.bind(.Int(std.num.min(top, std.i64.MAX.to_u64()).to_i64()))
+    w.bind(limit(top))
+    if skip > 0 {
+        w.push(" OFFSET ")
+        w.bind(limit(skip))
+    }
     w.done()
 }
 
@@ -301,6 +333,7 @@ priv fn write_filter(mut w: Writer, f: Filter) {
 }
 
 priv fn write_sides(mut w: Writer, sides: Vec<Filter>, between: str) {
+    if sides.is_empty() { w.push(if between == " AND " { "1 = 1" } else { "1 = 0" }); return }
     w.push("(")
     for i in 0..sides.len() {
         if i > 0 { w.push(between) }

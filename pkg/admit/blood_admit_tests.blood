@@ -1,0 +1,84 @@
+namespace temper_admit
+
+test "pure-Blood counter.blood passes BFS admission and unbounded SMT proof" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("fixtures/counter.blood")?
+        let admitted = match move admit_quint(src, 1, AdmitConfig.default()) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("counter.blood not admitted: ${std.text.show(e)}"); return },
+        }
+        assert admitted.app.name == "counter"
+        assert admitted.proofs.len() == 1
+        assert admitted.proofs[0].unreachable_moves.is_empty()
+        for solver in solvers() {
+            assert verdicts(rule_proofs(src, solver)) == "within_bounds:4"
+        }
+    }
+}
+
+test "pure-Blood order.blood passes BFS admission and unbounded SMT proof" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("fixtures/order.blood")?
+        let admitted = match move admit_quint(src, 1, AdmitConfig.default()) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("order.blood not admitted: ${std.text.show(e)}"); return },
+        }
+        assert admitted.app.name == "shop"
+        assert admitted.proofs.len() == 1
+        assert admitted.proofs[0].unreachable_moves.is_empty()
+        for solver in solvers() {
+            assert verdicts(rule_proofs(src, solver)) == "paid_positive:5 non_negative_total:5"
+        }
+    }
+}
+
+test "pure-Blood spec with missing guard fails unbounded SMT proof with counterexample" {
+    provide { std.sys.Host } {
+        let broken = """
+        app bad_counter {
+            roles: ["owner"]
+            record Counter {
+                status { Active }
+                value: i64
+                max_value: i64
+                move create(max_value: i64) from FirstMove -> Active {
+                    guard max_value >= 1 else "positive max"
+                    set value = 0
+                    set max_value = max_value
+                }
+                move increment(delta: i64) from [Active] {
+                    guard delta > 0 else "positive delta"
+                    set value = self.value + delta
+                }
+                invariant within_bounds "stays <= max_value" {
+                    self.value >= 0 && self.value <= self.max_value
+                }
+            }
+            policy {
+                permit role("owner") on app propose
+                permit role("owner") on app deploy
+                permit role("owner") on Counter read *
+                permit role("owner") on Counter move [create, increment]
+            }
+        }
+        """
+        for solver in solvers() {
+            assert verdicts(rule_proofs(broken, solver)) == "within_bounds!increment"
+        }
+    }
+}
+
+test "a Blood spec has doors, routes, modules and lists as a Quint one does" {
+    provide { std.sys.Host } {
+        let app = match move admit_quint(std.sys.Fs.read_text("fixtures/caller.blood")?, 1, AdmitConfig.default()) {
+            .Ok(a) => a.app.clone(),
+            .Err(e) => { std.test.fail_msg("caller.blood not admitted: ${std.text.show(e)}"); return },
+        }
+        assert [m.name.clone() for m in app.modules] == ["door_auth", "hook_auth", "tidy"]
+        assert app.doors.len() == 3 && app.doors[0] is .KeyDoor { name } && name == "api_token"
+        assert app.doors[1] is .DestinationDoor { host, port, path_prefix, deadline_ms, keys, .. } && host == "127.0.0.1" && port == 18_080 && path_prefix == "/v1" && deadline_ms == 2_000 && keys == ["api_token"]
+        assert app.doors[2] is .RouteDoor { path, target_record, target_move, .. } && path == "/inbox" && target_record == "Ask" && target_move == "hear"
+        let .Some(send) = app.records[0].find_move("send") else { std.test.fail_msg("there is no send"); return }
+        assert send.follow.len() == 1 && send.follow[0] is .CallOutside { destination, paths, .. } && destination == "target" && paths.applied == ["answered"] && paths.unknown == ["failed"]
+    }
+}

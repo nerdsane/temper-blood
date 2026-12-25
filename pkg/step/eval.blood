@@ -370,6 +370,7 @@ priv fn read(n: temper_ir.ExprNode, env: EvalEnv) -> temper_ir.Value fails { Eva
             if ctx.sender.is_empty() { fail .NoSender }
             .VId(ctx.sender.clone())
         },
+        .CtxMintedId => fail .NoValue,
         .CtxCauseIs(cause) => .VBool(ctx_of(env)?.cause == cause),
         .CtxIsPerson => .VBool(ctx_of(env)?.principal is .Person(_)),
         .CtxIsAgent => .VBool(ctx_of(env)?.principal is .Agent { .. }),
@@ -453,6 +454,18 @@ priv fn collection(n: temper_ir.ExprNode, move parts: Vec<temper_ir.Value>) -> t
         .SumPayload { tag, .. } => match parts[0] {
             .VSum { tag: is, payload } => if is == tag && payload is .Some(held) { held.clone() } else { fail .NoValue },
             other => fail mismatch("a case of a sum", other),
+        },
+        .MakeRecord(fields) => temper_ir.Value.record([temper_ir.FieldVal { name: fields[i].field.clone(), value: parts[i].clone() } for i in 0..fields.len()]),
+        .RecordWith { parts: fields, .. } => {
+            let .VRecord(held) = parts[0] else { fail mismatch("a record", parts[0]) }
+            let all = [h.clone() for h in held if !fields.any({ f => f.field == h.name })]
+            for i in 0..fields.len() { all.push(temper_ir.FieldVal { name: fields[i].field.clone(), value: parts[i + 1].clone() }) }
+            temper_ir.Value.record(all)
+        },
+        .RecordField { field, .. } => {
+            let .VRecord(held) = parts[0] else { fail mismatch("a record", parts[0]) }
+            let .Some(i) = held.find_index({ h => h.name == field }) else { fail .MissingField(field.clone()) }
+            held[i].value.clone()
         },
         .Format { template, .. } => {
             let around = template.split("{}")
@@ -638,5 +651,6 @@ priv fn type_word(v: temper_ir.Value) -> str {
         .VSet(_) => "set",
         .VMap(_) => "map",
         .VSum { tag, .. } => tag.clone(),
+        .VRecord(_) => "record",
     }
 }

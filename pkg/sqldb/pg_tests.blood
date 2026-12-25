@@ -76,6 +76,14 @@ priv fn Fake.run(mut f: Fake, sql: str, params: Vec<Option<str>>) -> Answer need
     let two = first_words(sql, 2)
     if two == "CREATE SCHEMA" { return Answer { tag: two } }
     let values = [if p is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null } for p in params]
+    if sql.contains(" ADD COLUMN IF NOT EXISTS ") {
+        // SQLite can't say it, so the column is looked for here.
+        let table = sql.split("\"")[3].clone()
+        let column = sql.split("ADD COLUMN IF NOT EXISTS ")[1].split(" ")[0].clone()
+        let made = try f.db.query("SELECT sql FROM sqlite_master WHERE name = '$table'")
+        if made is .Ok(set) && set.rows.any({ r => (r.vals[0].as_str() ?? "").contains(column) }) { return Answer { tag: two } }
+        return match (try f.db.exec(as_sqlite(sql.replace(" IF NOT EXISTS", "")))) { .Ok(_) => Answer { tag: two }, .Err(why) => f.refuse(why) }
+    }
     if first == "SELECT" {
         let got = try f.db.query_params(as_sqlite(sql), values.view_of())
         if got is .Ok(set) {
@@ -109,7 +117,7 @@ priv fn Fake.refuse(mut f: Fake, why: bsqlite.Error) -> Answer {
 
 /// The type a column was declared with. What is worked out has none, and is a count here.
 priv fn oid_of(decl: str, name: str) -> u32 {
-    if decl.starts_with("BIGINT") || name.starts_with("COUNT") { return pg.INT8 }
+    if decl.starts_with("BIGINT") || name.starts_with("COUNT") || name.starts_with("MIN") { return pg.INT8 }
     if decl.starts_with("BOOLEAN") { return pg.BOOL }
     if decl.starts_with("JSONB") { pg.JSONB } else { pg.TEXT }
 }
@@ -312,6 +320,7 @@ test "a move locks its record, and keeps the row, the event and the answer in on
             "SELECT m.\"key\", m.\"value\", i.\"asked\", i.\"receipt\" FROM \"app_blood_temper\".\"__meta\" m LEFT JOIN \"app_blood_temper\".\"__idempotency\" i ON i.\"record\" = $$1 AND i.\"record_id\" = $$2 AND i.\"key\" = $$3 WHERE m.\"key\" IN ('bundle', 'version')",
             "INSERT INTO \"app_blood_temper\".\"Wave\" ($WAVE) VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12, $$13, $$14, $$15)",
             "INSERT INTO \"app_blood_temper\".\"__events\" (\"record\", \"record_id\", \"seq\", \"prev_hash\", \"event_hash\", \"move_name\", \"from_status\", \"to_status\", \"principal\", \"cause\", \"now_ms\", \"row\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12)",
+            "SELECT \"id\", \"records\" FROM \"app_blood_temper\".\"__webhooks\" ORDER BY \"id\" ASC",
             "INSERT INTO \"app_blood_temper\".\"__idempotency\" (\"record\", \"record_id\", \"key\", \"asked\", \"receipt\", \"now_ms\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6)",
             "COMMIT",
         ]

@@ -65,6 +65,7 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
         .CtxNow => put_str(mut c, "now"),
         .CtxOwnId => put_str(mut c, "own_id"),
         .CtxSender => put_str(mut c, "sender"),
+        .CtxMintedId => put_str(mut c, "minted_id"),
         .CtxCauseIs(cause) => { put_str(mut c, "cause_is"); put_str(mut c, cause_word(cause)) },
         .CtxIsPerson => put_str(mut c, "is_person"),
         .CtxIsAgent => put_str(mut c, "is_agent"),
@@ -112,6 +113,17 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
         },
         .SumIs { tag, .. } => { put_str(mut c, "sum_is"); put_str(mut c, tag); put_operands(mut c, n, exprs) },
         .SumPayload { tag, .. } => { put_str(mut c, "sum_payload"); put_str(mut c, tag); put_operands(mut c, n, exprs) },
+        .MakeRecord(parts) => {
+            put_str(mut c, "make_record")
+            put_list(mut c, [p.field.clone() for p in parts])
+            put_operands(mut c, n, exprs)
+        },
+        .RecordWith { parts, .. } => {
+            put_str(mut c, "record_with")
+            put_list(mut c, [p.field.clone() for p in parts])
+            put_operands(mut c, n, exprs)
+        },
+        .RecordField { field, .. } => { put_str(mut c, "record_field"); put_str(mut c, field); put_operands(mut c, n, exprs) },
         // What it stands for is said by the node that binds its slot.
         .Local { slot, .. } => { put_str(mut c, "local"); put_u64(mut c, slot.to_u64()) },
         .Each { kind, slot, .. } => {
@@ -184,6 +196,11 @@ priv fn put_value(mut c: Canon, v: Value) {
             put_bool(mut c, payload.is_some())
             if payload is .Some(held) { put_value(mut c, held) }
         },
+        .VRecord(fields) => {
+            put_str(mut c, "record")
+            put_u64(mut c, fields.len())
+            for f in fields { put_str(mut c, f.name); put_value(mut c, f.value) }
+        },
     }
 }
 
@@ -202,6 +219,7 @@ priv fn put_type(mut c: Canon, ty: FieldType) {
         .TUser => put_str(mut c, "user"),
         .TTime => put_str(mut c, "time"),
         .TMillis => put_str(mut c, "millis"),
+        .TBlob => put_str(mut c, "blob"),
         .TOpt(inner) => { put_str(mut c, "opt"); put_type(mut c, inner) },
         .TList(item) => { put_str(mut c, "list"); put_type(mut c, item) },
         .TSet(item) => { put_str(mut c, "set"); put_type(mut c, item) },
@@ -210,6 +228,10 @@ priv fn put_type(mut c: Canon, ty: FieldType) {
             put_str(mut c, "sum")
             put_str(mut c, name)
             put_set(mut c, [case_digest(one) for one in cases])
+        },
+        .TRecord(fields) => {
+            put_str(mut c, "record")
+            put_set(mut c, [field_digest(f) for f in fields])
         },
     }
 }
@@ -320,8 +342,8 @@ priv fn follow_digest(f: FollowOn, exprs: Vec<str>) -> str {
             put_assigns(mut c, inputs, exprs)
         },
         .CancelTimer { timer_name } => { put_str(mut c, "cancel_timer"); put_str(mut c, timer_name) },
-        .SendToRecord { target_record, target_id_expr, move_name, inputs, paths } => {
-            put_str(mut c, "send_to_record")
+        .SendToRecord { target_record, target_id_expr, move_name, inputs, paths, if_missing } => {
+            put_str(mut c, if if_missing { "make_if_missing" } else { "send_to_record" })
             put_str(mut c, target_record)
             put_expr(mut c, target_id_expr, exprs)
             put_str(mut c, move_name)
@@ -391,7 +413,11 @@ priv fn timer_digest(t: TimerDecl, exprs: Vec<str>) -> str {
     let c = canon("timer")
     put_str(mut c, t.name)
     put_str(mut c, t.fires)
-    if t.wait is .Some(wait) { put_expr(mut c, wait, exprs) }
+    match t.when {
+        .WaitFor => {},
+        .WaitFromRecord(wait) => put_expr(mut c, wait, exprs),
+        .CronAt { schedule, zone } => { put_str(mut c, "cron"); put_str(mut c, schedule); put_str(mut c, zone) },
+    }
     finish(c)
 }
 
@@ -448,6 +474,7 @@ priv fn door_digest(d: DoorDecl) -> str {
             at_most_once,
             middleware,
             keys,
+            params,
         } => {
             put_str(mut c, "destination")
             put_str(mut c, name)
@@ -461,8 +488,9 @@ priv fn door_digest(d: DoorDecl) -> str {
             put_bool(mut c, at_most_once)
             put_opt_str(mut c, middleware)
             put_set(mut c, keys)
+            put_params(mut c, params)
         },
-        .RouteDoor { name, path, middleware, keys, target_record, target_move } => {
+        .RouteDoor { name, path, middleware, keys, target_record, target_move, params, event_id, moves } => {
             put_str(mut c, "route")
             put_str(mut c, name)
             put_str(mut c, path)
@@ -470,8 +498,38 @@ priv fn door_digest(d: DoorDecl) -> str {
             put_set(mut c, keys)
             put_str(mut c, target_record)
             put_str(mut c, target_move)
+            put_params(mut c, params)
+            if event_id is .Some(part) { put_str(mut c, "event_id"); put_part(mut c, part) }
+            if !moves.is_empty() { put_str(mut c, "moves"); put_list(mut c, [route_move_digest(m) for m in moves]) }
         },
     }
+    finish(c)
+}
+
+/// A door without any reads as it did before doors had them.
+priv fn put_params(mut c: Canon, params: Vec<DoorParam>) {
+    if params.is_empty() { return }
+    put_str(mut c, "params")
+    put_u64(mut c, params.len())
+    for p in params { put_str(mut c, p.name); put_str(mut c, p.value) }
+}
+
+priv fn put_part(mut c: Canon, part: RequestPart) {
+    match part {
+        .Header(name) => { put_str(mut c, "header"); put_str(mut c, name) },
+        .Body(pointer) => { put_str(mut c, "body"); put_str(mut c, pointer) },
+    }
+}
+
+priv fn route_move_digest(m: RouteMove) -> str {
+    let c = canon("route_move")
+    put_u64(mut c, m.when.len())
+    for w in m.when { put_part(mut c, w.0); put_str(mut c, w.1) }
+    put_str(mut c, m.record)
+    put_str(mut c, m.move_name)
+    put_part(mut c, m.id)
+    put_u64(mut c, m.inputs.len())
+    for i in m.inputs { put_str(mut c, i.0); put_part(mut c, i.1) }
     finish(c)
 }
 

@@ -362,7 +362,8 @@ test "names nothing declares are refused" {
 test "a timer that doesn't wait a set time is refused, never dropped" {
     let timer = "WaitFor(seconds(5))"
     assert_refused(LAMP, timer, "WaitFromRecord", "WaitFromRecord", "the timer `dim` can only wait a set time")
-    assert_refused(LAMP, timer, "CronAt({ schedule: \"0 0 * * *\", zone: \"UTC\" })", "CronAt", "the timer `dim` can only wait a set time")
+    assert_refused(LAMP, timer, "CronAt({ schedule: \"0 0 * * *\", zone: \"Europe/Oslo\" })", "\"Europe/Oslo\"", "`UTC`")
+    assert_refused(LAMP, timer, "CronAt({ schedule: \"0 0 30 2 *\", zone: \"UTC\" })", "\"0 0 30 2 *\"", "never comes")
     assert_refused(LAMP, timer, "WaitFor(fortnights(1))", "fortnights", "expected a length of time")
     assert_refused(LAMP, timer, "WaitFor(seconds(t.level))", "seconds(t.level)", "a whole number written out")
     assert_refused(LAMP, timer, "WaitFor(hours(9223372036854775807))", "hours", "too long")
@@ -372,7 +373,7 @@ test "a door's settings the IR can't hold are refused, never dropped" {
     assert_refused(LAMP, "keeps_keys_for: None", "keeps_keys_for: Some(hours(1))", "Some(hours(1))", "`keeps_keys_for` isn't supported")
     assert_refused(LAMP, "status_query: None", "status_query: Some(\"/status\")", "Some(\"/status\")", "`status_query` isn't supported")
     assert_refused(LAMP, "streamed: None", "streamed: Some(1)", "Some(1)", "`streamed` isn't supported")
-    assert_refused(LAMP, "params: []", "params: [{ name: \"header\", value: \"x\" }]", "[{ name: \"header\"", "`params` isn't supported")
+    assert_refused(LAMP, "params: []", "params: [{ name: \"header\" }]", "{ name: \"header\" }", "this leaves out `value`")
     assert_refused(LAMP, "middleware: None", "retries: 3, middleware: None", "retries: 3", "no setting `retries`")
     assert_refused(LAMP, "honours_keys: true, ", "", "{\n      name: \"hub\"", "this leaves out `honours_keys`")
     assert_refused(LAMP, "port: 443", "port: 70000", "70000", "a port is a number from 1 to 65535")

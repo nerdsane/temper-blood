@@ -1,0 +1,261 @@
+/// The read policy of a record type for one caller, as a test that a database can put in its `WHERE`.
+///
+/// What a predicate asks of the caller is known before any record is read, so it is worked out here. What is
+/// left compares the record's own columns with values. A list can then leave out the records this caller may
+/// not see without reading them. Nothing here writes SQL: `pkg/sqldb` does, for either database.
+///
+/// A test may let through a record that the policy hides, and then `ReadPlan.exact` is false and the policy has
+/// to be asked again about each. It never leaves out a record that the policy shows.
+namespace temper_policy
+
+/// What a record has to be. `Is` compares a field, or the status field, with a value of its type.
+@derive(Eq, Hash, Show)
+pub enum RowTest {
+    Yes,
+    No,
+    Is { field: str, op: temper_ir.BinaryOp, value: temper_ir.Value },
+    All(Vec<RowTest>),
+    Any(Vec<RowTest>),
+}
+
+/// The fields that this caller may read of some record, each with the test of the records where they may.
+@derive(Eq, Hash, Show)
+pub struct ReadPlan { pub fields: Vec<(str, RowTest)>, pub exact: bool }
+
+/// The records of which this caller may read something.
+pub fn ReadPlan.visible(p: ReadPlan) -> RowTest {
+    let ways: Vec<RowTest> = []
+    for f in p.fields { if !ways.contains(f.1) { ways.push(f.1.clone()) } }
+    any_test(ways)
+}
+
+/// What two callers may both read.
+pub fn ReadPlan.with(a: ReadPlan, b: ReadPlan) -> ReadPlan {
+    let both: Vec<(str, RowTest)> = []
+    for f in a.fields {
+        let shown = every_test([f.1.clone(), b.shows(f.0)])
+        if !(shown is .No) { both.push((f.0.clone(), shown)) }
+    }
+    ReadPlan { fields: both, exact: a.exact && b.exact }
+}
+
+/// The records where this caller may read the field.
+pub fn ReadPlan.shows(p: ReadPlan, field: str) -> RowTest {
+    for f in p.fields { if f.0 == field { return f.1.clone() } }
+    .No
+}
+
+/// What `ctx` may read of records of this type.
+pub fn compile_read_where(app: temper_ir.AppIr, record_name: str, ctx: temper_ir.Ctx) -> ReadPlan {
+    let plan = ReadPlan { fields: [], exact: true }
+    let .Some(rec) = app.find_record(record_name) else { return plan }
+    let known: Vec<(str, RowTest, RowTest)> = []
+    for name in needed_predicates(app, record_name) {
+        let asked = Asked { app, rec, ctx }
+        let (holds, fails_) = match rec.find_predicate(name) {
+            .Some(p) => (asked.rows(p.expr, true), asked.rows(p.expr, false)),
+            .None => (asked.unknown(), RowTest.Yes),
+        }
+        // A predicate with no value hides the whole record, whoever its statement is for.
+        plan.exact = plan.exact && asked.exact
+        known.push((name.clone(), holds, fails_))
+    }
+    for field in field_names(rec) {
+        let permits: Vec<RowTest> = []
+        let needs: Vec<RowTest> = []
+        for s in app.statements {
+            let .ReadsOf { record, all_fields, fields } = s.what else { continue }
+            if record != record_name || !(all_fields || fields.contains(field)) { continue }
+            let (holds, fails_) = match s.when {
+                .Always => (RowTest.Yes, RowTest.No),
+                .WhenHolds(name) => {
+                    let .Some(i) = known.find_index({ k => k.0 == name }) else { continue }
+                    (known[i].1.clone(), known[i].2.clone())
+                },
+            }
+            match s.decide {
+                .Permit => if who_permits(s.who, ctx) { permits.push(holds) },
+                .Forbid => if who_matches(s.who, ctx) { needs.push(fails_) },
+            }
+        }
+        needs.push(any_test(permits))
+        let shown = every_test(needs)
+        if !(shown is .No) { plan.fields.push((field.clone(), shown)) }
+    }
+    plan
+}
+
+/// The records that pass every one of `tests`.
+pub fn every_test(tests: Vec<RowTest>) -> RowTest {
+    let kept: Vec<RowTest> = []
+    for t in tests {
+        match t {
+            .Yes => {},
+            .No => return .No,
+            _ => if !kept.contains(t) { kept.push(t.clone()) },
+        }
+    }
+    if kept.is_empty() { .Yes } else if kept.len() == 1 { kept[0].clone() } else { .All(kept) }
+}
+
+/// The records that pass one of `tests` or more.
+pub fn any_test(tests: Vec<RowTest>) -> RowTest {
+    let kept: Vec<RowTest> = []
+    for t in tests {
+        match t {
+            .No => {},
+            .Yes => return .Yes,
+            _ => if !kept.contains(t) { kept.push(t.clone()) },
+        }
+    }
+    if kept.is_empty() { .No } else if kept.len() == 1 { kept[0].clone() } else { .Any(kept) }
+}
+
+// ---- One predicate
+
+/// How many parts of a predicate are looked at. Past this a test would be longer than what it saves.
+priv const PARTS_MAX: u64 = 400
+
+/// A predicate being turned into a test for one caller.
+@derive(Copy)
+priv struct Asked {
+    app: view temper_ir.AppIr,
+    rec: view temper_ir.RecordIr,
+    ctx: view temper_ir.Ctx,
+    parts: u64 = 0,
+    exact: bool = true,
+}
+
+/// One side of a comparison: a value, a field, or `Some(..)` of a field.
+priv enum Side { Known(temper_ir.Value), Field(str), SomeOf(str), Unclear }
+
+/// What can't be said in a test lets every record through.
+priv fn Asked.unknown(mut a: Asked) -> RowTest { a.exact = false; .Yes }
+
+priv fn sure(holds: bool) -> RowTest { if holds { .Yes } else { .No } }
+
+/// The records where the expression comes to `want`.
+priv fn Asked.rows(mut a: Asked, id: temper_ir.ExprId, want: bool) -> RowTest {
+    a.parts += 1
+    if a.parts > PARTS_MAX { return a.unknown() }
+    match a.app.exprs.node(id) {
+        .Lit(.VBool(b)) => sure(b == want),
+        .RowField(name) => a.compare(.Eq, .Field(name.clone()), .Known(.VBool(want))),
+        .CtxCauseIs(cause) => sure((a.ctx.cause == cause) == want),
+        .CtxIsPerson => sure((a.ctx.principal is .Person(_)) == want),
+        .CtxIsAgent => sure((a.ctx.principal is .Agent { .. }) == want),
+        .CtxAgentKindIs(kind) => sure((a.ctx.principal is .Agent { kind: its, .. } && its == kind) == want),
+        .Once { expr, .. } => a.rows(expr, want),
+        .Unary { op: .Not, arg } => a.rows(arg, !want),
+        .Unary { op: .IsSome, arg } => match a.side(arg) {
+            .Known(v) => sure((v is .VSome(_)) == want),
+            .SomeOf(_) => sure(want),
+            .Field(name) => a.compare(if want { .Ne } else { .Eq }, .Field(name), .Known(.VNone)),
+            .Unclear => a.unknown(),
+        },
+        .Binary { op: .And, left, right } => a.both(left, true, right, true, want),
+        .Binary { op: .Or, left, right } => a.both(left, false, right, false, !want),
+        .Binary { op: .Implies, left, right } => a.both(left, true, right, false, !want),
+        .Binary { op, left, right } => {
+            let (l, r) = (a.side(left), a.side(right))
+            a.compare(if want { op } else { opposite(op) }, l, r)
+        },
+        .If { cond, then_e, else_e } => {
+            let yes = every_test([a.rows(cond, true), a.rows(then_e, want)])
+            let no = every_test([a.rows(cond, false), a.rows(else_e, want)])
+            any_test([yes, no])
+        },
+        _ => a.unknown(),
+    }
+}
+
+/// The records where `left` comes to `l` and `right` to `r`, or with `want` false those where not both do.
+priv fn Asked.both(mut a: Asked, left: temper_ir.ExprId, l: bool, right: temper_ir.ExprId, r: bool, want: bool) -> RowTest {
+    if want { every_test([a.rows(left, l), a.rows(right, r)]) } else { any_test([a.rows(left, !l), a.rows(right, !r)]) }
+}
+
+priv fn Asked.side(mut a: Asked, id: temper_ir.ExprId) -> Side {
+    a.parts += 1
+    if a.parts > PARTS_MAX { return .Unclear }
+    match a.app.exprs.node(id) {
+        .Lit(v) => .Known(v.clone()),
+        .RowField(name) => .Field(name.clone()),
+        .RowStatus => .Field(a.rec.status_field.clone()),
+        .CtxNow => .Known(.VTime(a.ctx.now_ms)),
+        .CtxActingFor => .Known(if a.ctx.principal.acting_for() is .Some(user) { .VSome(.VUser(user.clone())) } else { .VNone }),
+        .CtxUser => if a.ctx.principal.acting_for() is .Some(user) { .Known(.VUser(user.clone())) } else { .Unclear },
+        .Once { expr, .. } => a.side(expr),
+        .Unary { op: .MakeSome, arg } => match a.side(arg) {
+            .Known(v) => .Known(.VSome(v)),
+            .Field(name) => .SomeOf(name),
+            _ => .Unclear,
+        },
+        _ => .Unclear,
+    }
+}
+
+/// `op` where its answer is the other one, for comparisons. Any other `op` is its own.
+priv fn opposite(op: temper_ir.BinaryOp) -> temper_ir.BinaryOp {
+    match op { .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Ge => .Lt, .Gt => .Le, .Le => .Gt, _ => op }
+}
+
+/// `op` with its sides changed over.
+priv fn turned(op: temper_ir.BinaryOp) -> temper_ir.BinaryOp {
+    match op { .Lt => .Gt, .Gt => .Lt, .Le => .Ge, .Ge => .Le, _ => op }
+}
+
+priv fn Asked.compare(mut a: Asked, op: temper_ir.BinaryOp, left: Side, right: Side) -> RowTest {
+    let equal = op is .Eq | .Ne
+    if !(equal || op is .Lt | .Le | .Gt | .Ge) { return a.unknown() }
+    match (left, right) {
+        (.Known(x), .Known(y)) => if equal { sure((x == y) == (op is .Eq)) } else { a.unknown() },
+        (.Known(_), .Field(_)) | (.Known(_), .SomeOf(_)) => a.compare(turned(op), right, left),
+        (.SomeOf(_), .Known(.VNone)) => if equal { sure(op is .Ne) } else { a.unknown() },
+        (.SomeOf(name), .Known(.VSome(v))) => a.compare(op, .Field(name.clone()), .Known(v.clone())),
+        (.Field(name), .Known(v)) => {
+            let ty = if name == a.rec.status_field { temper_ir.FieldType.TStatus } else if a.rec.find_field(name) is .Some(f) { f.ty.clone() } else { return a.unknown() }
+            let known = v.fits(ty) && if equal { is_plain(ty) || ty is .TOpt(inner) && is_plain(inner) } else { ty is .TInt | .TMillis | .TTime }
+            if known { .Is { field: name.clone(), op, value: v.clone() } } else { a.unknown() }
+        },
+        _ => a.unknown(),
+    }
+}
+
+/// Whether a column holds each value of the type as one number, text or flag.
+priv fn is_plain(ty: temper_ir.FieldType) -> bool {
+    ty is .TInt | .TMillis | .TTime | .TBool | .TStr | .TStatus | .TId(_) | .TUser | .TBlob
+}
+
+// ---- What a caller can never do
+
+/// Whether a caller can never do something, whatever its record holds. `unless` are the predicates to hold
+/// for the caller to be let after all.
+@derive(Eq, Hash, Show)
+pub struct NeverProof { pub proved: bool, pub unless: Vec<str> }
+
+/// Whether `ctx` can never read the field, whichever of the record's predicates hold.
+pub fn assert_never_read_field(app: temper_ir.AppIr, record_name: str, field_name: str, ctx: temper_ir.Ctx) -> NeverProof {
+    never(app, ctx) { what => match what {
+        .ReadsOf { record, all_fields, fields } => record == record_name && (all_fields || fields.contains(field_name)),
+        _ => false,
+    } }
+}
+
+/// Whether `ctx` can never make the move, whichever of the record's predicates hold.
+pub fn assert_never_move(app: temper_ir.AppIr, record_name: str, move_name: str, ctx: temper_ir.Ctx) -> NeverProof {
+    never(app, ctx) { what => match what {
+        .MovesOf { record, moves } => record == record_name && moves.contains(move_name),
+        _ => false,
+    } }
+}
+
+/// One permit is enough, so each is tried with its own predicate holding and no other. More that hold could
+/// only set off more `Forbid`s.
+priv fn never(app: temper_ir.AppIr, ctx: temper_ir.Ctx, covers: temper_ir.What -> bool) -> NeverProof {
+    for s in app.statements {
+        if !(s.decide is .Permit) || !covers(s.what) { continue }
+        let holding: Vec<str> = if s.when is .WhenHolds(name) { [name.clone()] } else { [] }
+        if decide(app, ctx, holding, covers).is_allowed() { return NeverProof { proved: false, unless: holding } }
+    }
+    NeverProof { proved: true, unless: [] }
+}

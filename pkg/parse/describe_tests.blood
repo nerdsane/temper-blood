@@ -73,7 +73,7 @@ priv fn follow_on_text(app: temper_ir.AppIr, f: temper_ir.FollowOn) -> str {
         .Intent { move_name, inputs } => "intent $move_name(${assigns_text(app, inputs)})",
         .ArmTimer { timer_name, delay_ms, inputs } => "arm $timer_name $delay_ms(${assigns_text(app, inputs)})",
         .CancelTimer { timer_name } => "cancel $timer_name",
-        .SendToRecord { target_record, target_id_expr, move_name, inputs, paths } =>
+        .SendToRecord { target_record, target_id_expr, move_name, inputs, paths, .. } =>
             "send $target_record ${expr_text(app, target_id_expr)} $move_name(${assigns_text(app, inputs)}) ${paths_text(paths)}",
         .SendToApp { alias, target_record, target_id_expr, move_name, inputs, paths } =>
             "send $alias.$target_record ${expr_text(app, target_id_expr)} $move_name(${assigns_text(app, inputs)}) ${paths_text(paths)}",
@@ -127,12 +127,16 @@ priv fn expr_text(app: temper_ir.AppIr, id: temper_ir.ExprId) -> str {
         .MapRemove { map, key } => "remove(${exprs_text(app, [map, key])})",
         .MapKeys(map) => "keys(${expr_text(app, map)})",
         .CtxSender => "sender",
+        .CtxMintedId => "minted_id",
         .Unwrap(arg) => "${expr_text(app, arg)}!",
         .ListAt { list, index } => "nth(${exprs_text(app, [list, index])})",
         .ListConcat { left, right } => "concat(${exprs_text(app, [left, right])})",
         .MakeSum { tag, payload, .. } => if payload is .Some(held) { "$tag(${expr_text(app, held)})" } else { tag.clone() },
         .SumIs { val, tag } => "(${expr_text(app, val)} is $tag)",
         .SumPayload { val, tag } => "${expr_text(app, val)}.$tag",
+        .MakeRecord(parts) => "{${assigns_text(app, parts)}}",
+        .RecordWith { base, parts } => "{...${expr_text(app, base)}, ${assigns_text(app, parts)}}",
+        .RecordField { val, field } => "${expr_text(app, val)}.$field",
         .Local { slot, .. } => "x$slot",
         .Each { kind, coll, slot, body } => "$kind(x$slot in ${expr_text(app, coll)}: ${expr_text(app, body)})",
         .Fold { coll, init, total, slot, body } =>

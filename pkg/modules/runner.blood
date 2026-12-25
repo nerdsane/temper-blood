@@ -14,7 +14,8 @@ pub enum RunnerConfig {
     /// Start `cmd` for each call, with `wasm_dir` as its last argument. The envelope goes in on stdin, so
     /// that no key is in the process list, and the environment is empty, so that none of this server's own
     /// secrets are in it. `wasm_dir` may be empty for a runner that finds its modules by itself.
-    Process { cmd: Vec<str>, wasm_dir: str, timeout_ms: u64, max_output_bytes: u64 },
+    /// With a `compiler`, a module that comes as source is built in `wasm_dir` the first time it runs.
+    Process { cmd: Vec<str>, wasm_dir: str, timeout_ms: u64, max_output_bytes: u64, compiler: Option<Compiler> = .None },
     /// POST each envelope to a runner that stays up on this machine. It has to check the hashes, because
     /// this side never sees the files.
     Http { host: str, port: u16, path: str, timeout_ms: u64, max_output_bytes: u64 },
@@ -30,7 +31,7 @@ pub fn run_pure(
     let .Some(input) = object_text(inputs_json) else {
         fail .ExecutionFailed { module: decl.name.clone(), why: "its inputs are not a JSON object" }
     }
-    let answer = ask(config, envelope(.Pure, decl, input, .None, Map.new()))?
+    let answer = ask(config, decl.name, envelope(.Pure, decl, input, .None, Map.new(), Map.new()))?
     let .Some(output_json) = object_text(answer) else { fail bad(decl.name, "it is not a JSON object") }
     PureOutcome { output_json }
 }
@@ -38,11 +39,11 @@ pub fn run_pure(
 /// Have a module sign a request. `keys` are those the integration names, in its order. The path that comes
 /// back is the module's, so whoever sends it checks again that the path may be asked for.
 pub fn run_signing(
-    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>,
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>, params: Map<str, str> = Map.new(),
 ) -> SignedRequest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     if !(decl.form is .Signing) { fail wrong_form(decl) }
-    if config is .Disabled { return sign_builtin(decl.name, req, keys)? }
-    let answer = ask(config, envelope(.Sign, decl, "null", .Some(req.clone()), keys))?
+    if config is .Disabled { return sign_by_params(decl.name, req, keys, params)? }
+    let answer = ask(config, decl.name, envelope(.Sign, decl, "null", .Some(req.clone()), keys, params))?
     let signed = std.json.decode<SignedRequest>(answer) catch { std.json.Bad { .. } =>
         fail bad(decl.name, "it is not a request with a method, a path, headers and a body")
     }
@@ -53,11 +54,11 @@ pub fn run_signing(
 /// Have a module say whether an incoming request is to be believed. `keys` are those the route names. An
 /// outcome that is not `ok` is an answer too: an error means that nobody checked.
 pub fn run_verifying(
-    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>,
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>, params: Map<str, str> = Map.new(),
 ) -> VerifyOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     if !(decl.form is .Verifying) { fail wrong_form(decl) }
-    if config is .Disabled { return verify_builtin(req, keys) }
-    let answer = ask(config, envelope(.Verify, decl, "null", .Some(req.clone()), keys))?
+    if config is .Disabled { return verify_by_params(decl.name, req, keys, params)? }
+    let answer = ask(config, decl.name, envelope(.Verify, decl, "null", .Some(req.clone()), keys, params))?
     let said = std.json.decode<VerifyOutcome>(answer) catch { std.json.Bad { .. } =>
         fail bad(decl.name, "it does not have ok, reason and inputs_json")
     }
@@ -68,9 +69,11 @@ pub fn run_verifying(
 }
 
 priv fn envelope(
-    kind: ModuleKind, decl: temper_ir.ModuleDecl, input: str, move request: Option<WireRequest>, keys: Map<str, str>,
+    kind: ModuleKind, decl: temper_ir.ModuleDecl, input: str, move request: Option<WireRequest>, keys: Map<str, str>, params: Map<str, str>,
 ) -> RunnerEnvelope {
-    RunnerEnvelope { kind, module: decl.name.clone(), source_hash: decl.source_hash.clone(), input: input.clone(), request, keys: keys.clone() }
+    // One built here is named by its source, and only this node writes that name.
+    let (module, source_hash) = if decl.built_name() is .Some(name) { (name, "") } else { (decl.name.clone(), decl.source_hash.clone()) }
+    RunnerEnvelope { kind, module, source_hash, input: input.clone(), request, keys: keys.clone(), params: params.clone() }
 }
 
 /// A module gets what its form allows, so that no key reaches one that was not declared to have it.
@@ -100,35 +103,35 @@ priv fn Call.timed_out(c: Call) -> ModuleError { .Timeout { module: c.module.clo
 
 priv fn Call.too_large(c: Call) -> ModuleError { .OutputTooLarge { module: c.module.clone(), max_bytes: c.max_bytes } }
 
-/// Send `e` to the runner and return what the module answered.
+/// Send `e` to the runner and return what the module answered. Errors call it `name`, as its automaton does.
 priv fn ask(
-    config: RunnerConfig, e: RunnerEnvelope,
+    config: RunnerConfig, name: str, e: RunnerEnvelope,
 ) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     // The name becomes a file's name.
     let plain = std.bytes.of_str(e.module).all { b =>
         (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '-'
     }
-    if e.module.is_empty() || !plain { fail .UnknownModule { module: e.module.clone() } }
+    if e.module.is_empty() || !plain { fail .UnknownModule { module: name.clone() } }
     let answer = match config {
-        .Disabled => fail .NotConfigured { module: e.module.clone(), why: "it has no module runner" },
-        .Process { cmd, wasm_dir, timeout_ms, max_output_bytes } => {
-            let c = Call { module: e.module.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
-            c.check_file(wasm_dir)?
+        .Disabled => fail .NotConfigured { module: name.clone(), why: "it has no module runner" },
+        .Process { cmd, wasm_dir, timeout_ms, max_output_bytes, .. } => {
+            let c = Call { module: name.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
+            c.check_file(wasm_dir, e.module)?
             c.ask_process(cmd, wasm_dir, e.encode())?
         },
         .Http { host, port, path, timeout_ms, max_output_bytes } => {
-            let c = Call { module: e.module.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
+            let c = Call { module: name.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
             c.ask_http(host, port, path, e.encode())?
         },
     }
-    answer.to_str() catch { std.Malformed { .. } => fail bad(e.module, "it is not UTF-8") }
+    answer.to_str() catch { std.Malformed { .. } => fail bad(name, "it is not UTF-8") }
 }
 
 /// Refuse a module whose file is missing, or is not the one that was declared. The runner reads the file
 /// again, so `tools/wasm_runner.mjs` checks the hash of the very bytes it runs as well.
-priv fn Call.check_file(c: Call, wasm_dir: str) needs { std.sys.Fs } fails { ModuleError } {
+priv fn Call.check_file(c: Call, wasm_dir: str, file: str) needs { std.sys.Fs } fails { ModuleError } {
     if wasm_dir.is_empty() { return }
-    let wasm = std.sys.Fs.read("$wasm_dir/${c.module}.wasm") catch { e =>
+    let wasm = std.sys.Fs.read("$wasm_dir/$file.wasm") catch { e =>
         if e.kind is .NotFound { fail c.unknown() } else { fail c.failed("its file can't be read") }
     }
     if !std.enc.hex_str(std.hash.blake3(wasm)).starts_with(c.declared) { fail c.mismatch() }

@@ -96,7 +96,7 @@ priv fn look(mut s: SqliteAppStore, sql: str) -> Vec<str> needs { std.sys.Fs } f
 priv fn contents(mut s: SqliteAppStore) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<str> = []
     let names = [r.name.clone() for r in s.app.records]
-    for own in ["__meta", "__events", "__timers", "__outbox", "__idempotency"] { names.push(own.clone()) }
+    for own in ["__meta", "__events", "__timers", "__outbox", "__idempotency", "__blobs", "__webhooks", "__notices"] { names.push(own.clone()) }
     for name in names { for row in look(mut s, "SELECT * FROM \"$name\"")? { out.push("$name: $row") } }
     out
 }
@@ -520,7 +520,7 @@ test "a query names only columns, and says what is wrong with it" {
         let app = parsed(source("fixtures/dispatch_queue.qnt")?)
         for (filter, orderby, names) in [
             ("nope eq 1", "", "nope"), ("event_hash eq 'x'", "", "event_hash"), ("title\" eq 'x'", "", "title\""), ("title eq 1", "", "title"), ("capacity eq 'x'", "", "capacity"),
-            ("capacity eq 1.5", "", "capacity"), ("capacity eq null", "", "capacity"), ("title like 'x'", "", "$$filter"), ("title eq 'x", "", "$$filter"), ("(title eq 'x'", "", "$$filter"),
+            ("capacity eq 1.5", "", "capacity"), ("capacity gt null", "", "capacity"), ("title like 'x'", "", "$$filter"), ("title eq 'x", "", "$$filter"), ("(title eq 'x'", "", "$$filter"),
             ("title eq 'x' title", "", "$$filter"), ("title eq 'x' and", "", "$$filter"), ("pending gt 'x'", "", "pending"), ("pending eq 'x'", "", "pending"), ("last_job gt 'x'", "", "last_job"),
             ("", "nope", "nope"), ("", "title up", "$$orderby"), ("", "title,,capacity", "$$orderby"), ("", "title,title desc", "title"), ("", "pending", "pending"), ("", "id; DROP TABLE Queue", "$$orderby"),
         ] {
@@ -833,7 +833,7 @@ priv fn plain_value(ty: temper_ir.FieldType) -> temper_ir.Value {
         .TInt | .TMillis => .VInt(0),
         .TTime => .VTime(0),
         .TBool => .VBool(false),
-        .TStr => .VStr(""),
+        .TStr | .TBlob => .VStr(""),
         .TStatus => .VStatus(""),
         .TId(_) => .VId(""),
         .TUser => .VUser(""),
@@ -842,6 +842,7 @@ priv fn plain_value(ty: temper_ir.FieldType) -> temper_ir.Value {
         .TSet(_) => .VSet([]),
         .TMap(_, _) => .VMap([]),
         .TSum { cases, .. } => .VSum { tag: cases[0].tag.clone(), payload: if cases[0].payload is .Some(inner) { .Some(plain_value(inner)) } else { .None } },
+        .TRecord(fields) => temper_ir.Value.record([temper_ir.FieldVal { name: f.name.clone(), value: plain_value(f.ty) } for f in fields]),
     }
 }
 

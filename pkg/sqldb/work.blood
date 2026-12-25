@@ -11,17 +11,26 @@ pub enum EffectKind {
     Intent,
     /// A message to a record of the same automaton, from a move that set off too many to finish by itself.
     SendToRecord,
+    /// The same, for a record that is to be made if there is none.
+    MakeIfMissing,
     SendToApp,
     CallOutside,
     RunModule,
 }
 
-priv fn EffectKind.word(k: EffectKind) -> str {
-    match k { .Intent => "intent", .SendToRecord => "send_to_record", .SendToApp => "send_to_app", .CallOutside => "call_outside", .RunModule => "run_module" }
+fn EffectKind.word(k: EffectKind) -> str {
+    match k {
+        .Intent => "intent",
+        .SendToRecord => "send_to_record",
+        .MakeIfMissing => "make_if_missing",
+        .SendToApp => "send_to_app",
+        .CallOutside => "call_outside",
+        .RunModule => "run_module",
+    }
 }
 
 priv fn kind_of(word: str) -> EffectKind fails { StoreError } {
-    for k in [EffectKind.Intent, EffectKind.SendToRecord, EffectKind.SendToApp, EffectKind.CallOutside, EffectKind.RunModule] { if k.word() == word { return k } }
+    for k in [EffectKind.Intent, EffectKind.SendToRecord, EffectKind.MakeIfMissing, EffectKind.SendToApp, EffectKind.CallOutside, EffectKind.RunModule] { if k.word() == word { return k } }
     fail .Corrupt { what: "an effect's kind" }
 }
 
@@ -56,9 +65,10 @@ pub fn Timer.name(t: Timer) -> str { t.key[(t.key.find("/") ?? 0) + 1..t.key.len
 @derive(Eq, Show)
 pub struct Waiting { pub timers: Vec<Timer>, pub effects: u64 }
 
-/// The automaton's soonest timers, and the kinds of effect that wait in its outbox, claimed or not.
+/// The automaton's soonest timers, the kinds of effect that wait in its outbox, claimed or not, and when the
+/// next notice of a move is due.
 @derive(Eq, Show)
-pub struct Agenda { pub timers: Vec<Timer>, pub kinds: Vec<EffectKind> }
+pub struct Agenda { pub timers: Vec<Timer>, pub kinds: Vec<EffectKind>, pub notice_ms: Option<i64> = .None }
 
 /// What came of a timer or an answer. `made` is whether a move was made. `notes` say what was refused, in it
 /// and in all it set off.
@@ -87,7 +97,8 @@ priv fn run_agenda<E>(here: Here, top: u64, ask: |SqlQuery| -> Vec<Vec<SqlParam>
     let timers = read_timers(ask(soonest.done())?)?
     let kinds: Vec<EffectKind> = []
     for row in ask(bare("SELECT DISTINCT \"kind\" FROM ${here.table("__outbox")} WHERE \"state\" = 'pending'"))? { kinds.push(kind_of(cell_text(row, 0)?)?) }
-    Agenda { timers, kinds }
+    let due = ask(bare("SELECT MIN(\"due_ms\") FROM ${here.table("__notices")}"))?
+    Agenda { timers, kinds, notice_ms: if due[0][0] is .Int(at) { .Some(at) } else { .None } }
 }
 
 priv fn limit(top: u64) -> SqlParam { .Int(std.num.min(top, std.i64.MAX.to_u64()).to_i64()) }
@@ -102,19 +113,24 @@ priv fn run_waiting<E>(here: Here, record: str, id: str, ask: |SqlQuery| -> Vec<
     Waiting { timers, effects: cell_int(counted[0], 0)?.to_u64() }
 }
 
+priv const HAPPENED_COLUMNS: str = "\"record\", \"record_id\", \"seq\", \"move_name\", \"now_ms\", \"to_status\", \"row\""
+
+/// The move in a row of `HAPPENED_COLUMNS`.
+priv fn read_happened(here: Here, c: Vec<SqlParam>) -> Happened fails { StoreError } {
+    let rec = here.record(cell_text(c, 0)?)?
+    let row = past_row(rec, cell_text(c, 5)?, cell_text(c, 6)?)?
+    Happened { record: rec.name.clone(), id: cell_text(c, 1)?, seq: cell_int(c, 2)?.to_u64(), move_name: cell_text(c, 3)?, now_ms: cell_int(c, 4)?, row }
+}
+
 /// The moves made at `since_ms` or later, in the order of their times.
 priv fn run_moves<E>(here: Here, since_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Happened> fails { StoreError, E } {
     here.check_version(ask(here.version())?)?
     let w = Writer { dialect: here.dialect }
-    w.push("SELECT \"record\", \"record_id\", \"seq\", \"move_name\", \"now_ms\", \"to_status\", \"row\" FROM ${here.table("__events")} WHERE \"now_ms\" >= ")
+    w.push("SELECT $HAPPENED_COLUMNS FROM ${here.table("__events")} WHERE \"now_ms\" >= ")
     w.bind(.Int(since_ms))
     w.push(" ORDER BY \"now_ms\" ASC, \"record\" ASC, \"record_id\" ASC, \"seq\" ASC")
     let out: Vec<Happened> = []
-    for c in ask(w.done())? {
-        let rec = here.record(cell_text(c, 0)?)?
-        let row = past_row(rec, cell_text(c, 5)?, cell_text(c, 6)?)?
-        out.push(Happened { record: rec.name.clone(), id: cell_text(c, 1)?, seq: cell_int(c, 2)?.to_u64(), move_name: cell_text(c, 3)?, now_ms: cell_int(c, 4)?, row })
-    }
+    for c in ask(w.done())? { out.push(read_happened(here, c)?) }
     out
 }
 
@@ -142,11 +158,13 @@ fn Here.going_on(here: Here, caller: SqlParam, now_ms: i64, cause: temper_ir.Cau
     ctx.principal = if c.agent is .Some(actor) { .Agent { actor: actor.clone(), acting_for: person, kind: c.agent_kind ?? "" } } else { .Person(person) }
     ctx.roles = c.roles.clone()
     ctx.groups = c.groups.clone()
+    ctx.only_roles = c.only_roles.clone()
     ctx
 }
 
 /// Fire a timer: delete it, and make its move. It is gone whatever the move comes to, unless the move arms it
-/// again. `.None` if it isn't armed any more or isn't due, because someone else fired it or a move moved it.
+/// again. One with a schedule is armed for its next time first, whatever the move comes to, so that only a move
+/// that cancels it ends it. `.None` if it isn't armed any more or isn't due, because someone else fired it or a move moved it.
 priv fn run_timer<E>(here: Here, t: Timer, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Worked> fails { StoreError, E } {
     let rec = here.record(t.record)?
     let stored = read_first(rec, ask(here.load(rec, t.id, true))?)?
@@ -160,6 +178,15 @@ priv fn run_timer<E>(here: Here, t: Timer, now_ms: i64, ask: |SqlQuery| -> Vec<V
     if rows.is_empty() { return .None }
     let _ = ask(here.drop_timer(t.record, t.id, t.key))?
     let fires = cell_text(rows[0], 0)?
+    for d in rec.timers {
+        if t.key != "timer/${d.name}" { continue }
+        let .CronAt { schedule, .. } = d.when else { continue }
+        let .Some(next) = temper_ir.next_cron_ms(schedule, std.num.max(now_ms, 0).to_u64()) else { continue }
+        let _ = ask(here.insert("__timers", "record record_id name fires due_ms inputs caller", [
+            .Text(t.record.clone()), .Text(t.id.clone()), .Text(t.key.clone()), .Text(fires.clone()), .Int(next.to_i64()), .Json(cell_text(rows[0], 1)?),
+            if rows[0][2] is .Null { .Null } else { .Json(cell_text(rows[0], 2)?) },
+        ]).done())?
+    }
     let work = Work {
         record: t.record.clone(), id: t.id.clone(), moves: [(fires, stored_inputs(rec, fires, cell_text(rows[0], 1)?))],
         ctx: here.going_on(rows[0][2], now_ms, .ByTimer, t.id)?, timer_taken: true,
@@ -256,7 +283,7 @@ priv fn run_effect<E>(here: Here, e: Effect, moves: Option<Vec<(str, Vec<temper_
         if sent.is_empty() { fail StoreError.Corrupt { what: "an effect without its move" } }
         work = here.deliver(Letter {
             record: e.target_record.clone(), id: e.target_id.clone(), move_name: e.move_name.clone(), inputs: stored_inputs(to, e.move_name, e.inputs),
-            paths: e.paths.clone(), from: read_event(here, e.record, e.id, sent[0])?, n: e.n, by: work.ctx.clone(),
+            paths: e.paths.clone(), from: read_event(here, e.record, e.id, sent[0])?, n: e.n, by: work.ctx.clone(), if_missing: e.kind is .MakeIfMissing,
         })
         stored = read_first(to, ask(here.load(to, e.target_id, true))?)?
     }

@@ -29,6 +29,7 @@ priv fn type_words(ty: temper_ir.FieldType) -> str {
         .TStatus => "a status",
         .TId(record) => if record.is_empty() { "an id" } else { "the id of a $record" },
         .TUser => "a user",
+        .TBlob => "a file, by the SHA-256 of its bytes in hex",
         .TOpt(inner) => "${type_words(inner)}, or null",
         .TList(item) => "a list, each item ${type_words(item)}",
         .TSet(item) => "a list of different items, each ${type_words(item)}",
@@ -37,6 +38,7 @@ priv fn type_words(ty: temper_ir.FieldType) -> str {
             let words = [if c.payload is .Some(inner) { "{\"${c.tag}\": ${type_words(inner)}}" } else { "\"${c.tag}\"" } for c in cases]
             "one of ${std.text.join(words, ", ")}"
         },
+        .TRecord(fields) => "{${std.text.join(["\"${f.name}\": ${type_words(f.ty)}" for f in fields], ", ")}}",
     }
 }
 

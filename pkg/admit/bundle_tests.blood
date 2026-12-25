@@ -1,0 +1,47 @@
+/// Apps whose modules come as source.
+namespace temper_admit
+
+priv const COUNT: str = "namespace module\npub fn call(envelope: str) -> str { envelope }\n"
+
+/// The watchloop, whose module `door_auth` is the file `file`.
+priv fn with_file(file: str) -> str needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    changed(fixture("watchloop")?, "source_hash: \"a7c91e04b51288f0\"", "source_hash: \"@$file\"")
+}
+
+priv fn with_sources(source: str, modules: Vec<(str, str)>) -> Result<AdmittedApp, AdmitError> {
+    let all = [ModuleSource { file: file.clone(), source: text.clone() } for (file, text) in modules]
+    admit_quint(source, 1, AdmitConfig { modules: all, ..AdmitConfig.default() })
+}
+
+test "an app is bound to the source of its modules, not to their names" {
+    provide { std.sys.Host } {
+        let source = with_file("door_auth.blood")?
+        let .Ok(one) = with_sources(source, [("door_auth.blood", COUNT)]) else { std.test.fail_msg("refused"); return }
+        let .Some(decl) = one.app.modules.find({ m => m.name == "door_auth" }) else { std.test.fail_msg("no module"); return }
+        assert decl.source_hash == temper_ir.module_hash(COUNT)
+        assert decl.built_name() is .Some(name) && name.starts_with("built-") && !name.contains("door_auth")
+        let .Ok(same) = with_sources(source, [("door_auth.blood", COUNT)]) else { std.test.fail_msg("refused"); return }
+        let .Ok(other) = with_sources(source, [("door_auth.blood", "$COUNT\n")]) else { std.test.fail_msg("refused"); return }
+        assert same.bundle_hash == one.bundle_hash && other.bundle_hash != one.bundle_hash
+    }
+}
+
+test "a module's source that does not fit its app is refused, and says which" {
+    provide { std.sys.Host } {
+        let named = with_file("door_auth.blood")?
+        let plain = fixture("watchloop")?
+        let none: Vec<(str, str)> = []
+        for (source, modules, want) in [
+            (named.clone(), none, "did not come with the automaton")
+            (named.clone(), [("other.blood", COUNT.clone())], "no module of the automaton names `other.blood`")
+            (plain.clone(), [("door_auth.blood", COUNT.clone())], "no module of the automaton names `door_auth.blood`")
+            (named.clone(), [("door_auth.blood", " \n")], "`door_auth.blood` is empty")
+            (named.clone(), [("door_auth.blood", COUNT.clone()), ("door_auth.blood", COUNT.clone())], "came twice")
+            (with_file("../door.blood")?, [("../door.blood", COUNT.clone())], "a plain name")
+        ] {
+            let refused = with_sources(source, modules)
+            let .Err(.Modules(why)) = refused else { std.test.fail_msg("not refused, though $want"); return }
+            std.test.assert_eq("${std.text.join(why, "; ")} says $want", why.any({ w => w.contains(want) }), true)
+        }
+    }
+}

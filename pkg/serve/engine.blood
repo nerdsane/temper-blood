@@ -63,6 +63,7 @@ pub linear struct Engine {
     /// Requests for the server to make, and modules for it to run.
     priv calls: Vec<Outbound>,
     priv runs: Vec<ModuleRun>,
+    priv tellings: Vec<Telling>,
     priv unsettled: Vec<Unsettled>,
     priv settle_ms: u64,
     /// Automatons that this node moved a record of since `take_moved`.
@@ -82,7 +83,7 @@ pub struct Health { ok: bool = true, node: str, automatons: Vec<str>, apps: Vec<
 pub struct Status { ok: bool = true, node: str, backend: str, automatons: Vec<Deployment> }
 
 @derive(Eq, Show, std.Json)
-pub struct Deployment { name: str, version: u64, bundle_hash: str, admitted_at: i64 }
+pub struct Deployment { name: str, version: u64, bundle_hash: str, admitted_at: i64, surface_version: u64 }
 
 /// Run a node called `name` over the databases of `backend`.
 pub fn Engine.open(name: str, move backend: Backend, move edges: Edges) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
@@ -98,6 +99,7 @@ pub fn Engine.open(name: str, move backend: Backend, move edges: Edges) -> Engin
         edges,
         calls: [],
         runs: [],
+        tellings: [],
         unsettled: [],
         settle_ms: 0,
         moved: [],
@@ -132,10 +134,11 @@ fn Engine.load(mut e: Engine, name: str) -> u64 needs { Outside } fails { Turned
     if e.broken.find_index({ b => b.row == now }) is .Some(b) { fail Turned { answer: Answer.retry(e.broken[b].why) } }
     let whole = e.stores.find(name) catch { why => fail Turned { answer: e.answer_for(name, why) } }
     let .Some(found) = whole else { fail Turned { answer: no_automaton(name) } }
+    let modules = modules_of(found)
     // What was proved when it was deployed is proved again here, because a database can be changed.
-    let why: str = match move temper_admit.admit_quint(found.quint_source, found.version, temper_admit.AdmitConfig.default()) {
+    let why: str = match move temper_admit.admit_quint(found.quint_source, found.version, admit_with(modules)) {
         .Ok(a) => {
-            if a.bundle_hash == found.bundle_hash && a.app.name == name { return e.keep(a) }
+            if a.bundle_hash == found.bundle_hash && a.app.name == name { return e.keep(a, modules) }
             "its source is not the one that was deployed"
         },
         .Err(_) => "its source is no longer admitted",
@@ -149,8 +152,21 @@ fn Engine.load(mut e: Engine, name: str) -> u64 needs { Outside } fails { Turned
 
 fn Engine.place_of(e: Engine, name: str) -> Option<u64> { e.loaded.find_index { l => l.admitted.app.name == name } }
 
-/// Run this version from now on.
-fn Engine.keep(mut e: Engine, admitted: temper_admit.AdmittedApp) -> u64 {
+/// The answer to a request whose path says that `app` is `tenant`'s, if it isn't: the same as if it were not
+/// here at all.
+pub fn Engine.not_of(mut e: Engine, tenant: str, app: str) -> Option<Answer> needs { Outside } {
+    let row = e.stores.standing(app) catch { why => return .Some(e.answer_for(app, why)) }
+    if row is .Some(a) && a.tenant == tenant { .None } else { .Some(no_automaton(app)) }
+}
+
+/// Run this version from now on. `modules` are those that came with it as source.
+fn Engine.keep(mut e: Engine, admitted: temper_admit.AdmittedApp, modules: Vec<temper_admit.ModuleSource>) -> u64 needs { std.sys.Fs } {
+    for m in modules {
+        for decl in admitted.app.modules {
+            // Without its source here, a module that runs is said to be unknown to this node.
+            if decl.source_hash == temper_ir.module_hash(m.source) && !e.edges.wasm_dir.is_empty() { temper_modules.keep_source(e.edges.wasm_dir, decl, m.source) ?? () }
+        }
+    }
     let next = Loaded { admitted: admitted.clone() }
     e.broken.retain { b => b.row.name != admitted.app.name }
     if e.place_of(admitted.app.name) is .Some(i) { e.loaded[i] = next; return i }
@@ -166,6 +182,7 @@ fn Engine.drop(mut e: Engine, name: str) needs { Outside } {
     let _ = e.loaded.try_remove(i)
     e.calls.retain { c => c.app != name }
     e.runs.retain { r => r.app != name }
+    e.tellings.retain { t => t.app != name }
     e.unsettled.retain { u => u.app != name }
 }
 
@@ -185,7 +202,7 @@ pub fn Engine.health(mut e: Engine) -> Health needs { Outside } {
 
 pub fn Engine.status(mut e: Engine) -> Answer needs { Outside } {
     let all = e.stores.all() catch { why => return e.answer_for("the registry", why) }
-    let automatons = [Deployment { name: a.name.clone(), version: a.version, bundle_hash: a.bundle_hash.clone(), admitted_at: a.admitted_at } for a in all if !a.deleted]
+    let automatons = [Deployment { name: a.name.clone(), version: a.version, bundle_hash: a.bundle_hash.clone(), admitted_at: a.admitted_at, surface_version: a.surface_version } for a in all if !a.deleted]
     Answer { status: 200, body: std.json.encode(Status { node: e.name.clone(), backend: e.stores.backend.word(), automatons }) }
 }
 
@@ -231,6 +248,12 @@ priv fn Engine.ask_once(mut e: Engine, place: Place, command: Command) -> Answer
     let now = e.now()
     match command {
         .Move { caller, move_name, req_id, inputs } => e.make_move(i, place, caller.ctx(now, place.id), move_name, inputs, true, client_key(req_id))?,
+        .Upload { caller, req_id, body } => {
+            let its = e.loaded[i].admitted
+            let done = e.stores.upload(its, place, body, caller.ctx(now, place.id), client_key(req_id))?
+            let called: str = if its.app.find_record(place.record) is .Some(rec) && rec.file_move() is .Some((name, _)) { name } else { "" }
+            e.receipt(i, place, called, done)?
+        },
         // A sender decides what it posts, so what the move does not take is passed over.
         .Hook { route, move_name, req_id, inputs } => {
             let ctx = temper_ir.Ctx { principal: .Hook(route.clone()), ..(Caller {}).ctx(now, place.id) }
@@ -241,12 +264,12 @@ priv fn Engine.ask_once(mut e: Engine, place: Place, command: Command) -> Answer
             let ctx = temper_ir.Ctx { principal: .App(from_app.clone()), cause: .ByMessage, sender: sender.clone(), ..(Caller {}).ctx(now, place.id) }
             e.make_move(i, place, ctx, move_name, inputs, true, .Some(key.clone()))?
         },
-        .Read { caller, brief } => e.read(i, place, caller.ctx(now, place.id), brief)?,
-        .Events { caller } => e.events(i, place, caller.ctx(now, place.id))?,
+        .Read { caller, brief } => e.read(i, place, caller, now, brief)?,
+        .Events { caller } => e.events(i, place, caller, now)?,
         .History { caller, top } => {
             let its = e.loaded[i].admitted
             let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
-            let past = e.stores.read_history(its, place, top, caller.ctx(now, place.id))?
+            let past = e.stores.read_history(its, place, top, caller.ctx(now, place.id), caller.others(now, place.id))?
             let moves = [PastMove { position: m.seq, action: m.move_name.clone(), time: m.now_ms, fields: object(row_members(rec, m.to_status, m.fields)) } for m in past.moves]
             Answer { status: 200, body: std.json.encode(Moves { moves }) }
         },
@@ -272,6 +295,13 @@ priv fn Engine.make_move(mut e: Engine, i: u64, place: Place, ctx: temper_ir.Ctx
     let .Some(mv) = rec.find_wire_move(called) else { fail Turned { answer: Refusal { status: 404, reason: "${rec.name} has no move `$called`", names: called.clone() }.answer() } }
     let given = inputs_for(mv, inputs, strict) catch { why => fail Turned { answer: why.answer() } }
     let done = e.stores.apply_move(its, place, called, given, ctx, key)?
+    e.receipt(i, place, called, done)?
+}
+
+/// What a move left, as an answer.
+priv fn Engine.receipt(mut e: Engine, i: u64, place: Place, called: str, done: temper_sqldb.MoveReceipt) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let its = e.loaded[i].admitted
+    let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
     let pending = e.stores.waiting(its, place)?.timers.len()
     let answer = Answer { status: 200, body: std.json.encode(Receipt {
         app: place.app.clone(),
@@ -280,7 +310,7 @@ priv fn Engine.make_move(mut e: Engine, i: u64, place: Place, ctx: temper_ir.Ctx
         move_name: called.clone(),
         app_version: done.app_version,
         node: e.name.clone(),
-        status: done.status,
+        status: done.status.clone(),
         row: row_with_status(rec, done.status, done.fields),
         created: done.created,
         updated: done.updated,
@@ -305,10 +335,10 @@ priv fn Engine.has_moved(mut e: Engine, i: u64) {
 
 priv fn Engine.note(mut e: Engine, app: str, notes: Vec<str>) { for n in notes { e.troubles.push("$app: $n") } }
 
-priv fn Engine.read(mut e: Engine, i: u64, place: Place, ctx: temper_ir.Ctx, brief: bool) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+priv fn Engine.read(mut e: Engine, i: u64, place: Place, caller: Caller, now: u64, brief: bool) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
-    let seen = e.stores.read_record(its, place, ctx)?
+    let seen = e.stores.read_record(its, place, caller.ctx(now, place.id), caller.others(now, place.id))?
     let waiting = if brief { temper_sqldb.Waiting { timers: [], effects: 0 } } else { e.stores.waiting(its, place)? }
     let timers = [PendingTimer { name: t.name(), fires: t.fires.clone(), due_ms: t.due_ms } for t in waiting.timers]
     Answer { status: 200, body: std.json.encode(Shown {
@@ -330,10 +360,10 @@ priv fn Engine.read(mut e: Engine, i: u64, place: Place, ctx: temper_ir.Ctx, bri
 }
 
 /// The whole log, and whether every entry follows the one before it up to the last one the record names.
-priv fn Engine.events(mut e: Engine, i: u64, place: Place, ctx: temper_ir.Ctx) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+priv fn Engine.events(mut e: Engine, i: u64, place: Place, caller: Caller, now: u64) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
-    let past = e.stores.read_history(its, place, std.u64.MAX, ctx)?
+    let past = e.stores.read_history(its, place, std.u64.MAX, caller.ctx(now, place.id), caller.others(now, place.id))?
     let events: Vec<ShownEvent> = []
     for back in 0..past.moves.len() {
         let m = past.moves[past.moves.len() - 1 - back]
@@ -374,8 +404,26 @@ priv fn Engine.list_once(mut e: Engine, app: str, record: str, ask: ListAsk, cal
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(record) else { return no_record_type(Place { app: app.clone(), record: record.clone(), id: "" }) }
     if unknown_field(rec, ask.select) is .Some(name) { return bad_option(name, "${rec.name} has no field `$name`") }
-    let page = e.stores.list_records(its, record, ask, caller.ctx(now, ""))?
+    let page = e.stores.list_records(its, record, ask, caller.ctx(now, ""), caller.others(now, ""))?
     Answer { status: 200, body: page_json(rec, page, ask.select) }
+}
+
+/// The file of a record, for a caller who may read it.
+pub fn Engine.file(mut e: Engine, place: Place, caller: Caller) -> Result<temper_sqldb.StoredFile, Answer> needs { Outside } {
+    for _ in 0..TURNS {
+        return .Ok(e.file_once(place, caller) catch {
+            Turned { answer } => return .Err(answer),
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(place.app); continue },
+            why => return .Err(e.answer_for(place.app, why)),
+        })
+    }
+    .Err(Answer.retry("the automaton ${place.app} is being changed"))
+}
+
+priv fn Engine.file_once(mut e: Engine, place: Place, caller: Caller) -> temper_sqldb.StoredFile needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.record_type(place)?
+    let now = e.now()
+    e.stores.read_file(e.loaded[i].admitted, place, caller.ctx(now, place.id), caller.others(now, place.id))?
 }
 
 // ---- Hooks
@@ -411,8 +459,8 @@ pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> n
     let its = e.loaded[i].admitted.app
     if !its.records.any({ r => may_read_some(its, r, caller) }) { return .Some(Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.")) }
     // An automaton that says who may watch it is held to that. Any other shows each move to those who may read it.
-    if its.statements.any({ s => s.what == .ReadsOfApp(.AppEventStream) }) && temper_policy.decide_app_read(its, .AppEventStream, caller.ctx(0, "")) is .Deny { reason } {
-        return .Some(Answer.refuse(403, reason))
+    if its.statements.any({ s => s.what == .ReadsOfApp(.AppEventStream) }) {
+        for ctx in caller.readers(0, "") { if temper_policy.decide_app_read(its, .AppEventStream, ctx) is .Deny { reason } { return .Some(Answer.refuse(403, reason)) } }
     }
     e.look_around(app)
 }
@@ -458,16 +506,23 @@ priv struct ShownMove {
 /// A move as one watcher may hear of it, or `.None` if they may read nothing of the record.
 pub fn Engine.news_for(mut e: Engine, news: News, caller: Caller) -> Option<str> needs { std.sys.Clock } {
     let now = e.now()
-    let h = news.happened
-    let app = e.loaded[e.place_of(news.app)?].admitted.app
-    let ctx = caller.ctx(now, h.id)
-    // A policy that can't be worked out shows nothing.
-    let holding = temper_step.holding_predicates(app, h.record, temper_policy.needed_predicates(app, h.record), h.row, ctx).ok()?
-    let allowed = temper_policy.allowed_read_fields(app, h.record, ctx, holding)
-    if allowed.is_empty() { return .None }
+    shown_move(e.loaded[e.place_of(news.app)?].admitted.app, news.happened, caller, now)
+}
+
+/// A move as this caller may hear of it, or `.None` if they may read nothing of the record.
+priv fn shown_move(app: temper_ir.AppIr, h: temper_sqldb.Happened, caller: Caller, now_ms: u64) -> Option<str> {
     let rec = app.find_record(h.record)?
+    let allowed: Vec<str> = [f.name.clone() for f in rec.fields]
+    allowed.push(rec.status_field.clone())
+    for ctx in caller.readers(now_ms, h.id) {
+        // A policy that can't be worked out shows nothing.
+        let holding = temper_step.holding_predicates(app, h.record, temper_policy.needed_predicates(app, h.record), h.row, ctx).ok()?
+        let its = temper_policy.allowed_read_fields(app, h.record, ctx, holding)
+        allowed.retain { f => its.contains(f) }
+    }
+    if allowed.is_empty() { return .None }
     .Some(std.json.encode(ShownMove {
-        app: news.app.clone(),
+        app: app.name.clone(),
         record: h.record.clone(),
         id: h.id.clone(),
         move_name: h.move_name.clone(),
@@ -535,7 +590,7 @@ priv fn Engine.work_of(mut e: Engine, i: u64, mut room: Room) needs { Outside } 
         if e.stores.fire_timer(its, t, e.now().to_i64())? is .Some(w) { e.note(its.app.name, w.notes) }
         did = true
     }
-    let sends = [k for k in agenda.kinds if k is .Intent | .SendToRecord | .SendToApp]
+    let sends = [k for k in agenda.kinds if k is .Intent | .SendToRecord | .MakeIfMissing | .SendToApp]
     if !sends.is_empty() {
         for x in e.stores.claim(its, sends, BATCH, now.to_i64(), SEND_HOLD_MS)? {
             did = true
@@ -554,6 +609,9 @@ priv fn Engine.work_of(mut e: Engine, i: u64, mut room: Room) needs { Outside } 
             room.runs -= 1
             e.run_module(its.app, x)
         }
+    }
+    if agenda.notice_ms is .Some(due) {
+        if due > now.to_i64() { next = std.num.min(next, due.to_u64()) } else if e.claim_notices(its)? { did = true }
     }
     let .Some(at) = e.place_of(its.app.name) else { return }
     // `settle` may have asked for another look meanwhile.
