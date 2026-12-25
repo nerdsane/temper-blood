@@ -1,0 +1,131 @@
+/// Which automatons there are, for every node of one database: `public.__temper_automatons` in Postgres, and
+/// `<dir>/_registry.db` in SQLite. An automaton's own tables are made when a node first opens it.
+namespace temper_sqldb
+
+/// The name of the registry's file. `check_app` lets no automaton have it.
+priv const REGISTRY_FILE: str = "_registry"
+
+/// A deployed automaton, or with `deleted` one that is gone for good. `admitted_at` is when this version came.
+@derive(Eq, Show)
+pub struct Automaton { pub name: str, pub version: u64, pub bundle_hash: str, pub quint_source: str, pub admitted_at: i64, pub deleted: bool = false }
+
+pub linear struct SqliteRegistry { priv db: bsqlite.Database }
+
+pub linear struct PgRegistry { priv conn: pg.Conn }
+
+priv fn registry_table(dialect: Dialect) -> str { if dialect is .Sqlite { "\"__temper_automatons\"" } else { "\"public\".\"__temper_automatons\"" } }
+
+priv fn create_registry(dialect: Dialect) -> str {
+    let text = words(dialect, " NOT NULL")
+    "CREATE TABLE IF NOT EXISTS ${registry_table(dialect)} (\n  \"name\" ${words(dialect, " PRIMARY KEY")},\n  \"version\" BIGINT NOT NULL,\n  \"bundle_hash\" $text,\n  \"quint_source\" $text,\n  \"admitted_at\" BIGINT NOT NULL,\n  \"deleted\" ${column_type(.TBool, dialect)} NOT NULL\n)"
+}
+
+/// Every automaton, or the one of this name, without its source, by name.
+priv fn list_query(dialect: Dialect, only: Option<str>) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\" FROM ${registry_table(dialect)}")
+    if only is .Some(name) {
+        w.push(" WHERE \"name\" = ")
+        w.bind(.Text(name.clone()))
+    }
+    w.push(" ORDER BY \"name\" ASC")
+    w.done()
+}
+
+priv fn first_automaton(rows: Vec<Vec<SqlParam>>) -> Option<Automaton> fails { StoreError } {
+    let found = read_automatons(rows)?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+priv fn find_query(name: str, dialect: Dialect, lock: bool) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
+    w.bind(.Text(name.clone()))
+    if lock && dialect is .Postgres { w.push(" FOR UPDATE") }
+    w.done()
+}
+
+priv fn read_automatons(rows: Vec<Vec<SqlParam>>) -> Vec<Automaton> fails { StoreError } {
+    let out: Vec<Automaton> = []
+    for c in rows {
+        let .Some(.VBool(deleted)) = from_param(c[5], .TBool) else { fail .Corrupt { what: "the registry" } }
+        out.push(Automaton { name: cell_text(c, 0)?, version: cell_int(c, 1)?.to_u64(), bundle_hash: cell_text(c, 2)?, quint_source: cell_text(c, 3)?, admitted_at: cell_int(c, 4)?, deleted })
+    }
+    out
+}
+
+/// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
+priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> bool fails { StoreError, E } {
+    let there = read_automatons(ask(find_query(a.name, dialect, true))?)?
+    let free = if there.is_empty() { was.is_none() } else { !there[0].deleted && was == .Some(there[0].version) }
+    if !free { return false }
+    let w = Writer { dialect }
+    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\") VALUES (")
+    let values: Vec<SqlParam> = [.Text(a.name.clone()), .Int(a.version.to_i64()), .Text(a.bundle_hash.clone()), .Text(a.quint_source.clone()), .Int(a.admitted_at), .Bool(a.deleted)]
+    for i in 0..values.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(values[i].clone())
+    }
+    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\"")
+    let _ = ask(w.done())?
+    true
+}
+
+// ---- In a file
+
+pub fn SqliteRegistry.open(dir: str) -> SqliteRegistry needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail StoreError.Sqlite(.Io) }
+    let db = open_waiting("$dir/$REGISTRY_FILE.db", { mut d => try file_run<()>(mut d, "BEGIN IMMEDIATE", { mut c => try { let _ = ask_file(mut c, bare(create_registry(.Sqlite)))? } }) })?
+    SqliteRegistry { db: move db }
+}
+
+pub fn SqliteRegistry.close(move r: SqliteRegistry) needs { std.sys.Fs } {
+    let SqliteRegistry { db } = move r
+    db.close()
+}
+
+/// Every automaton, without its source, by name.
+pub fn SqliteRegistry.list(mut r: SqliteRegistry) -> Vec<Automaton> needs { std.sys.Fs } fails { StoreError } { read_automatons(ask_file(mut r.db, list_query(.Sqlite, .None))?)? }
+
+pub fn SqliteRegistry.find(mut r: SqliteRegistry, name: str) -> Option<Automaton> needs { std.sys.Fs } fails { StoreError } { first_automaton(ask_file(mut r.db, find_query(name, .Sqlite, false))?)? }
+
+/// The automaton without its source, which is much less to read.
+pub fn SqliteRegistry.standing(mut r: SqliteRegistry, name: str) -> Option<Automaton> needs { std.sys.Fs } fails { StoreError } { first_automaton(ask_file(mut r.db, list_query(.Sqlite, .Some(name.clone())))?)? }
+
+/// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
+pub fn SqliteRegistry.put(mut r: SqliteRegistry, a: Automaton, was: Option<u64>) -> bool needs { std.sys.Fs } fails { StoreError } {
+    file_run<bool>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_put<StoreError>(.Sqlite, a, was, { q => ask_file(mut c, q)? }) })?
+}
+
+// ---- On a server
+
+/// Use `conn` for the registry, and make its table if there is none.
+pub fn PgRegistry.open(move conn: pg.Conn) -> PgRegistry needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let made = try server_run<()>(mut conn, "BEGIN", { mut c => try { let _ = ask_server(mut c, bare(create_registry(.Postgres)))? } })
+    if made is .Err(why) {
+        conn.close()
+        fail why
+    }
+    PgRegistry { conn: move conn }
+}
+
+pub fn PgRegistry.close(move r: PgRegistry) needs { std.sys.Net, std.sys.Poll } {
+    let PgRegistry { conn } = move r
+    conn.close()
+}
+
+/// Whether the connection is of no more use.
+pub fn PgRegistry.is_closed(r: PgRegistry) -> bool { r.conn.is_closed() }
+
+/// Every automaton, without its source, by name.
+pub fn PgRegistry.list(mut r: PgRegistry) -> Vec<Automaton> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { read_automatons(ask_server(mut r.conn, list_query(.Postgres, .None))?)? }
+
+pub fn PgRegistry.find(mut r: PgRegistry, name: str) -> Option<Automaton> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_automaton(ask_server(mut r.conn, find_query(name, .Postgres, false))?)? }
+
+/// The automaton without its source, which is much less to read.
+pub fn PgRegistry.standing(mut r: PgRegistry, name: str) -> Option<Automaton> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_automaton(ask_server(mut r.conn, list_query(.Postgres, .Some(name.clone())))?)? }
+
+/// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
+pub fn PgRegistry.put(mut r: PgRegistry, a: Automaton, was: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_run<bool>(mut r.conn, "BEGIN", { mut c => try run_put<StoreError>(.Postgres, a, was, { q => ask_server(mut c, q)? }) })?
+}

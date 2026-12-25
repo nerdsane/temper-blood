@@ -106,7 +106,7 @@ pub enum ExprNode {
     AsText(ExprId),
 }
 
-/// Every expression of an app, flat. A node's operands are always pushed before it, so an
+/// Every expression of an automaton, flat. A node's operands are always pushed before it, so an
 /// expression can't hold a cycle, and one pass from the first node to the last sees operands
 /// before what uses them.
 @derive(Show)

@@ -263,9 +263,9 @@ test "a conditional read opens and shuts with its predicate" {
     assert allowed_read_fields(app, "Probe", person(), ["is_mine", "is_frozen"]) == ["phase", "title"]
 }
 
-// ---- Changes of the app, and its own work
+// ---- Changes of the automaton, and its own work
 
-test "changing the app needs its own permit, for that very change" {
+test "changing the automaton needs its own permit, for that very change" {
     let app = probe_app()
     assert decide_app_change(app, .AppDeploy, owner()).is_allowed()
     assert is_no_permit(decide_app_change(app, .AppDelete, owner()))
@@ -282,12 +282,12 @@ test "changing the app needs its own permit, for that very change" {
     assert format_policy_sheet(app).contains("can read how the automaton is doing")
 }
 
-test "a conditional permit never lets anyone change the app" {
+test "a conditional permit never lets anyone change the automaton" {
     let app = with_statements([only_while(permit(.CallerPerson, .ChangesOfApp(.AppDeploy)), "is_mine")])
     assert is_no_permit(decide_app_change(app, .AppDeploy, person()))
 }
 
-test "an app's own timer moves with its owner's roles" {
+test "an automaton's own timer moves with its owner's roles" {
     let app = probe_app()
     let ctx = internal_ctx("watchloop", ["owner"], 42, .ByTimer, "p1")
     assert ctx.principal == temper_ir.Principal.App("watchloop")
@@ -298,7 +298,7 @@ test "an app's own timer moves with its owner's roles" {
 
 // ---- The checker
 
-test "a sound app has no issues" {
+test "a sound automaton has no issues" {
     let issues = check_policy(probe_app())
     assert issues.is_empty()
     assert check_policy(temper_ir.AppIr.new("empty", "", 1)).is_empty()
@@ -314,7 +314,7 @@ test "a statement may only name records, moves, fields and predicates that exist
     assert codes(app) == ["UnknownRecord", "UnknownRecord", "UnknownMove", "UnknownField", "UnknownPredicate"]
 }
 
-test "a statement about the app can't wait on a predicate" {
+test "a statement about the automaton can't wait on a predicate" {
     let app = probe_app()
     app.statements.push(only_while(permit(.CallerPerson, .ChangesOfApp(.AppRename)), "is_mine"))
     assert codes(app) == ["ConditionalAppChange"]
@@ -354,7 +354,7 @@ test "a door's middleware has to be a declared module, and a route can't go with
     assert codes(app).is_empty()
 }
 
-test "middleware is reported when the app declares no modules at all" {
+test "middleware is reported when the automaton declares no modules at all" {
     let app = probe_app()
     app.modules = []
     app.records[0].moves[0].follow = []
@@ -444,7 +444,7 @@ test "no permit may read a field that carries a sealed key's name" {
 
 // ---- Lockout
 
-test "an app nobody could propose or deploy again is reported" {
+test "an automaton nobody could propose or deploy again is reported" {
     let app = with_statements([permit(.CallerPerson, all_of("Probe"))])
     assert codes(app) == ["OwnerLockout", "OwnerLockout"]
     app.statements.push(permit(.HasRole("owner"), .ChangesOfApp(.AppPropose)))
@@ -476,7 +476,7 @@ test "an owner stopped one way but not another isn't locked out" {
 
 // ---- The sheet
 
-test "the sheet says who can do what and lists every edge of the app" {
+test "the sheet says who can do what and lists every edge of the automaton" {
     let want: Vec<str> = [
         "Policy of watchloop, version 3"
         "Whatever is not permitted here is refused, and a \"cannot\" beats every \"can\"."
@@ -516,7 +516,7 @@ test "the sheet says who can do what and lists every edge of the app" {
     assert format_policy_sheet(probe_app()) == std.text.join(want, "\n")
 }
 
-test "an app with no statements is shown as shut" {
+test "an automaton with no statements is shown as shut" {
     let sheet = format_policy_sheet(temper_ir.AppIr.new("empty", "", 1))
     assert sheet.contains("  Nobody can do anything.\n")
     assert sheet.contains("Sealed keys (names only)\n  None\n")

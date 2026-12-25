@@ -1,4 +1,4 @@
-/// What the command line asks for. Every flag names an app, a record or a move, and none is built in.
+/// What the command line asks for. Every flag names an automaton, a record or a move, and none is built in.
 namespace temper_gateway
 
 /// Two names of one thing, or a name and its value.
@@ -10,9 +10,9 @@ pub struct Config {
     pub listen: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 8790 },
     /// Where Temper is, with no slash at the end.
     pub temper: str = "",
-    /// What browsers call each app, and what Temper does.
+    /// What browsers call each automaton, and what Temper does.
     pub apps: Vec<Named> = [],
-    /// The directory of each app's built UI.
+    /// The directory of each automaton's built UI.
     pub uis: Vec<Named> = [],
     pub realm: Realm = Realm { issuer: "", audience: "records", kid: "k1" },
     pub key_hex: Option<str> = .None,
@@ -30,7 +30,7 @@ pub struct Config {
 @derive(Eq, Show)
 pub struct BadArgs { why: str }
 
-/// What Temper calls the app that browsers call `name`.
+/// What Temper calls the automaton that browsers call `name`.
 pub fn Config.temper_name(c: Config, name: str) -> Option<str> { named(c.apps, name) }
 
 priv fn named(all: Vec<Named>, name: str) -> Option<str> {
@@ -97,15 +97,15 @@ priv fn pair_in(flag: str, value: str, shape: str) -> (str, str) fails { BadArgs
     (value[0..at].clone(), value[at + 1..value.len()].clone())
 }
 
-/// An app's name goes in paths as it is.
+/// An automaton's name goes in paths as it is.
 priv fn app_in(flag: str, value: str) -> Named fails { BadArgs } {
-    let (name, its) = pair_in(flag, value, "<app>=<value>")?
-    if !is_id(name) { fail BadArgs { why: "$flag should start with an app's name" } }
+    let (name, its) = pair_in(flag, value, "<name>=<value>")?
+    if !is_id(name) { fail BadArgs { why: "$flag should start with an automaton's name" } }
     if flag == "--app" && !is_id(its) { fail BadArgs { why: "--app $name should give the name that Temper knows it by" } }
     Named { name, value: its }
 }
 
-/// `<app>/<Record>=<rest>` with so many parts in the rest.
+/// `<name>/<Record>=<rest>` with so many parts in the rest.
 priv fn kind_and_parts(flag: str, value: str, shape: str, count: u64) -> (Kind, Vec<str>) fails { BadArgs } {
     let (name, rest) = pair_in(flag, value, shape)?
     let parts = rest.split(",")
@@ -115,7 +115,7 @@ priv fn kind_and_parts(flag: str, value: str, shape: str, count: u64) -> (Kind, 
 
 priv fn kind_in(flag: str, name: str) -> Kind fails { BadArgs } {
     let parts = name.split("/")
-    if parts.len() != 2 || !parts.all({ p => is_id(p) }) { fail BadArgs { why: "$flag should name a record as <app>/<Record>" } }
+    if parts.len() != 2 || !parts.all({ p => is_id(p) }) { fail BadArgs { why: "$flag should name a record as <name>/<Record>" } }
     Kind { app: parts[0].clone(), record: parts[1].clone() }
 }
 
@@ -123,11 +123,11 @@ priv fn kind_in(flag: str, name: str) -> Kind fails { BadArgs } {
 priv fn Rules.add(mut r: Rules, flag: str, value: str) fails { BadArgs } {
     match flag {
         "--presence" => {
-            let (kind, p) = kind_and_parts(flag, value, "<app>/<Record>=<connect move>,<disconnect move>", 2)?
+            let (kind, p) = kind_and_parts(flag, value, "<name>/<Record>=<connect move>,<disconnect move>", 2)?
             r.presence.push(PresenceRule { kind, connect: p[0].clone(), disconnect: p[1].clone() })
         },
         "--aim-rule" => {
-            let (kind, p) = kind_and_parts(flag, value, "<app>/<Record>=<channel>,<status field>,<active>,<shooter>,<turn team>,<players' teams>,<hide a>,<hide b>,<team a>", 9)?
+            let (kind, p) = kind_and_parts(flag, value, "<name>/<Record>=<channel>,<status field>,<active>,<shooter>,<turn team>,<players' teams>,<hide a>,<hide b>,<team a>", 9)?
             r.aim.push(AimRule {
                 kind,
                 channel: p[0].clone(),
@@ -142,17 +142,17 @@ priv fn Rules.add(mut r: Rules, flag: str, value: str) fails { BadArgs } {
             })
         },
         "--closed-rule" => {
-            let (kind, p) = kind_and_parts(flag, value, "<app>/<Record>=<field>,<value>", 2)?
+            let (kind, p) = kind_and_parts(flag, value, "<name>/<Record>=<field>,<value>", 2)?
             r.closed.push(ClosedRule { kind, field: p[0].clone(), value: p[1].clone() })
         },
         "--replace" => r.replace.push(kind_in(flag, value)?),
         "--trim-text" => {
-            let shape = "<app>/<move>=<input>,<most characters>"
+            let shape = "<name>/<move>=<input>,<most characters>"
             let (kind, p) = kind_and_parts(flag, value, shape, 2)?
             r.trim.push(TrimRule { app: kind.app, name: kind.record, input: p[0].clone(), most: std.num.parse_u64(p[1]) catch { _ => fail BadArgs { why: "$flag should be $shape" } } })
         },
         "--leaderboard" => {
-            let shape = "/<path>=<app>/<Record>/<id>,<games>,<wins>,<score>,<names>"
+            let shape = "/<path>=<name>/<Record>/<id>,<games>,<wins>,<score>,<names>"
             let (path, rest) = pair_in(flag, value, shape)?
             let p = rest.split(",")
             let source = p[0].split("/")
@@ -169,7 +169,7 @@ priv fn Rules.add(mut r: Rules, flag: str, value: str) fails { BadArgs } {
             })
         },
         "--learn" => {
-            let shape = "<app>/<Record>=<move>:<field>,..."
+            let shape = "<name>/<Record>=<move>:<field>,..."
             let (name, rest) = pair_in(flag, value, shape)?
             let kind = kind_in(flag, name)?
             for part in rest.split(",") {
@@ -182,7 +182,7 @@ priv fn Rules.add(mut r: Rules, flag: str, value: str) fails { BadArgs } {
     }
 }
 
-/// A flag about an app that no `--app` names would do nothing, which is not what anyone who wrote it meant.
+/// A flag about an automaton that no `--app` names would do nothing, which is not what anyone who wrote it meant.
 priv fn Config.check_names(c: Config) fails { BadArgs } {
     let r = c.rules
     let names: Vec<(str, str)> = []

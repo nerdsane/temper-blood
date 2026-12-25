@@ -1,6 +1,6 @@
 namespace temper_admit
 
-// The callers, times and input values a walk tries. They come from the conditions the app writes
+// The callers, times and input values a walk tries. They come from the conditions the automaton writes
 // itself, so that each side of every condition gets a value, and what no condition reads gets one.
 
 /// The time every record is made at, unless a move reads the clock.
@@ -8,7 +8,7 @@ priv const NOW_MS: i64 = 1000
 
 /// How many inputs a walk tries for one move, past changing one value at a time. A move that sets
 /// many fields multiplies the states by its inputs, and admission has to take milliseconds.
-/// Going over it never refuses an app: the proof then says it isn't exhaustive.
+/// Going over it never refuses an automaton: the proof then says it isn't exhaustive.
 priv const INPUTS_PER_MOVE: u64 = 32
 
 /// What some expressions read, and the values they compare with.
@@ -237,7 +237,7 @@ priv fn add_literals(
     for at in reads.literals { if pool.node(at) is .Lit(v) && !spans.contains(at) { add_value(mut literals, v.clone()) } }
 }
 
-/// The rules about `rec`: its own, then the app's.
+/// The rules about `rec`: its own, then the automaton's.
 priv fn rules_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr) -> Vec<temper_ir.RuleIr> {
     let rules = rec.rules.clone()
     for r in app.rules { if r.record_name == rec.name { rules.push(r.clone()) } }

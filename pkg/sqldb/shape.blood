@@ -1,8 +1,8 @@
-/// What an app's tables were made for, kept in the database beside them. The next version's tables are
+/// What an automaton's tables were made for, kept in the database beside them. The next version's tables are
 /// worked out from this, so a program that only has the new version can still upgrade the database.
 namespace temper_sqldb
 
-/// The parts of an app that `check_evolution` and `evolve_ddl` read, as JSON.
+/// The parts of an automaton that `check_evolution` and `evolve_ddl` read, as JSON.
 priv fn shape_json(app: temper_ir.AppIr) -> str {
     object([("version", "${app.version}"), ("records", array([record_shape(r) for r in app.records]))])
 }
@@ -17,7 +17,7 @@ priv fn record_shape(r: temper_ir.RecordIr) -> str {
     ])
 }
 
-/// An app with those parts and nothing else, or nothing if `text` isn't one `shape_json` wrote.
+/// An automaton with those parts and nothing else, or nothing if `text` isn't one `shape_json` wrote.
 priv fn shape_app(name: str, text: str) -> Option<temper_ir.AppIr> {
     let doc = parse_json(text)?
     let root = doc.root()

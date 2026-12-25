@@ -1,8 +1,7 @@
 /// The workers that wait for the world outside, so that the loop in `server.blood` never does.
 ///
 /// The loop hands a worker one job at a time, and the worker's answer wakes the loop. Only the loop
-/// touches the engine. A worker holds no lease and writes no record, so one that hangs costs the node a
-/// worker and nothing else. Jobs that no worker is free for wait in the loop, where they can still be
+/// touches the engine. A worker writes no record, so one that hangs costs the node a worker and nothing else. Jobs that no worker is free for wait in the loop, where they can still be
 /// dropped.
 ///
 /// The channels between the two are the caller's, because a task may look at a channel and not at what
@@ -26,8 +25,8 @@ pub enum Job {
 pub struct Order { pub job: Job, pub until_ms: u64 }
 
 pub enum Finished {
-    /// What came of effect `n` of `actor`, for `Engine.settle`.
-    Settled { actor: str, n: u64, outcome: Outcome, answer: str, trouble: Option<str> },
+    /// What came of an effect, for `Engine.settle`.
+    Settled { app: str, effect: temper_sqldb.Effect, outcome: Outcome, answer: str, trouble: Option<str> },
     Verified { id: u64, check: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError> },
 }
 
@@ -58,10 +57,10 @@ priv fn carry_out(runner: temper_modules.RunnerConfig, order: Order) -> Finished
     match order.job {
         .Call { call } => make_call(runner, call, order.until_ms),
         .Run { run } => {
-            let made = try temper_modules.run_pure(within(runner, left_ms(order.until_ms)), run.decl, run.inputs)
+            let made = try temper_modules.run_pure(within(runner, left_ms(order.until_ms)), run.decl, run.effect.inputs)
             match made {
-                .Ok(out) => .Settled { actor: run.actor.clone(), n: run.n, outcome: .Applied, answer: out.output_json.clone(), trouble: .None },
-                .Err(e) => .Settled { actor: run.actor.clone(), n: run.n, outcome: .Failed, answer: "{}", trouble: .Some("${run.actor}: ${e.message()}") },
+                .Ok(out) => .Settled { app: run.app.clone(), effect: run.effect.clone(), outcome: .Applied, answer: out.output_json.clone(), trouble: .None },
+                .Err(e) => run_failed(run, e.message()),
             }
         },
         .Verify { id, check } => {
@@ -72,6 +71,10 @@ priv fn carry_out(runner: temper_modules.RunnerConfig, order: Order) -> Finished
 }
 
 priv fn left_ms(until_ms: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_sub(until_ms, elapsed_ms()) }
+
+priv fn run_failed(run: ModuleRun, why: str) -> Finished {
+    .Settled { app: run.app.clone(), effect: run.effect.clone(), outcome: .Failed, answer: "{}", trouble: .Some("${effect_name(run.app, run.effect)}: $why") }
+}
 
 /// The runner with no more time than this.
 priv fn within(runner: temper_modules.RunnerConfig, ms: u64) -> temper_modules.RunnerConfig {
@@ -111,8 +114,8 @@ priv fn make_call(runner: temper_modules.RunnerConfig, call: Outbound, until_ms:
 }
 
 priv fn ended(call: Outbound, outcome: Outcome, answer: str, why: Option<str>) -> Finished {
-    let trouble: Option<str> = if why is .Some(text) { .Some("${call.actor}: the call through `${call.door}` failed: $text") } else { .None }
-    .Settled { actor: call.actor.clone(), n: call.n, outcome, answer: answer.clone(), trouble }
+    let trouble: Option<str> = if why is .Some(text) { .Some("${effect_name(call.app, call.effect)}: the call through `${call.effect.target}` failed: $text") } else { .None }
+    .Settled { app: call.app.clone(), effect: call.effect.clone(), outcome, answer: answer.clone(), trouble }
 }
 
 /// An answer's body, if it is the JSON object a move can take its inputs from.
@@ -129,12 +132,12 @@ pub struct Backlog { priv waiting: Vec<Order>, priv busy: Vec<Tag> }
 
 /// Which job a worker has.
 @derive(Eq)
-priv enum Tag { Effect { actor: str, n: u64, is_call: bool }, Knocked { id: u64 } }
+priv enum Tag { Effect { name: str, is_call: bool }, Knocked { id: u64 } }
 
 priv fn Job.tag(j: Job) -> Tag {
     match j {
-        .Call { call } => .Effect { actor: call.actor.clone(), n: call.n, is_call: true },
-        .Run { run } => .Effect { actor: run.actor.clone(), n: run.n, is_call: false },
+        .Call { call } => .Effect { name: effect_name(call.app, call.effect), is_call: true },
+        .Run { run } => .Effect { name: effect_name(run.app, run.effect), is_call: false },
         .Verify { id, .. } => .Knocked { id },
     }
 }
@@ -153,12 +156,24 @@ pub fn Backlog.add(mut b: Backlog, move job: Job, ms: u64) needs { std.sys.Clock
     b.waiting.push(Order { job, until_ms: std.u64.saturating_add(elapsed_ms(), ms) })
 }
 
-/// Drop the jobs of an app that is retired. Those that a worker has go on, and nobody hears their end.
+/// How many more calls and modules there is a worker for.
+@derive(Copy, Eq, Show)
+pub struct Room { pub calls: u64, pub runs: u64 }
+
+pub fn Room.all() -> Room { Room { calls: CALLERS, runs: RUNNERS } }
+
+pub fn Backlog.room(b: Backlog) -> Room {
+    let calls = b.busy.filter({ t => t.is_call() }).len() + b.waiting.filter({ o => o.job is .Call { .. } }).len()
+    let runs = b.busy.len() + b.waiting.len() - calls
+    Room { calls: std.u64.saturating_sub(CALLERS, calls), runs: std.u64.saturating_sub(RUNNERS, runs) }
+}
+
+/// Drop the jobs of an automaton that is retired. Those that a worker has go on, and nobody hears their end.
 pub fn Backlog.drop_app(mut b: Backlog, app: str) {
     b.waiting.retain { o => match o.job {
-        .Call { call } => !is_of(app, call.actor),
-        .Run { run } => !is_of(app, run.actor),
-        // Its connection still waits to hear that the app is gone.
+        .Call { call } => call.app != app,
+        .Run { run } => run.app != app,
+        // Its connection still waits to hear that the automaton is gone.
         .Verify { .. } => true,
     } }
 }
@@ -187,7 +202,7 @@ pub fn Backlog.collect(mut b: Backlog, finished: std.sync.Channel<Finished>) -> 
     let all: Vec<Finished> = []
     while finished.try_recv() is .Ok(done) {
         b.busy.retain { t => match (t, done) {
-            (.Effect { actor, n, .. }, .Settled { actor: its, n: m, .. }) => !(actor == its && n == m),
+            (.Effect { name, .. }, .Settled { app, effect, .. }) => name != effect_name(app, effect),
             (.Knocked { id }, .Verified { id: its, .. }) => id != its,
             _ => true,
         } }

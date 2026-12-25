@@ -1,11 +1,11 @@
-/// The files of an app's built UI, as a browser asks for them under `/apps/<app>/ui/`.
+/// The files of an automaton's built UI, as a browser asks for them under `/apps/<app>/ui/`.
 namespace temper_gateway
 
 /// A file is read whole before it is sent, so one needs an end.
 priv const FILE_MAX: u64 = 67_108_864
 
 /// The file at `path` under `dir`. A path that names no file and does not look like one is a page of the
-/// app's own, which its `index.html` draws.
+/// automaton's own, which its `index.html` draws.
 pub fn ui_file(dir: str, path: str) -> Answer needs { std.sys.Fs } {
     let .Some(name) = clean_path(path) else { return not_found() }
     let wanted: str = if name.is_empty() { INDEX } else { name }

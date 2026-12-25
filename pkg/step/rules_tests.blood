@@ -15,7 +15,7 @@ test "a predicate holds or doesn't, for this row and this caller" {
     assert holding_predicates(app, "Show", both(), half, hook) == Result.Ok(Vec.new<str>())
 }
 
-test "a name the app doesn't have is an error, and never a pass" {
+test "a name the automaton doesn't have is an error, and never a pass" {
     let app = shows_app()
     let row = show_row("Selling", 10, 5)
     let ctx = by_request()
@@ -50,7 +50,7 @@ test "invariants name each rule a row breaks, and its sentence" {
     ])
 }
 
-test "the app's own rules are asked of the record type they name" {
+test "the automaton's own rules are asked of the record type they name" {
     let app = shows_app()
     let capacity = row_field(mut app.exprs, "capacity")
     let twenty = lit_int(mut app.exprs, 20)

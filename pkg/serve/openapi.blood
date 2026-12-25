@@ -1,4 +1,4 @@
-/// What an app looks like from outside, as OpenAPI 3.1: its records, its moves with their inputs, and
+/// What an automaton looks like from outside, as OpenAPI 3.1: its records, its moves with their inputs, and
 /// the keys it reads. It is made from the types alone, so it says nothing of what one caller may do.
 ///
 /// Each record type has its paths twice. `/apps/<app>/<Record>` is what this server answers in full.
@@ -8,7 +8,7 @@ namespace temper_serve
 
 priv fn quoted(text: str) -> str { std.json.encode(text) }
 
-/// The OpenAPI document of an app at its current version.
+/// The OpenAPI document of an automaton at its current version.
 pub fn api_document(app: temper_ir.AppIr) -> str {
     let schemas = [(r.name.clone(), record_schema(r)) for r in app.records]
     let paths: Vec<(str, str)> = []
@@ -26,7 +26,7 @@ pub fn api_document(app: temper_ir.AppIr) -> str {
     ])
 }
 
-/// Every key the app declares, once for each door that reads it.
+/// Every key the automaton declares, once for each door that reads it.
 priv fn vault_entries(app: temper_ir.AppIr) -> Vec<str> {
     let entries: Vec<str> = []
     for d in app.doors {

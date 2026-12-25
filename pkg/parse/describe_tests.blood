@@ -1,6 +1,6 @@
 namespace temper_parse
 
-// An app written out as text, one line for each thing it declares, so a test can hold all of it.
+// An automaton written out as text, one line for each thing it declares, so a test can hold all of it.
 
 priv fn describe(app: temper_ir.AppIr) -> str {
     let lines: Vec<str> = ["app ${app.name} v${app.version}"]

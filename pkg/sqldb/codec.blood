@@ -1,4 +1,4 @@
-/// Values as the cells of a table and as JSON, read back by the types the app declares.
+/// Values as the cells of a table and as JSON, read back by the types the automaton declares.
 namespace temper_sqldb
 
 /// One bound value, and one cell of an answer. `Json` is a text that holds JSON.
@@ -45,8 +45,8 @@ priv fn object(members: Vec<(str, str)>) -> str {
 priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
 
 /// A value as JSON: an id, a user and a status are texts, a time is its milliseconds, and a list and a
-/// set are arrays. A map is an object if its keys are texts, and else an array of `[key, value]`. A case
-/// of a sum type is its name, or `{"<name>": <what it carries>}`. An option within an option is in an
+/// set are arrays. A map is an object if its keys are texts or cases that carry nothing, and else an array
+/// of `[key, value]`. A case of a sum type is its name, or `{"<name>": <what it carries>}`. An option within an option is in an
 /// array, so `Some(None)` isn't read back as `None`.
 pub fn value_json(v: temper_ir.Value) -> str {
     match v {
@@ -73,12 +73,31 @@ pub fn value_json(v: temper_ir.Value) -> str {
 
 priv fn parse_json(text: str) -> Option<std.json.Doc> { .Some(std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }) }
 
-/// The text a map's key is in JSON, if it is one.
+/// The text a map's key is in JSON, if it is one. A case that carries nothing is its name.
 priv fn key_text(v: temper_ir.Value) -> Option<str> {
     match v {
         .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => .Some(s.clone()),
+        .VSum { tag, payload } if payload.is_none() => .Some(tag.clone()),
         _ => .None,
     }
+}
+
+/// The key of type `ty` that `key_text` wrote as `name`.
+priv fn key_from(name: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
+    match ty {
+        .TStr => .Some(.VStr(name.clone())),
+        .TStatus => .Some(.VStatus(name.clone())),
+        .TId(_) => .Some(.VId(name.clone())),
+        .TUser => .Some(.VUser(name.clone())),
+        .TSum { cases, .. } => bare_case(cases, name),
+        _ => .None,
+    }
+}
+
+/// The case `tag` of a sum type, if it is one that carries nothing.
+priv fn bare_case(cases: Vec<temper_ir.SumCase>, tag: str) -> Option<temper_ir.Value> {
+    if !cases.any({ c => c.tag == tag && c.payload.is_none() }) { return .None }
+    .Some(.VSum { tag: tag.clone(), payload: .None })
 }
 
 /// The value of type `ty` that `value_json` wrote as `n`.
@@ -112,34 +131,27 @@ priv fn items_of(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<Vec<tem
     .Some(items)
 }
 
+/// A map that gives a key twice is refused: whoever wrote it can't have meant both.
 priv fn map_of(n: std.json.DocNode, key: temper_ir.FieldType, val: temper_ir.FieldType) -> Option<temper_ir.Value> {
     let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
     if n.is_object() {
         let members = n.fields()
-        while members.next(n) is .Some(m) {
-            let name = m.key_str()
-            let k: temper_ir.Value = match key {
-                .TStr => .VStr(name),
-                .TStatus => .VStatus(name),
-                .TId(_) => .VId(name),
-                .TUser => .VUser(name),
-                _ => return .None,
-            }
-            entries.push((k, json_value(m.value, val)?))
-        }
+        while members.next(n) is .Some(m) { entries.push((key_from(m.key_str(), key)?, json_value(m.value, val)?)) }
     } else {
         if !n.is_array() { return .None }
         let pairs = n.elems()
-        while pairs.next(n) is .Some(pair) { entries.push((json_value(pair.at(0)?, key)?, json_value(pair.at(1)?, val)?)) }
+        while pairs.next(n) is .Some(pair) {
+            if !pair.is_array() || pair.len() != 2 { return .None }
+            entries.push((json_value(pair.at(0)?, key)?, json_value(pair.at(1)?, val)?))
+        }
     }
-    .Some(temper_ir.Value.map(entries))
+    let count = entries.len()
+    let made = temper_ir.Value.map(entries)
+    if made is .VMap(kept) && kept.len() == count { .Some(made) } else { .None }
 }
 
 priv fn case_of(n: std.json.DocNode, cases: Vec<temper_ir.SumCase>) -> Option<temper_ir.Value> {
-    if n.as_str() is .Some(tag) {
-        if !cases.any({ c => c.tag == tag && c.payload.is_none() }) { return .None }
-        return .Some(.VSum { tag, payload: .None })
-    }
+    if n.as_str() is .Some(tag) { return bare_case(cases, tag) }
     if !n.is_object() || n.len() != 1 { return .None }
     let members = n.fields()
     let member = members.next(n)?

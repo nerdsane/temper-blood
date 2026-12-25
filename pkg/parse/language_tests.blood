@@ -1,4 +1,4 @@
-/// Helpers, constants, `val`, `match`, cases that carry something, lambdas and the other words a whole app
+/// Helpers, constants, `val`, `match`, cases that carry something, lambdas and the other words a whole automaton
 /// uses, from Quint to the IR and through the type check.
 namespace temper_parse
 

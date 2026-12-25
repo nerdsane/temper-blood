@@ -16,7 +16,7 @@ priv fn read_fixture(name: str) -> temper_ir.AppIr needs { std.sys.Fs, std.test.
     parsed(std.sys.Fs.read_text("fixtures/$name.qnt")?)
 }
 
-/// The app reads as `testdata/<name>.txt` says, line for line.
+/// The automaton reads as `testdata/<name>.txt` says, line for line.
 priv fn assert_described(app: temper_ir.AppIr, name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
     let got = describe(app).lines()
     let want = std.sys.Fs.read_text("pkg/parse/testdata/$name.txt")?.lines()
@@ -49,8 +49,8 @@ test "every fixture reads in full" {
     }
 }
 
-/// `pkg/ir`'s tests build this app by hand and pin its digest.
-test "shows.qnt has the digest of the same app built by hand" {
+/// `pkg/ir`'s tests build this automaton by hand and pin its digest.
+test "shows.qnt has the digest of the same automaton built by hand" {
     provide { std.sys.Host } {
         let app = read_fixture("shows")?
         assert app.version == 3
@@ -92,7 +92,7 @@ test "a comment, a generated part's marks or none, and spacing change nothing" {
 
 // ---- What the fixtures don't use
 
-/// One app with every form the fixtures leave out.
+/// One automaton with every form the fixtures leave out.
 const DESK: str = r#"
 module ticket_record {
   import temper.* from "./temper"
@@ -248,7 +248,7 @@ test "every form the fixtures leave out reads in full" {
 
 // ---- Refusals
 
-/// A small whole app to break in one place at a time.
+/// A small whole automaton to break in one place at a time.
 const LAMP: str = r#"
 module lamp_record {
   import temper.* from "./temper"
@@ -292,7 +292,7 @@ module lamps {
 }
 "#
 
-test "the app the refusals start from reads" {
+test "the automaton the refusals start from reads" {
     let app = parsed(LAMP)
     assert app.name == "lamps"
     assert app.records[0].moves.len() == 2
@@ -421,7 +421,7 @@ test "a guard, an apply and a message that aren't written out are refused" {
     assert_refused(DESK, "applied: [\"close\"], failed", "applied: [\"close\", \"kept\"], failed", "\"kept\"", "no move `kept`")
 }
 
-test "removing any one line of a fixture is refused or changes the app" {
+test "removing any one line of a fixture is refused or changes the automaton" {
     provide { std.sys.Host } {
         let lines = std.sys.Fs.read_text("fixtures/bloody_temper.qnt")?.lines()
         let whole = temper_ir.bundle_hash(parsed(std.text.join(lines, "\n")))

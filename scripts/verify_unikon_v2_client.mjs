@@ -70,7 +70,7 @@ const nodes = [];
 async function start(name, env) {
   const log = fs.openSync(path.join(DIR, `${name}.log`), "w");
   const keep = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("TEMPER_")));
-  const child = spawn(BIN, ["serve", "--node", name, "--port", "0", "--data", path.join(DIR, `${name}-data`), "--store", path.join(DIR, `${name}-store`)], { env: { ...keep, ...env }, stdio: ["ignore", log, log] });
+  const child = spawn(BIN, ["serve", "--node", name, "--port", "0", "--sql-dir", path.join(DIR, `${name}-sql`)], { env: { ...keep, ...env }, stdio: ["ignore", log, log] });
   nodes.push(child);
   child.on("error", (err) => fs.appendFileSync(path.join(DIR, `${name}.log`), String(err)));
   for (let i = 0; i < 100; i += 1) {

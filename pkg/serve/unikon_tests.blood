@@ -4,7 +4,7 @@
 namespace temper_serve
 
 /// The positions of the moves a `$history` answers with.
-priv fn past(mut e: Engine, headers: str, query: str) -> str needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
+priv fn past(mut e: Engine, headers: str, query: str) -> str needs { Outside, std.test.Asserts } {
     let answer = web(mut e, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')/$$history$query", headers, ""))
     if answer.status != 200 { return "${answer.status}" }
     let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return "not JSON" }
@@ -22,7 +22,7 @@ test "a record's history is its last moves, newest first, with what the caller m
         defer Engine.close(move a)
         assert a.admit(INBOX).status == 200
         file(mut a, "p", "tea", 1)
-        assert ask(mut a, parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
+        assert a.ask(parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let all = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')/$$history", STAFF, ""))
         assert has(all.body, ["{\"moves\":[{\"position\":2,\"action\":\"arrived\",\"time\":${START_S}", "\"by\":\"van\"", "{\"position\":1,\"action\":\"file\",\"time\":${START_S}", "\"place\":\"Waiting\"", "\"secret\":\"s-p\""])
         assert past(mut a, STAFF, "") == "2 1" && past(mut a, STAFF, "?$$top=1") == "2" && past(mut a, STAFF, "?%24top=500") == "2 1"
@@ -94,7 +94,7 @@ test "a read waits for the position it names, and nobody waits for it" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-await")?
         defer std.r#test.TempDir.close(move dir)?
-        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, Edges.none())?
         let server = Server.open(move engine, 0)?
         defer Server.close(move server)
         // Nobody takes these jobs, and these reads ask for none.
@@ -128,11 +128,11 @@ test "a read waits for the position it names, and nobody waits for it" {
         send_text(waits, "${reads("p", 2, STAFF)}${sent("GET /apps/inbox/Parcel('q')", STAFF, "")}")?
         send_text(client, sent("POST /apps/inbox/Parcel('q')/App.file", STAFF, FILED))?
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK"]) && is_quiet(mut server, jobs, done, waits)?
-        let _ = server.engine.tell("inbox:Parcel:p", .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" })
+        assert server.engine.ask(parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let both = hear(mut server, jobs, done, waits, "\"id\":\"q\"")?
         assert has(both, ["\"id\":\"p\",\"fields\":{\"place\":\"Held\"", "\"position\":2,"]) && both.split("HTTP/1.1 200 OK").len() == 3
 
-        // Whoever may not read is told so at once, and an app that goes takes its readers with it.
+        // Whoever may not read is told so at once, and an automaton that goes takes its readers with it.
         send_text(client, reads("p", 9, "X-Request: 1"))?
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 403 "])
         send_text(waits, reads("p", 9, STAFF))?
@@ -143,11 +143,52 @@ test "a read waits for the position it names, and nobody waits for it" {
     }
 }
 
+test "a read hears of what another node does to its record" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-await-other")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sql = dir.join("sql")?
+        let server = Server.open(Engine.open("a", .Files { dir: sql.clone() }, Edges.none())?, 0)?
+        defer Server.close(move server)
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        assert server.engine.admit(edited(INBOX, "WaitFor(seconds(1))", "WaitFor(seconds(600))")).status == 200
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        // The other node is in a thread of its own, as in a process of its own.
+        let file_it: Command = .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: FILED }
+        for (command, wants) in [(Option.Some(file_it), "\"position\":1,"), (Option.None, "HTTP/1.1 410 Gone")] {
+            let start = elapsed_ms()
+            let position: u64 = if command.is_some() { 1 } else { 2 }
+            let (told, status) = scope {
+                let other = fork { do_later(sql, command, 300) }
+                let _ = (try send_text(client, reads("p", position, STAFF))).is_ok()
+                let heard = try hear(mut server, jobs, done, client, "}\n")
+                (heard, std.tasks.Task.join_ok(move other))
+            }
+            assert status == 200 && has(told?, [wants.clone()])
+            // Well before the wait's own end.
+            assert elapsed_ms() >= start + 300 && elapsed_ms() < start + HOLD_MS / 2
+        }
+    }
+}
+
+/// After `ms`, do this to the parcel `p` on a node of its own, or retire its automaton. Gives the answer's status.
+priv fn do_later(sql: str, command: Option<Command>, ms: i64) -> u64 needs { Outside } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    let e = Engine.open("b", .Files { dir: sql.clone() }, Edges.none()) catch { why => return Answer.refuse(500, std.text.show(why)).status }
+    defer Engine.close(move e)
+    if command is .Some(c) { e.ask(parcel("p"), c).status } else { e.retire("inbox", owner()).status }
+}
+
 test "a read that waits for nothing is answered when its time is up, or its token's" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-await-end")?
         defer std.r#test.TempDir.close(move dir)?
-        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, Edges.none())?
         let server = Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, 0, Gate { jwt_secret: .Some("k") })?
         defer Server.close(move server)
         // Nobody takes these jobs, and these reads ask for none.
@@ -242,7 +283,7 @@ test "each key is good for its own algorithm alone" {
     assert why_not(both, mixed).contains("does not hold") && why_not(both, token(HS256, "{\"exp\":100}", "k")) == ""
     assert why_not(both, token("{\"alg\":\"ES256\"}", "{\"exp\":100}", "k")).contains("does not hold") && why_not(both, token("{\"alg\":\"none\"}", "{\"exp\":100}", "k")).contains("HS256 or ES256")
     assert why_not(Gate { jwt_secret: .Some("k") }, RFC_TOKEN) == "the token should be signed with HS256"
-    // With this key alone the headers are not believed, and a new app needs a token.
+    // With this key alone the headers are not believed, and a new automaton needs a token.
     assert es.check(Request { method: "GET", path: "/apps/w/Probe/p", headers: [("X-Caller-Role", "owner")], body: [], keep_alive: true }, 0) == .Ok(Admitted { caller: Caller {} })
     assert !passes(es, "POST", "/apps", "")
 }

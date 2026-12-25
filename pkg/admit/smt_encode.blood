@@ -7,9 +7,9 @@ namespace temper_admit
 /// Why an expression has no translation.
 @derive(Eq, Hash, Show)
 pub enum SmtEncodeError {
-    /// Fine in an app, but this encoder has no faithful way to say it.
+    /// Fine in an automaton, but this encoder has no faithful way to say it.
     Unsupported(str),
-    /// The app is wrong: making the move or checking the rule would fail too.
+    /// The automaton is wrong: making the move or checking the rule would fail too.
     Malformed(str),
 }
 
@@ -341,7 +341,7 @@ priv fn field_symbol(prefix: str, name: str) -> str fails { SmtEncodeError } {
         let b = name.byte(i)
         if !std.text.is_ascii_alnum(b) && b != '_' { fail .Unsupported("the field name `$name`") }
     }
-    // `cur_status` is the record's status, whatever the app calls it, and this is another field.
+    // `cur_status` is the record's status, whatever the automaton calls it, and this is another field.
     if name == "status" { "${prefix}_status.field" } else { "${prefix}_$name" }
 }
 
@@ -505,7 +505,7 @@ priv fn encode_condition(
 }
 
 /// Translates the parts of `id` from the smallest up. A part comes after its operands in the pool, so
-/// it never has to call itself, however deep an app's expression goes.
+/// it never has to call itself, however deep an automaton's expression goes.
 priv fn encode_expr(
     app: temper_ir.AppIr, rec: temper_ir.RecordIr, scope: Scope, id: temper_ir.ExprId, mut s: Script,
 ) -> Term fails { SmtEncodeError } {

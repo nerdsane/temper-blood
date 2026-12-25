@@ -1,8 +1,8 @@
-/// Real Quint apps in real SQLite files: their tables, what a move leaves in them, what a refusal doesn't,
+/// Real Quint automatons in real SQLite files: their tables, what a move leaves in them, what a refusal doesn't,
 /// lists, history and new versions. `pg_tests.blood` does the same against Postgres.
 namespace temper_sqldb
 
-// ---- Apps
+// ---- Automatons
 
 priv fn source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
 
@@ -13,7 +13,7 @@ priv fn parsed(text: str, version: u64 = 1) -> temper_ir.AppIr needs { std.test.
     }
 }
 
-/// Two apps that belong to others are read from where they are, and are in no commit. `TEMPER_APPS` is a
+/// Two automatons that belong to others are read from where they are, and are in no commit. `TEMPER_APPS` is a
 /// directory with both, `steerflow.qnt` and `castle_siege.qnt`.
 priv fn others_app(name: str, usual: str) -> Option<temper_ir.AppIr> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } {
     let path = if std.sys.Env.var("TEMPER_APPS") is .Some(dir) { "$dir/$name.qnt" } else { usual.clone() }
@@ -92,7 +92,7 @@ priv fn look(mut s: SqliteAppStore, sql: str) -> Vec<str> needs { std.sys.Fs } f
     out
 }
 
-/// Everything the app's tables hold, to see that a refused move changed none of it.
+/// Everything the automaton's tables hold, to see that a refused move changed none of it.
 priv fn contents(mut s: SqliteAppStore) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<str> = []
     let names = [r.name.clone() for r in s.app.records]
@@ -144,7 +144,7 @@ test "a record type is a table with a typed column for each field" {
     }
 }
 
-test "every real app gets its tables, and each column is there with its type" {
+test "every real automaton gets its tables, and each column is there with its type" {
     provide { std.sys.Host } {
         let apps: Vec<temper_ir.AppIr> = []
         for path in ["fixtures/bloody_temper.qnt", "fixtures/watchloop.qnt", "fixtures/dispatch_queue.qnt", "fixtures/shows.qnt", "pkg/parse/testdata/arena.qnt"] { apps.push(parsed(source(path)?)) }
@@ -315,7 +315,7 @@ test "the watchdog spends within its budget, and its timers and calls are kept w
 
 test "a rule that a move would break stops it" {
     provide { std.sys.Host } {
-        // The guard that kept the budget is gone, and the app's rule still holds.
+        // The guard that kept the budget is gone, and the automaton's rule still holds.
         let text = edited(source("fixtures/watchloop.qnt")?, "    require(t.spent + i.cost <= t.budget, \"Remediation cannot exceed the hard budget ceiling.\"),\n", "")
         let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
         defer std.r#test.TempDir.close(move dir)?
@@ -330,7 +330,7 @@ test "a rule that a move would break stops it" {
     }
 }
 
-// ---- Messages between records of one app
+// ---- Messages between records of one automaton
 
 test "a room and the lobby that lists it open in one transaction" {
     provide { std.sys.Host } {
@@ -723,7 +723,7 @@ test "a new version adds columns, and every row, event and timer is still there"
     }
 }
 
-test "opening a file with a later version of its app is an upgrade too" {
+test "opening a file with a later version of its automaton is an upgrade too" {
     provide { std.sys.Host } {
         let text = source("fixtures/bloody_temper.qnt")?
         let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
@@ -751,7 +751,7 @@ test "a field that goes and comes back as another type loses nothing" {
         let s = SqliteAppStore.open(dir.path(), v1)?
         defer s.close()
         let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
-        // `headline` has an index, and is left out by hand: every move of the app writes it.
+        // `headline` has an index, and is left out by hand: every move of the automaton writes it.
         let v2 = v1.clone()
         v2.version = 2
         v2.records[0].fields = [f.clone() for f in v1.records[0].fields if f.name != "headline"]
@@ -794,7 +794,7 @@ test "a version that would lose records is refused, and the store goes on as it 
     }
 }
 
-test "every real app takes a version with one more field on each record type" {
+test "every real automaton takes a version with one more field on each record type" {
     provide { std.sys.Host } {
         let apps = [parsed(source("fixtures/bloody_temper.qnt")?), parsed(source("fixtures/watchloop.qnt")?)].to_vec()
         if steerflow() is .Some(app) { apps.push(app.clone()) }
@@ -814,7 +814,7 @@ test "every real app takes a version with one more field on each record type" {
     }
 }
 
-/// The next version of an app, with a flag on every record type.
+/// The next version of an automaton, with a flag on every record type.
 priv fn with_flag(app: temper_ir.AppIr) -> temper_ir.AppIr {
     let next = app.clone()
     next.version = app.version + 1

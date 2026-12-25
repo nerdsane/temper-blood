@@ -550,7 +550,7 @@ priv fn about_caller(name: str) -> Option<temper_ir.ExprNode> {
     }
 }
 
-/// The text at `id`, which must be one of `known`, the app's list `list_name`.
+/// The text at `id`, which must be one of `known`, the automaton's list `list_name`.
 priv fn listed_text(file: File, known: Vec<str>, id: NodeId, list_name: str) -> str fails { ParseError } {
     let name = text_at(file, id)?
     if !known.contains(name) { fail wrong(pos_of(file, id), "`$list_name` doesn't list `$name`") }

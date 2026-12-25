@@ -37,9 +37,9 @@ pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> 
     }
     if has_token { return .Ok(Admitted { caller: Caller {} }) }
     let .Some(given) = bearer else {
-        // Nothing but the node's own rule guards a new app, because it has no policy to ask yet.
+        // Nothing but the node's own rule guards a new automaton, because it has no policy to ask yet.
         // The path is compared as `route` reads it, so that no spelling of it gets by.
-        let needs_token = writes && (g.token.is_some() || percent_decode(r.path) == .Some("/apps"))
+        let needs_token = writes && (g.token.is_some() || percent_decode(r.path) is .Some("/automatons" | "/apps"))
         return if needs_token { .Err(Answer.refuse(401, "this needs an Authorization Bearer token")) } else { .Ok(Admitted { caller: Caller {} }) }
     }
     .Ok(g.read_token(given, now_ms) catch { BadToken { why } => return .Err(Answer.refuse(401, why)) })
@@ -240,7 +240,7 @@ pub struct Check {
     pub keys: Map<str, str>,
 }
 
-/// What it takes to check a request to one of the app's routes. Nothing in the body is read before.
+/// What it takes to check a request to one of the automaton's routes. Nothing in the body is read before.
 pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Result<Check, Unheard> {
     for d in app.doors {
         let .RouteDoor { name, path, middleware, keys, target_record, target_move } = d else { continue }

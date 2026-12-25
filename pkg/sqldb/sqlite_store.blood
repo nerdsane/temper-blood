@@ -1,22 +1,28 @@
-/// An app in a SQLite file of its own, `<dir>/<app>.db`.
+/// An automaton in a SQLite file of its own, `<dir>/<app>.db`.
 namespace temper_sqldb
 
-/// One app's database. Every call is one transaction, and one that fails leaves the file as it was.
+/// One automaton's database. Every call is one transaction, and one that fails leaves the file as it was.
 pub linear struct SqliteAppStore { priv db: bsqlite.Database, priv app: temper_ir.AppIr, priv bundle: str }
 
 /// How long a call waits for another process to finish its own.
 priv const BUSY_WAIT_MS: u64 = 5_000
 
-/// Open the app's file, and make its tables or bring them to this version of the app.
+/// Open the automaton's file, and make its tables or bring them to this version of the automaton.
 pub fn SqliteAppStore.open(dir: str, app: temper_ir.AppIr) -> SqliteAppStore needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError } {
     // The name goes into a path, so it has to be plain before that.
     check_app(app, .Sqlite) catch { why => fail StoreError.Schema(why) }
     std.sys.Fs.make_dir_all(dir) catch { _ => fail StoreError.Sqlite(.Io) }
     let bundle = temper_ir.bundle_hash(app)
+    let db = open_waiting("$dir/${app.name}.db", { mut db => try open_file(mut db, app, bundle) })?
+    SqliteAppStore { db: move db, app: app.clone(), bundle }
+}
+
+/// Open a file and have `make` see to its tables, for as long as another process may take to do the same.
+priv fn open_waiting(path: str, make: |mut bsqlite.Database| -> Result<(), StoreError>) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError } {
     let until = std.sys.Clock.now() + BUSY_WAIT_MS * 1_000_000
     loop {
-        match move (try open_once("$dir/${app.name}.db", app, bundle)) {
-            .Ok(db) => return SqliteAppStore { db: move db, app: app.clone(), bundle },
+        match move (try open_once(path, { mut db => make(mut db) })) {
+            .Ok(db) => return db,
             .Err(why) => {
                 // A connection that was opened before another one made the file is of no use after, so
                 // waiting on it doesn't help, but a new one does.
@@ -27,11 +33,11 @@ pub fn SqliteAppStore.open(dir: str, app: temper_ir.AppIr) -> SqliteAppStore nee
     }
 }
 
-priv fn open_once(path: str, app: temper_ir.AppIr, bundle: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+priv fn open_once(path: str, make: |mut bsqlite.Database| -> Result<(), StoreError>) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
     let key = std.crypto.SipKey.random() catch { _ => fail StoreError.Sqlite(.Io) }
     let db = bsqlite.Database.open_rw_with_key(path, key) catch { why => fail StoreError.Sqlite(why) }
     db.set_busy_timeout(std.time.millis(BUSY_WAIT_MS.to_i64()))
-    if (try open_file(mut db, app, bundle)) is .Err(why) {
+    if make(mut db) is .Err(why) {
         db.close()
         fail why
     }
@@ -43,36 +49,85 @@ pub fn SqliteAppStore.close(move s: SqliteAppStore) needs { std.sys.Fs } {
     db.close()
 }
 
-/// The app this store is open for.
+/// The automaton this store is open for.
 pub fn SqliteAppStore.app(s: SqliteAppStore) -> view temper_ir.AppIr { s.app }
 
-/// Make a move on record `id`, with everything it sets off in this app. The same `idempotency_key` again
+/// Make a move on record `id`, with everything it sets off in this automaton. The same `idempotency_key` again
 /// gives the same receipt, and does nothing.
 pub fn SqliteAppStore.apply_move(
     mut s: SqliteAppStore, record_name: str, id: str, move_name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx, idempotency_key: Option<str>,
 ) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
     let call = Call { record: record_name.clone(), id: id.clone(), move_name: move_name.clone(), inputs: inputs.clone(), ctx: ctx.clone(), key: idempotency_key.clone() }
-    file_move(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, call)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<MoveReceipt>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_move<StoreError>(here, call, { q => ask_file(mut db, q)? }) })?
 }
 
 /// The record as `ctx` may see it.
 pub fn SqliteAppStore.read_record(mut s: SqliteAppStore, record_name: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Fs } fails { StoreError } {
-    file_read(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, record_name, id, ctx)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<RecordView>(mut s.db, "BEGIN", { mut db => try run_read<StoreError>(here, record_name, id, ctx, { q => ask_file(mut db, q)? }) })?
 }
 
 /// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`.
 pub fn SqliteAppStore.list_records(
     mut s: SqliteAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
 ) -> ListPage needs { std.sys.Fs } fails { StoreError } {
-    file_list(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, record_name, filter, orderby, top, cursor, ctx)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<ListPage>(mut s.db, "BEGIN", { mut db => try run_list<StoreError>(here, record_name, filter, orderby, top, cursor, ctx, { q => ask_file(mut db, q)? }) })?
 }
 
 /// The record's last `top` moves, and whether its whole log is as it was written.
 pub fn SqliteAppStore.read_history(mut s: SqliteAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Fs } fails { StoreError } {
-    file_history(mut s.db, Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }, record_name, id, top, ctx)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<History>(mut s.db, "BEGIN", { mut db => try run_history<StoreError>(here, record_name, id, top, ctx, { q => ask_file(mut db, q)? }) })?
 }
 
-/// Go on with a later version of the app. Every record, event and timer stays.
+/// What the record still waits for.
+pub fn SqliteAppStore.waiting(mut s: SqliteAppStore, record_name: str, id: str) -> Waiting needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Waiting>(mut s.db, "BEGIN", { mut db => try run_waiting<StoreError>(here, record_name, id, { q => ask_file(mut db, q)? }) })?
+}
+
+/// The moves made at `since_ms` or later, in the order of their times.
+pub fn SqliteAppStore.moves_since(mut s: SqliteAppStore, since_ms: i64) -> Vec<Happened> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<Happened>>(mut s.db, "BEGIN", { mut db => try run_moves<StoreError>(here, since_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// The automaton's `top` soonest timers, and what waits in its outbox.
+pub fn SqliteAppStore.agenda(mut s: SqliteAppStore, top: u64) -> Agenda needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Agenda>(mut s.db, "BEGIN", { mut db => try run_agenda<StoreError>(here, top, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Fire a timer that is due. `.None` if it is not armed any more, or not due.
+pub fn SqliteAppStore.fire_timer(mut s: SqliteAppStore, timer: Timer, now_ms: i64) -> Option<Worked> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Option<Worked>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_timer<StoreError>(here, timer, now_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Take up to `top` effects of these kinds, which nobody else then gets for `hold_ms`.
+pub fn SqliteAppStore.claim_outbox(mut s: SqliteAppStore, kinds: Vec<EffectKind>, top: u64, now_ms: i64, hold_ms: i64) -> Vec<Effect> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<Effect>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_claim<StoreError>(here, kinds, top, now_ms, hold_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Carry out an `Intent` or a `SendToRecord`. `.None` if that was done before.
+pub fn SqliteAppStore.carry_out(mut s: SqliteAppStore, effect: Effect, now_ms: i64) -> Option<Worked> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Option<Worked>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_effect<StoreError>(here, effect, .None, now_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// An effect had its answer: it leaves the outbox, and its record makes the first of `moves` that it can.
+/// `.None` if it had an answer before.
+pub fn SqliteAppStore.complete_outbox(
+    mut s: SqliteAppStore, effect: Effect, moves: Vec<(str, Vec<temper_ir.FieldVal>)>, now_ms: i64,
+) -> Option<Worked> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Option<Worked>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_effect<StoreError>(here, effect, .Some(moves.clone()), now_ms, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Go on with a later version of the automaton. Every record, event and timer stays.
 pub fn SqliteAppStore.evolve(mut s: SqliteAppStore, new_app: temper_ir.AppIr) needs { std.sys.Fs } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(new_app)
     open_file(mut s.db, new_app, bundle)?
@@ -80,37 +135,14 @@ pub fn SqliteAppStore.evolve(mut s: SqliteAppStore, new_app: temper_ir.AppIr) ne
     s.bundle = bundle
 }
 
-priv fn file_move(mut db: bsqlite.Database, here: Here, call: Call) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
-    begin_file(mut db, "BEGIN IMMEDIATE")?
-    let made = try run_move<StoreError>(here, call, { q => ask_file(mut db, q)? })
-    end_file(mut db, made.is_ok())?
-    made?
-}
-
-priv fn file_read(mut db: bsqlite.Database, here: Here, record: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Fs } fails { StoreError } {
-    begin_file(mut db, "BEGIN")?
-    let made = try run_read<StoreError>(here, record, id, ctx, { q => ask_file(mut db, q)? })
-    end_file(mut db, made.is_ok())?
-    made?
-}
-
-priv fn file_list(mut db: bsqlite.Database, here: Here, record: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx) -> ListPage needs { std.sys.Fs } fails { StoreError } {
-    begin_file(mut db, "BEGIN")?
-    let made = try run_list<StoreError>(here, record, filter, orderby, top, cursor, ctx, { q => ask_file(mut db, q)? })
-    end_file(mut db, made.is_ok())?
-    made?
-}
-
-priv fn file_history(mut db: bsqlite.Database, here: Here, record: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Fs } fails { StoreError } {
-    begin_file(mut db, "BEGIN")?
-    let made = try run_history<StoreError>(here, record, id, top, ctx, { q => ask_file(mut db, q)? })
-    end_file(mut db, made.is_ok())?
-    made?
-}
-
 priv fn open_file(mut db: bsqlite.Database, app: temper_ir.AppIr, bundle: str) needs { std.sys.Fs } fails { StoreError } {
-    begin_file(mut db, "BEGIN IMMEDIATE")?
-    let made = try run_open<StoreError>(Here { app, bundle, dialect: .Sqlite }, { q => ask_file(mut db, q)? })
+    file_run<()>(mut db, "BEGIN IMMEDIATE", { mut d => try run_open<StoreError>(Here { app, bundle, dialect: .Sqlite }, { q => ask_file(mut d, q)? }) })?
+}
+
+/// Run `body` in a transaction that `begin` starts, and keep all of it or none.
+priv fn file_run<T>(mut db: bsqlite.Database, begin: str, body: |mut bsqlite.Database| -> Result<T, StoreError>) -> T needs { std.sys.Fs } fails { StoreError } {
+    begin_file(mut db, begin)?
+    let made = body(mut db)
     end_file(mut db, made.is_ok())?
     made?
 }

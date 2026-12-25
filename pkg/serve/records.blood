@@ -1,0 +1,277 @@
+/// Which record a request is about, who asks and for what, and how an answer is written as JSON. What a move
+/// does is decided in `temper_sqldb`.
+namespace temper_serve
+
+/// A record of an automaton. Its name is `<app>:<record>:<id>`. An automaton and a record type are named by
+/// identifiers, so only the id can hold a colon.
+@derive(Eq, Show)
+pub struct Place { pub app: str, pub record: str, pub id: str }
+
+pub fn Place.name(p: Place) -> str { "${p.app}:${p.record}:${p.id}" }
+
+/// Postgres takes no index entry over 2,704 bytes, and an id shares its entries with other names.
+priv const ID_MAX: u64 = 1_024
+
+/// Whether both databases can hold a record of this id. Postgres has no text with a zero byte.
+priv fn is_id(id: str) -> bool { !id.is_empty() && id.len() <= ID_MAX && !std.bytes.of_str(id).contains(0) }
+
+// ---- Callers
+
+/// Who a request is from: what its verified token says, or on a node without a token secret what its
+/// headers say, which the server then believes.
+@derive(Eq, Show)
+pub struct Caller {
+    pub person: Option<str> = .None,
+    pub agent: Option<str> = .None,
+    pub agent_kind: Option<str> = .None,
+    pub roles: Vec<str> = [],
+    pub groups: Vec<str> = [],
+}
+
+pub fn Caller.principal(c: Caller) -> temper_ir.Principal {
+    if c.agent.is_some() || c.agent_kind.is_some() {
+        return .Agent { actor: (c.agent ?? "").clone(), acting_for: (c.person ?? "").clone(), kind: (c.agent_kind ?? "").clone() }
+    }
+    if c.person is .Some(name) { return .Person(name.clone()) }
+    // Someone who only says which role they hold is a person known by that role.
+    if c.roles.is_empty() { .Anonymous } else { .Person(c.roles[0].clone()) }
+}
+
+pub fn Caller.ctx(c: Caller, now_ms: u64, id: str) -> temper_ir.Ctx {
+    temper_ir.Ctx { principal: c.principal(), roles: c.roles.clone(), groups: c.groups.clone(), now_ms: now_ms.to_i64(), cause: .ByRequest, own_id: id.clone() }
+}
+
+// ---- Requests and answers
+
+/// One request about a record.
+@derive(Eq, Show)
+pub enum Command {
+    /// `inputs` is a JSON object, here and below.
+    Move { caller: Caller, move_name: str, req_id: Option<str>, inputs: str },
+    /// Make the move that the `RouteDoor` `route` leads to, for a request whose signature held.
+    Hook { route: str, move_name: str, req_id: Option<str>, inputs: str },
+    /// Make the move that record `sender` of the automaton `from_app` asks for. `key` is the message's own.
+    Arrive { from_app: str, sender: str, key: str, move_name: str, inputs: str },
+    /// With `brief`, what the record waits for is left out.
+    Read { caller: Caller, brief: bool = false },
+    /// The whole log, oldest first.
+    Events { caller: Caller },
+    /// The last `top` moves, newest first.
+    History { caller: Caller, top: u64 },
+}
+
+/// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html` a text. `bundle` is the
+/// digest of the automaton it describes, if it describes one.
+@derive(Eq, Show)
+pub struct Answer { pub status: u64, pub body: str, pub plain: bool = false, pub html: bool = false, pub bundle: str = "" }
+
+/// `reason` and `why` are the same sentence, `names` is the move, field or rule it is about, and
+/// `would_pass` says from where a move that was refused for the record's place can be made.
+@derive(std.Json)
+priv struct Problem {
+    ok: bool = false,
+    retryable: bool,
+    reason: str,
+    code: str,
+    names: str,
+    why: str,
+    would_pass: Option<WouldPass> = .None,
+}
+
+@derive(std.Json)
+priv struct WouldPass { kind: str, statuses: Vec<str> }
+
+/// The request was understood and cannot be done. Asking again will not help.
+pub fn Answer.refuse(status: u64, reason: str) -> Answer { Refusal { status, reason: reason.clone() }.answer() }
+
+/// Not now. Asking again is safe if the request has a `req_id`.
+pub fn Answer.retry(reason: str) -> Answer {
+    Answer { status: 503, body: std.json.encode(Problem { retryable: true, reason: reason.clone(), code: "Unavailable", names: "", why: reason.clone() }) }
+}
+
+/// Why a request is not done. Whatever it was about stays as it was. Without a `code` it gets the one
+/// that its status stands for.
+@derive(Eq, Show)
+pub struct Refusal {
+    status: u64,
+    reason: str,
+    code: str = "",
+    /// The move, field or rule this is about.
+    names: str = "",
+    /// The statuses the move can be made from, if this record's is the wrong one.
+    would_pass: Vec<str> = [],
+}
+
+pub fn Refusal.answer(r: Refusal) -> Answer {
+    let code: str = if r.code.is_empty() { status_code(r.status) } else { r.code.clone() }
+    let would_pass: Option<WouldPass> = if r.would_pass.is_empty() { .None } else { .Some(WouldPass { kind: "earlier_state", statuses: r.would_pass.clone() }) }
+    let problem = Problem { retryable: false, reason: r.reason.clone(), code, names: r.names.clone(), why: r.reason.clone(), would_pass }
+    Answer { status: r.status, body: std.json.encode(problem) }
+}
+
+priv fn status_code(status: u64) -> str {
+    match status {
+        401 => "Unauthorized",
+        403 => "PolicyDenied",
+        404 => "NotFound",
+        405 => "MethodNotAllowed",
+        409 => "Conflict",
+        410 => "Gone",
+        502 => "BadGateway",
+        _ => "InputRefused",
+    }
+}
+
+/// How the idempotency keys of clients start. A message from another automaton has one that starts otherwise,
+/// so that no client can use up a message's key.
+priv const CLIENT_KEY: str = "req/"
+
+/// What the database's refusal is to a client.
+priv fn refusal_of(r: temper_sqldb.Refusal) -> Refusal {
+    let out = Refusal { status: 400, reason: r.reason.clone(), names: r.names.clone(), would_pass: r.would_pass.clone() }
+    match r.code {
+        // A move from a status asks for a record in that status, whether it is in another or not there.
+        .NotFound => if r.would_pass.is_empty() { out.status = 404 } else { out.code = "PlaceRefused" },
+        .PlaceRefused => { out.code = "PlaceRefused" },
+        .GuardRefused => { out.code = "GuardRefused" },
+        .RuleRefused => { out.code = "RuleRefused" },
+        .InputRefused => {},
+        .PolicyDenied => { out.status = 403 },
+        .Conflict => {
+            out.names = if r.names.starts_with(CLIENT_KEY) { r.names[CLIENT_KEY.len()..r.names.len()].clone() } else { r.names.clone() }
+            out.reason = "req_id ${out.names} was already used for a different request"
+        },
+    }
+    out
+}
+
+// ---- What a record looks like from outside
+
+/// What a move left. `row` and `status` show only what the caller may read.
+@derive(std.Json)
+priv struct Receipt {
+    ok: bool = true,
+    app: str,
+    record: str,
+    id: str,
+    @std.Json(rename: "move")
+    move_name: str,
+    app_version: u64,
+    node: str,
+    status: Option<str>,
+    @std.Json(raw)
+    row: str,
+    created: i64,
+    updated: i64,
+    event_seq: u64,
+    event_hash: str,
+    pending_timers: u64,
+    duplicate: bool,
+}
+
+@derive(std.Json)
+priv struct Shown {
+    ok: bool = true,
+    app: str,
+    record: str,
+    id: str,
+    app_version: u64,
+    node: str,
+    status: Option<str>,
+    @std.Json(raw)
+    row: str,
+    created: i64,
+    updated: i64,
+    event_seq: u64,
+    event_hash: str,
+    pending_timers: u64,
+    timers: Vec<PendingTimer>,
+    /// Effects that wait for their answers.
+    pending_effects: u64,
+}
+
+@derive(std.Json)
+priv struct PendingTimer { name: str, fires: str, due_ms: i64 }
+
+@derive(std.Json)
+priv struct Log { ok: bool = true, app: str, record: str, id: str, node: str, chain_valid: bool, events: Vec<ShownEvent> }
+
+@derive(std.Json)
+priv struct ShownEvent {
+    seq: u64,
+    prev_hash: str,
+    event_hash: str,
+    @std.Json(rename: "move")
+    move_name: str,
+    from_status: Option<str>,
+    to_status: Option<str>,
+    principal: str,
+    cause: str,
+    now_ms: i64,
+    @std.Json(raw)
+    row: str,
+}
+
+@derive(std.Json)
+priv struct Moves { moves: Vec<PastMove> }
+
+/// A move as UniKon reads it, with the record as it left it.
+@derive(std.Json)
+priv struct PastMove { position: u64, action: str, time: i64, @std.Json(raw) fields: str }
+
+/// The members of a row as the automaton declares them: its status, if it shows, under the name of the
+/// status field, and the others under their own.
+priv fn row_members(rec: temper_ir.RecordIr, status: Option<str>, fields: Vec<temper_ir.FieldVal>) -> Vec<(str, str)> {
+    let members: Vec<(str, str)> = []
+    if status is .Some(s) { members.push((rec.status_field.clone(), std.json.encode(s))) }
+    for f in fields { members.push((f.name.clone(), temper_sqldb.value_json(f.value))) }
+    members
+}
+
+/// The JSON object `fields` with the status in front, as `row_members` has it.
+priv fn row_with_status(rec: temper_ir.RecordIr, status: Option<str>, fields: str) -> str {
+    let .Some(s) = status else { return fields.clone() }
+    let first = "${std.json.encode(rec.status_field)}:${std.json.encode(s)}"
+    if fields == "{}" { "{$first}" } else { "{$first,${fields[1..fields.len()]}" }
+}
+
+/// The members of a shown row with when it was made and last moved. A field the automaton gives either name
+/// is not shown here: these two mean the same for every record.
+priv fn with_times(row: Vec<(str, str)>, created: i64, updated: i64) -> Vec<(str, str)> {
+    let members = row.filter { m => !(m.0 is "created" | "updated") }
+    members.push(("created", "$created"))
+    members.push(("updated", "$updated"))
+    members
+}
+
+/// An answer about a record as UniKon reads it: its id, its fields with its times among them, and which move
+/// it is at, as `position` and by this server's own name for it. A move's answer keeps the rest of what it says.
+priv fn for_unikon(a: Answer) -> Answer {
+    if a.status != 200 { return a.clone() }
+    let doc = std.json.Doc.parse(a.body) catch { std.json.Bad { .. } => return a.clone() }
+    let root = doc.root()
+    let row: Vec<(str, str)> = if root.get("row") is .Some(n) { members_of(n) } else { [] }
+    let id: str = if root.get("id") is .Some(n) { n.encode() } else { "null" }
+    let seq = "${number_in(root, "event_seq")}"
+    let members: Vec<(str, str)> = [
+        ("id", id),
+        ("fields", object(with_times(row, number_in(root, "created"), number_in(root, "updated")))),
+        ("position", seq.clone()),
+        ("event_seq", seq),
+    ]
+    if root.get("move").is_some() {
+        for (name, value) in members_of(root) {
+            if !(name is "id" | "row" | "created" | "updated" | "event_seq") { members.push((name.clone(), value.clone())) }
+        }
+    }
+    Answer { body: object(members), ..a.clone() }
+}
+
+priv fn members_of(n: std.json.DocNode) -> Vec<(str, str)> {
+    let members: Vec<(str, str)> = []
+    let each = n.fields()
+    while each.next(n) is .Some(member) { members.push((member.key_str(), member.value.encode())) }
+    members
+}
+
+priv fn number_in(n: std.json.DocNode, name: str) -> i64 { if n.get(name) is .Some(t) { t.as_i64() ?? 0 } else { 0 } }

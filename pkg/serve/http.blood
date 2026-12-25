@@ -137,3 +137,27 @@ priv fn phrase(status: u64) -> str {
         _ => "Answer",
     }
 }
+
+/// Undo `%XX`. `.None` if a `%` has no two hex digits after it, or the result is not UTF-8.
+pub fn percent_decode(text: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '%' {
+            out.push(text.byte(i))
+            i += 1
+            continue
+        }
+        if i + 2 >= text.len() { return .None }
+        out.push(hex_value(text.byte(i + 1))? << 4 | hex_value(text.byte(i + 2))?)
+        i += 3
+    }
+    (try std.Vec.to_str(out)).ok()
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}

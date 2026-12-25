@@ -1,15 +1,15 @@
-/// An app in a Postgres schema of its own, `app_<name>`.
+/// An automaton in a Postgres schema of its own, `app_<name>`.
 namespace temper_sqldb
 
-/// One app's schema, over one connection. Every call is one transaction, and one that fails leaves the
-/// schema as it was. Any number of servers may have stores for one app: a move locks the records it is on,
+/// One automaton's schema, over one connection. Every call is one transaction, and one that fails leaves the
+/// schema as it was. Any number of servers may have stores for one automaton: a move locks the records it is on,
 /// so moves on different records don't wait for each other.
 pub linear struct PgAppStore { priv conn: pg.Conn, priv app: temper_ir.AppIr, priv bundle: str }
 
 /// How often a transaction that lost to another one is done over before its failure is given back.
 priv const TURNS: u64 = 8
 
-/// Use `conn` for the app, and make its tables or bring them to this version of the app.
+/// Use `conn` for the automaton, and make its tables or bring them to this version of the automaton.
 pub fn PgAppStore.open_app(move conn: pg.Conn, app: temper_ir.AppIr) -> PgAppStore needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(app)
     if (try open_schema(mut conn, app, bundle)) is .Err(why) {
@@ -24,40 +24,89 @@ pub fn PgAppStore.close(move s: PgAppStore) needs { std.sys.Net, std.sys.Poll } 
     conn.close()
 }
 
-/// The app this store is open for.
+/// The automaton this store is open for.
 pub fn PgAppStore.app(s: PgAppStore) -> view temper_ir.AppIr { s.app }
 
 /// Whether the connection is of no more use. A move that was being kept then may or may not have been: ask
 /// again on a new store with the same `idempotency_key`.
 pub fn PgAppStore.is_closed(s: PgAppStore) -> bool { s.conn.is_closed() }
 
-/// Make a move on record `id`, with everything it sets off in this app. The same `idempotency_key` again
+/// Make a move on record `id`, with everything it sets off in this automaton. The same `idempotency_key` again
 /// gives the same receipt, and does nothing.
 pub fn PgAppStore.apply_move(
     mut s: PgAppStore, record_name: str, id: str, move_name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx, idempotency_key: Option<str>,
 ) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let call = Call { record: record_name.clone(), id: id.clone(), move_name: move_name.clone(), inputs: inputs.clone(), ctx: ctx.clone(), key: idempotency_key.clone() }
-    server_move(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, call)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<MoveReceipt>(mut s.conn, "BEGIN", { mut c => try run_move<StoreError>(here, call, { q => ask_server(mut c, q)? }) })?
 }
 
 /// The record as `ctx` may see it.
 pub fn PgAppStore.read_record(mut s: PgAppStore, record_name: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    server_read(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, record_name, id, ctx)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<RecordView>(mut s.conn, BEGIN_READING, { mut c => try run_read<StoreError>(here, record_name, id, ctx, { q => ask_server(mut c, q)? }) })?
 }
 
 /// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`.
 pub fn PgAppStore.list_records(
     mut s: PgAppStore, record_name: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx,
 ) -> ListPage needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    server_list(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, record_name, filter, orderby, top, cursor, ctx)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<ListPage>(mut s.conn, BEGIN_READING, { mut c => try run_list<StoreError>(here, record_name, filter, orderby, top, cursor, ctx, { q => ask_server(mut c, q)? }) })?
 }
 
 /// The record's last `top` moves, and whether its whole log is as it was written.
 pub fn PgAppStore.read_history(mut s: PgAppStore, record_name: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    server_history(mut s.conn, Here { app: s.app, bundle: s.bundle, dialect: .Postgres }, record_name, id, top, ctx)?
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<History>(mut s.conn, BEGIN_READING, { mut c => try run_history<StoreError>(here, record_name, id, top, ctx, { q => ask_server(mut c, q)? }) })?
 }
 
-/// Go on with a later version of the app. Every record, event and timer stays.
+/// What the record still waits for.
+pub fn PgAppStore.waiting(mut s: PgAppStore, record_name: str, id: str) -> Waiting needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Waiting>(mut s.conn, BEGIN_READING, { mut c => try run_waiting<StoreError>(here, record_name, id, { q => ask_server(mut c, q)? }) })?
+}
+
+/// The moves made at `since_ms` or later, in the order of their times.
+pub fn PgAppStore.moves_since(mut s: PgAppStore, since_ms: i64) -> Vec<Happened> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Happened>>(mut s.conn, BEGIN_READING, { mut c => try run_moves<StoreError>(here, since_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// The automaton's `top` soonest timers, and what waits in its outbox.
+pub fn PgAppStore.agenda(mut s: PgAppStore, top: u64) -> Agenda needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Agenda>(mut s.conn, BEGIN_READING, { mut c => try run_agenda<StoreError>(here, top, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Fire a timer that is due. `.None` if it is not armed any more, or not due.
+pub fn PgAppStore.fire_timer(mut s: PgAppStore, timer: Timer, now_ms: i64) -> Option<Worked> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Option<Worked>>(mut s.conn, "BEGIN", { mut c => try run_timer<StoreError>(here, timer, now_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Take up to `top` effects of these kinds, which nobody else then gets for `hold_ms`.
+pub fn PgAppStore.claim_outbox(mut s: PgAppStore, kinds: Vec<EffectKind>, top: u64, now_ms: i64, hold_ms: i64) -> Vec<Effect> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Effect>>(mut s.conn, "BEGIN", { mut c => try run_claim<StoreError>(here, kinds, top, now_ms, hold_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Carry out an `Intent` or a `SendToRecord`. `.None` if that was done before.
+pub fn PgAppStore.carry_out(mut s: PgAppStore, effect: Effect, now_ms: i64) -> Option<Worked> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Option<Worked>>(mut s.conn, "BEGIN", { mut c => try run_effect<StoreError>(here, effect, .None, now_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// An effect had its answer: it leaves the outbox, and its record makes the first of `moves` that it can.
+/// `.None` if it had an answer before.
+pub fn PgAppStore.complete_outbox(
+    mut s: PgAppStore, effect: Effect, moves: Vec<(str, Vec<temper_ir.FieldVal>)>, now_ms: i64,
+) -> Option<Worked> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Option<Worked>>(mut s.conn, "BEGIN", { mut c => try run_effect<StoreError>(here, effect, .Some(moves.clone()), now_ms, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Go on with a later version of the automaton. Every record, event and timer stays.
 pub fn PgAppStore.evolve(mut s: PgAppStore, new_app: temper_ir.AppIr) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(new_app)
     open_schema(mut s.conn, new_app, bundle)?
@@ -65,43 +114,28 @@ pub fn PgAppStore.evolve(mut s: PgAppStore, new_app: temper_ir.AppIr) needs { st
     s.bundle = bundle
 }
 
-priv fn server_move(mut c: pg.Conn, here: Here, call: Call) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    let turn: u64 = 1
-    loop {
-        run_plain(mut c, "BEGIN")?
-        let made = try run_move<StoreError>(here, call, { q => ask_server(mut c, q)? })
-        if end_there(mut c, move made, turn < TURNS)? is .Some(receipt) { return receipt }
-        turn += 1
-    }
-}
-
-priv fn server_read(mut c: pg.Conn, here: Here, record: str, id: str, ctx: temper_ir.Ctx) -> RecordView needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    run_plain(mut c, BEGIN_READING)?
-    let made = try run_read<StoreError>(here, record, id, ctx, { q => ask_server(mut c, q)? })
-    end_there(mut c, move made, false)? ?? fail StoreError.Postgres(.Closed)
-}
-
-priv fn server_list(mut c: pg.Conn, here: Here, record: str, filter: str, orderby: str, top: u64, cursor: Option<str>, ctx: temper_ir.Ctx) -> ListPage needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    run_plain(mut c, BEGIN_READING)?
-    let made = try run_list<StoreError>(here, record, filter, orderby, top, cursor, ctx, { q => ask_server(mut c, q)? })
-    end_there(mut c, move made, false)? ?? fail StoreError.Postgres(.Closed)
-}
-
-priv fn server_history(mut c: pg.Conn, here: Here, record: str, id: str, top: u64, ctx: temper_ir.Ctx) -> History needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    run_plain(mut c, BEGIN_READING)?
-    let made = try run_history<StoreError>(here, record, id, top, ctx, { q => ask_server(mut c, q)? })
-    end_there(mut c, move made, false)? ?? fail StoreError.Postgres(.Closed)
+/// Go on with another automaton on the same connection, whose tables `open_app` or `evolve` has made. `bundle` is the
+/// digest of the automaton, and no statement is run.
+pub fn PgAppStore.turn_to(mut s: PgAppStore, app: temper_ir.AppIr, bundle: str) {
+    s.app = app.clone()
+    s.bundle = bundle.clone()
 }
 
 /// The statements of one read all see the database as it was at the first of them.
 priv const BEGIN_READING: str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 
-priv fn open_schema(mut c: pg.Conn, app: temper_ir.AppIr, bundle: str) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+priv fn open_schema(mut conn: pg.Conn, app: temper_ir.AppIr, bundle: str) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_run<()>(mut conn, "BEGIN", { mut c => try run_open<StoreError>(Here { app, bundle, dialect: .Postgres }, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Run `body` in a transaction that `begin` starts, and keep all of it or none. One that writes and loses to
+/// another is done over.
+priv fn server_run<T>(mut conn: pg.Conn, begin: str, body: |mut pg.Conn| -> Result<T, StoreError>) -> T needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let turn: u64 = 1
     loop {
-        run_plain(mut c, "BEGIN")?
-        let made = try run_open<StoreError>(Here { app, bundle, dialect: .Postgres }, { q => ask_server(mut c, q)? })
-        if end_there(mut c, move made, turn < TURNS)?.is_some() { return }
+        run_plain(mut conn, begin)?
+        let made = body(mut conn)
+        if move end_there(mut conn, move made, begin == "BEGIN" && turn < TURNS)? is .Some(done) { return done }
         turn += 1
     }
 }

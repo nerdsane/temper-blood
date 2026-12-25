@@ -1,0 +1,265 @@
+/// What an automaton has to do by itself: timers that come due, and effects that wait in the outbox.
+///
+/// Any number of servers may look for the same work. A timer is deleted in the transaction that makes its
+/// move, under the record's lock, so it fires once. An effect is claimed before it goes outside, and leaves
+/// the outbox in the transaction that takes its answer, so the first answer counts and a second one doesn't.
+namespace temper_sqldb
+
+@derive(Copy, Eq, Show)
+pub enum EffectKind {
+    /// A later move on the same record.
+    Intent,
+    /// A message to a record of the same automaton, from a move that set off too many to finish by itself.
+    SendToRecord,
+    SendToApp,
+    CallOutside,
+    RunModule,
+}
+
+priv fn EffectKind.word(k: EffectKind) -> str {
+    match k { .Intent => "intent", .SendToRecord => "send_to_record", .SendToApp => "send_to_app", .CallOutside => "call_outside", .RunModule => "run_module" }
+}
+
+priv fn kind_of(word: str) -> EffectKind fails { StoreError } {
+    for k in [EffectKind.Intent, EffectKind.SendToRecord, EffectKind.SendToApp, EffectKind.CallOutside, EffectKind.RunModule] { if k.word() == word { return k } }
+    fail .Corrupt { what: "an effect's kind" }
+}
+
+/// Effect `n` of the move that was event `seq` of a record. `inputs` is a JSON object, as `value_json` writes.
+@derive(Eq, Show)
+pub struct Effect {
+    pub record: str,
+    pub id: str,
+    pub seq: u64,
+    pub n: u64,
+    pub kind: EffectKind,
+    /// The door, the module or the automaton it goes to.
+    pub target: str,
+    pub target_record: str,
+    pub target_id: str,
+    pub move_name: str,
+    pub inputs: str,
+    /// The record's next moves for each outcome.
+    pub paths: temper_ir.EffectPaths,
+    /// Whether someone claimed it before and never said what came of it. It may have been carried out.
+    pub again: bool,
+}
+
+/// A timer that is armed. A record's own timers and the ones its status armed may share a name.
+@derive(Eq, Show)
+pub struct Timer { pub record: str, pub id: str, pub fires: str, pub due_ms: i64, priv key: str }
+
+/// The timer's name in the automaton.
+pub fn Timer.name(t: Timer) -> str { t.key[(t.key.find("/") ?? 0) + 1..t.key.len()].clone() }
+
+/// What a record still waits for: its timers by when they are due, and how many effects without an answer.
+@derive(Eq, Show)
+pub struct Waiting { pub timers: Vec<Timer>, pub effects: u64 }
+
+/// The automaton's soonest timers, and the kinds of effect that wait in its outbox, claimed or not.
+@derive(Eq, Show)
+pub struct Agenda { pub timers: Vec<Timer>, pub kinds: Vec<EffectKind> }
+
+/// What came of a timer or an answer. `made` is whether a move was made. `notes` say what was refused, in it
+/// and in all it set off.
+@derive(Eq, Show)
+pub struct Worked { pub made: bool, pub notes: Vec<str> }
+
+/// A move that was made, and the record as it left it.
+@derive(Eq, Show)
+pub struct Happened { pub record: str, pub id: str, pub seq: u64, pub move_name: str, pub now_ms: i64, pub row: temper_ir.Row }
+
+// ---- Looking
+
+priv const TIMER_COLUMNS: str = "\"record\", \"record_id\", \"fires\", \"due_ms\", \"name\""
+
+priv fn read_timers(rows: Vec<Vec<SqlParam>>) -> Vec<Timer> fails { StoreError } {
+    let out: Vec<Timer> = []
+    for c in rows { out.push(Timer { record: cell_text(c, 0)?, id: cell_text(c, 1)?, fires: cell_text(c, 2)?, due_ms: cell_int(c, 3)?, key: cell_text(c, 4)? }) }
+    out
+}
+
+priv fn run_agenda<E>(here: Here, top: u64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Agenda fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let soonest = Writer { dialect: here.dialect }
+    soonest.push("SELECT $TIMER_COLUMNS FROM ${here.table("__timers")} ORDER BY \"due_ms\" ASC LIMIT ")
+    soonest.bind(limit(top))
+    let timers = read_timers(ask(soonest.done())?)?
+    let kinds: Vec<EffectKind> = []
+    for row in ask(bare("SELECT DISTINCT \"kind\" FROM ${here.table("__outbox")} WHERE \"state\" = 'pending'"))? { kinds.push(kind_of(cell_text(row, 0)?)?) }
+    Agenda { timers, kinds }
+}
+
+priv fn limit(top: u64) -> SqlParam { .Int(std.num.min(top, std.i64.MAX.to_u64()).to_i64()) }
+
+priv fn run_waiting<E>(here: Here, record: str, id: str, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Waiting fails { StoreError, E } {
+    let armed = here.about("SELECT $TIMER_COLUMNS FROM ${here.table("__timers")}", record, id)
+    armed.push(" ORDER BY \"due_ms\" ASC, \"name\" ASC")
+    let timers = read_timers(ask(armed.done())?)?
+    let left = here.about("SELECT COUNT(*) FROM ${here.table("__outbox")}", record, id)
+    left.push(" AND \"state\" = 'pending'")
+    let counted = ask(left.done())?
+    Waiting { timers, effects: cell_int(counted[0], 0)?.to_u64() }
+}
+
+/// The moves made at `since_ms` or later, in the order of their times.
+priv fn run_moves<E>(here: Here, since_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Happened> fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT \"record\", \"record_id\", \"seq\", \"move_name\", \"now_ms\", \"to_status\", \"row\" FROM ${here.table("__events")} WHERE \"now_ms\" >= ")
+    w.bind(.Int(since_ms))
+    w.push(" ORDER BY \"now_ms\" ASC, \"record\" ASC, \"record_id\" ASC, \"seq\" ASC")
+    let out: Vec<Happened> = []
+    for c in ask(w.done())? {
+        let rec = here.record(cell_text(c, 0)?)?
+        let row = past_row(rec, cell_text(c, 5)?, cell_text(c, 6)?)?
+        out.push(Happened { record: rec.name.clone(), id: cell_text(c, 1)?, seq: cell_int(c, 2)?.to_u64(), move_name: cell_text(c, 3)?, now_ms: cell_int(c, 4)?, row })
+    }
+    out
+}
+
+// ---- Timers
+
+/// What the move `called` takes, from a JSON object that `fields_json` wrote. What doesn't fit is left out, and
+/// the move says so.
+priv fn stored_inputs(rec: temper_ir.RecordIr, called: str, text: str) -> Vec<temper_ir.FieldVal> {
+    let .Some(mv) = rec.find_wire_move(called) else { return [] }
+    let .Some(doc) = parse_json(text) else { return [] }
+    let inputs: Vec<temper_ir.FieldVal> = []
+    for d in mv.inputs {
+        let value: Option<temper_ir.Value> = if doc.root().get(d.name) is .Some(n) { json_value(n, d.ty) } else if d.ty is .TOpt(_) { .Some(.VNone) } else { .None }
+        if value is .Some(v) { inputs.push(temper_ir.FieldVal { name: d.name.clone(), value: v.clone() }) }
+    }
+    inputs
+}
+
+/// Whoever armed the timer or asked for the effect, as `caller_json` wrote them, or else the automaton.
+fn Here.going_on(here: Here, caller: SqlParam, now_ms: i64, cause: temper_ir.Cause, id: str) -> temper_ir.Ctx fails { StoreError } {
+    let ctx = app_ctx(here.app, now_ms, cause, id)
+    let text = match caller { .Null => return ctx, .Text(s) | .Json(s) => s.clone(), _ => fail .Corrupt { what: "a caller" } }
+    let c: Caller = std.json.decode(text) catch { std.json.Bad { .. } => fail .Corrupt { what: "a caller" } }
+    let person = c.person ?? ""
+    ctx.principal = if c.agent is .Some(actor) { .Agent { actor: actor.clone(), acting_for: person, kind: c.agent_kind ?? "" } } else { .Person(person) }
+    ctx.roles = c.roles.clone()
+    ctx.groups = c.groups.clone()
+    ctx
+}
+
+/// Fire a timer: delete it, and make its move. It is gone whatever the move comes to, unless the move arms it
+/// again. `.None` if it isn't armed any more or isn't due, because someone else fired it or a move moved it.
+priv fn run_timer<E>(here: Here, t: Timer, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Worked> fails { StoreError, E } {
+    let rec = here.record(t.record)?
+    let stored = read_first(rec, ask(here.load(rec, t.id, true))?)?
+    here.check_version(ask(here.version())?)?
+    let w = here.about("SELECT \"fires\", \"inputs\", \"caller\" FROM ${here.table("__timers")}", t.record, t.id)
+    w.push(" AND \"name\" = ")
+    w.bind(.Text(t.key.clone()))
+    w.push(" AND \"due_ms\" <= ")
+    w.bind(.Int(now_ms))
+    let rows = ask(w.done())?
+    if rows.is_empty() { return .None }
+    let _ = ask(here.drop_timer(t.record, t.id, t.key))?
+    let fires = cell_text(rows[0], 0)?
+    let work = Work {
+        record: t.record.clone(), id: t.id.clone(), moves: [(fires, stored_inputs(rec, fires, cell_text(rows[0], 1)?))],
+        ctx: here.going_on(rows[0][2], now_ms, .ByTimer, t.id)?, timer_taken: true,
+    }
+    let ran = run_all<E>(here, work, move stored, { q => ask(q)? })?
+    .Some(work.worked(ran))
+}
+
+fn Work.worked(w: Work, ran: Ran) -> Worked {
+    let notes = ran.notes.clone()
+    if ran.refused is .Some(why) { notes.push(w.refused_note(why)) }
+    Worked { made: ran.made.is_some(), notes }
+}
+
+// ---- Effects
+
+/// Take up to `top` effects of these kinds that nobody carries out now, so that no one else gets them for
+/// `hold_ms`. Whoever takes one and then dies leaves it to the next to ask after that.
+priv fn run_claim<E>(here: Here, kinds: Vec<EffectKind>, top: u64, now_ms: i64, hold_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Effect> fails { StoreError, E } {
+    let out: Vec<Effect> = []
+    if kinds.is_empty() || top == 0 { return out }
+    here.check_version(ask(here.version())?)?
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT \"record\", \"record_id\", \"seq\", \"n\", \"kind\", \"target\", \"target_record\", \"target_id\", \"move_name\", \"inputs\", \"paths\", \"claimed_ms\" FROM ${here.table("__outbox")} WHERE \"state\" = 'pending' AND \"kind\" IN (")
+    for i in 0..kinds.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(.Text(kinds[i].word()))
+    }
+    w.push(") AND (\"claimed_ms\" = 0 OR \"claimed_ms\" <= ")
+    w.bind(.Int(std.i64.saturating_sub(now_ms, hold_ms)))
+    w.push(") ORDER BY \"created_ms\" ASC, \"record\" ASC, \"record_id\" ASC, \"seq\" ASC, \"n\" ASC LIMIT ")
+    w.bind(limit(top))
+    if here.dialect is .Postgres { w.push(" FOR UPDATE SKIP LOCKED") }
+    for c in ask(w.done())? {
+        let paths = read_paths(cell_text(c, 10)?) ?? fail StoreError.Corrupt { what: "an effect's paths" }
+        let e = Effect {
+            record: cell_text(c, 0)?, id: cell_text(c, 1)?, seq: cell_int(c, 2)?.to_u64(), n: cell_int(c, 3)?.to_u64(), kind: kind_of(cell_text(c, 4)?)?, target: cell_text(c, 5)?,
+            target_record: cell_text(c, 6)?, target_id: cell_text(c, 7)?, move_name: cell_text(c, 8)?, inputs: cell_text(c, 9)?, paths, again: cell_int(c, 11)? != 0,
+        }
+        let taken = Writer { dialect: here.dialect }
+        taken.push("UPDATE ${here.table("__outbox")} SET \"claimed_ms\" = ")
+        taken.bind(.Int(now_ms))
+        let _ = ask(here.this_effect(move taken, e))?
+        out.push(e)
+    }
+    out
+}
+
+/// The end of a statement about one effect.
+fn Here.this_effect(here: Here, move start: Writer, e: Effect) -> SqlQuery {
+    let w = move start
+    let keys: Vec<(str, SqlParam)> = [("record", .Text(e.record.clone())), ("record_id", .Text(e.id.clone())), ("seq", .Int(e.seq.to_i64())), ("n", .Int(e.n.to_i64()))]
+    for i in 0..keys.len() {
+        w.push("${if i == 0 { " WHERE " } else { " AND " }}${quoted(keys[i].0, here.dialect)} = ")
+        w.bind(keys[i].1.clone())
+    }
+    w.done()
+}
+
+priv fn read_paths(text: str) -> Option<temper_ir.EffectPaths> {
+    let doc = parse_json(text)?
+    let root = doc.root()
+    .Some(temper_ir.EffectPaths { applied: texts_of(root.get("applied")?)?, failed: texts_of(root.get("failed")?)?, unknown: texts_of(root.get("unknown")?)?, refused: texts_of(root.get("refused")?)? })
+}
+
+/// Take an effect out of the outbox, and make the first of `moves` that can be made on its record. Without
+/// `moves` the effect is one of this database's own, an intent or a message, and is carried out itself.
+/// `.None` if the effect had its answer before.
+priv fn run_effect<E>(here: Here, e: Effect, moves: Option<Vec<(str, Vec<temper_ir.FieldVal>)>>, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Worked> fails { StoreError, E } {
+    let rec = here.record(e.record)?
+    let stored = read_first(rec, ask(here.load(rec, e.id, true))?)?
+    here.check_version(ask(here.version())?)?
+    let find = Writer { dialect: here.dialect }
+    find.push("SELECT \"caller\", \"state\" FROM ${here.table("__outbox")}")
+    let rows = ask(here.this_effect(move find, e))?
+    if rows.is_empty() || cell_text(rows[0], 1)? != "pending" { return .None }
+    let gone = Writer { dialect: here.dialect }
+    gone.push("DELETE FROM ${here.table("__outbox")}")
+    let _ = ask(here.this_effect(move gone, e))?
+
+    let work = Work { record: e.record.clone(), id: e.id.clone(), moves: [], ctx: here.going_on(rows[0][0], now_ms, .ByEffectAnswer, e.id)? }
+    if moves is .Some(next) {
+        if next.is_empty() { return .Some(Worked { made: false, notes: [] }) }
+        work.moves = next.clone()
+    } else if e.kind is .Intent {
+        work.moves = [(e.move_name.clone(), stored_inputs(rec, e.move_name, e.inputs))]
+        work.ctx.cause = .ByIntent
+    } else {
+        let to = here.record(e.target_record)?
+        let log = here.about("SELECT $EVENT_COLUMNS FROM ${here.table("__events")}", e.record, e.id)
+        log.push(" AND \"seq\" = ")
+        log.bind(.Int(e.seq.to_i64()))
+        let sent = ask(log.done())?
+        if sent.is_empty() { fail StoreError.Corrupt { what: "an effect without its move" } }
+        work = here.deliver(Letter {
+            record: e.target_record.clone(), id: e.target_id.clone(), move_name: e.move_name.clone(), inputs: stored_inputs(to, e.move_name, e.inputs),
+            paths: e.paths.clone(), from: read_event(here, e.record, e.id, sent[0])?, n: e.n, by: work.ctx.clone(),
+        })
+        stored = read_first(to, ask(here.load(to, e.target_id, true))?)?
+    }
+    let ran = run_all<E>(here, work, move stored, { q => ask(q)? })?
+    .Some(work.worked(ran))
+}

@@ -35,7 +35,7 @@ pub enum FollowOn {
         inputs: Vec<FieldAssign>,
         paths: EffectPaths,
     },
-    /// `alias` names one of the app's `imports`.
+    /// `alias` names one of the automaton's `imports`.
     SendToApp {
         alias: str,
         target_record: str,
@@ -46,7 +46,7 @@ pub enum FollowOn {
     },
     /// `destination` names a `DestinationDoor`.
     CallOutside { destination: str, inputs: Vec<FieldAssign>, paths: EffectPaths },
-    /// `mod_name` names one of the app's `modules`.
+    /// `mod_name` names one of the automaton's `modules`.
     RunModule { mod_name: str, inputs: Vec<FieldAssign>, paths: EffectPaths },
     /// The follow-ons of one side, picked by `cond` on the record before the move.
     If { cond: ExprId, then_f: Vec<FollowOn>, else_f: Vec<FollowOn> },
@@ -97,11 +97,11 @@ pub struct MoveIr {
     pub next_status: Option<ExprId>,
     pub updates: Vec<FieldAssign>,
     pub follow: Vec<FollowOn>,
-    /// What callers outside the app may also call the move, if that isn't its name.
+    /// What callers outside the automaton may also call the move, if that isn't its name.
     pub wire_name: Option<str> = .None,
 }
 
-/// What callers outside the app call the move.
+/// What callers outside the automaton call the move.
 pub fn MoveIr.wire(m: MoveIr) -> view str { match m.wire_name { .Some(name) => name, .None => m.name } }
 
 /// A named condition on one record and the caller, for a statement's `WhenHolds`.
@@ -163,7 +163,7 @@ pub fn RecordIr.find_move(r: RecordIr, name: str) -> Option<view MoveIr> {
     .None
 }
 
-/// The move with this name, or the one callers outside the app call this.
+/// The move with this name, or the one callers outside the automaton call this.
 pub fn RecordIr.find_wire_move(r: RecordIr, name: str) -> Option<view MoveIr> {
     for i in 0..r.moves.len() { if r.moves[i].wire() == name { return .Some(r.moves[i]) } }
     r.find_move(name)
@@ -179,9 +179,9 @@ pub fn RecordIr.find_predicate(r: RecordIr, name: str) -> Option<view PredicateI
     .None
 }
 
-// ---- Doors, modules and imports: an app's edges.
+// ---- Doors, modules and imports: an automaton's edges.
 
-/// Where an app meets the outside. `middleware` and `keys` are names: how a key is placed or a
+/// Where an automaton meets the outside. `middleware` and `keys` are names: how a key is placed or a
 /// call is checked is a module's work, not a word of the kernel's.
 @derive(Eq, Hash, Show)
 pub enum DoorDecl {
@@ -220,7 +220,7 @@ pub struct ModuleDecl { pub name: str, pub source_hash: str, pub form: ModuleFor
 @derive(Eq, Hash, Show)
 pub struct ImportedMove { pub record: str, pub move_name: str }
 
-/// Another app this one sends to, by a local `alias`, and the only moves of it that may be named.
+/// Another automaton this one sends to, by a local `alias`, and the only moves of it that may be named.
 @derive(Eq, Hash, Show)
 pub struct ImportDecl { pub alias: str, pub app: str, pub moves: Vec<ImportedMove> }
 
@@ -242,7 +242,7 @@ pub enum Who {
     CallerAnonymous,
 }
 
-/// A change to the app itself.
+/// A change to the automaton itself.
 @derive(Copy, Eq, Hash, Show)
 pub enum AppChangeKind {
     AppPropose,
@@ -259,7 +259,7 @@ pub enum AppChangeKind {
     AppWriteVaultKey,
 }
 
-/// A part of the app itself that can be read.
+/// A part of the automaton itself that can be read.
 @derive(Copy, Eq, Hash, Show)
 pub enum AppPart { AppGrants, AppEventStream, AppPendingWork, AppVaultKeys, AppStatus, AppCommits }
 
@@ -279,9 +279,9 @@ pub enum When { Always, WhenHolds(str) }
 @derive(Eq, Hash, Show)
 pub struct PolicyStmt { pub decide: Decide, pub who: Who, pub what: What, pub when: When }
 
-// ---- The app
+// ---- The automaton
 
-/// One version of an app. Every `ExprId` in it is of `exprs`.
+/// One version of an automaton. Every `ExprId` in it is of `exprs`.
 @derive(Show)
 pub struct AppIr {
     pub name: str,
@@ -299,7 +299,7 @@ pub struct AppIr {
     pub exprs: ExprPool,
 }
 
-/// An app with nothing declared yet.
+/// An automaton with nothing declared yet.
 pub fn AppIr.new(name: str, summary: str, version: u64) -> AppIr {
     AppIr {
         name: name.clone(),

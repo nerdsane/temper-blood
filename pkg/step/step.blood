@@ -63,7 +63,7 @@ pub enum StepRefusal {
 /// reads the record before the move, which for an `Opening` move of a record that isn't there is the
 /// record type's `initial_row`. The same arguments always give the same answer.
 ///
-/// It asks neither the app's policy nor its rules: `check_invariants` and `check_step_rules` do
+/// It asks neither the automaton's policy nor its rules: `check_invariants` and `check_step_rules` do
 /// the second.
 pub fn step_move(
     app: temper_ir.AppIr,

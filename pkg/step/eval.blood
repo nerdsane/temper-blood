@@ -1,7 +1,7 @@
 namespace temper_step
 
-/// Why an expression has no value. An app whose types were checked only meets `DivByZero`,
-/// `IntOverflow`, `NoCallerUser`, `NoSender` and `NoValue`; the rest say the app, or what it was
+/// Why an expression has no value. An automaton whose types were checked only meets `DivByZero`,
+/// `IntOverflow`, `NoCallerUser`, `NoSender` and `NoValue`; the rest say the automaton, or what it was
 /// given to read, is wrong.
 @derive(Eq, Hash, Show)
 pub enum EvalError {
@@ -24,7 +24,7 @@ pub enum EvalError {
     NoValue,
     /// The expression goes on past `MAX_WORK`.
     TooMuchWork,
-    /// A predicate or a rule was asked for on a record type the app doesn't have.
+    /// A predicate or a rule was asked for on a record type the automaton doesn't have.
     UnknownRecord(str),
     UnknownPredicate(str),
 }
@@ -64,7 +64,7 @@ pub fn first_failing(pool: temper_ir.ExprPool, conds: [temper_ir.ExprId], env: E
 }
 
 /// Whether this says that the caller or the record isn't as the expression needs, rather than that
-/// the app is wrong.
+/// the automaton is wrong.
 pub fn EvalError.is_refusal(e: EvalError) -> bool { e is .NoCallerUser | .NoSender | .NoValue }
 
 /// What evaluation has worked out so far, for expressions that read the same env.
@@ -135,7 +135,7 @@ priv enum Task {
     Took(temper_ir.ExprId),
 }
 
-/// Keeps its own list of what is left to do instead of calling itself, because an app writes its
+/// Keeps its own list of what is left to do instead of calling itself, because an automaton writes its
 /// own expressions: a sum of ten thousand terms would otherwise run the process out of stack.
 priv fn eval(pool: temper_ir.ExprPool, id: temper_ir.ExprId, env: EvalEnv, mut memo: Memo) -> temper_ir.Value fails { EvalError } {
     let todo: Vec<Task> = [.Read(id)]

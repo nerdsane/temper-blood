@@ -128,7 +128,7 @@ test "a third failed check that forgets the flag breaks halted_flag_matches" {
     }
 }
 
-test "a door checked by a module the app lacks is refused" {
+test "a door checked by a module the automaton lacks is refused" {
     provide { std.sys.Host } {
         let source = changed(fixture("watchloop")?, "    { name: \"door_auth\", source_hash: \"a7c91e04b51288f0\", form: SigningModule },\n", "")
         let refused = admit_quint(source, 1, AdmitConfig.default())
@@ -137,7 +137,7 @@ test "a door checked by a module the app lacks is refused" {
     }
 }
 
-test "an app with no policy statement is refused" {
+test "an automaton with no policy statement is refused" {
     provide { std.sys.Host } {
         let .Ok(app) = temper_parse.parse_quint(fixture("shows")?, 1) else { std.test.fail_msg("no app"); return }
         app.statements = []
@@ -145,7 +145,7 @@ test "an app with no policy statement is refused" {
     }
 }
 
-test "a rule about a record the app lacks is refused, not passed over" {
+test "a rule about a record the automaton lacks is refused, not passed over" {
     provide { std.sys.Host } {
         let .Ok(app) = temper_parse.parse_quint(fixture("shows")?, 1) else { std.test.fail_msg("no app"); return }
         let stray = app.records[0].rules[0].clone()
@@ -288,7 +288,7 @@ test "the largest number there is, named by a guard, breaks nothing" {
     }
 }
 
-test "a walk cut short admits the app and says so" {
+test "a walk cut short admits the automaton and says so" {
     provide { std.sys.Host } {
         let source = fixture("shows")?
         let shallow = admit_quint(source, 1, AdmitConfig { max_depth: 1, ..AdmitConfig.default() })

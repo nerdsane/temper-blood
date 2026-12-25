@@ -1,6 +1,6 @@
 namespace temper_parse
 
-// What the app's module declares: imports, modules, doors and the policy.
+// What the automaton's module declares: imports, modules, doors and the policy.
 
 /// Refuses a setting the IR has no place for, unless it is left empty.
 priv fn unset(file: File, entries: [Entry], name: str) fails { ParseError } {
@@ -262,7 +262,7 @@ priv fn app_change(file: File, id: NodeId) -> temper_ir.AppChangeKind fails { Pa
         "AppRename" => .AppRename,
         "AppDelete" => .AppDelete,
         "AppWriteVaultKey" => .AppWriteVaultKey,
-        _ => fail wrong(pos_of(file, id), "unknown change of the app"),
+        _ => fail wrong(pos_of(file, id), "unknown change of the automaton"),
     }
 }
 

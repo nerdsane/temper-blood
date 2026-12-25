@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run fixtures/watchloop.qnt live on two nodes that share one store: admit it, let its own timers check
-# a real HTTP target, kill -9 the node that runs it, trip its circuit breaker, refuse an overspend, and
+# Run fixtures/watchloop.qnt live on two nodes that share one directory of SQLite files: admit it, let its own
+# timers check a real HTTP target, kill -9 one of the nodes, trip its circuit breaker, refuse an overspend, and
 # change it from version 1 to version 2 while it runs. Exits 1 if anything is not as it should be.
 #
 #   blood build pkg/serve --release -o /tmp/temper-blood
@@ -16,7 +16,7 @@ DIR=$(mktemp -d "${TMPDIR:-/tmp}/temper-watchloop.XXXXXX")
 N1=http://127.0.0.1:18001
 N2=http://127.0.0.1:18002
 TARGET=http://127.0.0.1:18080
-P1=/apps/watchloop/Probe/p1
+P1=/automatons/watchloop/Probe/p1
 SECRET=secret-demo-token
 PID1= PID2= PIDT=
 
@@ -92,7 +92,7 @@ await() {
 # ---- Processes
 
 start() { # name port
-  "$BIN" serve --node "$1" --port "$2" --store "$DIR/store" --data "$DIR/$1" --lease-ms 1500 \
+  "$BIN" serve --node "$1" --port "$2" --sql-dir "$DIR/sql" \
     --door-override "target_health=$TARGET" --vault-key "probe_token=$SECRET" 2>>"$DIR/$1.log" &
 }
 
@@ -106,9 +106,12 @@ ready() { # url pid what
   fail "$3 did not answer"
 }
 
+# The columns of the probes' table, read from its file by Python's own SQLite.
+columns() { python3 -c 'import sqlite3,sys; print(" ".join(r[1] for r in sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("PRAGMA table_info(\"Probe\")")))' "$DIR/sql/watchloop.db"; }
+
 checks() { grep -c '^check' "$DIR/target.log" || true; }
 
-# ---- The target the app watches, and the versions of the app
+# ---- The target the automaton watches, and the versions of the automaton
 
 # It answers 500 while the file `down` is there, and after six seconds while `slow` is. It logs whether
 # the key came, and never the key.
@@ -171,53 +174,56 @@ json.dump({"base_version": 1, "source": v2}, open(out + "/evolve.json", "w"))
 PY
 python3 "$DIR/versions.py" "$APP" "$DIR"
 
-echo "== 1. A target to watch, and two nodes over one store"
+echo "== 1. A target to watch, and two nodes over one directory"
 python3 "$DIR/target.py" "$DIR" "$SECRET" >"$DIR/target.log" 2>&1 & PIDT=$!
 start n1 18001; PID1=$!
 start n2 18002; PID2=$!
 ready $TARGET/ready $PIDT "the target"
 ready $N1/health $PID1 n1
 ready $N2/health $PID2 n2
-call GET $N1/health; expect 200 '"node":"n1"' '"apps":[]'
-call GET $N2/health; expect 200 '"node":"n2"' '"apps":[]'
+call GET $N1/health; expect 200 '"node":"n1"' '"automatons":[]' '"apps":[]'
+call GET $N2/health; expect 200 '"node":"n2"' '"automatons":[]' '"apps":[]'
 
 echo; echo "== 2. n1 admits watchloop.qnt, and n2 has it at once"
-call POST $N1/apps --data-binary "@$APP"; expect 200 '"app":"watchloop"' '"version":1'
+call POST $N1/automatons --data-binary "@$APP"; expect 200 '"app":"watchloop"' '"version":1'
 echo "  admitted in $(get 'a["admit_ms"]') ms, bundle $(get 'a["bundle_hash"]'), $(get 'a["proofs"][0]["states"]') states, $(get 'a["proofs"][0]["transitions"]') transitions"
 holds 'a["proofs"][0]["exhaustive"] and len(a["proofs"][0]["rules"]) == 3'
-QUIET=1 call GET $N2/apps/watchloop/sheet; expect 200 'Policy of watchloop, version 1' 'within_budget' 'probe_token'
-echo "GET $N2/apps/watchloop/sheet"
+QUIET=1 call GET $N2/automatons/watchloop/sheet; expect 200 'Policy of watchloop, version 1' 'within_budget' 'probe_token'
+echo "GET $N2/automatons/watchloop/sheet"
 sed 's/^/  | /' <<<"$BODY"
 
+call GET $N2/status; expect 200 '"ok":true' '"backend":"sqlite"' '"name":"watchloop","version":1'
+echo "  the table Probe has the columns: $(columns)"
+
 echo; echo "== 3. Without its budget guard it is refused, with the run that overspends"
-call POST $N1/apps --data-binary "@$DIR/broken.qnt"; expect 422 'within_budget' '"move":"remediate"'
+call POST $N1/automatons --data-binary "@$DIR/broken.qnt"; expect 422 'within_budget' '"move":"remediate"'
 holds '[s["move"] for s in a["counterexample"]["trace"]][-1] == "remediate"'
 
 echo; echo "== 4. Nobody in particular may not create a probe"
 CREATE='{"title":"api-monitor","budget":100,"max_retries":2,"req_id":"c1"}'
 call POST $N1$P1/create -d "$CREATE"; expect 403 'NoMatchingPermit'
 
-echo; echo "== 5. The owner may. Then the app's own 5 s timer calls the target"
+echo; echo "== 5. The owner may. Then the automaton's own 5 s timer calls the target"
 call POST $N1$P1/create "${OWNER[@]}" -d "$CREATE"
-expect 200 '"status":"Idle"' '"pending_timers":1' '"node":"n1"' '"epoch":1' '"duplicate":false'
+expect 200 '"status":"Idle"' '"pending_timers":1' '"node":"n1"' '"duplicate":false'
 call POST $N1$P1/create "${OWNER[@]}" -d "$CREATE"; expect 200 '"duplicate":true' '"event_seq":1'
-call GET $N2$P1 "${OWNER[@]}"; expect 503 '"retryable":true' 'node n1 holds'
+echo "   Any node answers for any record"
+call GET $N2$P1 "${OWNER[@]}"; expect 200 '"node":"n2"' '"status":"Idle"' '"event_seq":1'
 await 12 $N1$P1 'a["row"]["spent"] == 2'
 holds 'a["status"] == "Idle" and a["row"]["last_score"] == 98 and a["pending_timers"] == 1 and a["event_seq"] == 3'
 cat "$DIR/target.log"
 grep -q '^check /health key:right idempotency:[0-9a-f]* answered:200' "$DIR/target.log" || fail "the target did not get the key"
 
-echo; echo "== 6. kill -9 n1 (process $PID1). From here only n2's health is asked for"
+echo; echo "== 6. kill -9 n1 (process $PID1). From here n2 has all the work"
 kill -9 "$PID1"; wait "$PID1" 2>/dev/null || true; PID1=
 KILLED=$SECONDS BEFORE=$(checks)
-await 75 $N2/health 'a["is_scanner"] and a["actors"] == 1'
 until [ "$(checks)" -gt "$BEFORE" ]; do
-  [ $((SECONDS - KILLED)) -lt 80 ] || fail "n2 never called the target"
+  [ $((SECONDS - KILLED)) -lt 30 ] || fail "n2 never called the target"
   sleep 0.1
 done
 echo "  n2 called the target about $((SECONDS - KILLED)) s after the kill"
 await 5 $N2$P1 'a["row"]["spent"] >= 4 and a["status"] == "Idle"'
-holds 'a["epoch"] >= 2 and a["node"] == "n2" and a["pending_timers"] == 1'
+holds 'a["node"] == "n2" and a["pending_timers"] == 1'
 call GET $N2$P1/events "${OWNER[@]}"; expect 200 '"chain_valid":true'
 holds '[e["move"] for e in a["events"]][:5] == ["create", "tick_check", "check_ok", "tick_check", "check_ok"]'
 get '"\n".join("  %2d %-12s %-10s -> %-10s by %-14s %s" % (e["seq"], e["move"], e["from_status"], e["to_status"], e["cause"], e["event_hash"][:16]) for e in a["events"])'
@@ -237,24 +243,26 @@ expect 400 '"reason":"Remediation cannot exceed the hard budget ceiling."'
 call POST $N2$P1/remediate "${OWNER[@]}" -d '{"cost":5,"req_id":"m1"}'; expect 200 '"status":"Idle"'
 rm "$DIR/slow"
 
-echo; echo "== 8. n1 comes back and deploys version 2, and the probe n2 holds goes on under it"
+echo; echo "== 8. n1 comes back and deploys version 2, and the probe goes on under it on both"
 start n1 18001; PID1=$!
 ready $N1/health $PID1 n1
-call POST $N1/apps/watchloop/evolve --data-binary "@$DIR/evolve.json"; expect 403 'NoMatchingPermit'
-call POST $N1/apps/watchloop/evolve "${OWNER[@]}" --data-binary "@$DIR/evolve.json"; expect 200 '"version":2'
+call POST $N1/automatons/watchloop/evolve --data-binary "@$DIR/evolve.json"; expect 403 'NoMatchingPermit'
+call POST $N1/automatons/watchloop/evolve "${OWNER[@]}" --data-binary "@$DIR/evolve.json"; expect 200 '"version":2'
 echo "  admitted in $(get 'a["admit_ms"]') ms, bundle $(get 'a["bundle_hash"]')"
 call GET $N2$P1 "${OWNER[@]}"; expect 200 '"app_version":2' '"note":"new in version 2"' '"node":"n2"'
+[[ " $(columns) " == *" note "* ]] || fail "the table has no column for the new field: $(columns)"
+echo "  the table Probe has the columns: $(columns)"
 SPENT=$(get 'a["row"]["spent"]')
 call POST $N2$P1/annotate "${OWNER[@]}" -d '{"note":"live under version 2","req_id":"n1"}'
 expect 200 '"app_version":2' '"note":"live under version 2"'
 await 20 $N2$P1 "a['row']['spent'] > $SPENT and a['status'] == 'Idle' and a['row']['note'] == 'live under version 2'"
 call GET $N2$P1/events "${OWNER[@]}"; expect 200 '"chain_valid":true'
 echo "  $(get 'len(a["events"])') events, still one chain"
-call POST $N1/apps/watchloop/evolve "${OWNER[@]}" --data-binary "@$DIR/evolve.json"; expect 409 'StaleBaseVersion'
+call POST $N1/automatons/watchloop/evolve "${OWNER[@]}" --data-binary "@$DIR/evolve.json"; expect 409 'StaleBaseVersion'
 
 echo; echo "== 9. Nothing left behind"
-if grep -rqF "$SECRET" "$DIR/store" "$DIR/n1" "$DIR/n2" "$DIR"/*.log; then fail "the key was written somewhere"; fi
-echo "  the key is in no log, no record and no file of the store"
+if grep -rqF "$SECRET" "$DIR/sql" "$DIR"/*.log; then fail "the key was written somewhere"; fi
+echo "  the key is in no log, no record and no file of the database"
 echo "  the nodes' logs:"
 sed 's/^/  | /' "$DIR/n1.log" "$DIR/n2.log"
 stop

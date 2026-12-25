@@ -252,7 +252,7 @@ priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> boo
     match row { .Some(r) => from.statuses().contains(r.status), .None => from.starts() }
 }
 
-/// Whether the app means to turn this move away. A number too big to hold counts too: the move is
+/// Whether the automaton means to turn this move away. A number too big to hold counts too: the move is
 /// refused and the record stays as it was, and only the huge numbers a walk may try get there. So
 /// does a move that asks for the caller's user when there is no person behind the call, for the sender
 /// when no message came, or for something that isn't there.

@@ -2,17 +2,17 @@
 namespace temper_gateway
 
 priv const HELP: str = """
-temper-blood-gateway: puts the apps of a Temper in front of browsers
+temper-blood-gateway: puts the automatons of a Temper in front of browsers
 
-  temper-blood-gateway serve --temper <url> --issuer <url> --app <app>=<Temper's name for it>
-                             [--listen 127.0.0.1:8790] [--ui <app>=<dir>]
+  temper-blood-gateway serve --temper <url> --issuer <url> --app <name>=<Temper's name for it>
+                             [--listen 127.0.0.1:8790] [--ui <name>=<dir>]
                              [--audience records] [--kid k1] [--reader-subject temper-gateway]
                              [--key-hex <64 hex digits>] [--pubkey-out <file>] [--print-pubkey]
                              [--guest-ttl-secs 43200] [--ephemeral-min-ms 40] [--keepalive-ms 20000]
                              [rules]
-      Serve each app's built UI at /apps/<app>/ui/, sign guests in at POST /apps/<app>/auth/guest, and
-      keep browsers up to date over WebSockets at /apps/<app>/ws/<Record>/<id>?token=<token>. --app and
-      --ui may be given more than once, and / leads to the first UI.
+      Serve each automaton's built UI at /apps/<name>/ui/, sign guests in at POST /apps/<name>/auth/guest,
+      and keep browsers up to date over WebSockets at /apps/<name>/ws/<Record>/<id>?token=<token>.
+      --app names an automaton. It and --ui may be given more than once, and / leads to the first UI.
 
       Guests' tokens are ES256 JWTs, signed with a P-256 private key. TEMPER_GATEWAY_KEY_HEX holds it, or
       --key-hex, which others on this machine can see. Without either a new one is made, and guests of
@@ -21,21 +21,21 @@ temper-blood-gateway: puts the apps of a Temper in front of browsers
 
     Rules, each of which may be given more than once:
 
-      --presence <app>/<Record>=<connect move>,<disconnect move>
+      --presence <name>/<Record>=<connect move>,<disconnect move>
           Make these moves for a player who opens such a record, and once they have left it everywhere.
-      --aim-rule <app>/<Record>=<channel>,<status field>,<active>,<shooter>,<turn team>,<players' teams>,<hide a>,<hide b>,<team a>
+      --aim-rule <name>/<Record>=<channel>,<status field>,<active>,<shooter>,<turn team>,<players' teams>,<hide a>,<hide b>,<team a>
           On this channel pass on only the shooter's frames, and only while the status is <active>. While
           the field that hides the shooter's team is above 0, only their own team gets them.
-      --closed-rule <app>/<Record>=<field>,<value>
+      --closed-rule <name>/<Record>=<field>,<value>
           Close the sockets of a record once this field has this value.
-      --replace <app>/<Record>
+      --replace <name>/<Record>
           Close the socket a player had on such a record when they open another.
-      --trim-text <app>/<move>=<input>,<most characters>
+      --trim-text <name>/<move>=<input>,<most characters>
           Trim this input of a move, and refuse one that is longer.
-      --leaderboard /<path>=<app>/<Record>/<id>,<games>,<wins>,<score>,<names>
-          Show the players of a record, best first, at this path. <names> is a field of the app's other
-          records that says what each is called.
-      --learn <app>/<Record>=<move>:<field>,...
+      --leaderboard /<path>=<name>/<Record>/<id>,<games>,<wins>,<score>,<names>
+          Show the players of a record, best first, at this path. <names> is a field of the automaton's
+          other records that says what each is called.
+      --learn <name>/<Record>=<move>:<field>,...
           After this move, take who made it from this field.
 
   temper-blood-gateway --help
@@ -93,7 +93,7 @@ priv fn serve(move c: Config) -> u8 needs { Abroad, Loop, std.sys.Env, std.sys.S
     }
 }
 
-/// Read what the fields of each app are, before the first browser comes. An app that is not there yet is
+/// Read what the fields of each automaton are, before the first browser comes. An automaton that is not there yet is
 /// asked again when one of its records is.
 priv fn learn_shapes(shapes: std.sync.Mutex<Shapes>, temper: str, apps: Vec<str>) needs { Abroad } { for app in apps { let _ = learn_shape(shapes, temper, app) } }
 

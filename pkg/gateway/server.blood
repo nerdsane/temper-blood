@@ -92,7 +92,7 @@ priv linear struct Conn {
 priv struct Socket {
     /// The token of its connection.
     at: u64,
-    /// The record in its path, by the name that browsers call its app.
+    /// The record in its path, by the name that browsers call its automaton.
     own: Key,
     subject: str,
     token: str,
@@ -129,9 +129,9 @@ pub linear struct Gateway {
     priv sockets: Vec<Socket>,
     priv hubs: Vec<Hub>,
     priv seats: Vec<Seat>,
-    /// The player each subject was seen to be, by app and subject, where that is not the subject itself.
+    /// The player each subject was seen to be, by automaton and subject, where that is not the subject itself.
     priv players: Map<str, str>,
-    /// What each player of an app with a board is called, as JSON.
+    /// What each player of an automaton with a board is called, as JSON.
     priv names: Map<str, str>,
     /// Calls that wait for a worker, the ones under way, and what each of them is for.
     priv waiting: Vec<Order>,
@@ -388,7 +388,7 @@ priv fn Gateway.route(mut g: Gateway, i: u64, r: Request) needs { Loop } {
 /// The answer to a request that takes no more than this machine to answer.
 priv fn Gateway.page(g: Gateway, parts: Vec<str>, r: Request) -> Answer needs { Loop } {
     if parts.len() == 5 && parts[1] == "apps" && parts[3] == "auth" && parts[4] == "guest" {
-        if g.config.temper_name(parts[2]).is_none() { return Answer.refuse(404, "there is no app `${parts[2]}`") }
+        if g.config.temper_name(parts[2]).is_none() { return Answer.refuse(404, "there is no automaton `${parts[2]}`") }
         if r.method != "POST" { return Answer.refuse(405, "this path takes POST") }
         let fresh = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return Answer.refuse(502, "this machine has no random numbers") }
         return g.issuer.guest(r.body, std.enc.hex_str(fresh.view_of()), wall_ms() / 1_000, g.config.guest_secs)
@@ -436,7 +436,7 @@ priv fn Gateway.hand_out(mut g: Gateway, orders: std.sync.Channel<Order>) {
     }
 }
 
-/// The record as Temper knows it. Every key here has an app that a flag names.
+/// The record as Temper knows it. Every key here has an automaton that a flag names.
 priv fn Gateway.at_temper(g: Gateway, key: Key) -> Key { Key { app: g.config.temper_name(key.app) ?? key.app, ..key.clone() } }
 
 /// A read that this gateway makes for itself.
@@ -796,7 +796,7 @@ priv fn Gateway.verdict(g: Gateway, k: u64, key: Key, channel: str) -> Verdict {
     g.config.rules.judge(kind_of(key), channel, Person { subject: subject.clone(), player: g.player_of(key.app, subject) }, g.body_of(key))
 }
 
-/// The player that a subject is in an app. Temper knows them by their subject unless a move said otherwise.
+/// The player that a subject is in an automaton. Temper knows them by their subject unless a move said otherwise.
 priv fn Gateway.player_of(g: Gateway, app: str, subject: str) -> str { g.players.get_cloned("$app $subject") ?? subject.clone() }
 
 /// Pass a frame on to everyone else who may have it.

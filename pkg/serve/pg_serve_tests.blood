@@ -1,0 +1,83 @@
+/// Nodes that share a Postgres server. This needs one: name it in `TEMPER_PG_URL`. It uses its own automaton,
+/// `watchloop_served`, and leaves everything else there alone.
+namespace temper_serve
+
+priv const SERVED: str = "watchloop_served"
+
+/// A node on the server that `config` names. Its connections go by the node's name there.
+priv fn pg_engine(name: str, config: pg.Config) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
+    let edges = Edges.none()
+    edges.vault.insert("probe_token", "s3cret")
+    let mine = config.clone()
+    mine.application_name = "$SERVED/$name"
+    Engine.open(name, .Postgres { config: mine, roots: tls.TrustStore.new() }, move edges)?
+}
+
+/// Run statements on the server, past every node.
+priv fn on_server(config: pg.Config, sql: str) needs { Outside } fails { pg.Error } {
+    let conn = pg.connect_with_roots(config, tls.TrustStore.new())?
+    defer conn.close()
+    let _ = conn.simple_query(sql)?
+}
+
+/// Let a node work until it has a call to make, for at most `ms`.
+priv fn wait_for_call(mut e: Engine, ms: u64) -> Option<Outbound> needs { Outside } {
+    let until = elapsed_ms() + ms
+    while elapsed_ms() < until {
+        e.tick(Room.all())
+        let calls = e.take_calls()
+        if !calls.is_empty() { return .Some(calls[0].clone()) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+test "nodes on one Postgres answer for every record, and do each other's work once" {
+    provide { std.sys.Host } {
+        let .Some(url) = std.sys.Env.var_non_empty("TEMPER_PG_URL") else { assert std.sys.Env.var_non_empty("TEMPER_PG_URL").is_none(); return }
+        let config = pg.Config.from_url(url)?
+        let before = pg_engine("before", config)?
+        Engine.close(move before)
+        let clean = "DROP SCHEMA IF EXISTS \"app_$SERVED\" CASCADE; DELETE FROM public.\"__temper_automatons\" WHERE name = '$SERVED'"
+        on_server(config, clean)?
+        // A check comes soon, and a call that nobody answers is made again soon.
+        let may_delete = "    { decide: Permit, who: HasRole(\"owner\"), what: ChangesOfApp(AppDelete), when: Always },\n"
+        let first = "    { decide: Permit, who: HasRole(\"owner\"), what: ChangesOfApp(AppPropose), when: Always },\n"
+        let slow = edited(edited(watchloop()?, "module watchloop {", "module $SERVED {"), first, "$may_delete$first")
+        let source = edited(edited(slow, "WaitFor(seconds(5))", "WaitFor(millis(200))"), "deadline: seconds(10)", "deadline: seconds(1)")
+
+        let a = pg_engine("a", config)?
+        defer Engine.close(move a)
+        let b = pg_engine("b", config)?
+        defer Engine.close(move b)
+        assert a.admit(source).status == 200 && has(b.status().body, ["\"backend\":\"postgres\"", "\"name\":\"$SERVED\",\"version\":1"])
+        let p = Place { app: SERVED, record: "Probe", id: "p" }
+        assert make(mut a, p, "create", "c1", CREATE).status == 200
+        assert has(make(mut b, p, "create", "c1", CREATE).body, ["\"duplicate\":true", "\"node\":\"b\""])
+
+        // `a` gets to the timer first and makes the call, and then it dies.
+        let .Some(mine) = wait_for_call(mut a, 3_000) else { std.test.fail_msg("no call from a"); return }
+        assert wait_for_call(mut b, 1_500).is_none()
+        let .Some(theirs) = wait_for_call(mut b, 5_000) else { std.test.fail_msg("no call from b"); return }
+        assert theirs.effect.again && theirs.request == mine.request
+        b.settle(SERVED, theirs.effect, .Applied, "{\"score\":98,\"cost\":2}")
+        a.settle(SERVED, mine.effect, .Failed, "{}")
+        assert has(look(mut a, p), ["\"status\":\"Idle\"", "\"spent\":2", "\"pending_effects\":0", "\"node\":\"a\""])
+
+        // The version after is there for both at once, and the records are brought along.
+        assert make(mut b, p, "halt", "", "{}").status == 200
+        assert b.evolve(SERVED, 1, with_note(source), owner()).status == 200
+        assert has(look(mut a, p), ["\"app_version\":2", "\"note\":\"added\"", "\"status\":\"Halted\""])
+        assert has(a.ask(p, .Events { caller: owner() }).body, ["\"chain_valid\":true", "\"move\":\"check_ok\""])
+
+        // Connections that break are made again.
+        on_server(config, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE '$SERVED/%'")?
+        for _ in 0..3 { if a.ask(p, .Read { caller: owner() }).status == 503 { std.sys.Clock.sleep(std.time.millis(50)) } }
+        assert has(look(mut a, p), ["\"status\":\"Halted\""])
+
+        assert a.retire(SERVED, owner()).status == 200
+        for _ in 0..3 { if b.sheet(SERVED).status == 503 { std.sys.Clock.sleep(std.time.millis(50)) } }
+        assert b.ask(p, .Read { caller: owner() }).status == 410
+        on_server(config, clean)?
+    }
+}

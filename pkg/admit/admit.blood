@@ -2,10 +2,10 @@ namespace temper_admit
 
 // ---- What an admission is given and gives back
 
-/// How far a record's walk goes. A walk that stops at one of these still admits an app that broke
+/// How far a record's walk goes. A walk that stops at one of these still admits an automaton that broke
 /// nothing on the way, but its proof says `exhaustive: false`. `max_tries_per_record` counts the moves
 /// and the guards that are worked out, and `max_steps_per_record` the steps their expressions take. A clock
-/// would stop a walk sooner on a slow machine, and with these the same app always gets the same answer.
+/// would stop a walk sooner on a slow machine, and with these the same automaton always gets the same answer.
 @derive(Copy, Eq, Show)
 pub struct AdmitConfig {
     pub max_states_per_record: u64,
@@ -48,7 +48,7 @@ pub struct RuleVerdict {
 }
 
 /// What the walk over one record type saw. `exhaustive` means it visited every state that the
-/// callers, times and input values it tried can lead to. They are samples picked from the app's
+/// callers, times and input values it tried can lead to. They are samples picked from the automaton's
 /// own conditions, so it isn't a claim about every number or text there is.
 @derive(Eq, Hash, Show)
 pub struct RecordProof {
@@ -63,7 +63,7 @@ pub struct RecordProof {
     pub rules: Vec<RuleVerdict>,
 }
 
-/// An app that may be deployed, and what was checked. `advisories` refuse nothing: they name what
+/// An automaton that may be deployed, and what was checked. `advisories` refuse nothing: they name what
 /// no run reached and where a walk stopped early.
 @derive(Show)
 pub struct AdmittedApp {
@@ -74,18 +74,18 @@ pub struct AdmittedApp {
     pub advisories: Vec<str>,
 }
 
-/// Why an app isn't admitted.
+/// Why an automaton isn't admitted.
 @derive(Eq, Show)
 pub enum AdmitError {
     Parse(temper_parse.ParseError),
     PolicyIssues(Vec<temper_policy.PolicyIssue>),
-    /// The app has no policy statement, so nobody could do anything with it.
+    /// The automaton has no policy statement, so nobody could do anything with it.
     EmptyPolicy,
     /// A value is used as something it isn't, so a move or a rule could never be worked out.
     TypeErrors(Vec<temper_parse.TypeIssue>),
     Evolution(Vec<temper_ir.EvolveError>),
     RuleViolated(Counterexample),
-    /// A move or a rule can't be worked out, which is a fault in the app and not a refusal.
+    /// A move or a rule can't be worked out, which is a fault in the automaton and not a refusal.
     StepEvalError { record_name: str, move_name: str, detail: str },
 }
 
@@ -94,7 +94,7 @@ pub enum AdmitError {
 /// Checks `app`'s policy and its types, then walks every record type with its rules checked at each step.
 pub fn admit_app(app: temper_ir.AppIr, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> { try admit(app, config) }
 
-/// Reads a Quint source as version `version` of an app and admits it.
+/// Reads a Quint source as version `version` of an automaton and admits it.
 pub fn admit_quint(source: str, version: u64, config: AdmitConfig) -> Result<AdmittedApp, AdmitError> {
     try { admit(read(source, version)?, config)? }
 }

@@ -1,6 +1,6 @@
 namespace temper_step
 
-/// A rule that doesn't hold. `sentence` is what the app says of it.
+/// A rule that doesn't hold. `sentence` is what the automaton says of it.
 @derive(Eq, Hash, Show)
 pub struct RuleViolation { pub rule_name: str, pub sentence: str }
 
@@ -41,7 +41,7 @@ pub fn holding_predicates(
     }
 }
 
-/// The invariants `row` breaks: the record type's own first, then the app's about it.
+/// The invariants `row` breaks: the record type's own first, then the automaton's about it.
 pub fn check_invariants(
     app: temper_ir.AppIr,
     record_name: str,

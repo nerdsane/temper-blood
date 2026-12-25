@@ -135,7 +135,7 @@ priv fn shows_app() -> AppIr {
     app
 }
 
-/// An app that wakes itself, runs modules, calls outside and sends to another app: one job that
+/// An automaton that wakes itself, runs modules, calls outside and sends to another automaton: one job that
 /// goes out to be checked, and tries again when no answer comes.
 priv fn automaton_app() -> AppIr {
     let app = AppIr.new("subject", "Work another app checks.", 1)
@@ -334,7 +334,7 @@ test "a list, a set and a map fit by what they hold" {
     assert Value.VSome(.VList([.VInt(1)])).fits(.TOpt(ints))
 }
 
-test "an agent acts for its person, and an app or a hook for nobody" {
+test "an agent acts for its person, and an automaton or a hook for nobody" {
     let agent = Principal.Agent { actor: "a1", acting_for: "rita", kind: "judge" }
     assert agent.acting_for() == Option.Some("rita")
     assert Principal.Person("rita").acting_for() == Option.Some("rita")
@@ -440,7 +440,7 @@ test "a move is found by its own name and by the one it has for callers" {
 
 // ---- The digest
 
-/// One app, changed in one place.
+/// One automaton, changed in one place.
 priv struct Edit { priv what: str, priv app: AppIr }
 
 priv fn edit(mut all: Vec<Edit>, what: str, base: AppIr, change: (mut AppIr) -> ()) {
@@ -490,7 +490,7 @@ test "a new version number, another order and other expression ids keep the dige
     assert bundle_hash(moved) == bundle_hash(base)
 }
 
-test "any change to what the shows app says changes the digest" {
+test "any change to what the shows automaton says changes the digest" {
     let base = shows_app()
     let edits: Vec<Edit> = []
     edit(mut edits, "app name", base) { mut a => a.name = "plays" }
@@ -858,7 +858,7 @@ priv fn refusals(current: AppIr, proposed: AppIr, base: u64) -> Vec<EvolveError>
     }
 }
 
-/// The shows app with a new field, and `initial` as its value for shows already stored.
+/// The shows automaton with a new field, and `initial` as its value for shows already stored.
 priv fn with_added_field(move ty: FieldType, move initial: Option<Value>) -> AppIr {
     let app = shows_app()
     app.records[0].fields.push(field("price", ty))
@@ -870,7 +870,7 @@ priv fn with_added_field(move ty: FieldType, move initial: Option<Value>) -> App
     app
 }
 
-test "the same app, a new move, a new status and a new record type may replace an app" {
+test "the same automaton, a new move, a new status and a new record type may replace an automaton" {
     let now = shows_app()
     assert check_evolution(now, shows_app(), 7).is_ok()
     let next = shows_app()

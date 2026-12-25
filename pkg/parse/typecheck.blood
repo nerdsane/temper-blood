@@ -1,14 +1,14 @@
 namespace temper_parse
 
-// The type of every expression an app writes, worked out before anything runs. What gets past here
+// The type of every expression an automaton writes, worked out before anything runs. What gets past here
 // can still divide by zero, go past 64 bits or ask for a person who isn't there. It never adds a
 // text to a number.
 
-/// Something an app writes that could never work, in words for whoever wrote it.
+/// Something an automaton writes that could never work, in words for whoever wrote it.
 @derive(Eq, Hash, Show)
 pub struct TypeIssue { pub record_name: str, pub place: str, pub message: str }
 
-/// Every place where `app` uses a value as something it isn't. An app with none reads, moves and
+/// Every place where `app` uses a value as something it isn't. An automaton with none reads, moves and
 /// checks its records without ever meeting a value of the wrong type.
 ///
 /// Names that lead nowhere are `check_policy`'s to report, and passed over here.
@@ -163,7 +163,7 @@ priv fn join(a: Ty, b: Ty) -> Option<Ty> {
     }
 }
 
-/// The type as an app writes it.
+/// The type as an automaton writes it.
 priv fn Ty.word(t: Ty) -> str {
     match t {
         .Open => "anything",
@@ -254,13 +254,13 @@ priv fn Known.send(
     }
 }
 
-/// Checks values whose types are declared somewhere this app can't see.
+/// Checks values whose types are declared somewhere this automaton can't see.
 priv fn Known.read_all(mut known: Known, inputs: Vec<temper_ir.FieldAssign>, place: str, mut issues: Vec<TypeIssue>) {
     known.assign([], inputs, place, "the input ", "", mut issues)
 }
 
 /// The type of `id`, with every part that has none reported. A part comes after its operands in the
-/// pool, so this never has to call itself, however deep an app's expression goes.
+/// pool, so this never has to call itself, however deep an automaton's expression goes.
 priv fn Known.type_at(mut known: Known, id: temper_ir.ExprId, place: str, mut issues: Vec<TypeIssue>) -> Ty {
     let parts: Vec<temper_ir.ExprId> = []
     let seen = Set.new<temper_ir.ExprId>()

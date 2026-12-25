@@ -52,7 +52,7 @@ priv struct Site {
 /// stack, and a definition that calls itself would never end.
 const MAX_LEVEL: u64 = 600
 
-/// How many nodes one app's expressions may come to. A definition that calls another twice doubles
+/// How many nodes one automaton's expressions may come to. A definition that calls another twice doubles
 /// what it holds, so a short source could otherwise fill this process's memory.
 const MAX_NODES: u64 = 2_000_000
 

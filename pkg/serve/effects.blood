@@ -1,40 +1,16 @@
-/// What a committed move sets going outside its own record, and how it is kept until it is done.
+/// What an effect of a move comes to outside its database: a request through a door, a module's run, or a
+/// message to another automaton.
 ///
-/// Such a follow-on is saved in the commit of the move that asks for it, with a timer of its own.
-/// It leaves once that commit is stored, and it stays until its answer commits. If the node dies in
-/// between, the timer fires on whichever node takes the record over, and it is sent again. The other
-/// record drops a message it has had before, and a door gets the same idempotency key each time.
+/// An effect waits in the outbox of its automaton from the commit of its move until its answer commits. A node
+/// claims it for as long as the work may take. If that node dies, another one claims it after that and does
+/// it again: the other automaton drops a message it has had before, and a door gets the same idempotency key.
 /// A door that may be called at most once is never called again: its outcome is unknown.
 namespace temper_serve
 
-/// A follow-on that leaves the record. `inputs` is a JSON object.
-@derive(Eq, Show, std.Json)
-pub enum Work {
-    /// A later move on this same record.
-    Intent { move_name: str, @std.Json(raw) inputs: str },
-    /// A move on the record whose actor is `to`. `from_app` is set if that is another app's.
-    Send { to: str, from_app: Option<str>, move_name: str, @std.Json(raw) inputs: str },
-    /// A request through the door `door`.
-    Call { door: str, @std.Json(raw) inputs: str },
-    /// A run of the module `name`, whose output is the answer.
-    Module { name: str, @std.Json(raw) inputs: str = "{}" },
-}
+/// The one name of an effect, the same however often it is sent.
+priv fn effect_name(app: str, e: temper_sqldb.Effect) -> str { "$app:${e.record}:${e.id}#${e.seq}.${e.n}" }
 
-/// `n` counts from 1 in its record and is never used again.
-@derive(Eq, Show, std.Json)
-pub struct Effect {
-    pub n: u64,
-    pub work: Work,
-    /// The moves on this record that each outcome may go on to. The first that can be made is.
-    pub applied: Vec<str>,
-    pub failed: Vec<str>,
-    pub unknown: Vec<str>,
-    pub refused: Vec<str>,
-    /// Who the move that asked for this was made by, if that was somebody.
-    pub by: Option<Caller> = .None,
-}
-
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show)
 pub enum Outcome {
     Applied,
     /// It did not happen.
@@ -45,77 +21,28 @@ pub enum Outcome {
     Refused,
 }
 
-/// The moves `outcome` may go on to. An app that names none for an unknown or a refused one gets
-/// those it names for a failure.
-pub fn Effect.path(e: Effect, outcome: Outcome) -> Vec<str> {
+/// The moves `outcome` may go on to. The first that can be made is. An automaton that names none for an
+/// unknown or a refused one gets those it names for a failure.
+priv fn next_for(paths: temper_ir.EffectPaths, outcome: Outcome) -> Vec<str> {
     match outcome {
-        .Applied => e.applied.clone(),
-        .Failed => e.failed.clone(),
-        .Unknown => if e.unknown.is_empty() { e.failed.clone() } else { e.unknown.clone() },
-        .Refused => if e.refused.is_empty() { e.failed.clone() } else { e.refused.clone() },
-    }
-}
-
-/// What a committed run hands its node. It leaves once the commit is stored.
-@derive(std.Json)
-priv enum Parting {
-    Work { effect: Effect },
-    /// The record as a move left it, for the index of its type.
-    Moved { row: IndexRow },
-}
-
-/// How long to wait for an effect's answer before sending it again.
-priv const RESEND_MS: u64 = 1_000
-
-/// `f` as an effect of a move made by `by`, or `.None` if it is a timer's, which the record keeps itself.
-priv fn effect_of(app: temper_ir.AppIr, n: u64, f: temper_step.EmittedFollowOn, by: Option<Caller>) -> Option<Effect> {
-    let none = temper_ir.EffectPaths.none()
-    match f {
-        .ArmTimer { .. } | .CancelTimer { .. } => .None,
-        .Intent { move_name, inputs } => .Some(effect(n, .Intent { move_name: move_name.clone(), inputs: inputs_json(inputs) }, none, by)),
-        .SendToRecord { target_record, target_id, move_name, inputs, paths } => {
-            let to = Place { app: app.name.clone(), record: target_record.clone(), id: target_id.clone() }.actor()
-            .Some(effect(n, .Send { to, from_app: .None, move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths, by))
-        },
-        .SendToApp { alias, target_record, target_id, move_name, inputs, paths } => {
-            // Admission refused an alias that no import declares.
-            let other: str = alias.clone()
-            for i in app.imports { if i.alias == alias { other = i.app.clone() } }
-            let to = Place { app: other, record: target_record.clone(), id: target_id.clone() }.actor()
-            .Some(effect(n, .Send { to, from_app: .Some(app.name.clone()), move_name: move_name.clone(), inputs: inputs_json(inputs) }, paths, by))
-        },
-        .CallOutside { destination, inputs, paths } => .Some(effect(n, .Call { door: destination.clone(), inputs: inputs_json(inputs) }, paths, by)),
-        .RunModule { mod_name, inputs, paths } => .Some(effect(n, .Module { name: mod_name.clone(), inputs: inputs_json(inputs) }, paths, by)),
-    }
-}
-
-
-priv fn effect(n: u64, move work: Work, paths: temper_ir.EffectPaths, by: Option<Caller>) -> Effect {
-    Effect {
-        n,
-        work,
-        applied: paths.applied.clone(),
-        failed: paths.failed.clone(),
-        unknown: paths.unknown.clone(),
-        refused: paths.refused.clone(),
-        by: by.clone(),
+        .Applied => paths.applied.clone(),
+        .Failed => paths.failed.clone(),
+        .Unknown => if paths.unknown.is_empty() { paths.failed.clone() } else { paths.unknown.clone() },
+        .Refused => if paths.refused.is_empty() { paths.failed.clone() } else { paths.refused.clone() },
     }
 }
 
 /// How long a module may take, with the time it waits for its turn.
 pub const MODULE_MS: u64 = 10_000
 
-/// How long after `work` leaves it is sent again if nothing has come back. A door has its deadline
-/// first, and a module its own.
-priv fn resend_ms(app: temper_ir.AppIr, work: Work) -> u64 {
-    if work is .Module { .. } { return MODULE_MS + 2 * RESEND_MS }
-    if work is .Call { door, .. } && find_door(app, door) is .Some(d) { return d.deadline_ms + 2 * RESEND_MS }
-    RESEND_MS
-}
+/// How much longer than the work itself a claim lasts, for its answer to be stored.
+priv const CLAIM_MARGIN_MS: u64 = 2_000
 
-/// Whether `work` must not be sent a second time.
-priv fn once_only(app: temper_ir.AppIr, work: Work) -> bool {
-    work is .Call { door, .. } && find_door(app, door) is .Some(d) && d.at_most_once
+/// How long a claim on the automaton's calls lasts: as long as its slowest door may take.
+priv fn call_hold_ms(app: temper_ir.AppIr) -> u64 {
+    let slowest: u64 = 0
+    for d in app.doors { if d is .DestinationDoor { deadline_ms, .. } { slowest = std.num.max(slowest, deadline_ms) } }
+    slowest + CLAIM_MARGIN_MS
 }
 
 // ---- Doors
@@ -177,9 +104,8 @@ priv fn find_door(app: temper_ir.AppIr, name: str) -> Option<Door> {
 
 /// A request to make. It may hold keys, so it has no `Show`.
 pub struct Outbound {
-    pub actor: str,
-    pub n: u64,
-    pub door: str,
+    pub app: str,
+    pub effect: temper_sqldb.Effect,
     /// Where it goes: a scheme, a host and a port.
     pub site: str,
     /// What its path has to start with. It has no slash at its end.
@@ -192,18 +118,19 @@ pub struct Outbound {
 
 pub struct Signer { pub decl: temper_ir.ModuleDecl, pub keys: Map<str, str> }
 
-/// A module to run for effect `n` of `actor`.
-pub struct ModuleRun { pub actor: str, pub n: u64, pub decl: temper_ir.ModuleDecl, pub inputs: str }
+/// A module to run for an effect of the automaton `app`.
+pub struct ModuleRun { pub app: str, pub effect: temper_sqldb.Effect, pub decl: temper_ir.ModuleDecl }
 
 /// Why a call can't be made at all.
 @derive(Eq, Show)
 pub struct CannotCall { pub why: str }
 
-/// The request that effect `n` of `actor` makes through the door `name`.
-pub fn outbound(app: temper_ir.AppIr, edges: Edges, actor: str, n: u64, name: str, inputs: str) -> Outbound fails { CannotCall } {
+/// The request that an effect makes through its door.
+pub fn outbound(app: temper_ir.AppIr, edges: Edges, effect: temper_sqldb.Effect) -> Outbound fails { CannotCall } {
+    let name = effect.target
     let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the automaton has no door `$name`" } }
     let origin = if edges.overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
-    let ask = read_ask(inputs)?
+    let ask = read_ask(effect.inputs)?
     let prefix = without_slash(door.path_prefix)
     let path = "$prefix${ask.path}"
     if !stays_under(path, prefix) { fail CannotCall { why: "the request's path is not one a door may be given" } }
@@ -216,7 +143,7 @@ pub fn outbound(app: temper_ir.AppIr, edges: Edges, actor: str, n: u64, name: st
     ]
     if door.honours_keys {
         // The same for every sending of this effect, and safe in a header whatever the record's id is.
-        let hash = std.hash.blake3(std.bytes.of_str("$actor\n$n"))
+        let hash = std.hash.blake3(std.bytes.of_str(effect_name(app.name, effect)))
         headers.push(temper_modules.Header { name: "Idempotency-Key", value: std.enc.hex_str(hash[0..16]) })
     }
     if !ask.body.is_empty() { headers.push(temper_modules.Header { name: "Content-Type", value: "application/json" }) }
@@ -229,9 +156,8 @@ pub fn outbound(app: temper_ir.AppIr, edges: Edges, actor: str, n: u64, name: st
         for key in door.keys { headers.push(temper_modules.Header { name: key_header(key), value: keys.lookup(key) ?? "" }) }
     }
     Outbound {
-        actor: actor.clone(),
-        n,
-        door: name.clone(),
+        app: app.name.clone(),
+        effect: effect.clone(),
         site: "${origin.scheme}://${origin.host}:${origin.port}",
         prefix,
         request: temper_modules.WireRequest { method: ask.verb, path, headers, body: ask.body },
@@ -261,7 +187,7 @@ priv fn keys_for(vault: Map<str, str>, names: Vec<str>) -> Map<str, str> fails {
 /// The header a door's key goes in: `X-Key-probe-token` for `probe_token`.
 priv fn key_header(key: str) -> str { "X-Key-${key.replace("_", "-")}" }
 
-/// What an app asks of a door.
+/// What an automaton asks of a door.
 priv struct DoorAsk { verb: str = "GET", path: str = "/", body: str = "" }
 
 priv fn read_ask(inputs: str) -> DoorAsk fails { CannotCall } {

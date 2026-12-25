@@ -1,7 +1,7 @@
 /// `PgAppStore` over real sockets, through the vendored client. The server is one made here: it speaks the
 /// v3 wire protocol, writes down every statement it gets, and answers from a SQLite file, so what
 /// a test reads back is what the statements left. With `TEMPER_PG_URL` set, the last tests also run
-/// on a real Postgres. They drop the schemas of the apps they use there.
+/// on a real Postgres. They drop the schemas of the automatons they use there.
 namespace temper_sqldb
 
 // ---- A server
@@ -49,7 +49,7 @@ priv fn as_sqlite(sql: str) -> str {
         out = out.replace(sql[start..std.num.min(end + 2, sql.len())], "")
     }
     if out.contains(" DEFAULT E'") { out = out.replace(" DEFAULT E'", " DEFAULT '").replace("\\\\", "\\") }
-    for (theirs, ours) in [(" FOR UPDATE", ""), (" COLLATE \"C\"", ""), (" USING hash", ""), (" IS DISTINCT FROM ", " IS NOT "), ("$$", "?"), (" ISOLATION LEVEL REPEATABLE READ, READ ONLY", "")] {
+    for (theirs, ours) in [("\"public\".", ""), (" FOR UPDATE SKIP LOCKED", ""), (" FOR UPDATE", ""), (" COLLATE \"C\"", ""), (" USING hash", ""), (" IS DISTINCT FROM ", " IS NOT "), ("$$", "?"), (" ISOLATION LEVEL REPEATABLE READ, READ ONLY", "")] {
         out = out.replace(theirs, ours)
     }
     out
@@ -628,7 +628,7 @@ priv fn real_postgres() -> Option<pg.Config> needs { std.sys.Env, std.sys.Stdio,
     config
 }
 
-/// Drop an app's schema on the real server, if it is there.
+/// Drop an automaton's schema on the real server, if it is there.
 priv fn clear(config: pg.Config, app: str) needs { Dial } fails { pg.Error } {
     let conn = pg.connect(config)?
     defer conn.close()
@@ -663,7 +663,7 @@ priv fn open_many_there(config: pg.Config, app: temper_ir.AppIr, who: str, turns
     "$done"
 }
 
-test "a real Postgres takes every real app, and the next version of each" {
+test "a real Postgres takes every real automaton, and the next version of each" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let .Some(config) = real_postgres() else { return }
         let apps = [parsed(source("fixtures/bloody_temper.qnt")?), parsed(source("fixtures/watchloop.qnt")?), parsed(source("pkg/parse/testdata/arena.qnt")?), parsed(source("fixtures/dispatch_queue.qnt")?)].to_vec()

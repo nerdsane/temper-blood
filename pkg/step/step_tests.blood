@@ -89,9 +89,9 @@ test "a move takes exactly its own inputs, of their own types" {
         == Option.Some(StepRefusal.BadInputType { field: "seats", expected: .TInt })
 }
 
-// ---- What only a wrong app does
+// ---- What only a wrong automaton does
 
-/// An app with one record type `R`, one field `n` and one first move `make`, then changed.
+/// An automaton with one record type `R`, one field `n` and one first move `make`, then changed.
 priv fn tiny_app(change: (mut temper_ir.AppIr) -> ()) -> temper_ir.AppIr {
     let app = temper_ir.AppIr.new("tiny", "One record.", 1)
     let make = plain_move("make", .FirstMove, .Some(lit_status(mut app.exprs, "On")))

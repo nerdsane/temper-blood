@@ -1,6 +1,6 @@
 namespace temper_step
 
-// The two fixture apps as IR, written by hand, and what the tests build them and their calls from.
+// The two fixture automatons as IR, written by hand, and what the tests build them and their calls from.
 
 priv fn lit_int(mut p: temper_ir.ExprPool, n: i64) -> temper_ir.ExprId { p.push(.Lit(.VInt(n))) }
 

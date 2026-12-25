@@ -1,10 +1,10 @@
 /// The calls this gateway makes to Temper, and how a record's fields are written for the browser.
 ///
 /// Temper writes a map as an object, `{"k": v}`. The browsers read `[[k, v], ...]`, which keeps the order and
-/// takes any key. Which fields are maps is what the app's OpenAPI document says and nothing else is.
+/// takes any key. Which fields are maps is what the automaton's OpenAPI document says and nothing else is.
 namespace temper_gateway
 
-/// A record of an app. `app` is the name that Temper knows it by.
+/// A record of an automaton. `app` is the name that Temper knows it by.
 @derive(Eq, Show)
 pub struct Key { pub app: str, pub record: str, pub id: str }
 
@@ -41,21 +41,21 @@ priv const READ_MS: u64 = 10_000
 /// The longest answer read into memory. Temper itself takes no more than this in one move.
 priv const ANSWER_MAX: u64 = 16_777_216
 
-// ---- What each app's fields are
+// ---- What each automaton's fields are
 
 /// The OpenAPI documents read so far. Every worker reads them.
 pub struct Shapes { priv known: Vec<Shape> }
 
-/// One app's document, and when it was read.
+/// One automaton's document, and when it was read.
 priv struct Shape { app: str, schemas: str, read_ms: u64 }
 
-/// How long a document that lacks a field stands before it is read again. An app may have been given a new
+/// How long a document that lacks a field stands before it is read again. An automaton may have been given a new
 /// version, but a field that no document explains must not cost a read each time.
 priv const SHAPE_MS: u64 = 10_000
 
 pub fn Shapes.new() -> Shapes { Shapes { known: [] } }
 
-/// The `components.schemas` of an app's OpenAPI document. One read before `after_ms` does not do.
+/// The `components.schemas` of an automaton's OpenAPI document. One read before `after_ms` does not do.
 priv fn schemas_of(shapes: std.sync.Mutex<Shapes>, base: str, app: str, after_ms: u64) -> Option<str> needs { Abroad } {
     let found: Option<Shape> = shapes.with { s => s.known.find { one => one.app == app } }
     if found is .Some(one) && one.read_ms >= after_ms { return .Some(one.schemas.clone()) }
@@ -71,7 +71,7 @@ priv fn schemas_of(shapes: std.sync.Mutex<Shapes>, base: str, app: str, after_ms
     .Some(schemas)
 }
 
-/// Read an app's document before anyone needs it. The app may not be there yet, and then the first read of
+/// Read an automaton's document before anyone needs it. The automaton may not be there yet, and then the first read of
 /// one of its records asks again.
 pub fn learn_shape(shapes: std.sync.Mutex<Shapes>, base: str, app: str) -> bool needs { Abroad } { schemas_of(shapes, base, app, 0).is_some() }
 
@@ -144,7 +144,7 @@ priv fn knows_fields(schemas: str, record: str, body: std.json.DocNode) -> bool 
 }
 
 /// Temper's answer about a record with its position first and every map of its fields in pairs. What else
-/// the answer says stays as it is. `schemas` is the app's `components.schemas`.
+/// the answer says stays as it is. `schemas` is the automaton's `components.schemas`.
 pub fn for_browser(schemas: str, record: str, body: std.json.DocNode) -> Snapshot {
     let position = count_in(body, "position") ?? count_in(body, "event_seq") ?? 0
     let members: Vec<(str, str)> = [("position", "$position")]

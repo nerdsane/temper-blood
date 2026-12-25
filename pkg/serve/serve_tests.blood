@@ -1,11 +1,12 @@
-/// The server from the outside: whole engines that share a store and run real Quint apps, the HTTP
+/// The server from the outside: whole engines that share a database and run real Quint automatons, the HTTP
 /// bytes and routes, and one server over real sockets. In most of these the test moves the clock and
 /// plays the doors. `scripts/demo_watchloop.sh` does the same with processes and `kill -9`.
 namespace temper_serve
 
-priv const LEASE_MS: u64 = 1_500
+/// Where the nodes of a test keep their databases, in memory.
+priv const SQL_DIR: str = "/sql"
 
-/// What a store in S3 would need. One in a directory leaves it alone.
+/// What a server would need. SQLite leaves it alone.
 priv bundle Idle = { std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live }
 
 // ---- Helpers
@@ -93,31 +94,25 @@ module notes {
 /// A clock that starts in 2026, like a real one.
 priv fn set_clock() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.nanos(1_798_000_000_000_000_000)) }
 
-priv fn engine(name: str) -> Engine needs { Outside } fails { StartError, StoreError, std.sys.IoError } {
+priv fn engine(name: str) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
     let edges = Edges.none()
     edges.overrides.insert("target_health", Origin { scheme: "http", host: "127.0.0.1", port: 18_080 })
     edges.vault.insert("probe_token", "s3cret")
-    Engine.open(name, .Fs(FsBucket.open("/store")?), "/data-$name", LEASE_MS, move edges)?
+    Engine.open(name, .Files { dir: SQL_DIR.clone() }, move edges)?
 }
 
 /// Let time pass on a node, a tick at a time. Nobody asks it for anything.
 priv fn pass(mut e: Engine, ms: u64) needs { Outside, std.sys.Clock.TestControl } {
     for _ in 0..ms / TICK_MS {
         std.sys.Clock.Test.advance(std.time.millis(TICK_MS.to_i64()))
-        e.tick()
-        e.dispatch()
+        e.tick(Room.all())
     }
 }
 
-/// The answer to one command, however many ticks it takes.
-priv fn ask(mut e: Engine, place: Place, command: Command) -> Answer needs { Outside, std.sys.Clock.TestControl } {
-    let actor = match e.actor_of(place) { .Ok(name) => name.clone(), .Err(answer) => return answer.clone() }
-    let id = e.tell(actor, command)
-    for _ in 0..400 {
-        for (at, answer) in e.take_answers() { if at == id { return answer.clone() } }
-        pass(mut e, TICK_MS)
-    }
-    Answer.refuse(500, "no answer came")
+/// The text of a member of a JSON object.
+priv fn member(text: str, name: str) -> str {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
+    if doc.root().get(name) is .Some(n) { n.as_str() ?? n.encode() } else { "" }
 }
 
 priv fn owner() -> Caller { Caller { person: .Some("rita"), roles: ["owner"] } }
@@ -126,11 +121,11 @@ priv fn probe(id: str) -> Place { Place { app: "watchloop", record: "Probe", id:
 
 priv fn note(id: str) -> Place { Place { app: "notes", record: "Note", id: id.clone() } }
 
-priv fn make(mut e: Engine, place: Place, name: str, req_id: str, inputs: str) -> Answer needs { Outside, std.sys.Clock.TestControl } {
-    ask(mut e, place, .Move { caller: owner(), move_name: name.clone(), req_id: if req_id.is_empty() { .None } else { .Some(req_id.clone()) }, inputs: inputs.clone() })
+priv fn make(mut e: Engine, place: Place, name: str, req_id: str, inputs: str) -> Answer needs { Outside } {
+    e.ask(place, .Move { caller: owner(), move_name: name.clone(), req_id: if req_id.is_empty() { .None } else { .Some(req_id.clone()) }, inputs: inputs.clone() })
 }
 
-priv fn look(mut e: Engine, place: Place) -> str needs { Outside, std.sys.Clock.TestControl } { ask(mut e, place, .Read { caller: owner() }).body }
+priv fn look(mut e: Engine, place: Place) -> str needs { Outside } { e.ask(place, .Read { caller: owner() }).body }
 
 /// Whether every one of `parts` is in `text`. Says which one is not.
 priv fn has(text: str, parts: Vec<str>) -> bool needs { std.test.Asserts } {
@@ -142,7 +137,7 @@ priv const CREATE: str = "{\"title\":\"api\",\"budget\":10,\"max_retries\":2}"
 
 // ---- Whole nodes
 
-test "a probe checks its target by itself, and a node that dies between the call and the answer loses nothing" {
+test "a probe checks its target by itself, and what a dead node had begun is done by another" {
     let source = provide { std.sys.Host } { watchloop()? }
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
@@ -151,31 +146,32 @@ test "a probe checks its target by itself, and a node that dies between the call
         let b = engine("b")?
         defer Engine.close(move b)
         assert a.admit(source).status == 200
-        assert has(make(mut a, probe("p1"), "create", "c1", CREATE).body, ["\"status\":\"Idle\"", "\"pending_timers\":1", "\"node\":\"a\"", "\"epoch\":1"])
+        assert has(make(mut a, probe("p1"), "create", "c1", CREATE).body, ["\"status\":\"Idle\"", "\"pending_timers\":1", "\"node\":\"a\""])
         assert a.take_calls().is_empty()
         pass(mut a, 5_200)
         let calls = a.take_calls()
-        assert calls.len() == 1 && calls[0].door == "target_health"
+        assert calls.len() == 1 && calls[0].effect.target == "target_health"
         assert has(look(mut a, probe("p1")), ["\"status\":\"Checking\"", "\"name\":\"check_timeout\"", "\"pending_timers\":1", "\"pending_effects\":1"])
-        assert ask(mut b, probe("p1"), .Read { caller: owner() }).status == 503
+        // Any node answers for any record.
+        assert has(look(mut b, probe("p1")), ["\"node\":\"b\"", "\"status\":\"Checking\""])
 
-        // From here nothing runs on `a`, which is how a killed process looks to `b`. The call goes out
-        // again from there, with the same key, and its answer moves the record on.
-        for _ in 0..80 { if b.calls.is_empty() { pass(mut b, 1_000) } }
+        // From here nothing runs on `a`, which is how a killed process looks to `b`. While `a` may still be at the
+        // call, `b` leaves it alone. Then it makes the call again, with the same key, and the record moves on.
+        pass(mut b, 5_000)
+        assert b.take_calls().is_empty()
+        for _ in 0..20 { if b.calls.is_empty() { pass(mut b, 1_000) } }
         let again = b.take_calls()
-        assert again.len() >= 1 && again[0].request == calls[0].request && again[0].actor == "watchloop:Probe:p1"
-        b.settle(again[0].actor, again[0].n, .Applied, "{\"score\":98,\"cost\":2,\"extra\":true}")
-        pass(mut b, 100)
+        assert again.len() == 1 && again[0].request == calls[0].request && again[0].effect.again && !calls[0].effect.again
+        b.settle("watchloop", again[0].effect, .Applied, "{\"score\":98,\"cost\":2,\"extra\":true}")
         assert has(look(mut b, probe("p1")), ["\"node\":\"b\"", "\"status\":\"Idle\"", "\"spent\":2", "\"pending_effects\":0"])
-        assert has(ask(mut b, probe("p1"), .Events { caller: owner() }).body, ["\"chain_valid\":true", "\"cause\":\"effect_answer\""])
+        assert has(b.ask(probe("p1"), .Events { caller: owner() }).body, ["\"chain_valid\":true", "\"cause\":\"effect_answer\""])
 
         // What `a` is told now changes nothing, and neither does a second answer to the same call.
-        a.settle("watchloop:Probe:p1", 1, .Failed, "{}")
-        b.settle("watchloop:Probe:p1", 1, .Failed, "{}")
-        pass(mut a, 100)
-        pass(mut b, 100)
-        assert has(make(mut b, probe("p1"), "create", "c1", CREATE).body, ["\"duplicate\":true", "\"event_seq\":1"])
-        assert ask(mut a, probe("p1"), .Read { caller: owner() }).status == 503
+        let before = member(look(mut a, probe("p1")), "event_hash")
+        a.settle("watchloop", calls[0].effect, .Failed, "{}")
+        b.settle("watchloop", again[0].effect, .Failed, "{}")
+        assert member(look(mut a, probe("p1")), "event_hash") == before
+        assert has(make(mut a, probe("p1"), "create", "c1", CREATE).body, ["\"duplicate\":true", "\"event_seq\":1"])
     }
 }
 
@@ -192,7 +188,7 @@ test "two failed checks halt a probe, with no timer left" {
             let calls = a.take_calls()
             assert calls.len() == 1
             // The second answer has no cost, which `check_ok` needs, so it counts as a failure.
-            a.settle(calls[0].actor, calls[0].n, outcome, "{\"score\":98}")
+            a.settle(calls[0].app, calls[0].effect, outcome, "{\"score\":98}")
             pass(mut a, 100)
         }
         assert has(look(mut a, probe("p")), ["\"status\":\"Halted\"", "\"retries\":2", "\"halted\":true", "\"pending_timers\":0", "\"pending_effects\":0"])
@@ -213,11 +209,11 @@ test "a check that nobody answers ends by the status's own timer" {
         pass(mut a, 5_200)
         assert has(look(mut a, probe("p")), ["\"status\":\"Checking\""])
         pass(mut a, 15_200)
-        assert has(ask(mut a, probe("p"), .Events { caller: owner() }).body, ["\"move\":\"check_failed\"", "\"cause\":\"timer\"", "\"chain_valid\":true"])
+        assert has(a.ask(probe("p"), .Events { caller: owner() }).body, ["\"move\":\"check_failed\"", "\"cause\":\"timer\"", "\"chain_valid\":true"])
     }
 }
 
-test "a refused move says why in the app's words and leaves nothing behind" {
+test "a refused move says why in the automaton's words and leaves nothing behind" {
     let source = provide { std.sys.Host } { watchloop()? }
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
@@ -226,10 +222,10 @@ test "a refused move says why in the app's words and leaves nothing behind" {
         assert a.admit(source).status == 200
         let p = probe("p")
         let nobody = Caller {}
-        assert ask(mut a, p, .Move { caller: nobody.clone(), move_name: "create", req_id: .None, inputs: CREATE }).status == 403
-        assert ask(mut a, p, .Read { caller: nobody.clone() }).status == 403
-        assert ask(mut a, p, .Events { caller: nobody }).status == 403
-        assert ask(mut a, p, .Read { caller: owner() }).status == 404
+        assert a.ask(p, .Move { caller: nobody.clone(), move_name: "create", req_id: .None, inputs: CREATE }).status == 403
+        assert a.ask(p, .Read { caller: nobody.clone() }).status == 403
+        assert a.ask(p, .Events { caller: nobody }).status == 403
+        assert a.ask(p, .Read { caller: owner() }).status == 404
         assert has(make(mut a, p, "resume", "", "{}").body, ["there is no such Probe yet"])
         let untitled = make(mut a, p, "create", "r1", "{\"title\":\"\",\"budget\":10,\"max_retries\":2}")
         assert untitled.status == 400 && has(untitled.body, ["\"reason\":\"A watchdog needs a title.\""])
@@ -244,11 +240,11 @@ test "a refused move says why in the app's words and leaves nothing behind" {
         for inputs in ["{\"cost\":\"5\"}", "{}", "{\"cost\":5,\"extra\":1}", "{\"cost\":5,\"cost\":6}", "{\"cost\":1.5}"] {
             assert make(mut a, p, "remediate", "", inputs).status == 400
         }
-        assert has(look(mut a, p), ["\"event_seq\":1", "\"txid\":1"])
+        assert has(look(mut a, p), ["\"event_seq\":1"])
         assert a.take_troubles().is_empty()
 
-        assert ask(mut a, Place { app: "nope", record: "Probe", id: "p" }, .Read { caller: owner() }).status == 404
-        assert ask(mut a, Place { app: "watchloop", record: "Nope", id: "p" }, .Read { caller: owner() }).status == 404
+        assert a.ask(Place { app: "nope", record: "Probe", id: "p" }, .Read { caller: owner() }).status == 404
+        assert a.ask(Place { app: "watchloop", record: "Nope", id: "p" }, .Read { caller: owner() }).status == 404
     }
 }
 
@@ -270,11 +266,10 @@ test "records write to each other once each, and hear what came of it" {
         assert has(look(mut a, note("y:1")), ["\"heard\":1"])
         assert has(look(mut a, note("z")), ["\"heard\":0", "\"status\":\"Done\""])
 
-        // The same message again is answered and changes nothing.
-        let twice = ask(mut a, note("y:1"), .Arrive { from: "notes:Note:x", n: 2, from_app: .None, move_name: "hear", inputs: "{}" })
-        assert twice.status == 200 && has(look(mut a, note("y:1")), ["\"heard\":1"])
-        // Another app comes with no role of this one.
-        assert ask(mut a, note("y:1"), .Arrive { from: "other:R:1", n: 1, from_app: .Some("other"), move_name: "hear", inputs: "{}" }).status == 403
+        // A message from another automaton comes with no role of this one, not even one that says it is the same.
+        let twice = a.ask(note("y:1"), .Arrive { from_app: "notes", sender: "x", key: "sent/notes:Note:x#2.1", move_name: "hear", inputs: "{}" })
+        assert twice.status == 403 && has(look(mut a, note("y:1")), ["\"heard\":1"])
+        assert a.ask(note("y:1"), .Arrive { from_app: "other", sender: "1", key: "sent/other:R:1#1.0", move_name: "hear", inputs: "{}" }).status == 403
     }
 }
 
@@ -287,12 +282,12 @@ test "a caller reads the fields the policy lets them, in the row, the log and a 
         let opened = make(mut a, note("x"), "open", "", "{\"secret\":\"hush\"}")
         assert opened.status == 200 && !opened.body.contains("secret") && !opened.body.contains("hush")
         for command in [Command.Read { caller: owner() }, Command.Events { caller: owner() }] {
-            let answer = ask(mut a, note("x"), command)
+            let answer = a.ask(note("x"), command)
             assert answer.status == 200 && has(answer.body, ["\"heard\":0"]) && !answer.body.contains("hush")
         }
         let judge = Caller { agent: .Some("j"), agent_kind: .Some("judge") }
-        assert has(ask(mut a, note("x"), .Read { caller: judge }).body, ["\"secret\":\"hush\""])
-        assert ask(mut a, note("x"), .Read { caller: Caller { agent: .Some("j") } }).status == 403
+        assert has(a.ask(note("x"), .Read { caller: judge }).body, ["\"secret\":\"hush\""])
+        assert a.ask(note("x"), .Read { caller: Caller { agent: .Some("j") } }).status == 403
     }
 }
 
@@ -305,7 +300,7 @@ test "a new version is one conditional write that every node follows, and old re
         let b = engine("b")?
         defer Engine.close(move b)
         assert a.admit(source).status == 200
-        // The same app again is no change, and another under its name is refused.
+        // The same automaton again is no change, and another under its name is refused.
         assert b.admit(source).status == 200
         assert b.admit(with_note(source)).status == 409
         assert make(mut a, probe("p"), "create", "", CREATE).status == 200
@@ -319,18 +314,17 @@ test "a new version is one conditional write that every node follows, and old re
         assert a.evolve("watchloop", 1, with_note(source), owner()).status == 409
         assert has(a.sheet("watchloop").body, ["watchloop, version 2"]) && a.sheet("watchloop").plain
 
-        // `a` still holds the record. Its next move is made under the version `b` deployed.
+        // `a` has the version before in memory. Its next read and move are of the one `b` deployed.
         assert has(look(mut a, probe("p")), ["\"app_version\":2", "\"note\":\"added\""])
         assert has(make(mut a, probe("p"), "halt", "", "{}").body, ["\"app_version\":2", "\"note\":\"added\"", "\"event_seq\":2"])
-        assert has(ask(mut a, probe("p"), .Events { caller: owner() }).body, ["\"chain_valid\":true"])
-        for (version, text) in [("v1", source.clone()), ("v2", with_note(source))] {
-            assert a.bucket.get("apps/watchloop/$version.qnt")? is .Some(kept) && kept.body == bytes(text)
-        }
-        assert a.health().apps == ["watchloop"]
+        assert has(a.ask(probe("p"), .Events { caller: owner() }).body, ["\"chain_valid\":true"])
+        assert a.stores.find("watchloop")? is .Some(kept) && kept.version == 2 && kept.quint_source == with_note(source)
+        assert a.health().automatons == ["watchloop"] && a.health().apps == ["watchloop"]
+        assert has(a.status().body, ["\"ok\":true", "\"node\":\"a\"", "\"backend\":\"sqlite\"", "\"automatons\":[{\"name\":\"watchloop\",\"version\":2,"])
     }
 }
 
-test "an app that breaks its own rule is refused with the run that breaks it" {
+test "an automaton that breaks its own rule is refused with the run that breaks it" {
     let source = provide { std.sys.Host } { watchloop()? }
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         let a = engine("a")?
@@ -342,15 +336,14 @@ test "an app that breaks its own rule is refused with the run that breaks it" {
     }
 }
 
-/// The log of the probe in database `d`, read past the cores, which would notice a write of the test's.
-priv fn events_of(mut e: Engine, d: u64) -> str needs { Outside } fails { storage.DbError, BadActor, StoreError, BadApp } {
-    let .Some(i) = e.registry.find(e.bucket, "watchloop")? else { return "" }
-    let here = Here { app: e.registry.at(i).app, place: probe("p"), node: "a", now_ms: 0 }
-    let held = load_held(mut e.dbs[d].db)?
-    events(mut e.dbs[d].db, here, held, owner())?.body
+/// Run a statement on an automaton's file, past everything that would notice.
+priv fn meddle(name: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$SQL_DIR/$name.db")?
+    defer db.close()
+    let _ = db.exec(sql)?
 }
 
-test "a changed event breaks the chain, and a changed app is not run" {
+test "a changed event breaks the chain, and a changed automaton is not run" {
     let source = provide { std.sys.Host } { watchloop()? }
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
@@ -359,19 +352,17 @@ test "a changed event breaks the chain, and a changed app is not run" {
         assert a.admit(source).status == 200
         assert make(mut a, probe("p"), "create", "", CREATE).status == 200
         assert make(mut a, probe("p"), "halt", "", "{}").status == 200
-        let .Some(d) = a.dbs.find_index({ x => x.actor == "watchloop:Probe:p" }) else { std.test.fail_msg("no database"); return }
-        let .Some(event) = a.dbs[d].db.get(event_key(2))? else { std.test.fail_msg("no event"); return }
-        let forged = edited(std.text.from_utf8_slice(event.view_of())?, "\"cause\":\"request\"", "\"cause\":\"timer\"")
-        assert events_of(mut a, d)?.contains("\"chain_valid\":true")
-        let _ = a.dbs[d].db.apply(1, [.Put { key: event_key(2), val: std.bytes.of_str(forged) }])?
-        assert events_of(mut a, d)?.contains("\"chain_valid\":false")
+        assert has(a.ask(probe("p"), .Events { caller: owner() }).body, ["\"chain_valid\":true"])
+        meddle("watchloop", "UPDATE \"__events\" SET \"cause\" = 'timer' WHERE \"seq\" = 2")?
+        assert has(a.ask(probe("p"), .Events { caller: owner() }).body, ["\"chain_valid\":false"])
 
-        let path = "/store/apps/watchloop/current.json"
-        let changed = edited(std.sys.Fs.read_text(path)?, "Remediation cost must be positive.", "Remediation costs something.")
-        std.sys.Fs.write_atomic(path, bytes(changed))?
+        meddle("_registry", "UPDATE \"__temper_automatons\" SET \"quint_source\" = replace(\"quint_source\", 'cost must be positive', 'costs something')")?
         let b = engine("b")?
         defer Engine.close(move b)
-        assert b.sheet("watchloop").status == 503
+        assert b.sheet("watchloop").status == 503 && b.sheet("watchloop").status == 503
+        // It is said once, however often somebody asks.
+        assert b.take_troubles().len() == 1
+        assert make(mut b, probe("p"), "resume", "", "{}").status == 503
     }
 }
 
@@ -390,7 +381,10 @@ priv fn shown_call(call: Outbound) -> str {
 /// The request `watchloop`'s door gets for these inputs, or why there is none.
 priv fn request_for(source: str, edges: Edges, inputs: str) -> str needs { std.test.Asserts } {
     let .Ok(a) = temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) else { std.test.fail_msg("not admitted"); return "" }
-    let made = try outbound(a.app, edges, "watchloop:Probe:p", 1, "target_health", inputs)
+    let effect = temper_sqldb.Effect {
+        record: "Probe", id: "p", seq: 1, n: 0, kind: .CallOutside, target: "target_health", target_record: "", target_id: "", move_name: "", inputs: inputs.clone(), paths: temper_ir.EffectPaths.none(), again: false,
+    }
+    let made = try outbound(a.app, edges, effect)
     match made {
         .Ok(call) => shown_call(call),
         .Err(CannotCall { why }) => "cannot: $why",
@@ -404,7 +398,7 @@ test "a door's request carries its key and stays on its path" {
     assert request_for(source, edges, ask) == "cannot: the door `target_health` needs the key `probe_token`, which this node does not have"
     edges.vault.insert("probe_token", "s3cret")
     edges.vault.insert("other", "never sent")
-    // Where the app itself says, by name and with TLS.
+    // Where the automaton itself says, by name and with TLS.
     assert has(request_for(source, edges, ask), ["POST https://", "\nHost: "])
     edges.overrides.insert("target_health", Origin { scheme: "http", host: "localhost", port: 81 })
     let sent = request_for(source, edges, ask)
@@ -471,7 +465,7 @@ test "each path means one thing" {
     let as_owner: Vec<(str, str)> = [("x-caller-role", "owner, staff"), ("X-Caller-Person", "rita")]
     let caller = Caller { person: .Some("rita"), roles: ["owner", "staff"] }
     let place = Place { app: "w", record: "Probe", id: "a/b:c" }
-    assert meaning("GET", "/health", [], "") == .Ok(.Health)
+    assert meaning("GET", "/health", [], "") == .Ok(.Health) && meaning("GET", "/status", [], "") == .Ok(.Status) && meaning("POST", "/status", [], "") == .Err(405)
     assert meaning("POST", "/apps", [], "module x {}") == .Ok(.Admit { source: "module x {}" })
     assert meaning("POST", "/apps", [], "{\"source\":\"module x {}\"}") == .Ok(.Admit { source: "module x {}" })
     assert meaning("GET", "/apps/w/sheet", [], "") == .Ok(.Sheet { app: "w" })
@@ -490,6 +484,31 @@ test "each path means one thing" {
     assert meaning("GET", "/apps", [], "") == .Err(405) && meaning("GET", "/apps/w/Probe/p/create", [], "") == .Err(405) && meaning("DELETE", "/apps/w/Probe/p", [], "") == .Err(405)
 }
 
+test "an automaton is found under both of its paths" {
+    for (method, rest, body) in [
+        ("POST", "", "module x {}")
+        ("GET", "/w/sheet", "")
+        ("GET", "/w/$$sheet", "")
+        ("GET", "/w/openapi.json", "")
+        ("GET", "/w/stream", "")
+        ("GET", "/w/Probe/p", "")
+        ("GET", "/w/Probe/p/events", "")
+        ("GET", "/w/tdata/Probe", "")
+        ("GET", "/w/Probe('p')", "")
+        ("GET", "/w/tdata/Probe('p')/$$history", "")
+        ("POST", "/w/Probe('p')/App.halt", "{}")
+        ("POST", "/w/Probe/p/halt", "{}")
+        ("POST", "/w/evolve", "{\"base_version\":1,\"source\":\"s\"}")
+        ("DELETE", "/w", "")
+        ("GET", "", "")
+        ("GET", "/a%2Fb/sheet", "")
+    ] {
+        assert meaning(method, "/automatons$rest", [], body) == meaning(method, "/apps$rest", [], body)
+    }
+    assert meaning("POST", "/automatons", [], "module x {}") == .Ok(.Admit { source: "module x {}" })
+    assert meaning("DELETE", "/tenants/t/automatons/w", [], "") == .Ok(.Retire { app: "w", caller: Caller {} })
+}
+
 test "who the headers say is calling" {
     assert Caller {}.principal() == .Anonymous
     assert Caller { person: .Some("rita"), roles: ["owner"] }.principal() == .Person("rita")
@@ -504,11 +523,11 @@ priv fn more_args(args: Vec<str>, more: Vec<str>) -> Vec<str> {
 }
 
 test "serve's flags" {
-    let given: Vec<str> = ["--node", "n1", "--port", "18001", "--store", "/s", "--data", "/d", "--lease-ms", "1500", "--door-override", "t=http://127.0.0.1:1", "--vault-key", "k=a=b"]
+    let given: Vec<str> = ["--node", "n1", "--port", "18001", "--sql-dir", "/s", "--door-override", "t=http://127.0.0.1:1", "--vault-key", "k=a=b"]
     let s = read_flags(given)?
-    assert s.node == "n1" && s.port == 18_001 && s.store == "/s" && s.data == "/d" && lease_of(s) == 1_500
+    assert s.node == "n1" && s.port == 18_001 && s.sql_dir == "/s" && s.postgres_url.is_empty()
     assert s.edges.overrides.lookup("t") == .Some(Origin { scheme: "http", host: "127.0.0.1", port: 1 }) && s.edges.vault.lookup("k") == .Some("a=b")
-    let all_wrong: Vec<Vec<str>> = [["--port", "x"], ["--port", "65536"], ["--lease-ms", "-1"], ["--nod", "n"], ["--node", ""], ["--door-override", "t"], ["--door-override", "t=h:1"], ["--vault-key", "k=se\r\ncret"], ["--vault-key", "secret"], ["--s3-bucket", "b"], ["--s3-endpoint", "s3.example"], ["--module-runner-url", "http://10.0.0.1:9/run"], ["--module-runner-url", "https://127.0.0.1:9/run"], ["--module-runner-url", "http://127.0.0.1:9"], ["--egress-override", "t=ftp://h"]]
+    let all_wrong: Vec<Vec<str>> = [["--port", "x"], ["--port", "65536"], ["--lease-ms", "1500"], ["--store", "/s"], ["--nod", "n"], ["--node", ""], ["--door-override", "t"], ["--door-override", "t=h:1"], ["--vault-key", "k=se\r\ncret"], ["--vault-key", "secret"], ["--s3-bucket", "b"], ["--postgres-url", "postgres://h/d"], ["--module-runner-url", "http://10.0.0.1:9/run"], ["--module-runner-url", "https://127.0.0.1:9/run"], ["--module-runner-url", "http://127.0.0.1:9"], ["--egress-override", "t=ftp://h"]]
     for wrong in all_wrong {
         let read = try read_flags(more_args(given, wrong))
         match read {
@@ -520,17 +539,27 @@ test "serve's flags" {
     assert (try read_flags([])).is_err()
 }
 
-test "a node has one store, one runner, and an egress by either name" {
-    let base: Vec<str> = ["--node", "n", "--port", "1", "--data", "/d"]
-    let s = read_flags(more_args(base, ["--s3-path-style", "--s3-endpoint", "https://s3.example", "--s3-bucket", "b", "--s3-prefix", "prod", "--egress-override", "t=https://a.example"]))?
-    assert s.s3 == S3Flags { endpoint: "https://s3.example", bucket: "b", r#region: "us-east-1", prefix: "prod/", path_style: true }
-    // A store that is far away gets longer leases, unless somebody says otherwise.
-    assert lease_of(s) == 15_000 && lease_of(read_flags(more_args(base, ["--store", "/s"]))?) == 2_000
-    assert s.edges.overrides.lookup("t") == .Some(Origin { scheme: "https", host: "a.example", port: 443 })
-    assert read_flags(more_args(base, ["--store", "/s", "--module-runner-url", "http://localhost:8099/run"]))?.runner_url is .Some(.Http { port, path, .. }) && port == 8_099 && path == "/run"
-    let all_wrong: Vec<Vec<str>> = [[], ["--s3-bucket", "b"], ["--s3-endpoint", "https://s3.example"], ["--store", "/s", "--s3-path-style"], ["--store", "/s", "--module-runner-url", "http://127.0.0.1:1/run", "--wasm-dir", "/w"]]
+test "a node has one database, one runner, and an egress by either name" {
+    let base: Vec<str> = ["--node", "n", "--port", "1"]
+    let s = read_flags(more_args(base, ["--data", "/d", "--egress-override", "t=https://a.example"]))?
+    assert s.sql_dir == "/d/sql" && s.edges.overrides.lookup("t") == .Some(Origin { scheme: "https", host: "a.example", port: 443 })
+    assert read_flags(more_args(base, ["--data", "/d", "--sql-dir", "/s"]))?.sql_dir == "/s"
+    assert read_flags(more_args(base, ["--sql-dir", "/s", "--module-runner-url", "http://localhost:8099/run"]))?.runner_url is .Some(.Http { port, path, .. }) && port == 8_099 && path == "/run"
+    let all_wrong: Vec<Vec<str>> = [["--data", "/d", "--postgres-url", "postgres://h/d"], ["--sql-dir", "/s", "--module-runner-url", "http://127.0.0.1:1/run", "--wasm-dir", "/w"]]
     for wrong in all_wrong {
         assert (try read_flags(more_args(base, wrong))).is_err()
+    }
+    // Without a flag the environment names the database, and what is wrong with it is said without its password.
+    let bare = read_flags(base)?
+    provide { std.sys.Env.Test, std.sys.TlsRoots.Test } {
+        assert (try open_backend(bare)).is_err()
+        std.sys.Env.Test.set("TEMPER_PG_URL", "postgres://u:hunter2@db.example:6543/t?sslmode=disable")
+        let there = open_backend(bare)?
+        assert there.word() == "postgres" && there.place() == "postgres://db.example:6543/t"
+        // A directory that is named goes before it.
+        assert open_backend(s)?.word() == "sqlite"
+        std.sys.Env.Test.set("TEMPER_PG_URL", "postgres://u:hunter2@/%zz")
+        assert (try open_backend(bare)) is .Err(BadArgs { why }) && !why.contains("hunter2")
     }
 }
 
@@ -577,7 +606,7 @@ test "over real sockets, clients are answered and doors are called" {
         let edges = Edges.none()
         edges.overrides.insert("target_health", Origin { scheme: "http", host: "127.0.0.1", port: std.sys.Net.local_port(door)? })
         edges.vault.insert("probe_token", "s3cret")
-        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, move edges)?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, move edges)?
         let server = Server.open(move engine, 0)?
         defer Server.close(move server)
         let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()?), .None)?

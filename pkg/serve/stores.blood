@@ -1,0 +1,245 @@
+/// The databases of one node: `temper_sqldb` over a directory of SQLite files, or over one Postgres server.
+///
+/// Every node of one directory or one server sees the same automatons and records, and any of them may take
+/// any request: each move is a transaction, and the database puts them in order.
+///
+/// The node does one thing at a time, so on a server it needs one connection for all its automatons, and one
+/// more for the registry. In a directory each automaton has a file of its own, which stays open.
+namespace temper_serve
+
+/// What serving needs from the system.
+pub bundle Outside = { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+
+pub enum Backend {
+    /// SQLite files in this directory.
+    Files { dir: str },
+    /// `roots` are the certificates that the server's is checked with, if it speaks TLS.
+    Postgres { config: pg.Config, roots: tls.TrustStore },
+}
+
+fn Backend.dialect(b: Backend) -> temper_sqldb.Dialect { if b is .Files { .. } { .Sqlite } else { .Postgres } }
+
+pub fn Backend.word(b: Backend) -> str { if b is .Files { .. } { "sqlite" } else { "postgres" } }
+
+/// Where it is, without its password.
+pub fn Backend.place(b: Backend) -> str { match b { .Files { dir } => dir.clone(), .Postgres { config, .. } => "postgres://${config.host}:${config.port}/${config.database}" } }
+
+/// How long a node waits before it dials a server again that it could not reach. Every request waits while it
+/// dials, so requests that come meanwhile are better told at once.
+priv const REST_MS: u64 = 1_000
+
+/// How long dialling may take. Nothing else happens on the node until then.
+priv const DIAL_MS: u64 = 3_000
+
+/// An automaton's file, at the version with the digest `bundle`.
+priv linear struct OpenFile { name: str, bundle: str, store: temper_sqldb.SqliteAppStore }
+
+/// `files` and `book` are for a directory, and `lines` and `line_book` for a server. Of each but `files` there
+/// is one, or none while there is no connection.
+pub linear struct Stores {
+    backend: Backend,
+    files: Vec<OpenFile>,
+    book: Vec<temper_sqldb.SqliteRegistry>,
+    lines: Vec<temper_sqldb.PgAppStore>,
+    line_book: Vec<temper_sqldb.PgRegistry>,
+    /// The digest of the version that the connection is turned to, and of those whose tables are known to be there.
+    turned_to: str = "",
+    made: Vec<str> = [],
+    /// Until when the server is not dialled again.
+    rest_ms: u64 = 0,
+}
+
+pub fn Stores.open(move backend: Backend) -> Stores needs { Outside } fails { temper_sqldb.StoreError } {
+    let s = Stores {
+        backend,
+        files: Vec.new_linear<OpenFile>(),
+        book: Vec.new_linear<temper_sqldb.SqliteRegistry>(),
+        lines: Vec.new_linear<temper_sqldb.PgAppStore>(),
+        line_book: Vec.new_linear<temper_sqldb.PgRegistry>(),
+    }
+    errdefer s.close()
+    s.open_book()?
+    s
+}
+
+pub fn Stores.close(move s: Stores) needs { Outside } {
+    let Stores { files, book, lines, line_book, .. } = move s
+    Vec.drain_with(move files) { move x => x.close() }
+    Vec.drain_with(move book) { move x => x.close() }
+    Vec.drain_with(move lines) { move x => x.close() }
+    Vec.drain_with(move line_book) { move x => x.close() }
+}
+
+fn OpenFile.close(move x: OpenFile) needs { std.sys.Fs } {
+    let OpenFile { store, .. } = move x
+    store.close()
+}
+
+/// A new connection to the server.
+priv fn Stores.dial(mut s: Stores) -> pg.Conn needs { Outside } fails { temper_sqldb.StoreError } {
+    let .Postgres { config, roots } = s.backend else { fail temper_sqldb.StoreError.Postgres(.Closed) }
+    if elapsed_ms() < s.rest_ms { fail temper_sqldb.StoreError.Postgres(.Closed) }
+    let dialled = try pg.connect_with_roots(config, roots.clone())
+    match move dialled {
+        .Ok(conn) => conn,
+        .Err(why) => {
+            s.rest_ms = elapsed_ms() + REST_MS
+            fail temper_sqldb.StoreError.Postgres(why)
+        },
+    }
+}
+
+/// Have the registry at hand.
+priv fn Stores.open_book(mut s: Stores) needs { Outside } fails { temper_sqldb.StoreError } {
+    if s.backend is .Files { dir } {
+        if s.book.len_linear() == 0 { s.book.push_linear(temper_sqldb.SqliteRegistry.open(dir)?) }
+        return
+    }
+    if s.line_book.len_linear() == 1 && s.line_book[0].is_closed() {
+        if s.line_book.try_remove(0) is .Some(old) { old.close() }
+        // The server went away, and most likely took the other connection with it.
+        if s.lines.try_remove(0) is .Some(old) { old.close() }
+    }
+    if s.line_book.len_linear() == 0 {
+        let conn = s.dial()?
+        s.line_book.push_linear(temper_sqldb.PgRegistry.open(move conn)?)
+    }
+}
+
+// ---- The registry
+
+/// Every automaton without its source, retired ones too.
+pub fn Stores.all(mut s: Stores) -> Vec<temper_sqldb.Automaton> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].list()? } else { s.line_book[0].list()? }
+}
+
+/// The automaton as it is now, without its source.
+pub fn Stores.standing(mut s: Stores, name: str) -> Option<temper_sqldb.Automaton> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].standing(name)? } else { s.line_book[0].standing(name)? }
+}
+
+pub fn Stores.find(mut s: Stores, name: str) -> Option<temper_sqldb.Automaton> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].find(name)? } else { s.line_book[0].find(name)? }
+}
+
+/// Store `a` in place of version `was`, or as a new automaton. False if something else stands there.
+pub fn Stores.put(mut s: Stores, a: temper_sqldb.Automaton, was: Option<u64>) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].put(a, was)? } else { s.line_book[0].put(a, was)? }
+}
+
+// ---- One automaton
+
+/// Have the automaton's tables at hand, at the version `a`: made if they are not there, and brought to it if
+/// they are of the one before. Gives where its file is, or nothing on a server.
+priv fn Stores.turn(mut s: Stores, a: temper_admit.AdmittedApp) -> Option<u64> needs { Outside } fails { temper_sqldb.StoreError } {
+    if s.backend is .Files { dir } {
+        let found: Option<u64> = .None
+        for i in 0..s.files.len_linear() { if s.files[i].name == a.app.name { found = .Some(i) } }
+        if found is .Some(i) {
+            if s.files[i].bundle != a.bundle_hash {
+                s.files[i].store.evolve(a.app)?
+                s.files[i].bundle = a.bundle_hash.clone()
+            }
+            return .Some(i)
+        }
+        let store = temper_sqldb.SqliteAppStore.open(dir, a.app)?
+        s.files.push_linear(OpenFile { name: a.app.name.clone(), bundle: a.bundle_hash.clone(), store })
+        return .Some(s.files.len_linear() - 1)
+    }
+    if s.lines.len_linear() == 1 && s.lines[0].is_closed() && s.lines.try_remove(0) is .Some(old) { old.close() }
+    let is_new = !s.made.contains(a.bundle_hash)
+    if s.lines.len_linear() == 0 {
+        let conn = s.dial()?
+        s.lines.push_linear(temper_sqldb.PgAppStore.open_app(move conn, a.app)?)
+    } else if is_new {
+        s.lines[0].evolve(a.app)?
+    } else if s.turned_to != a.bundle_hash {
+        s.lines[0].turn_to(a.app, a.bundle_hash)
+    }
+    if is_new { s.made.push(a.bundle_hash.clone()) }
+    s.turned_to = a.bundle_hash.clone()
+    .None
+}
+
+/// Forget what is known of an automaton's tables, because it is retired or another node changed them.
+pub fn Stores.forget(mut s: Stores, name: str, bundle: str) needs { Outside } {
+    s.made.retain { b => b != bundle }
+    for i in 0..s.files.len_linear() {
+        if s.files[i].name != name { continue }
+        if s.files.try_remove(i) is .Some(x) { x.close() }
+        return
+    }
+}
+
+pub fn Stores.apply_move(
+    mut s: Stores, a: temper_admit.AdmittedApp, place: Place, move_name: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx, key: Option<str>,
+) -> temper_sqldb.MoveReceipt needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.apply_move(place.record, place.id, move_name, inputs, ctx, key)?,
+        .None => s.lines[0].apply_move(place.record, place.id, move_name, inputs, ctx, key)?,
+    }
+}
+
+pub fn Stores.read_record(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, ctx: temper_ir.Ctx) -> temper_sqldb.RecordView needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.read_record(place.record, place.id, ctx)?,
+        .None => s.lines[0].read_record(place.record, place.id, ctx)?,
+    }
+}
+
+pub fn Stores.list_records(mut s: Stores, a: temper_admit.AdmittedApp, record: str, ask: ListAsk, ctx: temper_ir.Ctx) -> temper_sqldb.ListPage needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.list_records(record, ask.filter, ask.orderby, ask.top, ask.cursor, ctx)?,
+        .None => s.lines[0].list_records(record, ask.filter, ask.orderby, ask.top, ask.cursor, ctx)?,
+    }
+}
+
+pub fn Stores.read_history(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, top: u64, ctx: temper_ir.Ctx) -> temper_sqldb.History needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.read_history(place.record, place.id, top, ctx)?,
+        .None => s.lines[0].read_history(place.record, place.id, top, ctx)?,
+    }
+}
+
+pub fn Stores.waiting(mut s: Stores, a: temper_admit.AdmittedApp, place: Place) -> temper_sqldb.Waiting needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.waiting(place.record, place.id)?,
+        .None => s.lines[0].waiting(place.record, place.id)?,
+    }
+}
+
+pub fn Stores.moves_since(mut s: Stores, a: temper_admit.AdmittedApp, since_ms: i64) -> Vec<temper_sqldb.Happened> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.moves_since(since_ms)?, .None => s.lines[0].moves_since(since_ms)? }
+}
+
+pub fn Stores.agenda(mut s: Stores, a: temper_admit.AdmittedApp, top: u64) -> temper_sqldb.Agenda needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.agenda(top)?, .None => s.lines[0].agenda(top)? }
+}
+
+pub fn Stores.fire_timer(mut s: Stores, a: temper_admit.AdmittedApp, timer: temper_sqldb.Timer, now_ms: i64) -> Option<temper_sqldb.Worked> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.fire_timer(timer, now_ms)?, .None => s.lines[0].fire_timer(timer, now_ms)? }
+}
+
+pub fn Stores.claim(mut s: Stores, a: temper_admit.AdmittedApp, kinds: Vec<temper_sqldb.EffectKind>, top: u64, now_ms: i64, hold_ms: u64) -> Vec<temper_sqldb.Effect> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.claim_outbox(kinds, top, now_ms, hold_ms.to_i64())?,
+        .None => s.lines[0].claim_outbox(kinds, top, now_ms, hold_ms.to_i64())?,
+    }
+}
+
+pub fn Stores.carry_out(mut s: Stores, a: temper_admit.AdmittedApp, e: temper_sqldb.Effect, now_ms: i64) -> Option<temper_sqldb.Worked> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.carry_out(e, now_ms)?, .None => s.lines[0].carry_out(e, now_ms)? }
+}
+
+pub fn Stores.complete(
+    mut s: Stores, a: temper_admit.AdmittedApp, e: temper_sqldb.Effect, moves: Vec<(str, Vec<temper_ir.FieldVal>)>, now_ms: i64,
+) -> Option<temper_sqldb.Worked> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? {
+        .Some(i) => s.files[i].store.complete_outbox(e, moves, now_ms)?,
+        .None => s.lines[0].complete_outbox(e, moves, now_ms)?,
+    }
+}

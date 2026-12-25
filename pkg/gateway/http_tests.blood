@@ -93,7 +93,7 @@ test "files are told apart by their names" {
     for (name, kind) in cases { assert media_type(name) == kind }
 }
 
-test "a page of the app is its index, and a missing file is missing" {
+test "a page of the automaton is its index, and a missing file is missing" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
         let dir = std.test.TempDir.with_prefix("gateway")?
         defer std.test.TempDir.close_quiet(move dir)

@@ -9,8 +9,8 @@ priv fn game(id: str) -> Place { Place { app: "arena", record: "Match", id: id.c
 priv fn hall() -> Place { Place { app: "arena", record: "Hall", id: "main" } }
 
 /// `name`, asked for by `person`, who holds no role.
-priv fn play(mut e: Engine, place: Place, person: str, name: str, inputs: str) -> Answer needs { Outside, std.sys.Clock.TestControl } {
-    ask(mut e, place, .Move { caller: Caller { person: .Some(person.clone()) }, move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
+priv fn play(mut e: Engine, place: Place, person: str, name: str, inputs: str) -> Answer needs { Outside } {
+    e.ask(place, .Move { caller: Caller { person: .Some(person.clone()) }, move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
 }
 
 test "a match opens the hall by telling it, is played by its people, and goes on as them by itself" {
@@ -41,7 +41,7 @@ test "a match opens the hall by telling it, is played by its people, and goes on
         assert has(look(mut a, game("g")), ["\"turn\":\"Bot\""])
         pass(mut a, 1_000)
         assert has(look(mut a, game("g")), ["\"turn\":{\"Human\":\"kim\"}"])
-        let log = ask(mut a, game("g"), .Events { caller: owner() }).body
+        let log = a.ask(game("g"), .Events { caller: owner() }).body
         assert has(log, ["\"move\":\"shoot\"", "\"move\":\"time_out\"", "\"principal\":\"person:kim\"", "\"cause\":\"timer\"", "\"chain_valid\":true"])
 
         assert play(mut a, game("g"), "kim", "shoot", "{\"power\":9}").status == 200
@@ -75,7 +75,7 @@ test "a record copied in keeps its times, its status and its case, and is made o
     }
 }
 
-test "a move by itself is made as whoever set it off, or on the app's account, and a Forbid on either stops it" {
+test "a move by itself is made as whoever set it off, or on the automaton's account, and a Forbid on either stops it" {
     let source = provide { std.sys.Host } { arena()? }
     let line = "    { decide: Permit, who: CallerPerson, what: MovesOf({ record: \"Hall\", moves: [\"report\", \"tidy\"] }), when: Always },"
     for (rule, told) in [
@@ -92,12 +92,12 @@ test "a move by itself is made as whoever set it off, or on the app's account, a
             if admitted.status != 200 { std.test.fail_msg(admitted.body) }
             assert play(mut a, game("g"), "kim", "open", "{\"name\":\"Final\",\"hall\":\"main\"}").status == 200
             pass(mut a, 200)
-            assert ask(mut a, hall(), .Read { caller: owner() }).status == (if told { 200 } else { 404 })
+            assert a.ask(hall(), .Read { caller: owner() }).status == (if told { 200 } else { 404 })
         }
     }
 }
 
-test "the stream is for those an app names, if it names any" {
+test "the stream is for those an automaton names, if it names any" {
     let source = provide { std.sys.Host } { arena()? }
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
@@ -110,7 +110,7 @@ test "the stream is for those an app names, if it names any" {
     }
 }
 
-test "an app's document has the names callers use and a schema for each case" {
+test "an automaton's document has the names callers use and a schema for each case" {
     let source = provide { std.sys.Host } { arena()? }
     let .Ok(app) = temper_parse.parse_quint(source, 1) else { std.test.fail_msg("refused"); return }
     let text = api_document(app)
@@ -131,8 +131,8 @@ test "a map whose keys are cases is an object where none carries anything, and p
         (temper_ir.Value.map([(left.clone(), .VInt(1))]), "{\"Left\":1}")
         (temper_ir.Value.map([(left.clone(), .VInt(1)), (at, .VInt(3))]), "[[{\"At\":2},3],[\"Left\",1]]")
     ] {
-        std.test.assert_eq("as JSON", value_json(value), text)
+        std.test.assert_eq("as JSON", temper_sqldb.value_json(value), text)
         let doc = std.json.Doc.parse(text)?
-        assert value_from(doc.root(), ty) == .Some(value.clone())
+        assert temper_sqldb.json_value(doc.root(), ty) == .Some(value.clone())
     }
 }

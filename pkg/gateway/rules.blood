@@ -1,10 +1,10 @@
-/// What an app may ask of this gateway beyond passing its records on. Each rule names an app, a record or a
-/// move, and the fields it reads. The gateway knows no app, record or field by itself.
+/// What an automaton may ask of this gateway beyond passing its records on. Each rule names an automaton, a record or a
+/// move, and the fields it reads. The gateway knows no automaton, record or field by itself.
 ///
 /// Rules read records as the browsers do, with maps as `[[k, v], ...]`.
 namespace temper_gateway
 
-/// A kind of record in an app, by the name that browsers know the app by.
+/// A kind of record in an automaton, by the name that browsers know the automaton by.
 @derive(Eq, Show)
 pub struct Kind { pub app: str, pub record: str }
 
@@ -37,7 +37,7 @@ pub struct ClosedRule { pub kind: Kind, pub field: str, pub value: str }
 @derive(Eq, Show)
 pub struct TrimRule { pub app: str, pub name: str, pub input: str, pub most: u64 }
 
-/// A path that shows the players of one record in order. `names` is a field of the app's other records that
+/// A path that shows the players of one record in order. `names` is a field of the automaton's other records that
 /// says what each is called.
 @derive(Eq, Show)
 pub struct Board { pub path: str, pub app: str, pub record: str, pub id: str, pub games: str, pub wins: str, pub score: str, pub names: str }
@@ -107,7 +107,7 @@ pub enum Verdict {
     Relay { from: str, only: Option<Vec<str>> },
 }
 
-/// Who someone signed in as, and the player that an app knows them as.
+/// Who someone signed in as, and the player that an automaton knows them as.
 @derive(Eq, Show)
 pub struct Person { pub subject: str, pub player: str }
 
@@ -185,7 +185,7 @@ pub fn Lesson.player(l: Lesson, after: str) -> Option<str> {
     if theirs.len() == 1 { .Some(theirs[0].0.clone()) } else { .None }
 }
 
-/// The names that a record gives the players of its app, for the boards.
+/// The names that a record gives the players of its automaton, for the boards.
 pub fn Rules.names_in(r: Rules, app: str, body: str) -> Vec<(str, str)> {
     let fields: Vec<str> = []
     for b in r.boards { if b.app == app && !fields.contains(b.names) { fields.push(b.names.clone()) } }

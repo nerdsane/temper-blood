@@ -1,5 +1,5 @@
 /// The wire UniKon speaks: descriptions, lists, records and moves by its paths, callers proved by
-/// tokens, signed hooks, retiring an app, and the stream of its moves.
+/// tokens, signed hooks, retiring an automaton, and the stream of its moves.
 namespace temper_serve
 
 /// Parcels that a carrier's hook moves on, that beat by a timer, and whose secret few may read.
@@ -77,7 +77,7 @@ priv fn sent(line: str, headers: str, body: str) -> str {
 }
 
 /// What a node answers to these bytes: everything the server does but the sockets.
-priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
+priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std.test.Asserts } {
     let bytes = bytes(text)
     let .Whole { request, .. } = parse_request(bytes) else { std.test.fail_msg("not a request: $text"); return Answer.refuse(500, "") }
     let admitted = match gate.check(request, wall_ms()) { .Ok(a) => a.clone(), .Err(answer) => return answer.clone() }
@@ -89,14 +89,11 @@ priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std
         .Retire { app, caller } => e.retire(app, caller),
         .List { app, record, ask, caller } => e.list(app, record, ask, caller),
         .Knock { knock } => match e.hear(knock) {
-            .Ok(check) => match e.heard(check, .Ok(temper_modules.verify_builtin(check.request, check.keys))) {
-                .Ok((actor, command)) => ask(mut e, Place.of(actor) ?? parcel("?"), command),
-                .Err(answer) => answer.clone(),
-            },
+            .Ok(check) => e.heard(check, .Ok(temper_modules.verify_builtin(check.request, check.keys))),
             .Err(answer) => answer.clone(),
         },
         .Tell { place, command, unikon } => {
-            let answer = ask(mut e, place, command)
+            let answer = e.ask(place, command)
             if unikon { for_unikon(answer) } else { answer }
         },
         other => { std.test.fail_msg("not one of these: $other"); Answer.refuse(500, "") },
@@ -114,7 +111,7 @@ priv fn file(mut e: Engine, id: str, label: str, weight: u64) needs { Outside, s
 }
 
 /// The list a query gives, as the ids in it.
-priv fn ids_of(mut e: Engine, headers: str, query: str) -> Vec<str> needs { Outside, std.sys.Clock.TestControl, std.test.Asserts } {
+priv fn ids_of(mut e: Engine, headers: str, query: str) -> Vec<str> needs { Outside, std.test.Asserts } {
     let answer = web(mut e, Gate {}, sent("GET /apps/inbox/Parcel$query", headers, ""))
     if answer.status != 200 { return ["${answer.status}"] }
     let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return ["not JSON"] }
@@ -126,12 +123,6 @@ priv fn ids_of(mut e: Engine, headers: str, query: str) -> Vec<str> needs { Outs
 }
 
 priv fn texts(parts: [str]) -> Vec<str> { [part.clone() for part in parts] }
-
-/// The text of a member of a JSON object.
-priv fn member(text: str, name: str) -> str {
-    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
-    if doc.root().get(name) is .Some(n) { n.as_str() ?? n.encode() } else { "" }
-}
 
 /// The JSON at the end of these names, or nothing if there is none.
 priv fn under(text: str, names: Vec<str>) -> str {
@@ -205,7 +196,8 @@ test "a list is a page of the rows, in the order and with the fields that were a
         assert ids_of(mut a, STAFF, "") == ["c", "a", "b"] && ids_of(mut a, STAFF, "?$$orderby=created%20desc") == ["b", "a", "c"]
         assert ids_of(mut a, STAFF, "?$$filter=label+eq+'tea'") == ["c", "b"] && ids_of(mut a, STAFF, "?$$filter=label%20eq%20'it''s'") == ["a"]
         assert ids_of(mut a, STAFF, "?$$filter=label%20eq%20'tea'%20and%20weight%20eq%202%20and%20status%20eq%20'Waiting'") == ["b"]
-        assert ids_of(mut a, STAFF, "?$$filter=place%20eq%20'Held'").is_empty() && ids_of(mut a, STAFF, "?$$filter=weight%20eq%20'2'").is_empty()
+        assert ids_of(mut a, STAFF, "?$$filter=place%20eq%20'Held'").is_empty() && ids_of(mut a, STAFF, "?$$filter=weight%20eq%20'2'") == ["400"]
+        assert ids_of(mut a, STAFF, "?$$filter=label%20ne%20'tea'%20or%20weight%20gt%202") == ["c", "a"] && ids_of(mut a, STAFF, "?$$orderby=weight%20desc") == ["c", "b", "a"]
 
         // The next page starts after the last row of this one, whichever name its cursor is sent by.
         let first = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel?$$top=2&$$orderby=created%20desc", STAFF, ""))
@@ -219,7 +211,7 @@ test "a list is a page of the rows, in the order and with the fields that were a
         let chosen = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$$top=1&$$select=label,status&$$count=true", STAFF, ""))
         assert has(chosen.body, ["{\"id\":\"c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"created\":"]) && !chosen.body.contains("weight")
 
-        for wrong in ["$$top=0", "$$top=201", "$$top=x", "$$filter=label%20ne%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or%20weight%20eq%201", "$$filter=", "$$orderby=label", "$$skip=1", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
+        for wrong in ["$$top=0", "$$top=201", "$$top=x", "$$filter=label%20nt%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or", "$$orderby=nope", "$$orderby=label%20down", "$$skip=1", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
             assert ids_of(mut a, STAFF, "?$wrong") == ["400"]
         }
         assert web(mut a, Gate {}, sent("GET /apps/inbox/Nope", STAFF, "")).status == 404
@@ -237,20 +229,20 @@ test "a list shows what its caller may read, and a filter tells them no more" {
         file(mut a, "y", "two", 2)
         let person = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", "X-Caller-Person: ada", ""))
         assert has(person.body, ["\"label\":\"one\"", "\"count\":2"]) && !person.body.contains("secret") && !person.body.contains("s-x")
-        for guess in ["secret%20eq%20's-x'", "secret%20eq%20null", "by%20eq%20''"] {
+        for guess in ["secret%20eq%20's-x'", "secret%20ne%20's-x'", "by%20eq%20''"] {
             let answer = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel?$$filter=$guess", "X-Caller-Person: ada", ""))
             assert answer.status == 200 && has(answer.body, ["\"rows\":[]", "\"count\":0"])
         }
         assert ids_of(mut a, "", "") == ["403"]
         // An agent may read a parcel only while it is held.
         assert ids_of(mut a, "X-Caller-Agent: j", "").is_empty()
-        assert ask(mut a, parcel("y"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
+        assert a.ask(parcel("y"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let agent = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", "X-Caller-Agent: j", ""))
         assert has(agent.body, ["{\"id\":\"y\",\"fields\":{\"label\":\"two\",\"created\":", "\"count\":1"])
     }
 }
 
-test "a record whose node died before its move was in the index is put right by another node" {
+test "a list has every node's moves at once" {
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
@@ -259,22 +251,9 @@ test "a record whose node died before its move was in the index is put right by 
         defer Engine.close(move b)
         assert a.admit(INBOX).status == 200
         file(mut a, "x", "one", 1)
-        file(mut a, "z", "one", 1)
-        for id in ["x", "z"] { assert ask(mut a, parcel(id), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200 }
-        // As if `a` had died with the moves stored and not yet in the index. Neither has a timer to wake it.
-        let key = index_key("inbox", "Parcel")
-        let .Some(now) = a.bucket.get(key)? else { std.test.fail_msg("no index"); return }
-        let rows: Vec<IndexRow> = std.json.decode_bytes(now.body)?
-        assert rows.len() == 2 && rows[0].status == "Held"
-        rows[0].status = "Waiting"
-        rows[0].seq -= 1
-        rows.truncate(1)
-        assert a.bucket.put_if_match(key, now.etag, bytes(std.json.encode(rows)))? is .Stored { .. }
-        assert ids_of(mut b, STAFF, "?$$filter=status%20eq%20'Held'").is_empty()
-        for _ in 0..70 { pass(mut b, 1_000) }
-        assert ids_of(mut b, STAFF, "?$$filter=status%20eq%20'Held'") == ["x", "z"]
-        // It did not keep them, so their leases are given back and nobody looks at them again.
-        assert b.health().actors == 0
+        file(mut b, "z", "one", 1)
+        assert a.ask(parcel("z"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
+        assert ids_of(mut b, STAFF, "?$$filter=status%20eq%20'Held'") == ["z"] && ids_of(mut a, STAFF, "") == ["x", "z"]
     }
 }
 
@@ -299,7 +278,7 @@ test "a record and its moves by UniKon's paths" {
         assert web(mut a, Gate {}, sent("POST /apps/inbox/Parcel/a%2Fb%20c/file", "$STAFF\r\nIdempotency-Key: k1", body)).status == 400
 
         let read = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('a%2Fb%20c')", "X-Caller-Person: ada", ""))
-        assert read.status == 200 && has(read.body, ["{\"id\":\"a/b c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1,\"created\":"]) && !read.body.contains("secret") && !read.body.contains("epoch")
+        assert read.status == 200 && has(read.body, ["{\"id\":\"a/b c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1,\"created\":"]) && !read.body.contains("secret")
         assert web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('none')", STAFF, "")).status == 404
 
         for (path, headers, given, status, parts) in [
@@ -445,7 +424,7 @@ test "a vault file is read if only its owner can, and nobody hears its keys" {
             }
         }
         assert (try read_vault(dir.join("none")?)).is_err() && (try read_vault(dir.path())).is_err()
-        assert read_flags(["--node", "n", "--port", "1", "--store", "s", "--data", "d", "--vault-file", path.clone()])?.vault_file == .Some(path.clone())
+        assert read_flags(["--node", "n", "--port", "1", "--sql-dir", "s", "--vault-file", path.clone()])?.vault_file == .Some(path.clone())
     }
     for wrong in ["hidden", "a=1\nb hidden", "a=hidden\na=x", "a=hidden\u{7}", "a b=hidden", "=hidden"] {
         let read = try vault_lines(wrong)
@@ -493,7 +472,7 @@ test "a signed hook makes its door's move, and no other does" {
 
         assert web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).status == 200
         assert has(look_as_staff(mut a, "x"), ["\"place\":\"Held\"", "\"by\":\"van\""])
-        assert has(ask(mut a, parcel("x"), .Events { caller: Caller { groups: ["staff"] } }).body, ["\"principal\":\"hook:carrier\"", "\"chain_valid\":true"])
+        assert has(a.ask(parcel("x"), .Events { caller: Caller { groups: ["staff"] } }).body, ["\"principal\":\"hook:carrier\"", "\"chain_valid\":true"])
 
         // By its door's path, with the record named by the event. The same event again changes nothing.
         let bare = "{\"by\":\"bike\"}"
@@ -504,16 +483,16 @@ test "a signed hook makes its door's move, and no other does" {
         assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", bare), bare)).status == 400
         // A module that finds no object in the body does not vouch for it.
         for (odd, status) in [("[]", 401u64), ("{", 401), ("{\"id\":[]}", 400)] { assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", odd), odd)).status == status }
-        // The sender is told why the app turned it down.
+        // The sender is told why the automaton turned it down.
         assert has(web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).body, ["\"code\":\"PlaceRefused\"", "\"statuses\":[\"Waiting\"]"])
     }
 }
 
-priv fn look_as_staff(mut e: Engine, id: str) -> str needs { Outside, std.sys.Clock.TestControl } { ask(mut e, parcel(id), .Read { caller: Caller { groups: ["staff"] } }).body }
+priv fn look_as_staff(mut e: Engine, id: str) -> str needs { Outside } { e.ask(parcel(id), .Read { caller: Caller { groups: ["staff"] } }).body }
 
-// ---- Retiring an app
+// ---- Retiring an automaton
 
-test "a retired app is gone on every node, and its timers end" {
+test "a retired automaton is gone on every node, and its timers end" {
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
         let a = engine("a")?
@@ -531,39 +510,34 @@ test "a retired app is gone on every node, and its timers end" {
         assert web(mut a, Gate {}, sent("DELETE /tenants/t/apps/nope", OWNER, "")).status == 404
         let answer = web(mut a, Gate {}, sent("DELETE /tenants/t/apps/inbox", OWNER, ""))
         assert answer.status == 200 && has(answer.body, ["\"ok\":true", "\"app\":\"inbox\"", "\"retired\":true"])
-        assert std.sys.Fs.read_text("/store/apps/inbox/current.json")?.contains("\"retired\":true") && a.bucket.get(index_key("inbox", "Parcel"))? is .None
+        assert b.stores.standing("inbox")? is .Some(row) && row.deleted
 
         for (line, status) in [("GET /apps/inbox/Parcel('on-a')", 410u64), ("GET /apps/inbox/Parcel", 410), ("GET /apps/inbox/sheet", 410), ("DELETE /apps/inbox", 410), ("POST /hooks/inbox/carrier", 410), ("GET /apps/inbox/openapi.json", 410)] {
             assert web(mut a, Gate {}, sent(line, OWNER, "")).status == status && web(mut b, Gate {}, sent(line, OWNER, "")).status == status
         }
         let late = web(mut b, Gate {}, sent("POST /apps/inbox/Parcel('on-b')/App.release", OWNER, "{}"))
         assert late.status == 410 && has(late.body, ["\"code\":\"Gone\"", "\"retryable\":false"])
-        // The name is not free again, and the app beside it goes on.
+        // The name is not free again, and the automaton beside it goes on.
         assert web(mut b, Gate {}, sent("POST /apps", OWNER, INBOX)).status == 410
         assert make(mut a, note("n"), "open", "", "{\"secret\":\"s\"}").status == 200 && b.health().apps == ["notes"]
 
-        // `b` hears of it when its record's timer is due. After that neither record is written again.
-        for _ in 0..40 { pass(mut a, 50); pass(mut b, 50) }
-        let was = files_of(a, ["on-a", "on-b"])?
-        assert !was.is_empty()
+        // Its file stays as it is, and nothing is tried again.
+        let was = moves_stored("inbox")?
+        assert was > 2
         for _ in 0..240 { pass(mut a, 50); pass(mut b, 50) }
-        assert files_of(a, ["on-a", "on-b"])? == was
-        assert a.exec.stage("inbox:Parcel:on-a") == .Unloaded && b.exec.stage("inbox:Parcel:on-b") == .Unloaded
-        // No timer waits in the store, so nothing is tried again.
-        let wakes = [k.clone() for k in a.bucket.list("wake/", .None, 100)?.keys if k.contains("inbox")]
-        assert wakes.is_empty()
+        assert moves_stored("inbox")? == was
         assert a.take_troubles().is_empty() && b.take_troubles().is_empty()
     }
 }
 
-/// The files the store has of these parcels. Every commit adds one.
-priv fn files_of(e: Engine, ids: Vec<str>) -> Vec<str> needs { Outside } fails { StoreError } {
-    let keys: Vec<str> = []
-    for id in ids { for key in e.bucket.list(storage.list_prefix("inbox:Parcel:$id"), .None, std.u64.MAX)?.keys { keys.push(key.clone()) } }
-    keys
+/// How many moves are in an automaton's file, whether or not it is still served.
+priv fn moves_stored(name: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$SQL_DIR/$name.db")?
+    defer db.close()
+    db.query("SELECT count(*) FROM \"__events\"")?.rows[0].vals[0].as_i64() ?? 0
 }
 
-test "a retired app's calls are dropped, and those on the way out are not sent again" {
+test "a retired automaton's calls are dropped, and those on the way out are not sent again" {
     let source = provide { std.sys.Host } { watchloop()? }
     provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
         set_clock()
@@ -574,12 +548,13 @@ test "a retired app's calls are dropped, and those on the way out are not sent a
         assert a.admit(edited(source, first, "$may_delete$first")).status == 200
         assert make(mut a, probe("p"), "create", "", CREATE).status == 200
         pass(mut a, 5_200)
-        assert a.take_calls().len() == 1
+        let calls = a.take_calls()
+        assert calls.len() == 1
         assert a.retire("watchloop", Caller {}).status == 403 && a.retire("watchloop", owner()).status == 200
         // The door answers after all.
-        a.settle("watchloop:Probe:p", 1, .Applied, "{\"score\":98,\"cost\":2}")
+        a.settle("watchloop", calls[0].effect, .Applied, "{\"score\":98,\"cost\":2}")
         pass(mut a, 60_000)
-        assert a.take_calls().is_empty() && a.take_troubles().is_empty() && a.health().actors == 0
+        assert a.take_calls().is_empty() && a.take_troubles().is_empty() && a.health().automatons.is_empty()
     }
 }
 
@@ -599,7 +574,7 @@ test "a stream tells each watcher the moves they may hear of, from this node and
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-stream")?
         defer std.r#test.TempDir.close(move dir)?
-        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, Edges.none())?
         let server = Server.open(move engine, 0)?
         defer Server.close(move server)
         // Nobody takes these jobs, and these streams ask for none.
@@ -607,7 +582,7 @@ test "a stream tells each watcher the moves they may hear of, from this node and
         defer std.sync.Channel.release(move jobs)
         let done = std.sync.Channel.unbounded<Finished>()
         defer std.sync.Channel.release(move done)
-        let other = Engine.open("b", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("b")?, 2_000, Edges.none())?
+        let other = Engine.open("b", .Files { dir: dir.join("sql")? }, Edges.none())?
         defer Engine.close(move other)
         assert server.engine.admit(INBOX).status == 200
         let staff = open_stream(mut server, jobs, done, STAFF)?
@@ -629,21 +604,18 @@ test "a stream tells each watcher the moves they may hear of, from this node and
         // The timer's own move comes as well.
         assert has(hear(mut server, jobs, done, staff, "\n\n")?, ["\"move\":\"beat\"", "\"seq\":2"])
 
-        // A move made on another node, by the store.
-        let id = other.tell("inbox:Parcel:q", .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: body })
-        let answered = false
-        while !answered { other.tick(); for (at, answer) in other.take_answers() { answered = at == id && answer.status == 200 } }
+        // A move made on another node.
+        assert other.ask(parcel("q"), .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: body }).status == 200
         assert has(hear(mut server, jobs, done, staff, "\"id\":\"q\"")?, ["\"move\":\"file\""])
 
         // An agent hears of a parcel once it is held, and is not told a status they may not read.
         send_text(client, sent("POST /apps/inbox/Parcel('p')/App.release", STAFF, "{}"))?
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 400 "])
-        let actor = "inbox:Parcel:p"
-        let _ = server.engine.tell(actor, .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" })
+        assert server.engine.ask(parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let heard = hear(mut server, jobs, done, agent, "\n\n")?
         assert has(heard, ["\"id\":\"p\",\"move\":\"arrived\",\"status\":null"]) && heard.split("event: move").len() == 2
 
-        // Retiring the app ends its streams.
+        // Retiring the automaton ends its streams.
         send_text(client, sent("DELETE /apps/inbox", OWNER, ""))?
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["\"retired\":true"])
         let _ = hear(mut server, jobs, done, staff, "no such text")?
@@ -656,7 +628,7 @@ test "a stream ends with the token it came with, and one that nobody reads is cu
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-stream-end")?
         defer std.r#test.TempDir.close(move dir)?
-        let engine = Engine.open("a", .Fs(FsBucket.open(dir.join("store")?)?), dir.join("a")?, 2_000, Edges.none())?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, Edges.none())?
         let server = Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, 0, Gate { jwt_secret: .Some("k") })?
         defer Server.close(move server)
         // Nobody takes these jobs, and these streams ask for none.

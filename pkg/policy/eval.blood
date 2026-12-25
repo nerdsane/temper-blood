@@ -35,7 +35,7 @@ pub fn who_matches(who: temper_ir.Who, ctx: temper_ir.Ctx) -> bool {
     }
 }
 
-/// The record a statement is about, or `.None` for one about the app itself.
+/// The record a statement is about, or `.None` for one about the automaton itself.
 priv fn record_of(what: temper_ir.What) -> Option<view str> {
     match what {
         .MovesOf { record, .. } => .Some(record),
@@ -143,7 +143,7 @@ pub fn allowed_read_fields(
         if decide_read_field(app, record_name, name, ctx, holding_predicates).is_allowed()]
 }
 
-/// Whether the caller may change the app itself. There is no record to hold a predicate of, so
+/// Whether the caller may change the automaton itself. There is no record to hold a predicate of, so
 /// only an `Always` statement counts.
 pub fn decide_app_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx) -> Decision {
     decide(app, ctx, []) { what => match what {
@@ -152,7 +152,7 @@ pub fn decide_app_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind, 
     } }
 }
 
-/// Whether the caller may read this part of the app itself.
+/// Whether the caller may read this part of the automaton itself.
 pub fn decide_app_read(app: temper_ir.AppIr, part: temper_ir.AppPart, ctx: temper_ir.Ctx) -> Decision {
     decide(app, ctx, []) { what => match what {
         .ReadsOfApp(named) => named == part,
@@ -160,9 +160,9 @@ pub fn decide_app_read(app: temper_ir.AppIr, part: temper_ir.AppPart, ctx: tempe
     } }
 }
 
-/// The caller an app's own timers, hooks and follow-ons move as: the app, with its owner's roles.
+/// The caller an automaton's own timers, hooks and follow-ons move as: the automaton, with its owner's roles.
 /// Guards still say when each may happen. Never build one for a request from outside. The caller is
-/// `.App`, so a `Forbid` on `CallerApp` stops the app's own work too.
+/// `.App`, so a `Forbid` on `CallerApp` stops the automaton's own work too.
 pub fn internal_ctx(
     app_name: str,
     owner_roles: Vec<str>,

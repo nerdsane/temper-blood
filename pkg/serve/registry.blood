@@ -1,86 +1,10 @@
-/// The apps every node of a store runs.
+/// Deploying, changing and retiring automatons, which every node of one database then runs.
 ///
-/// `apps/<app>/current.json` holds the version an app is at, with its source. One conditional write
-/// of it is what deploys a version, so all nodes agree on it, and each reads it before every run.
-/// `apps/<app>/v<version>.qnt` keeps each version's source on its own. It is written once its version
-/// is current, by whoever deploys or first loads it, so it never holds a version that lost a race.
+/// The registry in `temper_sqldb` holds each automaton's current version with its source. One conditional
+/// write of it is what deploys a version, so all nodes agree on it, and each looks there before every request.
+/// The tables are brought to a version when a node first needs them, so a node that dies in between leaves
+/// nothing that another one can't go on from.
 namespace temper_serve
-
-priv const APPS_PREFIX: str = "apps/"
-
-@derive(std.Json)
-priv struct Current {
-    app: str,
-    version: u64,
-    bundle_hash: str,
-    admit_ms: f64,
-    source: str,
-    /// Set once and for ever: the app takes no more requests, and its name is not used again.
-    retired: bool = false,
-}
-
-/// An app as this node has read it. `etag` is that of the `current.json` it came from.
-priv struct Loaded { etag: str, admitted: temper_admit.AdmittedApp, admit_ms: f64 }
-
-pub struct Registry { priv apps: Vec<Loaded> }
-
-/// The store holds an app that is retired, or that this server can't read as one it admitted.
-@derive(Eq, Show)
-pub struct BadApp { app: str, why: str, retired: bool = false }
-
-pub fn Registry.new() -> Registry { Registry { apps: [] } }
-
-priv fn current_key(app: str) -> str { "$APPS_PREFIX$app/current.json" }
-
-/// The names of the apps in the store that are not retired.
-pub fn app_names(bucket: Bucket) -> Vec<str> needs { Outside } fails { StoreError } {
-    let page = bucket.list(APPS_PREFIX, .None, std.u64.MAX)?
-    let names: Vec<str> = []
-    for key in page.keys {
-        if !key.ends_with("/current.json") { continue }
-        let retired = bucket.get(key)? is .Some(object) && (try std.json.decode_bytes<Current>(object.body)) is .Ok(current) && current.retired
-        if !retired { names.push(key.split("/")[1].clone()) }
-    }
-    names
-}
-
-pub fn Registry.at(r: Registry, i: u64) -> view temper_admit.AdmittedApp { r.apps[i].admitted }
-
-/// Where the current version of `app` is in this node's memory, read again if the store has a newer
-/// one. `.None` if there is no such app.
-pub fn Registry.find(mut r: Registry, bucket: Bucket, app: str) -> Option<u64> needs { Outside } fails { StoreError, BadApp } {
-    let .Some(object) = bucket.get(current_key(app))? else { return .None }
-    let at = r.apps.find_index { a => a.admitted.app.name == app }
-    if at is .Some(i) && r.apps[i].etag == object.etag { return at }
-    let current: Current = std.json.decode_bytes(object.body) catch { std.json.Bad { .. } => fail BadApp { app: app.clone(), why: "it does not read back" } }
-    if current.retired {
-        if at is .Some(i) { let _ = r.apps.try_remove(i) }
-        fail BadApp { app: app.clone(), why: "it is retired", retired: true }
-    }
-    // What was proved when it was deployed is proved again here, because a file can change.
-    let admitted = match move temper_admit.admit_quint(current.source, current.version, temper_admit.AdmitConfig.default()) {
-        .Ok(a) => a,
-        .Err(_) => fail BadApp { app: app.clone(), why: "its source is no longer admitted" },
-    }
-    if admitted.bundle_hash != current.bundle_hash || admitted.app.name != app { fail BadApp { app: app.clone(), why: "its source is not the one that was deployed" } }
-    archive(bucket, current)?
-    .Some(r.keep(Loaded { etag: object.etag.clone(), admitted, admit_ms: current.admit_ms }))
-}
-
-priv fn Registry.keep(mut r: Registry, move app: Loaded) -> u64 {
-    if r.apps.find_index({ a => a.admitted.app.name == app.admitted.app.name }) is .Some(i) {
-        r.apps[i] = app
-        return i
-    }
-    r.apps.push(app)
-    r.apps.len() - 1
-}
-
-priv fn archive(bucket: Bucket, c: Current) needs { Outside } fails { StoreError } {
-    let _ = bucket.put_if_absent("$APPS_PREFIX${c.app}/v${c.version}.qnt", std.bytes.of_str(c.source))?
-}
-
-// ---- Deploying
 
 @derive(std.Json)
 priv struct Deployed {
@@ -219,76 +143,89 @@ pub fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
     ((std.sys.Clock.now() - start) / 1_000).to_f64() / 1_000.0
 }
 
-/// Admit an app that is not in the store yet and deploy it as version 1. The same app sent again
-/// gets the same answer.
-pub fn Registry.admit(mut r: Registry, bucket: Bucket, source: str) -> Answer needs { Outside } fails { StoreError, BadApp } {
+/// Admit an automaton that is new to the database and deploy it as version 1. The same one sent again gets the
+/// same answer.
+pub fn Engine.admit(mut e: Engine, source: str) -> Answer needs { Outside } {
     let start = std.sys.Clock.now()
     let admitted = match move temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) {
         .Ok(a) => a,
-        .Err(e) => return not_admitted(e),
+        .Err(why) => return not_admitted(why),
     }
     let admit_ms = ms_since(start)
-    let name: str = admitted.app.name.clone()
-    let hash: str = admitted.bundle_hash.clone()
-    let current = Current { app: name.clone(), version: 1, bundle_hash: hash.clone(), admit_ms, source: source.clone() }
-    if bucket.put_if_absent(current_key(name), std.bytes.of_str(std.json.encode(current)))? is .Some(etag) {
-        archive(bucket, current)?
-        let answer = deployed(admitted, admit_ms)
-        let _ = r.keep(Loaded { etag: etag.clone(), admitted, admit_ms })
-        return answer
+    e.deploy(admitted, admit_ms, source) catch { Turned { answer } => answer, why => e.answer_for(admitted.app.name, why) }
+}
+
+priv fn Engine.deploy(mut e: Engine, admitted: temper_admit.AdmittedApp, admit_ms: f64, source: str) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let name = admitted.app.name
+    if (try temper_sqldb.schema_ddl(admitted.app, e.stores.backend.dialect())) is .Err(why) { return no_tables(why) }
+    // Some disks take `Desk.db` and `desk.db` for one file, and a database may move to one.
+    for a in e.stores.all()? { if a.name != name && std.text.eq_ignore_ascii_case(a.name, name) { return Answer.refuse(409, "the automaton ${a.name} is here already, and its name differs from $name only in its capitals") } }
+    if e.stores.put(row_of(admitted, source, e.now()), .None)? {
+        e.keep(admitted)
+        return deployed(admitted, admit_ms)
     }
-    let .Some(i) = r.find(bucket, name)? else { return Answer.retry("the automaton is being deployed") }
-    let there = r.at(i)
-    if there.app.version == 1 && there.bundle_hash == hash { return deployed(there, r.apps[i].admit_ms) }
-    Answer.refuse(409, "the app $name is here already, at version ${there.app.version}. Change it with POST /apps/$name/evolve")
+    let i = e.load(name)?
+    let there = e.loaded[i].admitted
+    if there.app.version == 1 && there.bundle_hash == admitted.bundle_hash { return deployed(there, admit_ms) }
+    Answer.refuse(409, "the automaton $name is here already, at version ${there.app.version}. Change it with POST /automatons/$name/evolve")
+}
+
+priv fn row_of(a: temper_admit.AdmittedApp, source: str, now_ms: u64) -> temper_sqldb.Automaton {
+    temper_sqldb.Automaton { name: a.app.name.clone(), version: a.app.version, bundle_hash: a.bundle_hash.clone(), quint_source: source.clone(), admitted_at: now_ms.to_i64() }
+}
+
+/// Why an automaton that is admitted can't have tables.
+priv fn no_tables(why: temper_sqldb.SchemaError) -> Answer {
+    let error: str = match why {
+        .BadName { name, why: reason } => "`$name` can't be a table: $reason",
+        .BadInitial { record, field } => "the value `initial` gives `$field` of $record can't be written into a table",
+        .NotAdditive { errors } => std.text.join([evolve_error_text(v) for v in errors], "\n"),
+    }
+    Answer { status: 422, body: std.json.encode(NotAdmitted { code: "NoTables", error, issues: [], counterexample: .None }) }
 }
 
 /// Deploy a source as the version after `base`, if that is still the current one. Only a caller the
-/// app's own policy lets propose and deploy may.
-pub fn Registry.evolve(mut r: Registry, bucket: Bucket, name: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } fails { StoreError, BadApp } {
-    let .Some(i) = r.find(bucket, name)? else { return Answer.refuse(404, "there is no automaton `$name`") }
-    let app = r.apps[i].admitted.app
-    let ctx = caller.ctx(0, "")
-    if temper_policy.decide_app_change(app, .AppPropose, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
-    if temper_policy.decide_app_change(app, .AppDeploy, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
-    let start = std.sys.Clock.now()
-    let admitted = match move temper_admit.admit_evolution(app, source, base, temper_admit.AdmitConfig.default()) {
-        .Ok(a) => a,
-        .Err(e) => return not_admitted(e),
-    }
-    let admit_ms = ms_since(start)
-    if admitted.app.name != name { return Answer.refuse(422, "the source is of the app `${admitted.app.name}`, not of `$name`") }
-    let next = Current { app: name.clone(), version: admitted.app.version, bundle_hash: admitted.bundle_hash.clone(), admit_ms, source: source.clone() }
-    let old: str = r.apps[i].etag.clone()
-    match bucket.put_if_match(current_key(name), old, std.bytes.of_str(std.json.encode(next)))? {
-        .Stored { etag } => {
-            archive(bucket, next)?
-            let answer = deployed(admitted, admit_ms)
-            let _ = r.keep(Loaded { etag: etag.clone(), admitted, admit_ms })
-            answer
-        },
-        .Changed | .Missing => Answer.refuse(409, "StaleBaseVersion: another version of $name was deployed meanwhile"),
-    }
+/// automaton's own policy lets propose and deploy may.
+pub fn Engine.evolve(mut e: Engine, name: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } {
+    e.deploy_next(name, base, source, caller) catch { Turned { answer } => answer, why => e.answer_for(name, why) }
 }
 
-// ---- Retiring
+priv fn Engine.deploy_next(mut e: Engine, name: str, base: u64, source: str, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(name)?
+    let old = e.loaded[i].admitted.clone()
+    let ctx = caller.ctx(0, "")
+    if temper_policy.decide_app_change(old.app, .AppPropose, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
+    if temper_policy.decide_app_change(old.app, .AppDeploy, ctx) is .Deny { reason } { return Answer.refuse(403, reason) }
+    let start = std.sys.Clock.now()
+    let admitted = match move temper_admit.admit_evolution(old.app, source, base, temper_admit.AdmitConfig.default()) {
+        .Ok(a) => a,
+        .Err(why) => return not_admitted(why),
+    }
+    let admit_ms = ms_since(start)
+    if admitted.app.name != name { return Answer.refuse(422, "the source is of the automaton `${admitted.app.name}`, not of `$name`") }
+    if (try temper_sqldb.evolve_ddl(old.app, admitted.app, e.stores.backend.dialect())) is .Err(why) { return no_tables(why) }
+    if !e.stores.put(row_of(admitted, source, e.now()), .Some(old.app.version))? { return Answer.refuse(409, "StaleBaseVersion: another version of $name was deployed meanwhile") }
+    e.keep(admitted)
+    deployed(admitted, admit_ms)
+}
 
 @derive(std.Json)
 priv struct RetiredNow { ok: bool = true, app: str, version: u64, retired: bool = true }
 
-/// Retire an app with one conditional write, which every node reads before its next run of the app. Its
-/// source and records stay in the store.
-pub fn Registry.retire(mut r: Registry, bucket: Bucket, name: str, caller: Caller) -> Answer needs { Outside } fails { StoreError, BadApp } {
-    let .Some(i) = r.find(bucket, name)? else { return Answer.refuse(404, "there is no automaton `$name`") }
-    if temper_policy.decide_app_change(r.apps[i].admitted.app, .AppDelete, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
-    let moved_on = Answer.refuse(409, "another version of $name was deployed meanwhile")
-    let .Some(object) = bucket.get(current_key(name))? else { return moved_on }
+/// Retire an automaton for good: it takes no more requests on any node, its timers and effects end, and its name
+/// is not used again. Its source and records stay in the database.
+pub fn Engine.retire(mut e: Engine, name: str, caller: Caller) -> Answer needs { Outside } {
+    e.retire_now(name, caller) catch { Turned { answer } => answer, why => e.answer_for(name, why) }
+}
+
+priv fn Engine.retire_now(mut e: Engine, name: str, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(name)?
+    let version = e.loaded[i].admitted.app.version
+    if temper_policy.decide_app_change(e.loaded[i].admitted.app, .AppDelete, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
+    let .Some(row) = e.stores.find(name)? else { return no_automaton(name) }
+    row.deleted = true
     // The caller was judged by the policy of the version that is retired.
-    if object.etag != r.apps[i].etag { return moved_on }
-    let current: Current = std.json.decode_bytes(object.body) catch { std.json.Bad { .. } => fail BadApp { app: name.clone(), why: "it does not read back" } }
-    current.retired = true
-    let stored = bucket.put_if_match(current_key(name), object.etag, std.bytes.of_str(std.json.encode(current)))?
-    if !(stored is .Stored { .. }) { return moved_on }
-    let _ = r.apps.try_remove(i)
-    Answer { status: 200, body: std.json.encode(RetiredNow { app: name.clone(), version: current.version }) }
+    if !e.stores.put(row, .Some(version))? { return Answer.refuse(409, "another version of $name was deployed meanwhile") }
+    e.drop(name)
+    Answer { status: 200, body: std.json.encode(RetiredNow { app: name.clone(), version }) }
 }

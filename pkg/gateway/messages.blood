@@ -4,7 +4,7 @@
 /// EPHEMERAL and PONG. A MOVE or an EPHEMERAL that names no record is about the one in the socket's path.
 namespace temper_gateway
 
-/// Which record of the socket's app a message is about, if it says.
+/// Which record of the socket's automaton a message is about, if it says.
 @derive(Eq, Show)
 pub struct Target { pub record: str, pub id: str }
 

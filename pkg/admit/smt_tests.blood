@@ -176,7 +176,7 @@ test "a bug at one number is admitted by the walk and found by the solver" {
                 let model = model_of_rule(proofs, "never_oversold")
                 let seats = number_in(model, "input.seats")
                 assert seats == bad
-                // The app's own stepper agrees, on the row and the input the solver gave.
+                // The automaton's own stepper agrees, on the row and the input the solver gave.
                 let row = temper_ir.Row.new("Selling")
                 row.set("capacity", .VInt(number_in(model, "before.capacity")))
                 row.set("sold", .VInt(number_in(model, "before.sold")))
@@ -247,7 +247,7 @@ test "a proof never rests on a rule that isn't proved" {
 test "rules on options, callers and two rows are proved, and a clock that may go back is not" {
     provide { std.sys.Host } {
         // `owner_edits` reads two options and who calls. `time_runs_on` holds only if no move is made
-        // at an earlier time than the last, which the app says nowhere and the walk takes for granted.
+        // at an earlier time than the last, which the automaton says nowhere and the walk takes for granted.
         assert_verdicts(NOTES, "owner_edits:4 time_runs_on!edit locked_stays:3")
         let guarded = changed(NOTES, "    require(i.parts > 0,", "    require(c.now >= t.edited_at, \"Time runs on.\"),\n    require(i.parts > 0,")
         assert_verdicts(guarded, "owner_edits:4 time_runs_on:3 locked_stays:3")
@@ -499,7 +499,7 @@ test "a solver that doesn't run is a failure, never a proof" {
     }
 }
 
-test "a model is read back in the app's own words" {
+test "a model is read back in the automaton's own words" {
     let vars: Vec<SmtVar> = [
         SmtVar { symbol: "cur_status", label: "before.phase", names: ["Idle", "Halted"] }
         SmtVar { symbol: "in_cost", label: "input.cost", names: [] }

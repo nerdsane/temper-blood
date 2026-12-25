@@ -1,4 +1,4 @@
-/// Collections in JSON, and `dispatch_queue.qnt` served by whole nodes that share a store.
+/// Collections in JSON, and `dispatch_queue.qnt` served by whole nodes that share a database.
 namespace temper_serve
 
 priv fn dispatch_queue() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("fixtures/dispatch_queue.qnt")? }
@@ -8,20 +8,20 @@ priv fn queue(id: str) -> Place { Place { app: "dispatch_queue", record: "Queue"
 /// A worker acting for Rita.
 priv fn worker() -> Caller { Caller { person: .Some("rita"), agent: .Some("w1"), agent_kind: .Some("worker") } }
 
-priv fn work(mut e: Engine, id: str, name: str, inputs: str) -> Answer needs { Outside, std.sys.Clock.TestControl } {
-    ask(mut e, queue(id), .Move { caller: worker(), move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
+priv fn work(mut e: Engine, id: str, name: str, inputs: str) -> Answer needs { Outside } {
+    e.ask(queue(id), .Move { caller: worker(), move_name: name.clone(), req_id: .None, inputs: inputs.clone() })
 }
 
 /// `text` read as a value of type `ty`.
 priv fn read_as(text: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
     let read = try std.json.Doc.parse(text)
     let .Ok(doc) = read else { return .None }
-    value_from(doc.root(), ty)
+    temper_sqldb.json_value(doc.root(), ty)
 }
 
 /// `v` is written as `text`, and `text` is read back as `v`.
 priv fn assert_round_trip(v: temper_ir.Value, ty: temper_ir.FieldType, text: str) needs { std.test.Asserts } {
-    std.test.assert_eq("json", value_json(v), text)
+    std.test.assert_eq("json", temper_sqldb.value_json(v), text)
     std.test.assert_eq("read back from $text", read_as(text, ty) == .Some(v.clone()), true)
 }
 
@@ -70,13 +70,12 @@ test "a queue keeps its list, set and map on disk, and another node goes on with
         let kept: Vec<str> = ["\"pending\":[\"a\"]", "\"workers\":[\"w1\",\"w2\"]", "\"load\":{\"w1\":1,\"w2\":0}", "\"last_job\":\"z\"", "\"queued\":1", "\"running\":1"]
         assert has(look(mut a, queue("q")), kept)
 
-        // From here nothing runs on `a`. `b` reads the row from the store, and the lease from its timer.
-        for _ in 0..20 { if ask(mut b, queue("q"), .Read { caller: owner() }).status != 200 { pass(mut b, 500) } }
+        // From here nothing runs on `a`. `b` reads the row, and the job's lease ends by its timer there.
         assert has(look(mut b, queue("q")), ["\"node\":\"b\"", "\"status\":\"Open\"", "\"pending_timers\":1"])
         assert has(look(mut b, queue("q")), kept)
         pass(mut b, 31_000)
         assert has(look(mut b, queue("q")), ["\"status\":\"Stalled\"", "\"running\":0", "\"workers\":[]", "\"load\":{}", "\"pending\":[\"a\"]"])
-        let log = ask(mut b, queue("q"), .Events { caller: owner() }).body
+        let log = b.ask(queue("q"), .Events { caller: owner() }).body
         assert has(log, ["\"chain_valid\":true", "\"move\":\"expire\"", "\"cause\":\"timer\""])
         assert make(mut b, queue("q"), "recover", "", "{}").status == 200
         assert b.take_troubles().is_empty()
@@ -91,10 +90,10 @@ test "a queue shows a worker its own fields, and is closed by its owner alone" {
         defer Engine.close(move a)
         assert a.admit(source).status == 200
         assert make(mut a, queue("q"), "open", "", "{\"title\":\"builds\",\"capacity\":3}").status == 200
-        let seen = ask(mut a, queue("q"), .Read { caller: worker() })
+        let seen = a.ask(queue("q"), .Read { caller: worker() })
         assert seen.status == 200 && has(seen.body, ["\"pending\":[]", "\"load\":{}"]) && !seen.body.contains("builds")
         let sam = Caller { person: .Some("sam") }
-        assert ask(mut a, queue("q"), .Move { caller: sam, move_name: "close", req_id: .None, inputs: "{}" }).status == 403
+        assert a.ask(queue("q"), .Move { caller: sam, move_name: "close", req_id: .None, inputs: "{}" }).status == 403
         assert make(mut a, queue("q"), "close", "", "{}").status == 200
     }
 }
@@ -107,9 +106,9 @@ test "a move that needs a person says so to an agent that acts for none" {
         defer Engine.close(move a)
         assert a.admit(source).status == 200
         let stray = Caller { agent: .Some("a1"), roles: ["owner"] }
-        let answer = ask(mut a, queue("q"), .Move { caller: stray, move_name: "open", req_id: .None, inputs: "{\"title\":\"t\",\"capacity\":1}" })
+        let answer = a.ask(queue("q"), .Move { caller: stray, move_name: "open", req_id: .None, inputs: "{\"title\":\"t\",\"capacity\":1}" })
         assert answer.status == 400 && has(answer.body, ["`open` needs a person behind the call"])
-        assert ask(mut a, queue("q"), .Read { caller: owner() }).status == 404
+        assert a.ask(queue("q"), .Read { caller: owner() }).status == 404
     }
 }
 

@@ -2,8 +2,8 @@ namespace temper_ir
 
 // ---- The bundle's digest
 
-/// The digest of what an app says, in 32 hex digits. `version` is left out: it counts deploys of
-/// the app, and the same bundle proposed again is the same bundle.
+/// The digest of what an automaton says, in 32 hex digits. `version` is left out: it counts deploys of
+/// the automaton, and the same bundle proposed again is the same bundle.
 ///
 /// The order of things looked up by name or held as a set (records, fields, statuses, moves,
 /// updates, rules, statements) doesn't change it, nor does the order an `ExprPool` was filled in.
@@ -28,7 +28,7 @@ pub fn bundle_hash(app: AppIr) -> str {
 /// Something looked up by name, digested.
 priv struct Named { priv name: str, priv digest: str }
 
-/// Things looked up by name. Those that share one, which no valid app has, keep their order.
+/// Things looked up by name. Those that share one, which no valid automaton has, keep their order.
 priv fn put_named(mut c: Canon, move items: Vec<Named>) {
     items.sort_by { a, b => a.name.cmp(b.name) }
     put_list(mut c, [i.digest.clone() for i in items])
@@ -542,7 +542,7 @@ priv fn change_word(k: AppChangeKind) -> str {
 pub enum EvolveError {
     /// Another version was deployed after the one this proposal was written on.
     StaleBaseVersion { expected: u64, current: u64 },
-    /// Stored records would be of a type the app no longer declares.
+    /// Stored records would be of a type the automaton no longer declares.
     RemovedRecord { record: str },
     RemovedStatus { record: str, status: str },
     IncompatibleFieldType { record: str, field: str, was: FieldType, now: FieldType },

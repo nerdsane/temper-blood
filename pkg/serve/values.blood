@@ -1,8 +1,4 @@
-/// Rows and inputs as JSON, read back by the types the app declares.
-///
-/// A stored row holds each field by name, so a record written under one version of an app reads
-/// back under the next: a field that is gone is left behind, and an added one takes the value the
-/// record type's `initial` gives it.
+/// A move's inputs from JSON, by the types the automaton declares, and JSON put together from parts.
 namespace temper_serve
 
 /// A JSON object of members that are JSON already.
@@ -19,122 +15,8 @@ priv fn object(members: Vec<(str, str)>) -> str {
     out.to_str() ?? "{}"
 }
 
-/// A value as JSON. An id, a user and a status are texts, and a time is its milliseconds. A list and
-/// a set are arrays. A map is an object if its keys are texts, and else an array of `[key, value]`.
-/// A case of a sum type is its name, or `{"<name>": <what it carries>}`.
-pub fn value_json(v: temper_ir.Value) -> str {
-    match v {
-        .VInt(n) | .VTime(n) => "$n",
-        .VBool(b) => "$b",
-        .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => std.json.encode(s),
-        .VNone => "null",
-        .VSome(held) => value_json(held),
-        .VList(items) | .VSet(items) => array([value_json(x) for x in items]),
-        .VMap(entries) => {
-            let named: Vec<(str, str)> = []
-            for e in entries {
-                let .Some(key) = key_text(e.0) else {
-                    return array([array([value_json(p.0), value_json(p.1)]) for p in entries])
-                }
-                named.push((key, value_json(e.1)))
-            }
-            object(named)
-        },
-        .VSum { tag, payload } => match payload {
-            .Some(held) => object([(tag.clone(), value_json(held))]),
-            .None => std.json.encode(tag),
-        },
-    }
-}
-
-/// The text a map's key is in JSON, if it is one.
-priv fn key_text(v: temper_ir.Value) -> Option<str> {
-    match v {
-        .VStr(s) | .VStatus(s) | .VId(s) | .VUser(s) => .Some(s.clone()),
-        .VSum { tag, payload } if payload.is_none() => .Some(tag.clone()),
-        _ => .None,
-    }
-}
-
-/// The case `tag` of a sum type that carries nothing.
-priv fn bare_case(cases: Vec<temper_ir.SumCase>, tag: str) -> Option<temper_ir.Value> {
-    if !cases.any({ c => c.tag == tag && c.payload.is_none() }) { return .None }
-    .Some(.VSum { tag: tag.clone(), payload: .None })
-}
-
-/// A map's key of type `ty`, from a member's name.
-priv fn key_from(name: str, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
-    match ty {
-        .TStr => .Some(.VStr(name.clone())),
-        .TStatus => .Some(.VStatus(name.clone())),
-        .TId(_) => .Some(.VId(name.clone())),
-        .TUser => .Some(.VUser(name.clone())),
-        .TSum { cases, .. } => bare_case(cases, name),
-        _ => .None,
-    }
-}
-
 /// A JSON array of items that are JSON already.
 priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
-
-/// What a JSON value means for a field of type `ty`, or `.None` if it can't be one.
-pub fn value_from(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<temper_ir.Value> {
-    match ty {
-        .TInt | .TMillis => .Some(.VInt(n.as_i64()?)),
-        .TTime => .Some(.VTime(n.as_i64()?)),
-        .TBool => .Some(.VBool(n.as_bool()?)),
-        .TStr => .Some(.VStr(n.as_str()?)),
-        .TStatus => .Some(.VStatus(n.as_str()?)),
-        .TId(_) => .Some(.VId(n.as_str()?)),
-        .TUser => .Some(.VUser(n.as_str()?)),
-        .TOpt(inner) => if n.is_null() { .Some(.VNone) } else { .Some(.VSome(value_from(n, inner)?)) },
-        .TList(item) => .Some(.VList(items_from(n, item)?)),
-        .TSet(item) => .Some(temper_ir.Value.set(items_from(n, item)?)),
-        .TMap(key, val) => map_from(n, key, val),
-        .TSum { cases, .. } => case_from(n, cases),
-    }
-}
-
-/// A case from its name, or from an object with that one member.
-priv fn case_from(n: std.json.DocNode, cases: Vec<temper_ir.SumCase>) -> Option<temper_ir.Value> {
-    if n.as_str() is .Some(tag) { return bare_case(cases, tag) }
-    if !n.is_object() || n.len() != 1 { return .None }
-    let members = n.fields()
-    let member = members.next(n)?
-    let tag = member.key_str()
-    for c in cases {
-        if c.tag == tag && c.payload is .Some(inner) { return .Some(.VSum { tag, payload: .Some(value_from(member.value, inner)?) }) }
-    }
-    .None
-}
-
-priv fn items_from(n: std.json.DocNode, ty: temper_ir.FieldType) -> Option<Vec<temper_ir.Value>> {
-    if !n.is_array() { return .None }
-    let items: Vec<temper_ir.Value> = []
-    let elems = n.elems()
-    while elems.next(n) is .Some(e) { items.push(value_from(e, ty)?) }
-    .Some(items)
-}
-
-/// A map from an object or from an array of `[key, value]`. One that gives a key twice is refused: a
-/// caller who does that can't have meant both.
-priv fn map_from(n: std.json.DocNode, key: temper_ir.FieldType, val: temper_ir.FieldType) -> Option<temper_ir.Value> {
-    let entries: Vec<(temper_ir.Value, temper_ir.Value)> = []
-    if n.is_object() {
-        let members = n.fields()
-        while members.next(n) is .Some(m) { entries.push((key_from(m.key_str(), key)?, value_from(m.value, val)?)) }
-    } else {
-        if !n.is_array() { return .None }
-        let pairs = n.elems()
-        while pairs.next(n) is .Some(pair) {
-            if !pair.is_array() || pair.len() != 2 { return .None }
-            entries.push((value_from(pair.at(0)?, key)?, value_from(pair.at(1)?, val)?))
-        }
-    }
-    let count = entries.len()
-    let made = temper_ir.Value.map(entries)
-    if made is .VMap(kept) && kept.len() == count { .Some(made) } else { .None }
-}
 
 /// What a caller is told a field should be.
 priv fn type_words(ty: temper_ir.FieldType) -> str {
@@ -159,7 +41,7 @@ priv fn type_words(ty: temper_ir.FieldType) -> str {
 }
 
 pub fn inputs_json(inputs: Vec<temper_ir.FieldVal>) -> str {
-    object([(v.name.clone(), value_json(v.value)) for v in inputs])
+    object([(v.name.clone(), temper_sqldb.value_json(v.value)) for v in inputs])
 }
 
 /// The inputs `mv` takes, read from a JSON object. With `strict`, a member it doesn't take is
@@ -176,7 +58,7 @@ pub fn inputs_for(mv: temper_ir.MoveIr, text: str, strict: bool) -> Vec<temper_i
             if strict { fail bad_input("`${mv.name}` takes no `$name`", name) }
             continue
         }
-        let .Some(value) = value_from(member.value, mv.inputs[at].ty) else {
+        let .Some(value) = temper_sqldb.json_value(member.value, mv.inputs[at].ty) else {
             fail bad_input("`$name` should be ${type_words(mv.inputs[at].ty)}", name)
         }
         if inputs.any({ v => v.name == name }) { fail bad_input("`$name` is given twice", name) }
@@ -193,47 +75,12 @@ pub fn inputs_for(mv: temper_ir.MoveIr, text: str, strict: bool) -> Vec<temper_i
 /// `names` is the input that is wrong, if it is one.
 priv fn bad_input(reason: str, names: str = "") -> Refusal { Refusal { status: 400, reason: reason.clone(), names: names.clone() } }
 
-// ---- Rows
-
-@derive(std.Json)
-priv struct SavedRow { status: str, @std.Json(raw) fields: str }
-
-/// A whole row, as a record's actor stores it.
-pub fn row_json(row: temper_ir.Row) -> str {
-    let fields = [(f.name.clone(), value_json(f.value)) for f in row.fields_view()]
-    std.json.encode(SavedRow { status: row.status.clone(), fields: object(fields) })
-}
-
-/// A stored row as a row of `rec`. With `fill`, a field added since it was stored takes its
-/// initial value. Without it, as for a log's old rows, the field stays absent.
-pub fn row_from(rec: temper_ir.RecordIr, text: str, fill: bool) -> temper_ir.Row fails { BadActor } {
-    let saved: SavedRow = std.json.decode(text) catch { std.json.Bad { .. } => fail BadActor { row: "record" } }
-    let doc = std.json.Doc.parse(saved.fields) catch { std.json.Bad { .. } => fail BadActor { row: "record" } }
-    let row = temper_ir.Row.new(saved.status)
-    for f in rec.fields {
-        if doc.root().get(f.name) is .Some(n) {
-            let .Some(value) = value_from(n, f.ty) else { fail BadActor { row: "record" } }
-            row.set(f.name, value)
-        } else if fill {
-            // Admission refused any version that adds a field without one.
-            let .Some(initial) = rec.initial_row else { fail BadActor { row: "record" } }
-            let .Some(value) = initial.get(f.name) else { fail BadActor { row: "record" } }
-            row.set(f.name, value.to_owned())
-        }
+priv fn cause_text(c: temper_ir.Cause) -> str {
+    match c {
+        .ByRequest => "request",
+        .ByTimer => "timer",
+        .ByIntent => "intent",
+        .ByMessage => "message",
+        .ByEffectAnswer => "effect_answer",
     }
-    row
-}
-
-/// The fields of `row` in `allowed`, as the app declares them: its status under the name of the
-/// status field, and the others under their own.
-priv fn shown_row(rec: temper_ir.RecordIr, row: temper_ir.Row, allowed: Vec<str>) -> str {
-    let members: Vec<(str, str)> = []
-    for name in allowed {
-        if name == rec.status_field {
-            members.push((name.clone(), std.json.encode(row.status)))
-        } else if row.get(name) is .Some(value) {
-            members.push((name.clone(), value_json(value)))
-        }
-    }
-    object(members)
 }

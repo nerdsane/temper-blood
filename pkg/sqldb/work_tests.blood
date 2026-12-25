@@ -1,0 +1,245 @@
+/// What an automaton does by itself, and the registry, with two stores on one database as two servers have.
+/// The stories run on SQLite files, on the server of `pg_tests.blood`, and on a real Postgres if there is one.
+namespace temper_sqldb
+
+priv fn create_probe() -> Vec<temper_ir.FieldVal> { [words_in("title", "disk"), input("budget", .VInt(10)), input("max_retries", .VInt(1))] }
+
+/// `found` as a word: what a timer or an answer came to.
+priv fn came(found: Option<Worked>) -> str {
+    let .Some(w) = found else { return "nothing" }
+    "${if w.made { "made" } else { "not made" }}${if w.notes.is_empty() { "" } else { ": ${std.text.join(w.notes, "; ")}" }}"
+}
+
+test "a timer fires once, whichever store finds it, and is gone if its move is refused" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/watchloop.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let one = SqliteAppStore.open(dir.path(), app)?
+        defer one.close()
+        let other = SqliteAppStore.open(dir.path(), app)?
+        defer other.close()
+        let _ = one.apply_move("Probe", "p1", "create", create_probe(), owner(1_000), .None)?
+        let due = other.agenda(10)?.timers
+        assert [(t.name(), t.fires.clone(), t.due_ms) for t in due] == [("poll_cycle", "tick_check", 6_000)]
+        assert one.waiting("Probe", "p1")? == Waiting { timers: due.clone(), effects: 0 }
+
+        assert came(one.fire_timer(due[0], 5_999)?) == "nothing"
+        assert came(one.fire_timer(due[0], 6_000)?) == "made"
+        assert came(other.fire_timer(due[0], 6_000)?) == "nothing"
+        assert look(mut one, "SELECT principal, cause, now_ms FROM __events WHERE seq = 2")? == ["person:mira|timer|6000"]
+        assert [t.name() for t in other.waiting("Probe", "p1")?.timers] == ["check_timeout"]
+
+        // Halted by hand, its poll timer is put back as if it had never been cancelled.
+        let _ = one.apply_move("Probe", "p1", "halt", [], owner(7_000), .None)?
+        let _ = one.db.exec("INSERT INTO __timers VALUES ('Probe', 'p1', 'timer/poll_cycle', 'tick_check', 8000, '{}', NULL)")?
+        let stray = one.agenda(10)?.timers
+        assert came(one.fire_timer(stray[0], 9_000)?) == "not made: Probe p1: `tick_check` by timer was refused: `tick_check` starts from Idle, and this Probe is Halted"
+        assert one.agenda(10)? == Agenda { timers: [], kinds: [.CallOutside] }
+    }
+}
+
+/// Claim a call from two stores, and answer it from both.
+priv fn told_of(e: Effect) -> str { "${e.record} ${e.id} ${e.seq}.${e.n} ${std.text.show(e.kind)} ${e.target} again=${e.again}" }
+
+test "one store claims an effect at a time, and its first answer is the one that counts" {
+    provide { std.sys.Host } {
+        let app = parsed(source("fixtures/watchloop.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let one = SqliteAppStore.open(dir.path(), app)?
+        defer one.close()
+        let other = SqliteAppStore.open(dir.path(), app)?
+        defer other.close()
+        let _ = one.apply_move("Probe", "p1", "create", create_probe(), owner(1_000), .None)?
+        let _ = one.fire_timer(one.agenda(1)?.timers[0], 6_000)?
+
+        assert one.claim_outbox([.RunModule, .SendToApp], 9, 6_000, 500)?.is_empty()
+        let first = one.claim_outbox([.CallOutside], 9, 6_000, 500)?
+        assert [told_of(e) for e in first] == ["Probe p1 2.0 EffectKind.CallOutside target_health again=false"]
+        assert first[0].inputs == "{\"body\":\"\",\"method\":\"GET\",\"path\":\"/health\"}" || first[0].inputs == "{\"method\":\"GET\",\"path\":\"/health\",\"body\":\"\"}"
+        assert first[0].paths.applied == ["check_ok"]
+        assert other.claim_outbox([.CallOutside], 9, 6_499, 500)?.is_empty()
+        let second = other.claim_outbox([.CallOutside], 9, 6_500, 500)?
+        assert [told_of(e) for e in second] == ["Probe p1 2.0 EffectKind.CallOutside target_health again=true"]
+
+        let fine: Vec<(str, Vec<temper_ir.FieldVal>)> = [("check_ok", [input("score", .VInt(90)), input("cost", .VInt(2))])]
+        assert came(other.complete_outbox(second[0], fine, 7_000)?) == "made"
+        assert came(one.complete_outbox(first[0], fine, 7_000)?) == "nothing"
+        assert look(mut one, "SELECT phase, spent FROM \"Probe\"")? == ["Idle|2"]
+        assert look(mut one, "SELECT cause, principal FROM __events WHERE seq = 3")? == ["effect_answer|person:mira"]
+        assert one.agenda(5)?.kinds.is_empty()
+        assert [("${h.seq} ${h.move_name} ${h.row.status}") for h in other.moves_since(6_000)?] == ["2 tick_check Checking", "3 check_ok Idle"]
+    }
+}
+
+test "a message left for later is carried out, and its sender goes on" {
+    provide { std.sys.Host } {
+        let app = parsed(source("pkg/parse/testdata/arena.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let mira = person("mira", 1_000, [])
+        let _ = s.apply_move("Match", "m1", "open", [words_in("name", "Final"), input("hall", .VId("h"))], mira, .None)?
+        let _ = s.apply_move("Match", "m1", "start", [], mira, .None)?
+        // As if `start` had set off so much before it that its message had to wait.
+        let _ = s.db.exec("INSERT INTO __outbox SELECT 'Match', 'm1', 2, 7, 'send_to_record', '', 'Hall', 'h', 'tidy', '{}', '{\"applied\":[\"win\",\"pass_turn\"],\"failed\":[],\"unknown\":[],\"refused\":[]}', caller, 2, 'pending', '', 0 FROM __timers")?
+        let left = s.claim_outbox([.SendToRecord], 1, 5_000, 0)?
+        assert came(s.carry_out(left[0], 5_000)?) == "made"
+        assert came(s.carry_out(left[0], 5_000)?) == "nothing"
+        assert look(mut s, "SELECT record, move_name, cause, principal FROM __events WHERE now_ms = 5000 ORDER BY rowid")? == ["Hall|tidy|message|person:mira", "Match|pass_turn|effect_answer|person:mira"]
+        assert look(mut s, "SELECT COUNT(*) FROM __outbox")? == ["0"]
+    }
+}
+
+// ---- The registry
+
+priv fn automaton(name: str, version: u64, deleted: bool = false) -> Automaton { Automaton { name: name.clone(), version, bundle_hash: "b$version", quint_source: "module $name { 'é' }", admitted_at: 10, deleted } }
+
+priv fn briefly(all: Vec<Automaton>) -> str { std.text.join(["${a.name}@${a.version}${if a.deleted { " deleted" } else { "" }}${a.quint_source}" for a in all], ", ") }
+
+test "two nodes on one directory share a registry, and only one wins a version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let one = SqliteRegistry.open(dir.path())?
+        defer one.close()
+        let other = SqliteRegistry.open(dir.path())?
+        defer other.close()
+        assert one.find("desk")? == .None
+        assert !one.put(automaton("desk", 2), .Some(1))?
+        assert one.put(automaton("desk", 1), .None)?
+        assert !other.put(automaton("desk", 1), .None)?
+        assert other.find("desk")? == .Some(automaton("desk", 1))
+        assert other.standing("desk")? == .Some(Automaton { quint_source: "", ..automaton("desk", 1) })
+        assert other.standing("arena")? == .None
+        assert other.put(automaton("desk", 2), .Some(1))?
+        assert !one.put(automaton("desk", 2), .Some(1))?
+        assert one.put(automaton("arena", 1), .None)?
+        assert briefly(one.list()?) == "arena@1, desk@2"
+        assert one.put(automaton("desk", 2, true), .Some(2))?
+        // It is gone for good.
+        assert !other.put(automaton("desk", 1), .None)?
+        assert !other.put(automaton("desk", 3), .Some(2))?
+        assert briefly(other.list()?) == "arena@1, desk@2 deleted"
+        assert (try schema_ddl(temper_ir.AppIr.new("_Registry", "", 1), .Sqlite)) is .Err(.BadName { .. })
+    }
+}
+
+// ---- In Postgres
+
+/// A registry and two stores of the watchdog on one server, and what each gets of the same work.
+priv fn shared_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs { Dial } fails { StoreError } {
+    let said: Vec<str> = []
+    {
+        let conn = pg.connect(config) catch { why => fail StoreError.Postgres(why) }
+        let r = PgRegistry.open(move conn)?
+        defer r.close()
+        said.push("${r.put(automaton(app.name, 1), .None)?} ${r.put(automaton(app.name, 1), .None)?} ${r.put(automaton(app.name, 2), .Some(1))?} ${r.put(automaton(app.name, 3), .Some(1))?}")
+        said.push("${r.find(app.name)? == .Some(automaton(app.name, 2))} ${r.standing(app.name)? == .Some(Automaton { quint_source: "", ..automaton(app.name, 2) })} ${briefly([a.clone() for a in r.list()? if a.name == app.name])}")
+        let _ = r.put(automaton(app.name, 2, true), .Some(2))?
+        said.push("${r.find(app.name)?.is_some()} ${r.put(automaton(app.name, 3), .Some(2))?}")
+    }
+    let one = dial(config, app)?
+    defer one.close()
+    let other = dial(config, app)?
+    defer other.close()
+    let _ = one.apply_move("Probe", "p1", "create", create_probe(), owner(1_000), .None)?
+    let due = other.agenda(10)?.timers
+    said.push("${came(one.fire_timer(due[0], 6_000)?)}, ${came(other.fire_timer(due[0], 6_000)?)}")
+    let mine = one.claim_outbox([.CallOutside], 9, 6_000, 500)?
+    said.push("${told_of(mine[0])}, ${other.claim_outbox([.CallOutside], 9, 6_100, 500)?.len()}")
+    let waits = other.waiting("Probe", "p1")?
+    said.push("${waits.timers.len()} ${waits.effects}")
+    let ok: Vec<(str, Vec<temper_ir.FieldVal>)> = [("check_ok", [input("score", .VInt(90)), input("cost", .VInt(2))])]
+    said.push("${came(one.complete_outbox(mine[0], ok, 7_000)?)}, ${came(other.complete_outbox(mine[0], ok, 7_000)?)}")
+    said.push(std.text.join(["${h.seq} ${h.move_name} ${h.row.status}" for h in other.moves_since(6_000)?], ", "))
+    said
+}
+
+priv fn shared_told(name: str) -> str {
+    "true false true false\ntrue true $name@2\ntrue false\nmade, nothing\nProbe p1 2.0 EffectKind.CallOutside target_health again=false, 0\n1 1\nmade, nothing\n2 tick_check Checking, 3 check_ok Idle"
+}
+
+test "two stores in Postgres share the work, and skip what the other has locked" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("fixtures/watchloop.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE first (id INTEGER)")?
+        }
+        let (got, log) = scope {
+            let one = fork { be_postgres(door, file, [], 2) }
+            let other = fork { be_postgres(door, file, [], 2) }
+            let got = match (try shared_story(config, app)) { .Ok(said) => std.text.join(said, "\n"), .Err(why) => std.text.show(why) }
+            // One of the two still waits for its second client.
+            if (try pg.connect(config)) is .Ok(last) { last.close() }
+            let log = std.tasks.Task.join_ok(move one)
+            log.append_move(std.tasks.Task.join_ok(move other))
+            (got, log)
+        }
+        assert std.text.join([line.clone() for line in log if line.starts_with("refused")], "\n") == ""
+        assert got == shared_told("watchloop")
+        assert log.any({ line => line.contains("\"public\".\"__temper_automatons\"") })
+        let claims = [line.clone() for line in only_sql(log) if line.contains("\"claimed_ms\" <=")]
+        assert claims.len() == 2 && claims[0].ends_with("LIMIT $$3 FOR UPDATE SKIP LOCKED")
+    }
+}
+
+/// Fire every timer and claim every call that comes up, and give how many of each this store got.
+priv fn work_there(config: pg.Config, app: temper_ir.AppIr) -> (u64, u64) needs { Dial } fails { StoreError } {
+    let s = dial(config, app)?
+    defer s.close()
+    let fired: u64 = 0
+    let claimed: u64 = 0
+    loop {
+        let todo = s.agenda(5)?
+        let due = [t.clone() for t in todo.timers if t.due_ms <= 6_000]
+        for t in due { if s.fire_timer(t, 6_000)?.is_some() { fired += 1 } }
+        let mine = s.claim_outbox([.CallOutside], 3, 6_000, 60_000)?
+        claimed += mine.len()
+        if due.is_empty() && mine.is_empty() { return (fired, claimed) }
+    }
+}
+
+test "on a real Postgres no timer fires twice and no call is claimed twice" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        let text = source("fixtures/watchloop.qnt")?
+        let app = parsed(text.replace("module watchloop", "module watchloop_shared"))
+        clear(config, app.name)?
+        {
+            let conn = pg.connect(config)?
+            defer conn.close()
+            let _ = conn.simple_query("${create_registry(.Postgres)}; DELETE FROM ${registry_table(.Postgres)} WHERE name = 'watchloop_shared'")?
+        }
+        assert std.text.join(shared_story(config, app)?, "\n") == shared_told("watchloop_shared")
+        clear(config, app.name)?
+        {
+            let s = dial(config, app)?
+            defer s.close()
+            for i in 0..60 { let _ = s.apply_move("Probe", "p$i", "create", create_probe(), owner(1_000), .None)? }
+        }
+        let got = scope {
+            let a = fork { try work_there(config, app) }
+            let b = fork { try work_there(config, app) }
+            let c = fork { try work_there(config, app) }
+            [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)].to_vec()
+        }
+        let sum: (u64, u64) = (0, 0)
+        for each in got {
+            let mine = each.clone().ok() ?? (0, 0)
+            sum = (sum.0 + mine.0, sum.1 + mine.1)
+        }
+        assert sum == (60, 60)
+        clear(config, app.name)?
+    }
+}

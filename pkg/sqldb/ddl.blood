@@ -1,5 +1,5 @@
-/// An app's tables, from its IR. Every record type gets a table of its own with a column for each
-/// field, and the app gets one set of tables for its events, timers, effects and requests.
+/// An automaton's tables, from its IR. Every record type gets a table of its own with a column for each
+/// field, and the automaton gets one set of tables for its events, timers, effects and requests.
 ///
 /// Nothing here runs a statement. A name goes into SQL only through `quoted`, after `check_app` found it
 /// to be a plain identifier. A value never does, except the initial value of an added column, which no
@@ -9,7 +9,7 @@ namespace temper_sqldb
 @derive(Copy, Eq, Show)
 pub enum Dialect { Sqlite, Postgres }
 
-/// Why an app can't have tables, or can't have these in place of the ones it has.
+/// Why an automaton can't have tables, or can't have these in place of the ones it has.
 @derive(Eq, Show)
 pub enum SchemaError {
     BadName { name: str, why: str },
@@ -47,7 +47,7 @@ priv fn quoted(name: str, dialect: Dialect) -> str {
 
 priv fn schema_name(app_name: str) -> str { quoted("app_$app_name", .Postgres) }
 
-/// A table of the app. In SQLite the app has a file to itself, and in Postgres a schema.
+/// A table of the automaton. In SQLite the automaton has a file to itself, and in Postgres a schema.
 priv fn table_name(app_name: str, name: str, dialect: Dialect) -> str {
     match dialect {
         .Sqlite => quoted(name, dialect),
@@ -68,9 +68,11 @@ priv fn column(field: str, dialect: Dialect) -> str { quoted(column_name(field),
 /// `<Record>.<field>` has a dot, so it is never a table's name, and never two fields' either.
 priv fn index_name(record: str, field: str) -> str { "$record.${column_name(field)}" }
 
-/// Refuse an app with a name that isn't an identifier, or with two that a database takes for one.
+/// Refuse an automaton with a name that isn't an identifier, or with two that a database takes for one.
 priv fn check_app(app: temper_ir.AppIr, dialect: Dialect) fails { SchemaError } {
-    if !is_plain(app.name) { fail .BadName { name: app.name.clone(), why: "an app's name should be letters, digits and _" } }
+    if !is_plain(app.name) { fail .BadName { name: app.name.clone(), why: "an automaton's name should be letters, digits and _" } }
+    // The registry has the file `_registry.db` beside the automatons' own.
+    if std.text.ascii_lower_str(app.name) == REGISTRY_FILE { fail .BadName { name: app.name.clone(), why: "the registry has this name" } }
     let tables: Vec<str> = []
     for r in app.records {
         if !is_plain(r.name) { fail .BadName { name: r.name.clone(), why: "a record type's name should be letters, digits and _" } }
@@ -187,7 +189,7 @@ priv fn create_record(app: temper_ir.AppIr, r: temper_ir.RecordIr, dialect: Dial
     made
 }
 
-/// The app's version, and what its tables hold.
+/// The automaton's version, and what its tables hold.
 priv fn create_meta(app_name: str, dialect: Dialect) -> str {
     "CREATE TABLE IF NOT EXISTS ${table_name(app_name, "__meta", dialect)} (\n  \"key\" ${words(dialect, " PRIMARY KEY")},\n  \"value\" ${words(dialect, " NOT NULL")}\n)"
 }
@@ -210,7 +212,7 @@ priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, 
     "CREATE TABLE IF NOT EXISTS ${table_name(app_name, name, dialect)} (\n  ${std.text.join(lines, ",\n  ")}\n)"
 }
 
-/// The tables every app has.
+/// The tables every automaton has.
 priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
     let of_record = "\"record\", \"record_id\""
     [
@@ -219,6 +221,7 @@ priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
             ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("prev_hash", .Text), ("event_hash", .Text), ("move_name", .Text),
             ("from_status", .MaybeText), ("to_status", .Text), ("principal", .Text), ("cause", .Text), ("now_ms", .Whole), ("row", .Json),
         ], "$of_record, \"seq\"", dialect),
+        "CREATE INDEX IF NOT EXISTS \"__events.now_ms\" ON ${table_name(app_name, "__events", dialect)} (\"now_ms\")",
         own_table(app_name, "__timers", [
             ("record", .Text), ("record_id", .Text), ("name", .Text), ("fires", .Text), ("due_ms", .Whole), ("inputs", .Json), ("caller", .Json),
         ], "$of_record, \"name\"", dialect),
@@ -226,7 +229,7 @@ priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
         own_table(app_name, "__outbox", [
             ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("n", .Whole), ("kind", .Text), ("target", .Text), ("target_record", .Text),
             ("target_id", .Text), ("move_name", .Text), ("inputs", .Json), ("paths", .Json), ("caller", .Json), ("created_ms", .Whole), ("state", .Text),
-            ("reason", .Text),
+            ("reason", .Text), ("claimed_ms", .Whole),
         ], "$of_record, \"seq\", \"n\"", dialect),
         "CREATE INDEX IF NOT EXISTS \"__outbox.state\" ON ${table_name(app_name, "__outbox", dialect)} (\"state\", \"created_ms\")",
         own_table(app_name, "__idempotency", [
@@ -235,7 +238,7 @@ priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
     ]
 }
 
-/// Every statement that a new app's database needs. All of them can be run again.
+/// Every statement that a new automaton's database needs. All of them can be run again.
 pub fn schema_ddl(app: temper_ir.AppIr, dialect: Dialect) -> Vec<str> fails { SchemaError } {
     check_app(app, dialect)?
     let made: Vec<str> = []

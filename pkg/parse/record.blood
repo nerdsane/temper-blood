@@ -180,7 +180,7 @@ priv fn statuses_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> Vec<s
     statuses
 }
 
-/// Reads `{ quint: "add", wire: "Add" }`: what callers outside the app call the move `add`.
+/// Reads `{ quint: "add", wire: "Add" }`: what callers outside the automaton call the move `add`.
 priv fn name_for_callers(file: File, mut record: temper_ir.RecordIr, id: NodeId) fails { ParseError } {
     let entries = settings(file, id, "a wire name", ["quint", "wire"])?
     let name = move_at(file, record, need(file, id, entries, "quint")?)?
