@@ -1,0 +1,31 @@
+/// What was proved of an automaton, written down, so that the walk is not taken again wherever the automaton is read
+/// back.
+///
+/// Whoever reads it back trusts whoever can write to the place it was kept in: the proof can't be told from one that
+/// somebody made up. All that doesn't take a walk is checked again: that the source is the one that was
+/// proved, and its policy and its types.
+namespace temper_admit
+
+/// `checker` is the version of this package that did the proving. Another one may ask for more, so it proves again.
+@derive(std.Json)
+priv struct Evidence { checker: str, bundle_hash: str, proofs: Vec<RecordProof>, advisories: Vec<str> }
+
+/// What was proved of `a`, for `recall`.
+pub fn evidence_json(a: AdmittedApp) -> str {
+    std.json.encode(Evidence { checker: version(), bundle_hash: a.bundle_hash.clone(), proofs: a.proofs.clone(), advisories: a.advisories.clone() })
+}
+
+/// The automaton that was admitted with the digest `bundle_hash`, if `source` is still its source and `evidence` is
+/// what `evidence_json` wrote of it. `.None` says that it has to be admitted anew.
+pub fn recall(source: str, version: u64, modules: Vec<ModuleSource>, bundle_hash: str, evidence: str) -> Option<AdmittedApp> {
+    if evidence.is_empty() { return .None }
+    let its: Evidence = std.json.decode(evidence) catch { std.json.Bad { .. } => return .None }
+    if its.checker != temper_admit.version() || its.bundle_hash != bundle_hash { return .None }
+    let app: temper_ir.AppIr = (try read(source, version, modules)).ok()?
+    if temper_ir.bundle_hash(app) != bundle_hash || (try check_still(app)) is .Err(_) { return .None }
+    // Each record has its proof, and nothing else has one.
+    let proved = [p.record_name.clone() for p in its.proofs]
+    if proved.len() != app.records.len() || !app.records.all({ r => proved.contains(r.name) }) { return .None }
+    let policy_summary = temper_policy.summarize_policy(app)
+    .Some(AdmittedApp { app, bundle_hash: bundle_hash.clone(), policy_summary, proofs: its.proofs, advisories: its.advisories })
+}

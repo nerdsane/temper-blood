@@ -57,9 +57,9 @@ export async function api(method, path, body, again = true) {
       headers: {
         Accept: "application/json",
         ...(me.token ? { Authorization: `Bearer ${me.token}` } : {}),
-        ...(method === "POST" ? { "Content-Type": "application/json", "Idempotency-Key": freshId("ui") } : {}),
+        ...(method === "POST" ? { "Content-Type": typeof body === "string" ? "text/html; charset=utf-8" : "application/json", "Idempotency-Key": freshId("ui") } : {}),
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
     });
     if (answer.status === 401 && again && (await signIn())) return api(method, path, body, false);
     const text = await answer.text();

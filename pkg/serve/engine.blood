@@ -135,10 +135,16 @@ fn Engine.load(mut e: Engine, name: str) -> u64 needs { Outside } fails { Turned
     let whole = e.stores.find(name) catch { why => fail Turned { answer: e.answer_for(name, why) } }
     let .Some(found) = whole else { fail Turned { answer: no_automaton(name) } }
     let modules = modules_of(found)
-    // What was proved when it was deployed is proved again here, because a database can be changed.
+    // What was proved of this source when it was deployed is in the registry, and holds on every node.
+    if temper_admit.recall(found.quint_source, found.version, modules, found.bundle_hash, found.admitted_json) is .Some(a) && a.app.name == name { return e.keep(a, modules) }
+    // Nobody wrote it down, or not in a way that this node can use. This keeps the node busy, but only once.
     let why: str = match move temper_admit.admit_quint(found.quint_source, found.version, admit_with(modules)) {
         .Ok(a) => {
-            if a.bundle_hash == found.bundle_hash && a.app.name == name { return e.keep(a, modules) }
+            if a.bundle_hash == found.bundle_hash && a.app.name == name {
+                // If it can't be written now, the next node to load it tries again.
+                let _ = (try e.stores.put_evidence(name, found.bundle_hash, temper_admit.evidence_json(a))).is_ok()
+                return e.keep(a, modules)
+            }
             "its source is not the one that was deployed"
         },
         .Err(_) => "its source is no longer admitted",
@@ -156,8 +162,10 @@ fn Engine.place_of(e: Engine, name: str) -> Option<u64> { e.loaded.find_index { 
 /// here at all.
 pub fn Engine.not_of(mut e: Engine, tenant: str, app: str) -> Option<Answer> needs { Outside } {
     let row = e.stores.standing(app) catch { why => return .Some(e.answer_for(app, why)) }
-    if row is .Some(a) && a.tenant == tenant { .None } else { .Some(no_automaton(app)) }
+    if belongs(row, tenant) { .None } else { .Some(no_automaton(app)) }
 }
+
+priv fn belongs(row: Option<temper_sqldb.Automaton>, tenant: str) -> bool { row is .Some(a) && a.tenant == tenant }
 
 /// Run this version from now on. `modules` are those that came with it as source.
 fn Engine.keep(mut e: Engine, admitted: temper_admit.AdmittedApp, modules: Vec<temper_admit.ModuleSource>) -> u64 needs { std.sys.Fs } {
@@ -492,6 +500,14 @@ pub fn Engine.take_news(mut e: Engine) -> Vec<News> { std.mem.replace(mut e.news
 /// The automatons that this node moved a record of since the last call.
 pub fn Engine.take_moved(mut e: Engine) -> Vec<str> { std.mem.replace(mut e.moved, []) }
 
+/// Take note of what the connections of other nodes did: moves are news, and a deployed version is there to load.
+pub fn Engine.overhear(mut e: Engine, words: Vec<temper_sqldb.Word>) {
+    for w in words {
+        if e.stores.is_own(w.by) { continue }
+        if w.evolved { e.ask_ms = 0 } else if !e.moved.contains(w.app) { e.moved.push(w.app.clone()) }
+    }
+}
+
 @derive(std.Json)
 priv struct ShownMove {
     app: str,
@@ -534,7 +550,7 @@ priv fn shown_move(app: temper_ir.AppIr, h: temper_sqldb.Happened, caller: Calle
 // ---- Work that nobody asks for
 
 /// Whether `tick` has something to do now.
-pub fn Engine.has_work(e: Engine) -> bool { e.loaded.any { l => l.look_ms <= e.clock } }
+pub fn Engine.has_work(e: Engine) -> bool { e.ask_ms == 0 || e.loaded.any { l => l.look_ms <= e.clock } }
 
 /// Fire the timers that are due, deliver the messages between automatons, and take as many calls and modules out of
 /// the outboxes as there is room for. `take_calls` and `take_runs` have those then.
@@ -655,6 +671,9 @@ pub fn Engine.take_calls(mut e: Engine) -> Vec<Outbound> { std.mem.replace(mut e
 
 /// The modules to run, each once. `settle` takes what one made of its inputs as the answer.
 pub fn Engine.take_runs(mut e: Engine) -> Vec<ModuleRun> { std.mem.replace(mut e.runs, []) }
+
+/// The solver that has to look at each version before it is deployed, if there is one.
+pub fn Engine.solver(e: Engine) -> Option<str> { e.edges.solver.clone() }
 
 /// Note something that whoever runs this node should hear of.
 pub fn Engine.report(mut e: Engine, trouble: str) { e.troubles.push(trouble.clone()) }

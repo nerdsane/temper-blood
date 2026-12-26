@@ -1,0 +1,69 @@
+/// How the nodes on one Postgres hear of each other's work: a transaction that moves a record or deploys a version says
+/// so with `pg_notify`, and the server tells everyone who listens once it has committed.
+///
+/// A word that is missed loses nothing, because whoever hears one reads the tables. A node also looks there by itself
+/// now and then.
+namespace temper_sqldb
+
+/// `<automaton>:<record>:<id>:<seq>`, for each record that a transaction moved.
+priv const MOVED: str = "temper_events"
+
+/// `<automaton>:<version>:<surface version>`, for each automaton that was deployed, changed, retired or given a page.
+priv const EVOLVED: str = "temper_evolved"
+
+/// Tell the listeners of `channel`, if the transaction commits. An id has at most 1,024 bytes and Postgres takes 8,000.
+priv fn announce(channel: str, word: str) -> SqlQuery {
+    let w = Writer { dialect: .Postgres }
+    w.push("SELECT pg_notify(")
+    w.bind(.Text(channel.clone()))
+    w.push(", ")
+    w.bind(.Text(word.clone()))
+    w.push(")")
+    w.done()
+}
+
+/// Something that another connection did. `by` is the number the server gives that connection.
+@derive(Eq, Show)
+pub struct Word { pub app: str, pub evolved: bool, pub by: u32 }
+
+/// A connection that only listens.
+pub linear struct PgListener { priv conn: pg.Conn }
+
+/// Listen on `conn` from now on.
+pub fn PgListener.open(move conn: pg.Conn, timeout_ms: u64 = PG_TIMEOUT_MS) -> PgListener needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let listens = try {
+        limit_waits(mut conn, timeout_ms)?
+        for channel in [MOVED, EVOLVED] { run_plain(mut conn, "LISTEN $channel")? }
+    }
+    if listens is .Err(why) {
+        conn.close()
+        fail why
+    }
+    PgListener { conn: move conn }
+}
+
+pub fn PgListener.close(move l: PgListener) needs { std.sys.Net, std.sys.Poll } {
+    let PgListener { conn } = move l
+    conn.close()
+}
+
+/// Wait at most `wait_ms` for the first word, and give all that have come, each once.
+pub fn PgListener.hear(mut l: PgListener, wait_ms: u64) -> Vec<Word> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let words: Vec<Word> = []
+    let waited = false
+    loop {
+        let next = l.conn.poll_notification() catch { why => fail StoreError.Postgres(why) }
+        if next is .Some(n) {
+            // An automaton's name has no colon in it.
+            let word = Word { app: n.payload.split(":")[0].clone(), evolved: n.channel == EVOLVED, by: n.pid }
+            if !words.contains(word) { words.push(word) }
+            continue
+        }
+        if waited || !words.is_empty() { return words }
+        waited = true
+        let _ = l.conn.wait_readable(wait_ms) catch { why => fail StoreError.Postgres(why) }
+    }
+}
+
+/// Fail if the server is not there any more. Nobody tells a connection that only listens.
+pub fn PgListener.check(mut l: PgListener) needs { std.sys.Net, std.sys.Poll } fails { StoreError } { run_plain(mut l.conn, "SELECT 1")? }

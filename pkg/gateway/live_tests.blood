@@ -13,7 +13,7 @@ test "a status is read with the page of each automaton, and what else it says is
     assert s.automatons.len() == 2
     assert s.automatons[0].name == "desk" && s.automatons[0].version == 1 && s.automatons[0].surface == 0
     assert s.automatons[0].said.contains(("admitted_at", "5"))
-    assert s.automatons[1].surface == 2 && s.automatons[1].own_surface == 2
+    assert s.automatons[1].surface == 2
 }
 
 test "what is no status is none, and a name that can't go in a path is left out" {
@@ -36,18 +36,18 @@ test "sockets are told the version and the page" {
     assert evolved_text(a) == r#"{"type":"EVOLVED","automaton":"hall","version":3,"bundle_hash":"bb","surface_version":2}"#
 }
 
-test "a page is the body, or the html of a JSON object" {
-    assert html_in(std.bytes.of_str("<p>hi</p>")) == .Some("<p>hi</p>")
-    assert html_in(std.bytes.of_str(r#"{"html":"<p>hi</p>"}"#)) == .Some("<p>hi</p>")
-    for text in ["", "  ", "{", "{}", r#"{"html":1}"#] { assert html_in(std.bytes.of_str(text)).is_none() }
-}
-
 priv fn accepts(flags: str) -> bool {
     (try Config.parse("--temper http://127.0.0.1:1 --issuer x$flags".split(" "))).is_ok()
 }
 
 test "with --dynamic no automaton has to be named, and nothing else needs it but its own flags" {
-    assert accepts(" --dynamic") && accepts(" --dynamic --allow-constructor --surface-dir pages --ui desk=dist")
+    assert accepts(" --dynamic") && accepts(" --dynamic --allow-constructor --ui desk=dist")
     assert accepts(" --app desk=desk") && accepts(" --app desk=desk --ui desk=dist")
-    for flags in ["", " --ui desk=dist", " --app desk=desk --ui hall=dist", " --app desk=desk --allow-constructor", " --app desk=desk --surface-dir pages"] { assert !accepts(flags) }
+    for flags in ["", " --ui desk=dist", " --app desk=desk --ui hall=dist", " --app desk=desk --allow-constructor", " --dynamic --temper-token t"] { assert !accepts(flags) }
+}
+
+test "the operator's token has to be asked for by a name that says what it is for" {
+    assert accepts(" --dynamic --allow-constructor --dev-constructor-token t")
+    assert !accepts(" --dynamic --dev-constructor-token t") && !accepts(" --app desk=desk --dev-constructor-token t")
+    assert HELP.contains("--dev-constructor-token is for development and labs ONLY")
 }

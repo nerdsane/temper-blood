@@ -13,8 +13,9 @@ namespace temper_serve
 priv const CALLERS: u64 = 16
 priv const RUNNERS: u64 = 4
 priv const TELLERS: u64 = 4
-/// A build or a proof takes seconds of a whole processor.
-priv const BUILDERS: u64 = 1
+/// Judging an automaton can take seconds of a whole processor. There are two, so that a large one does not hold up a
+/// small one.
+priv const BUILDERS: u64 = 2
 
 /// What a worker is asked to do. It may hold keys, so it has no `Show`.
 pub enum Job {
@@ -23,21 +24,8 @@ pub enum Job {
     /// Check a request that the connection waiting on `id` has brought.
     Verify { id: u64, check: Check },
     Tell { telling: Telling },
-    /// Get ready what the connection waiting on `id` would deploy.
-    Prepare { id: u64, modules: Vec<temper_admit.ModuleSource>, proof: Option<ProofAsk> },
-}
-
-/// Have the solver at `solver` look for any values at all that break a rule of `app`.
-pub struct ProofAsk { pub app: temper_ir.AppIr, pub solver: str }
-
-/// What came of getting an automaton ready.
-@derive(Eq, Show)
-pub enum Prepared {
-    /// Its modules are built. `proofs` has what a solver found, if one was to be asked.
-    Ready { proofs: Vec<temper_admit.SmtRecordProof> },
-    NotBuilt { why: str },
-    /// The solver gave no answer that could be read, so nobody knows.
-    NotAsked { why: str },
+    /// Judge what the connection waiting on `id` would deploy, with the solver at `solver` if there is one.
+    Judge { id: u64, proposal: Proposal, solver: Option<str> },
 }
 
 /// A job, and when its time is up by the clock that only goes forward.
@@ -49,7 +37,11 @@ pub enum Finished {
     Verified { id: u64, check: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError> },
     /// What came of a notice, for `Engine.told`.
     Told { telling: Telling, why: Option<str> },
-    Prepared { id: u64, said: Prepared },
+    Judged { id: u64, judged: Result<Candidate, Answer> },
+    /// What other nodes did, that they are heard from now on, and that they are not any more. These come from `hear_peers`.
+    Heard { words: Vec<temper_sqldb.Word> },
+    Listening,
+    Deaf { why: str },
 }
 
 /// What a worker's job needs from the system.
@@ -95,7 +87,7 @@ priv fn carry_out(runner: temper_modules.RunnerConfig, order: Order) -> Finished
             }
             .Verified { id, check: check.clone(), verdict }
         },
-        .Prepare { id, modules, proof } => .Prepared { id, said: prepare(runner, modules, proof) },
+        .Judge { id, proposal, solver } => .Judged { id, judged: judge(runner, proposal, solver) },
         .Tell { telling } => .Told { telling: telling.clone(), why: tell_address(telling, left_ms(order.until_ms)) },
     }
 }
@@ -108,19 +100,20 @@ priv fn built(runner: temper_modules.RunnerConfig, decl: temper_ir.ModuleDecl) -
     elapsed_ms() - start
 }
 
-/// Build these modules and have a solver look at the automaton, as far as either is asked for.
-priv fn prepare(runner: temper_modules.RunnerConfig, modules: Vec<temper_admit.ModuleSource>, proof: Option<ProofAsk>) -> Prepared needs { Abroad } {
-    // A proof is the cheaper of the two to do in vain.
-    let proofs: Vec<temper_admit.SmtRecordProof> = []
-    if proof is .Some(ask) {
-        match temper_admit.verify_smt(ask.app, ask.solver) {
-            .Ok(all) => { proofs = all.clone() },
-            .Err(why) => return .NotAsked { why: "${ask.solver} could not be asked: $why" },
+/// Admit what is proposed, have a solver look at it if one is to be asked, and build the modules that came with it.
+/// What is cheaper to do in vain comes first.
+priv fn judge(runner: temper_modules.RunnerConfig, proposal: Proposal, solver: Option<str>) -> Result<Candidate, Answer> needs { Abroad } {
+    let candidate = match move proposal.judge() { .Ok(c) => c, .Err(answer) => return .Err(answer) }
+    if solver is .Some(name) {
+        match move temper_admit.verify_smt(candidate.admitted.app, name) {
+            .Ok(all) => { candidate.proofs = .Some(all) },
+            // Nobody knows then.
+            .Err(why) => return .Err(Answer.retry("$name could not be asked: $why")),
         }
-        if first_break(proofs).is_some() { return .Ready { proofs } }
+        if first_break(candidate.proofs ?? []) is .Some(refused) { return .Err(refused) }
     }
-    if build_all(runner, modules) is .Some(why) { return .NotBuilt { why } }
-    .Ready { proofs }
+    if build_all(runner, proposal.sent) is .Some(why) { return .Err(not_built(why)) }
+    .Ok(candidate)
 }
 
 /// Build these modules, and say why one of them can't be.
@@ -159,7 +152,7 @@ priv fn make_call(runner: temper_modules.RunnerConfig, call: Outbound, end_ms: u
     let request = call.request.clone()
     if call.signer is .Some(signer) {
         until_ms += built(runner, signer.decl) catch { e => return ended(call, .Failed, "{}", .Some(e.message())) }
-        let signed = temper_modules.run_signing(within(runner, left_ms(until_ms)), signer.decl, call.request, signer.keys, signer.params) catch { e =>
+        let signed = temper_modules.run_signing(within(runner, left_ms(until_ms)), signer.decl, call.request, call.keys, signer.params) catch { e =>
             // Nothing has been sent.
             return ended(call, .Failed, "{}", .Some(e.message()))
         }
@@ -180,11 +173,14 @@ priv fn make_call(runner: temper_modules.RunnerConfig, call: Outbound, end_ms: u
     }) catch { e => return ended(call, if e.may_have_happened() { .Unknown } else { .Failed }, "{}", .Some("$e")) }
     // Any other status is the door's word that it did not do what was asked.
     if answer.status < 200 || answer.status >= 300 { return ended(call, .Failed, "{}", .None) }
-    ended(call, .Applied, answer_members(answer.body), .None)
+    let members = answer_members(answer.body)
+    // A door that sends back what it got sends back its key, and what it says goes into a record.
+    if temper_modules.holds_key(members, call.keys) { return ended(call, .Applied, "{}", .Some("its answer repeats a key, so nothing of it was kept")) }
+    ended(call, .Applied, members, .None)
 }
 
 priv fn ended(call: Outbound, outcome: Outcome, answer: str, why: Option<str>) -> Finished {
-    let trouble: Option<str> = if why is .Some(text) { .Some("${effect_name(call.app, call.effect)}: the call through `${call.effect.target}` failed: $text") } else { .None }
+    let trouble: Option<str> = if why is .Some(text) { .Some("${effect_name(call.app, call.effect)}: the call through `${call.effect.target}`: $text") } else { .None }
     .Settled { app: call.app.clone(), effect: call.effect.clone(), outcome, answer: answer.clone(), trouble }
 }
 
@@ -214,7 +210,7 @@ priv fn Job.tag(j: Job) -> Tag {
         .Run { run } => .Effect { name: effect_name(run.app, run.effect), is_call: false },
         .Verify { id, .. } => .Knocked { id },
         .Tell { telling } => .Notice { name: telling.name() },
-        .Prepare { id, .. } => .Deploy { id },
+        .Judge { id, .. } => .Deploy { id },
     }
 }
 
@@ -264,7 +260,7 @@ pub fn Backlog.drop_app(mut b: Backlog, app: str) {
         // Its connection still waits to hear that the automaton is gone.
         .Verify { .. } => true,
         .Tell { telling } => telling.app != app,
-        .Prepare { .. } => true,
+        .Judge { .. } => true,
     } }
 }
 
@@ -292,7 +288,7 @@ pub fn Backlog.collect(mut b: Backlog, finished: std.sync.Channel<Finished>) -> 
             (.Effect { name, .. }, .Settled { app, effect, .. }) => name != effect_name(app, effect),
             (.Knocked { id }, .Verified { id: its, .. }) => id != its,
             (.Notice { name }, .Told { telling, .. }) => name != telling.name(),
-            (.Deploy { id }, .Prepared { id: its, .. }) => id != its,
+            (.Deploy { id }, .Judged { id: its, .. }) => id != its,
             _ => true,
         } }
         all.push(done)

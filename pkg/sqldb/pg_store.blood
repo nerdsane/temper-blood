@@ -9,10 +9,28 @@ pub linear struct PgAppStore { priv conn: pg.Conn, priv app: temper_ir.AppIr, pr
 /// How often a transaction that lost to another one is done over before its failure is given back.
 priv const TURNS: u64 = 8
 
+/// How long a statement may take before the server gives it up, if nobody says otherwise.
+pub const PG_TIMEOUT_MS: u64 = 5_000
+
+/// How much longer than a statement a connection waits for the server's word on it. A server that has said nothing by
+/// then has gone away without closing the connection.
+priv const WORD_MS: u64 = 1_000
+
+/// Have the server end each statement after `timeout_ms`, and wait not much longer than that for a server that has
+/// vanished. Each store and each registry opens with this, so no statement can hold a node for ever.
+priv fn limit_waits(mut conn: pg.Conn, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    conn.limit_silence(timeout_ms + WORD_MS)
+    run_plain(mut conn, "SET statement_timeout = $timeout_ms")?
+}
+
 /// Use `conn` for the automaton, and make its tables or bring them to this version of the automaton.
-pub fn PgAppStore.open_app(move conn: pg.Conn, app: temper_ir.AppIr) -> PgAppStore needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+pub fn PgAppStore.open_app(move conn: pg.Conn, app: temper_ir.AppIr, timeout_ms: u64 = PG_TIMEOUT_MS) -> PgAppStore needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(app)
-    if (try open_schema(mut conn, app, bundle)) is .Err(why) {
+    let opened = try {
+        limit_waits(mut conn, timeout_ms)?
+        open_schema(mut conn, app, bundle)?
+    }
+    if opened is .Err(why) {
         conn.close()
         fail why
     }
@@ -30,6 +48,9 @@ pub fn PgAppStore.app(s: PgAppStore) -> view temper_ir.AppIr { s.app }
 /// Whether the connection is of no more use. A move that was being kept then may or may not have been: ask
 /// again on a new store with the same `idempotency_key`.
 pub fn PgAppStore.is_closed(s: PgAppStore) -> bool { s.conn.is_closed() }
+
+/// The number the server gives this connection, which its notifications carry.
+pub fn PgAppStore.backend_pid(s: PgAppStore) -> u32 { s.conn.backend_pid() }
 
 /// Make a move on record `id`, with everything it sets off in this automaton. The same `idempotency_key` again
 /// gives the same receipt, and does nothing.

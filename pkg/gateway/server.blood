@@ -66,9 +66,6 @@ priv enum Why {
     Look,
     /// To answer a request with what Temper says. After one that `changes` something, look again.
     Pass { conn: u64, keep_alive: bool, changes: bool },
-    /// To show an automaton's page, or to give it another.
-    Page { conn: u64, keep_alive: bool, app: str },
-    Dress { conn: u64, keep_alive: bool, app: str, body: Vec<u8> },
 }
 
 // ---- What the loop holds
@@ -504,8 +501,6 @@ priv fn Gateway.finish(mut g: Gateway, n: u64, reply: Reply) needs { Loop } {
             if changes && reply is .Passed { status, .. } && status < 300 { g.look_soon() }
             g.hand_back(conn, keep_alive, reply)
         },
-        .Page { conn, keep_alive, app } => g.show_page(conn, keep_alive, app, reply),
-        .Dress { conn, keep_alive, app, body } => g.dress(conn, keep_alive, app, body, reply),
     }
 }
 

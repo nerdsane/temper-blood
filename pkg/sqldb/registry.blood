@@ -20,6 +20,9 @@ pub struct Automaton {
     pub modules: str = "{}",
     /// How often its surface was put there. Only `put_surface` changes it.
     pub surface_version: u64 = 0,
+    /// What was proved when this version was admitted, as `temper_admit.evidence_json` writes it, or "" if nobody wrote
+    /// it down. Only `find` reads it.
+    pub admitted_json: str = "",
 }
 
 /// The page an automaton shows. Each one that is put there has the next `version`.
@@ -46,6 +49,7 @@ priv fn later_columns(dialect: Dialect) -> Vec<(str, str)> {
         ("surface_type", "${words(dialect, " NOT NULL DEFAULT ''")}"),
         ("surface_version", "BIGINT NOT NULL DEFAULT 0"),
         ("surface_at", "BIGINT NOT NULL DEFAULT 0"),
+        ("admitted_json", "${words(dialect, " NOT NULL DEFAULT ''")}"),
     ]
 }
 
@@ -63,7 +67,7 @@ priv fn run_registry<E>(dialect: Dialect, ask: |SqlQuery| -> Vec<Vec<SqlParam>> 
 /// Every automaton, or the one of this name, without its source, by name.
 priv fn list_query(dialect: Dialect, only: Option<str>) -> SqlQuery {
     let w = Writer { dialect }
-    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", '{}' AS \"modules\", \"surface_version\" FROM ${registry_table(dialect)}")
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", '{}' AS \"modules\", \"surface_version\", '' AS \"admitted_json\" FROM ${registry_table(dialect)}")
     if only is .Some(name) {
         w.push(" WHERE \"name\" = ")
         w.bind(.Text(name.clone()))
@@ -79,7 +83,7 @@ priv fn first_automaton(rows: Vec<Vec<SqlParam>>) -> Option<Automaton> fails { S
 
 priv fn find_query(name: str, dialect: Dialect, lock: bool) -> SqlQuery {
     let w = Writer { dialect }
-    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"surface_version\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"surface_version\", \"admitted_json\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
     w.bind(.Text(name.clone()))
     if lock && dialect is .Postgres { w.push(" FOR UPDATE") }
     w.done()
@@ -91,7 +95,7 @@ priv fn read_automatons(rows: Vec<Vec<SqlParam>>) -> Vec<Automaton> fails { Stor
         let .Some(.VBool(deleted)) = from_param(c[5], .TBool) else { fail .Corrupt { what: "the registry" } }
         out.push(Automaton {
             name: cell_text(c, 0)?, version: cell_int(c, 1)?.to_u64(), bundle_hash: cell_text(c, 2)?, quint_source: cell_text(c, 3)?, admitted_at: cell_int(c, 4)?, deleted,
-            tenant: cell_text(c, 6)?, modules: cell_text(c, 7)?, surface_version: cell_int(c, 8)?.to_u64(),
+            tenant: cell_text(c, 6)?, modules: cell_text(c, 7)?, surface_version: cell_int(c, 8)?.to_u64(), admitted_json: cell_text(c, 9)?,
         })
     }
     out
@@ -104,18 +108,31 @@ priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, ask: |SqlQu
     let free = if there.is_empty() { was.is_none() } else { !there[0].deleted && was == .Some(there[0].version) && there[0].tenant == a.tenant }
     if !free { return false }
     let w = Writer { dialect }
-    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\") VALUES (")
+    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"admitted_json\") VALUES (")
     let values: Vec<SqlParam> = [
         .Text(a.name.clone()), .Int(a.version.to_i64()), .Text(a.bundle_hash.clone()), .Text(a.quint_source.clone()), .Int(a.admitted_at), .Bool(a.deleted),
-        .Text(a.tenant.clone()), .Text(a.modules.clone()),
+        .Text(a.tenant.clone()), .Text(a.modules.clone()), .Text(a.admitted_json.clone()),
     ]
     for i in 0..values.len() {
         if i > 0 { w.push(", ") }
         w.bind(values[i].clone())
     }
-    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
+    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\", \"admitted_json\" = excluded.\"admitted_json\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
     let _ = ask(w.done())?
+    if dialect is .Postgres { let _ = ask(announce(EVOLVED, "${a.name}:${a.version}:${if there.is_empty() { 0 } else { there[0].surface_version }}"))? }
     true
+}
+
+/// Write down what was proved of the version with this digest, if nobody has.
+priv fn evidence_query(dialect: Dialect, name: str, bundle: str, admitted_json: str) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("UPDATE ${registry_table(dialect)} SET \"admitted_json\" = ")
+    w.bind(.Text(admitted_json.clone()))
+    w.push(" WHERE \"admitted_json\" = '' AND \"name\" = ")
+    w.bind(.Text(name.clone()))
+    w.push(" AND \"bundle_hash\" = ")
+    w.bind(.Text(bundle.clone()))
+    w.done()
 }
 
 /// Put a surface in place of the one that is there, and give its version. `.None` if there is no such automaton.
@@ -135,6 +152,7 @@ priv fn run_put_surface<E>(dialect: Dialect, name: str, body: str, content_type:
     w.push(" WHERE \"name\" = ")
     w.bind(.Text(name.clone()))
     let _ = ask(w.done())?
+    if dialect is .Postgres { let _ = ask(announce(EVOLVED, "$name:${there[0].version}:$next"))? }
     .Some(next)
 }
 
@@ -182,13 +200,19 @@ pub fn SqliteRegistry.put_surface(mut r: SqliteRegistry, name: str, body: str, c
     file_run<Option<u64>>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_put_surface<StoreError>(.Sqlite, name, body, content_type, now_ms, { q => ask_file(mut c, q)? }) })?
 }
 
+/// Write down what was proved of the version with this digest, if nobody has.
+pub fn SqliteRegistry.put_evidence(mut r: SqliteRegistry, name: str, bundle: str, admitted_json: str) needs { std.sys.Fs } fails { StoreError } { let _ = ask_file(mut r.db, evidence_query(.Sqlite, name, bundle, admitted_json))? }
+
 pub fn SqliteRegistry.surface(mut r: SqliteRegistry, name: str) -> Option<Surface> needs { std.sys.Fs } fails { StoreError } { first_surface(ask_file(mut r.db, surface_query(name, .Sqlite))?)? }
 
 // ---- On a server
 
 /// Use `conn` for the registry, and make its table if there is none.
-pub fn PgRegistry.open(move conn: pg.Conn) -> PgRegistry needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    let made = try server_run<()>(mut conn, "BEGIN", { mut c => try run_registry<StoreError>(.Postgres, { q => ask_server(mut c, q)? }) })
+pub fn PgRegistry.open(move conn: pg.Conn, timeout_ms: u64 = PG_TIMEOUT_MS) -> PgRegistry needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let made = try {
+        limit_waits(mut conn, timeout_ms)?
+        server_run<()>(mut conn, "BEGIN", { mut c => try run_registry<StoreError>(.Postgres, { q => ask_server(mut c, q)? }) })?
+    }
     if made is .Err(why) {
         conn.close()
         fail why
@@ -203,6 +227,9 @@ pub fn PgRegistry.close(move r: PgRegistry) needs { std.sys.Net, std.sys.Poll } 
 
 /// Whether the connection is of no more use.
 pub fn PgRegistry.is_closed(r: PgRegistry) -> bool { r.conn.is_closed() }
+
+/// The number the server gives this connection, which its notifications carry.
+pub fn PgRegistry.backend_pid(r: PgRegistry) -> u32 { r.conn.backend_pid() }
 
 /// Every automaton, without its source, by name.
 pub fn PgRegistry.list(mut r: PgRegistry) -> Vec<Automaton> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { read_automatons(ask_server(mut r.conn, list_query(.Postgres, .None))?)? }
@@ -221,5 +248,8 @@ pub fn PgRegistry.put(mut r: PgRegistry, a: Automaton, was: Option<u64>) -> bool
 pub fn PgRegistry.put_surface(mut r: PgRegistry, name: str, body: str, content_type: str, now_ms: i64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     server_run<Option<u64>>(mut r.conn, "BEGIN", { mut c => try run_put_surface<StoreError>(.Postgres, name, body, content_type, now_ms, { q => ask_server(mut c, q)? }) })?
 }
+
+/// Write down what was proved of the version with this digest, if nobody has.
+pub fn PgRegistry.put_evidence(mut r: PgRegistry, name: str, bundle: str, admitted_json: str) needs { std.sys.Net, std.sys.Poll } fails { StoreError } { let _ = ask_server(mut r.conn, evidence_query(.Postgres, name, bundle, admitted_json))? }
 
 pub fn PgRegistry.surface(mut r: PgRegistry, name: str) -> Option<Surface> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_surface(ask_server(mut r.conn, surface_query(name, .Postgres))?)? }

@@ -4,13 +4,13 @@ namespace temper_serve
 
 priv const SERVED: str = "watchloop_served"
 
-/// A node on the server that `config` names. Its connections go by the node's name there.
-priv fn pg_engine(name: str, config: pg.Config) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
+/// A node on the server that `config` names. Its connections go by the name of its test and its own there.
+priv fn pg_engine(name: str, config: pg.Config, of: str = SERVED, timeout_ms: u64 = temper_sqldb.PG_TIMEOUT_MS) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
     let edges = Edges.none()
     edges.vault.insert("probe_token", "s3cret")
     let mine = config.clone()
-    mine.application_name = "$SERVED/$name"
-    Engine.open(name, .Postgres { config: mine, roots: tls.TrustStore.new() }, move edges)?
+    mine.application_name = "$of/$name"
+    Engine.open(name, .Postgres { config: mine, roots: tls.TrustStore.new(), timeout_ms }, move edges)?
 }
 
 /// Run statements on the server, past every node.

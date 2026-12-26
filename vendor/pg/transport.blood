@@ -12,6 +12,7 @@ priv const POLL_SLICE_NS: u64 = 100_000_000u64
 /// Linear wrapper around an open TCP socket descriptor.
 pub linear struct TcpTransport {
     priv fd: std.os.Fd,
+    priv silence_ns: Option<u64> = .None,
 }
 
 /// Wraps an already-connected `std.os.Fd` as a `TcpTransport`.
@@ -97,12 +98,12 @@ pub fn TcpTransport.read_some(t: TcpTransport, mut dst: std.bytes.Bytes, max_byt
 
 /// Closes the underlying socket descriptor, suppressing close-time errors.
 pub fn TcpTransport.close(move t: TcpTransport) needs { std.sys.Net } {
-    let TcpTransport { fd } = move t
+    let TcpTransport { fd, .. } = move t
     std.sys.Net.close_quiet(move fd)
 }
 
 priv fn tcp_into_fd(move t: TcpTransport) -> std.os.Fd {
-    let TcpTransport { fd } = move t
+    let TcpTransport { fd, .. } = move t
     fd
 }
 
@@ -251,11 +252,27 @@ priv fn map_tls_err(err: tls.Error) -> Error {
     Error.Tls(std.text.show(err))
 }
 
-priv fn poll_wait_flags(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest) -> ReadyFlags needs { std.sys.Poll } fails { Error } {
+/// Waits until something is ready, for at most `limit_ns`. `std.sys.Poll.wait` returns `Ok(0)` on `EINTR` as it does
+/// when the time is up, so the wait goes in slices and a signal can shorten it by one of them at most.
+priv fn poll_wait_limited(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, limit_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
+    let left: u64 = limit_ns
+    loop {
+        let slice: u64 = std.num.min<u64>(left, POLL_SLICE_NS)
+        if poll_wait_once(mut poll, mut events, .Some(slice))? > 0u64 { return true }
+        left -= slice
+        if left == 0u64 { return false }
+    }
+}
+
+priv fn silent_too_long() -> Error { Error.Io("the server said nothing for longer than this connection waits") }
+
+/// Waits for `fd` with no limit, or fails once the peer was silent for `silence_ns`.
+priv fn poll_wait_flags(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest, silence_ns: Option<u64>) -> ReadyFlags needs { std.sys.Poll } fails { Error } {
     poll_set_interest(fd, mut poll, want)?
     while true {
-        // `std.sys.Poll.wait` returns `Ok(0)` on `EINTR`; retry untimed waits.
-        if poll_wait_once(mut poll, mut events, .None)? == 0u64 { continue }
+        if silence_ns is .Some(limit) {
+            if !poll_wait_limited(mut poll, mut events, limit)? { fail silent_too_long() }
+        } else if poll_wait_once(mut poll, mut events, .None)? == 0u64 { continue }
         let r: bool = false
         let w: bool = false
         let h: bool = false
@@ -274,8 +291,17 @@ priv fn poll_wait_flags(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut eve
     ReadyFlags { readable: false, writable: false, hangup: false, error: false }
 }
 
-priv fn poll_wait_ready(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest) needs { std.sys.Poll } fails { Error } {
-    let _ = poll_wait_flags(fd, mut poll, mut events, want)?
+priv fn poll_wait_ready(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest, silence_ns: Option<u64>) needs { std.sys.Poll } fails { Error } {
+    let _ = poll_wait_flags(fd, mut poll, mut events, want, silence_ns)?
+}
+
+/// Whether `t` has something to read, or has ended, within `limit_ns`.
+priv fn tcp_wait_readable(t: TcpTransport, limit_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let avail: u64 = try { std.sys.Net.readable(t.fd)? } catch { err => fail Error.Io(std.text.show(err)) }
+    if avail > 0u64 { return true }
+    let p: TcpPoll = open_tcp_poll(t.fd.borrow(), std.sys.Interest.of(.Readable))?
+    defer close_tcp_poll(mut p)
+    poll_wait_limited(mut p.poll, mut p.events, limit_ns)?
 }
 
 priv fn poll_wait_deadline(
@@ -364,8 +390,8 @@ priv fn tcp_drain_before_error(fd: std.os.Fd, mut rx: std.bytes.Bytes, max_rx_by
 /// wake on both live-peer backpressure stalls and peer half-close `FIN`. Every non-writable
 /// wakeup at capacity fails immediately without reading or retrying, so it cannot spin.
 /// Returns `true` when below capacity and the caller should drain readable bytes into `rx`.
-priv fn flush_wait_blocked(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, at_cap: bool) -> bool needs { std.sys.Poll } fails { Error } {
-    let flags: ReadyFlags = poll_wait_flags(fd, mut poll, mut events, std.sys.Interest.of(.Readable).with(.Writable))?
+priv fn flush_wait_blocked(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, at_cap: bool, silence_ns: Option<u64>) -> bool needs { std.sys.Poll } fails { Error } {
+    let flags: ReadyFlags = poll_wait_flags(fd, mut poll, mut events, std.sys.Interest.of(.Readable).with(.Writable), silence_ns)?
     if at_cap {
         if flags.hangup || flags.error {
             fail Error.Io("peer closed connection while pipeline receive buffer is full")
@@ -421,7 +447,7 @@ priv fn tcp_flush_interleaved_nb(
             .None => { wrote_blocked = true }
         }
         drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes, drain_async, mut inbox)?
-        if wrote_blocked && flush_wait_blocked(t.fd.borrow(), mut p.poll, mut p.events, rx.len() >= max_rx_bytes)? {
+        if wrote_blocked && flush_wait_blocked(t.fd.borrow(), mut p.poll, mut p.events, rx.len() >= max_rx_bytes, t.silence_ns)? {
             drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes, drain_async, mut inbox)?
         }
     }
@@ -456,6 +482,7 @@ priv struct TlsTransport {
     priv stream: tls.io.Stream,
     priv poll: std.sys.Poller,
     priv events: Vec<std.sys.PollEvent>,
+    priv silence_ns: Option<u64> = .None,
 }
 
 priv linear enum Transport {
@@ -589,7 +616,7 @@ priv fn tls_write_all(mut t: TlsTransport, data: [u8]) needs { std.sys.Net, std.
             .Some(n) => { at += n; false }
             .None => true,
         }
-        if blocked { poll_wait_ready(t.stream.borrow_fd(), mut t.poll, mut t.events, std.sys.Interest.of(.Writable))? }
+        if blocked { poll_wait_ready(t.stream.borrow_fd(), mut t.poll, mut t.events, std.sys.Interest.of(.Writable), t.silence_ns)? }
     }
 }
 
@@ -637,7 +664,7 @@ priv fn tls_flush_interleaved(
         if at == n_total && !t.stream.wants_write() { break }
         drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes, drain_async, mut inbox)?
         if at == n_total && !t.stream.wants_write() { break }
-        if wrote_blocked && t.stream.wants_write() && flush_wait_blocked(t.stream.borrow_fd(), mut t.poll, mut t.events, rx.len() >= max_rx_bytes)? {
+        if wrote_blocked && t.stream.wants_write() && flush_wait_blocked(t.stream.borrow_fd(), mut t.poll, mut t.events, rx.len() >= max_rx_bytes, t.silence_ns)? {
             drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes, drain_async, mut inbox)?
         }
     }
@@ -648,7 +675,7 @@ priv fn tls_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> u64 need
         match tls_try_read_some(mut t, mut dst)? {
             .Bytes(n) => return n,
             .Eof => return 0u64,
-            .WouldBlock => poll_wait_ready(t.stream.borrow_fd(), mut t.poll, mut t.events, tls_read_want(t))?,
+            .WouldBlock => poll_wait_ready(t.stream.borrow_fd(), mut t.poll, mut t.events, tls_read_want(t), t.silence_ns)?,
         }
     }
     0u64
@@ -667,7 +694,7 @@ priv fn tls_try_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> TryR
 }
 
 priv fn tls_close(move t: TlsTransport, failed: bool) needs { std.sys.Net, std.sys.Poll } {
-    let TlsTransport { stream, poll, events: _ } = move t
+    let TlsTransport { stream, poll, .. } = move t
     close_poller_quiet(mut poll)
     if failed {
         stream.close()
@@ -745,11 +772,43 @@ priv fn transport_try_drain_once(mut tr: Transport, mut rx: std.bytes.Bytes, max
     }
 }
 
+/// Limits how long later reads and writes wait for a peer that stays silent. `.None` waits for ever.
+priv fn transport_limit_silence(mut tr: Transport, silence_ns: Option<u64>) {
+    let cur: Transport = move tr
+    match cur {
+        .Plain(tcp) => { tcp.silence_ns = silence_ns; tr = .Plain(tcp) }
+        .Tls(tls_t) => { tls_t.silence_ns = silence_ns; tr = .Tls(tls_t) }
+    }
+}
+
+/// Whether the peer has sent something or ended the stream, within `limit_ns`.
+priv fn transport_wait_readable(mut tr: Transport, limit_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cur: Transport = move tr
+    match cur {
+        .Plain(tcp) => {
+            let res: Result<bool, Error> = try { .Ok(tcp_wait_readable(tcp, limit_ns)?) } catch { err => .Err(err) }
+            tr = .Plain(tcp)
+            match res { .Ok(r) => r, .Err(err) => fail err }
+        }
+        .Tls(tls_t) => {
+            let res: Result<bool, Error> = try {
+                poll_set_interest(tls_t.stream.borrow_fd(), mut tls_t.poll, tls_read_want(tls_t))?
+                .Ok(poll_wait_limited(mut tls_t.poll, mut tls_t.events, limit_ns)?)
+            } catch { err => .Err(err) }
+            tr = .Tls(tls_t)
+            match res { .Ok(r) => r, .Err(err) => fail err }
+        }
+    }
+}
+
 priv fn transport_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let cur: Transport = move tr
     match cur {
         .Plain(tcp) => {
-            let res: Result<u64, Error> = try { .Ok(tcp.read_some(mut dst, max_bytes)?) } catch { err => .Err(err) }
+            let res: Result<u64, Error> = try {
+                if tcp.silence_ns is .Some(limit) && !tcp_wait_readable(tcp, limit)? { fail silent_too_long() }
+                .Ok(tcp.read_some(mut dst, max_bytes)?)
+            } catch { err => .Err(err) }
             tr = .Plain(tcp)
             match res { .Ok(n) => n, .Err(err) => fail err }
         }

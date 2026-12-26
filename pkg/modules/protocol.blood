@@ -121,14 +121,29 @@ priv fn is_token(text: str) -> bool {
     }
 }
 
-/// Whether the outcome of a verification repeats a key. Its parts go into a log and a record, where no
-/// key may be. This finds a module that is careless with a key, and not one that means to give it away.
-priv fn repeats_key(v: VerifyOutcome, keys: Map<str, str>) -> bool {
-    for name in keys.keys_view() {
-        let key = keys.lookup(name) ?? ""
-        if key.is_empty() { continue }
-        let quoted = std.json.encode(key)
-        if v.reason.contains(key) || v.inputs_json.contains(key) || v.inputs_json.contains(quoted[1..quoted.len() - 1]) { return true }
+/// Whether the outcome of a verification repeats a key. Its parts go into a log and a record.
+priv fn repeats_key(v: VerifyOutcome, keys: Map<str, str>) -> bool { holds_key(v.reason, keys) || holds_key(v.inputs_json, keys) }
+
+/// Whether `text` has one of `keys` in it, or in a text or a name if it is JSON, however that is escaped. No key may be
+/// in a log or a record. This finds one who is careless with a key, and not one who means to give it away.
+pub fn holds_key(text: str, keys: Map<str, str>) -> bool {
+    let secrets: Vec<str> = []
+    for name in keys.keys_view() { if keys.lookup(name) is .Some(key) && !key.is_empty() { secrets.push(key) } }
+    if secrets.any({ key => text.contains(key) }) { return true }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    node_holds(doc.root(), secrets)
+}
+
+priv fn node_holds(n: std.json.DocNode, secrets: Vec<str>) -> bool {
+    if n.as_str() is .Some(text) { return secrets.any { key => text.contains(key) } }
+    let items = n.elems()
+    if n.is_array() { while items.next(n) is .Some(item) { if node_holds(item, secrets) { return true } } }
+    let members = n.fields()
+    if n.is_object() {
+        while members.next(n) is .Some(member) {
+            let name = member.key_str()
+            if secrets.any({ key => name.contains(key) }) || node_holds(member.value, secrets) { return true }
+        }
     }
     false
 }

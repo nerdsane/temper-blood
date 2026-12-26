@@ -449,7 +449,7 @@ async function dress() {
   Object.assign(state, { busy: true, verdict: null });
   drawBench();
   const settle = await propose(name, "Surface", "Change its page", page.text);
-  const { ok, said } = await api("POST", `/${name}/surface`, { html: page.text });
+  const { ok, said } = await api("POST", `/${name}/surface`, page.text);
   state.busy = false;
   const words = ok ? "Everyone who has it open sees the new page." : wordsOf(said);
   if (ok) {
@@ -508,7 +508,7 @@ async function spawn(source, what) {
   const { app, version, bundle_hash } = made.said;
   const [proof] = made.said.proofs ?? [];
   await homeMove("CatalogEntry", app, "register", { slug: app, title: app, summary: what, spec_source: source, surface_title: "", live_version: version, bundle_hash, owner_label: me.name });
-  if (proof && what !== KINDS.at(-1)[1]) await api("POST", `/${app}/surface`, { html: await starter(app, proof.record) });
+  if (proof && what !== KINDS.at(-1)[1]) await api("POST", `/${app}/surface`, await starter(app, proof.record));
   await refreshList();
   pulse(`started ${app}`);
   return made;

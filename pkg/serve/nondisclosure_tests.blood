@@ -1,0 +1,265 @@
+/// A key that this node holds is nowhere to be found in what it answers, logs or stores, whatever goes wrong around it:
+/// a door or a module that repeats the key, breaks off, is slow or says no, and requests that prove nothing.
+///
+/// Every key of these nodes is the same text, which nothing else has in it.
+namespace temper_serve
+
+priv const CANARY: str = "CANARY_SECRET_9991"
+
+/// Whether the key can be read out of these bytes, as it is or as a header or an address may carry it.
+priv fn gives_away(got: Vec<u8>) -> bool {
+    let raw = bytes(CANARY)
+    for form in [CANARY.clone(), std.enc.hex_str(raw), std.enc.base64_str(raw, .UrlNoPad), "CANARY%5FSECRET%5F9991"] {
+        if std.bytes.find(got, 0, got.len(), form) < got.len() { return true }
+    }
+    false
+}
+
+/// Fail the test if one of these texts gives the key away.
+priv fn assert_kept(what: str, texts: Vec<str>) needs { std.test.Asserts } {
+    for text in texts { if gives_away(bytes(text)) { std.test.fail_msg("$what gives the key away: $text") } }
+}
+
+/// The same of the files that a node left in `dir`, which are not empty.
+priv fn assert_files_kept(dir: str, app: str) needs { std.sys.Fs, std.test.Asserts } {
+    let read: u64 = 0
+    for name in ["_registry.db", "$app.db", "_registry.db-wal", "$app.db-wal"] {
+        let got = std.sys.Fs.read("$dir/$name") catch { std.sys.IoError { .. } => continue }
+        read += 1
+        if gives_away(got) { std.test.fail_msg("$name gives the key away") }
+    }
+    assert read >= 2
+}
+
+/// What a door does with a request. `KEY` stands for the key that came with it.
+priv enum Doing { Says { status: str, body: str }, Writes(str), HangsUp, Waits }
+
+/// Answer one request after the other as told, and give back how many of them had the key in them.
+priv fn keep_rogue(door: std.os.Fd, all: Vec<Doing>) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let had: u64 = 0
+    for doing in all {
+        let .Some(fd) = next_caller(door) else { break }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(asked) = read_from(fd) else { continue }
+        if asked.said("authorization") == "Bearer $CANARY" { had += 1 }
+        let text: str = match doing {
+            .Says { status, body } => {
+                let said = body.replace("KEY", CANARY)
+                "HTTP/1.1 ${status.replace("KEY", CANARY)}\r\nX-Echo: $CANARY\r\nContent-Length: ${said.len()}\r\n\r\n$said"
+            },
+            .Writes(text) => text.replace("KEY", CANARY),
+            .HangsUp => "",
+            .Waits => {
+                let rest = std.bytes.Bytes.new()
+                while (std.sys.Net.recv_upto(fd, mut rest, 1_024) ?? 0) > 0 {}
+                ""
+            },
+        }
+        if !text.is_empty() { let _ = (try send_text(fd, text)).is_ok() }
+    }
+    had
+}
+
+/// All that can be asked of an order, by its owner, by a stranger and by nobody.
+priv fn ask_all(id: str) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    for headers in [OWNER, "X-Caller-Person: eve", ""] {
+        for path in ["apps/orders/Order/$id", "apps/orders/Order/$id/events", "apps/orders/tdata/Order('$id')", "apps/orders/tdata/Order('$id')/$$history", "apps/orders/tdata/Order?$$filter=receipt%20ne%20''", "status", "health"] {
+            lines.push(Line { text: sent("GET /$path", headers, "") })
+        }
+        // One move that is not for them, or not for now.
+        lines.push(Line { text: sent("POST /apps/orders/Order/$id/place", headers, "") })
+    }
+    lines
+}
+
+/// A node's vault, where every key an order's doors use is the one to look for.
+priv fn canaries() -> Edges {
+    let edges = Edges.none()
+    for name in ["shop_key", "hook_key"] { edges.vault.insert(name.clone(), CANARY.clone()) }
+    edges
+}
+
+/// Open an order and have it placed, and wait until the shop's door is done with it.
+priv fn place_order(id: str, stage: str) -> Vec<Line> {
+    [
+        Line { text: sent("POST /apps/orders/Order/$id/open", OWNER, "{\"word\":\"kelp\"}") },
+        read_order(id, "\"stage\":\"Counted\""),
+        Line { text: sent("POST /apps/orders/Order/$id/place", OWNER, "") },
+        read_order(id, "\"stage\":\"$stage\""),
+    ]
+}
+
+test "a door that repeats its key, breaks off, is slow or says no gives it to nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-canary")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = with_modules(dir.path())?.replace("deadline: seconds(10)", "deadline: seconds(3)")
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let all: Vec<(Doing, str)> = [
+            (.Says { status: "200 OK", body: "{\"receipt\":\"r-1\"}" }, "Placed")
+            (.Says { status: "200 OK", body: "{\"receipt\":\"KEY\"}" }, "Broken")
+            (.Says { status: "200 OK", body: "{\"receipt\":\"paid with KEY.\"}" }, "Broken")
+            (.Says { status: "200 OK", body: "{\"receipt\":\"\\u0043ANARY_SECRET_9991\"}" }, "Broken")
+            (.Says { status: "200 OK", body: "{\"receipt\":\"r-1\",\"seen\":{\"by\":[\"Bearer KEY\"]}}" }, "Broken")
+            (.Says { status: "200 OK", body: "{\"receipt\":7,\"KEY\":1}" }, "Broken")
+            (.Says { status: "200 OK", body: "KEY" }, "Broken")
+            (.Says { status: "500 KEY", body: "{\"receipt\":\"KEY\"}" }, "Broken")
+            (.Says { status: "401 Unauthorized", body: "{\"error\":\"KEY is no good\"}" }, "Broken")
+            (.Writes("HTTP/1.1 302 Found\r\nLocation: http://localhost/KEY\r\nContent-Length: 0\r\n\r\n"), "Broken")
+            (.Writes("KEY\r\n\r\n"), "Broken")
+            (.Writes("HTTP/1.1 200 OK\r\nContent-Length: KEY\r\n\r\n"), "Broken")
+            (.Writes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nKEY\r\n"), "Broken")
+            (.Writes("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{\"receipt\":\"KEY"), "Broken")
+            (.HangsUp, "Broken")
+            (.Waits, "Broken")
+        ]
+        let lines: Vec<Line> = [Line { text: sent("POST /apps", "", source) }]
+        let doings: Vec<Doing> = []
+        for i in 0..all.len() {
+            lines.append_cloned(place_order("o$i", all[i].1))
+            lines.append_cloned(ask_all("o$i"))
+        }
+        let edges = canaries()
+        edges.overrides.insert("shop", Origin { scheme: "http", host: "localhost", port: std.sys.Net.local_port(door)? })
+        let at = dir.join("one")?
+        let n = all.len()
+        for (doing, _) in move all { doings.push(doing) }
+        let (told, had) = scope {
+            let shop = fork { keep_rogue(door, doings) }
+            let heard: Option<Vec<str>> = try converse(at, move edges, wasm_runner(dir.path()), lines)
+            (heard, std.tasks.Task.join_ok(move shop))
+        }
+        let .Some(heard) = told else { std.test.fail_msg("the node did not start"); return }
+        assert_kept("the node", heard)
+        assert_files_kept(at, "orders")
+        // The key did go out each time, or none of this says anything.
+        std.test.assert_eq("calls with the key: ${heard[heard.len() - 1]}", had, n)
+        for i in 0..lines.len() { if !heard[i].contains(lines[i].want) { std.test.fail_msg("not ${lines[i].want}: ${heard[i]}") } }
+        assert has(heard[4], ["\"receipt\":\"r-1\""])
+    }
+}
+
+test "a module that repeats its key, or fails with it, gives it to nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-canary")?
+        defer std.r#test.TempDir.close(move dir)?
+        // Nobody is at the shop's address.
+        let port = free_port()?
+        let with_path: str = "{\"method\":\"POST\",\"path\":\"/v1/"
+        let rogues: Vec<(str, Vec<u8>, Vec<u8>)> = [
+            // The key in a path that may be asked for, and one that is believed but tells its key.
+            ("path", key_guest("shop_key", with_path, "\",\"headers\":[],\"body\":\"\"}", "reply"), key_guest("hook_key", "{\"ok\":true,\"reason\":\"\",\"inputs_json\":\"{\\\"id\\\":\\\"o1\\\",\\\"payer\\\":\\\"", "\\\"}\"}", "reply"))
+            // One that leaves the door, and a refusal that tells the key.
+            ("away", key_guest("shop_key", "{\"method\":\"POST\",\"path\":\"/", "\",\"headers\":[],\"body\":\"\"}", "reply"), key_guest("hook_key", "{\"ok\":false,\"reason\":\"not ", "\",\"inputs_json\":\"{}\"}", "reply"))
+            // Nothing but the key, and an outcome that is none.
+            ("bare", key_guest("shop_key", "", "", "reply"), key_guest("hook_key", "{\"ok\":\"", "\"}", "reply"))
+            // A trap with the key at hand.
+            ("trap", key_guest("shop_key", "", "", "unreachable"), key_guest("hook_key", "", "", "unreachable"))
+        ]
+        let paid = "{\"id\":\"o1\",\"payer\":\"ada\"}"
+        for (name, signer, checker) in rogues {
+            let its = dir.join(name)?
+            std.sys.Fs.make_dir_all(its)?
+            let lines: Vec<Line> = [Line { text: sent("POST /apps", "", with_modules(its, signer, checker)?) }]
+            lines.append_cloned(place_order("o1", "Broken"))
+            // The key is right here, and it is wrong in the last.
+            for headers in ["X-Token: $CANARY", "X-Token: x", ""] { lines.push(Line { text: sent("POST /hooks/orders/bank", headers, paid) }) }
+            lines.append_cloned(ask_all("o1"))
+            let edges = canaries()
+            edges.overrides.insert("shop", Origin { scheme: "http", host: "127.0.0.1", port })
+            let at = "$its/node"
+            let heard = converse(at, move edges, wasm_runner(its), lines)?
+            assert has(heard[4], [lines[4].want.clone()]) && has(heard[8], ["\"stage\":\"Broken\"", "\"payer\":\"\""])
+            for i in 5..8u64 { assert !heard[i].starts_with("HTTP/1.1 200") }
+            // Each of them is told of, by the module's name.
+            assert has(heard[heard.len() - 1], ["orders"])
+            assert_kept("the rogue $name", heard)
+            assert_files_kept(at, "orders")
+        }
+    }
+}
+
+test "a request that proves nothing is told nothing of the keys it was checked with" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let edges = Edges.none()
+        for name in ["probe_token", "spare"] { edges.vault.insert(name.clone(), CANARY.clone()) }
+        let a = Engine.open("a", .Files { dir: SQL_DIR.clone() }, move edges)?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "x", "one", 1)
+        let gate = Gate { token: .Some(CANARY), jwt_secret: .Some(CANARY), issuer: .Some("https://id.example"), audience: .Some("inbox") }
+        let claims: str = "{\"sub\":\"kim\",\"groups\":[\"staff\"],\"iss\":\"https://id.example\",\"aud\":\"inbox\",\"exp\":${START_S + 60}}"
+        let good = "Authorization: Bearer ${token(HS256, claims, CANARY)}"
+        let answers: Vec<str> = []
+        // The right token is right, so the others fail for what is wrong with them.
+        assert has(web(mut a, gate, sent("GET /apps/inbox/Parcel('x')", good, "")).body, ["\"secret\":\"s-x\""])
+        for headers in [
+            "", "${good}x", "Authorization: Bearer x", "Authorization: Bearer ${token("{\"alg\":\"none\"}", claims, CANARY)}", "Authorization: Bearer ${token(HS256, claims, "k")}",
+            "Authorization: Bearer ${token(HS256, claims.replace("id.example", "other"), CANARY)}", "Authorization: Bearer ${token(HS256, claims.replace("\"inbox\"", "\"x\""), CANARY)}",
+            "Authorization: Bearer ${token(HS256, "{\"exp\":1}", CANARY)}", "Authorization: Bearer ${token(HS256, "no JSON", CANARY)}", "$good\r\n$ALSO: x",
+        ] {
+            for line in ["GET /apps/inbox/Parcel('x')", "GET /apps/inbox/Parcel", "GET /apps/inbox/Parcel('x')/$$history", "POST /apps", "POST /apps/inbox/Parcel('x')/App.release", "DELETE /apps/inbox", "GET /status"] {
+                answers.push(web(mut a, gate, sent(line, headers, "")).body.clone())
+            }
+        }
+        // A hook that is signed wrongly, for a key that is there and for one that nobody may use.
+        let body = "{\"id\":\"x\",\"by\":\"van\"}"
+        for (path, headers, given) in [
+            ("carrier", signed("other", body), body.clone())
+            ("carrier", "X-Signature-256: sha256=$CANARY", body.clone())
+            ("carrier", signed(CANARY, body), "$body ")
+            ("keyless", signed("", body), body.clone())
+        ] {
+            let refused = web(mut a, gate, sent("POST /hooks/inbox/$path", headers, given))
+            assert refused.status == 401
+            answers.push(refused.body.clone())
+        }
+        for line in ["GET /apps/inbox/openapi.json", "GET /apps/inbox/sheet", "GET /apps/inbox/webhooks", "GET /apps/inbox/policies/temporal"] { answers.push(web(mut a, Gate {}, sent(line, "$OWNER\r\nX-Caller-Group: staff", "")).body.clone()) }
+        answers.push(std.json.encode(a.health()))
+        answers.append_cloned(a.take_troubles())
+        for text in answers { assert !text.is_empty() }
+        assert_kept("the node", answers)
+    }
+}
+
+test "a stopped agent and one without a permit are told of the rule and not of a key" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let edges = Edges.none()
+        edges.vault.insert("probe_token", CANARY.clone())
+        let a = Engine.open("a", .Files { dir: SQL_DIR.clone() }, move edges)?
+        defer Engine.close(move a)
+        assert a.admit(source).status == 200 && make(mut a, probe("p"), "create", "", CREATE).status == 200
+        let answers: Vec<str> = []
+        for (path, headers, status) in [("Probe/p/halt", "", 403u64), ("Probe/p/halt", "X-Caller-Person: eve", 403), ("Probe/p/resume", OWNER, 400), ("Probe/p/nope", OWNER, 404)] {
+            let refused = web(mut a, Gate {}, sent("POST /apps/watchloop/$path", headers, "{}"))
+            std.test.assert_eq("$path: ${refused.body}", refused.status, status)
+            answers.push(refused.body.clone())
+        }
+        for path in ["Probe/p", "Probe/p/events", "tdata/Probe('p')/$$history"] {
+            for (headers, status) in [("", 403u64), (OWNER, 200)] {
+                let read = web(mut a, Gate {}, sent("GET /apps/watchloop/$path", headers, ""))
+                std.test.assert_eq("$path: ${read.body}", read.status, status)
+                answers.push(read.body.clone())
+            }
+        }
+        answers.append_cloned(a.take_troubles())
+        assert_kept("the node", answers)
+    }
+}
+
+/// A port that nobody listens on.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.local_port(door)?
+}
+
+/// A module whose answer is a key between two texts. `end` is how it goes on from there.
+priv fn key_guest(key: str, before: str, after: str, end: str) -> Vec<u8> {
+    guest([before.clone(), "\"$key\":\"", after.clone()], "answer text:0 call:put get:0 text:1 call:value text:2 call:put $end")
+}

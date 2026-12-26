@@ -6,8 +6,11 @@ namespace temper_sqldb
 
 // ---- A server
 
-/// Make the next `times` statements that start with `on` fail with this SQLSTATE, or hang up if it is "".
+/// Make the next `times` statements that start with `on` fail with this SQLSTATE, or hang up if it is "", or say nothing
+/// more to this client if it is `SILENCE`.
 priv struct Fault { on: str, code: str, times: u64 = 1 }
+
+priv const SILENCE: str = "silence"
 
 /// What a statement came to. `rows` are texts as the server sends them.
 priv struct Answer { names: Vec<str> = [], oids: Vec<u32> = [], rows: Vec<Vec<Option<str>>> = [], tag: str, code: str = "" }
@@ -75,6 +78,8 @@ priv fn Fake.run(mut f: Fake, sql: str, params: Vec<Option<str>>) -> Answer need
     if f.failed { return Answer { tag: "", code: "25P02" } }
     let two = first_words(sql, 2)
     if two == "CREATE SCHEMA" { return Answer { tag: two } }
+    if first is "SET" | "LISTEN" { return Answer { tag: first } }
+    if sql.starts_with("SELECT pg_notify(") { return Answer { names: ["pg_notify"], oids: [pg.TEXT], rows: [[.Some("")]], tag: "SELECT 1" } }
     // SQLite numbers the rows of every table by itself.
     if sql.contains(" ADD COLUMN IF NOT EXISTS \"place\"") || sql.ends_with("(\"place\")") { return Answer { tag: two } }
     let values = [if p is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null } for p in params]
@@ -196,6 +201,7 @@ priv fn Fake.serve(mut f: Fake, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net }
         if head[0] == 'Q' {
             let got = f.run(zero_ended(b.view_of(), mut at), [])
             if got.code == "hang up" { return }
+            if got.code == SILENCE { while heard.take(fd, 1).is_some() { }; return }
             if got.code.is_empty() { if !got.names.is_empty() { put_columns(got, mut out) }; put_rows(got, mut out) } else { put_error(got.code, mut out) }
             put_ready(f, mut out)
         }
@@ -229,6 +235,7 @@ priv fn Fake.serve(mut f: Fake, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net }
                     if answer.is_none() { answer = .Some(f.run(bound.0, bound.1)) }
                     if answer is .Some(got) {
                         if got.code == "hang up" { return }
+                        if got.code == SILENCE { while heard.take(fd, 1).is_some() { }; return }
                         if !got.code.is_empty() { put_error(got.code, mut out); skipping = true } else if head[0] == 'D' { put_columns(got, mut out) } else { put_rows(got, mut out) }
                     }
                 },
@@ -270,9 +277,9 @@ priv fn config_of(door: std.os.Fd) -> pg.Config needs { std.sys.Net } fails { st
 
 priv bundle Dial = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 
-priv fn dial(config: pg.Config, app: temper_ir.AppIr) -> PgAppStore needs { Dial } fails { StoreError } {
+priv fn dial(config: pg.Config, app: temper_ir.AppIr, timeout_ms: u64 = PG_TIMEOUT_MS) -> PgAppStore needs { Dial } fails { StoreError } {
     let conn = pg.connect(config) catch { why => fail StoreError.Postgres(why) }
-    PgAppStore.open_app(move conn, app)?
+    PgAppStore.open_app(move conn, app, timeout_ms)?
 }
 
 /// The statements after the last `BEGIN`.
@@ -309,8 +316,9 @@ test "a move locks its record, and keeps the row, the event and the answer in on
         }
         let first = receipt?
         assert log[0].starts_with("user temper database apps")
-        assert log[1] == "BEGIN"
-        assert log[2] == "CREATE SCHEMA IF NOT EXISTS \"app_blood_temper\""
+        assert log[1] == "SET statement_timeout = 5000"
+        assert log[2] == "BEGIN"
+        assert log[3] == "CREATE SCHEMA IF NOT EXISTS \"app_blood_temper\""
         // Every statement that makes the tables came, and all in one transaction.
         for sql in schema_ddl(app, .Postgres)? { assert log.contains(sql) }
         assert log.any({ line => line == "COMMIT" })
@@ -322,6 +330,7 @@ test "a move locks its record, and keeps the row, the event and the answer in on
             "SELECT m.\"key\", m.\"value\", i.\"asked\", i.\"receipt\" FROM \"app_blood_temper\".\"__meta\" m LEFT JOIN \"app_blood_temper\".\"__idempotency\" i ON i.\"record\" = $$1 AND i.\"record_id\" = $$2 AND i.\"key\" = $$3 WHERE m.\"key\" IN ('bundle', 'rules', 'version')",
             "INSERT INTO \"app_blood_temper\".\"Wave\" ($WAVE) VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12, $$13, $$14, $$15)",
             "INSERT INTO \"app_blood_temper\".\"__events\" (\"record\", \"record_id\", \"seq\", \"prev_hash\", \"event_hash\", \"move_name\", \"from_status\", \"to_status\", \"principal\", \"cause\", \"now_ms\", \"row\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12)",
+            "SELECT pg_notify($$1, $$2)",
             "SELECT \"id\", \"records\" FROM \"app_blood_temper\".\"__webhooks\" ORDER BY \"id\" ASC",
             "INSERT INTO \"app_blood_temper\".\"__idempotency\" (\"record\", \"record_id\", \"key\", \"asked\", \"receipt\", \"now_ms\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6)",
             "COMMIT",
@@ -329,6 +338,7 @@ test "a move locks its record, and keeps the row, the event and the answer in on
         assert said[1].ends_with(" <- w1")
         assert said[3].ends_with(" <- w1 | Queued | 1000 | 1000 | 1 | ${first.event_hash} | One | 1 | a runner | h of One |  |  | 0 | 0 | 0")
         assert said[4].split(" <- ")[1] == "Wave | w1 | 1 |  | ${first.event_hash} | plan | NULL | Queued | person:mira | request | 1000 | {\"headline\":\"h of One\",\"lines_of_blood\":0,\"owner_label\":\"a runner\",\"repo_ref\":\"\",\"states_proved\":0,\"summary\":\"\",\"tests_passed\":0,\"title\":\"One\",\"wave_order\":1}"
+        assert said[5].ends_with(" <- temper_events | blood_temper:Wave:w1:1")
     }
 }
 
@@ -536,6 +546,37 @@ test "a connection that breaks in a commit is an error, and the key settles it o
     }
 }
 
+test "a server that stops answering is given up on, and the store says so" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let app = parsed(source("fixtures/bloody_temper.qnt")?)
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/server.db"
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        // Silent in the middle of a move, at its commit, and while the tables are made.
+        for on in ["INSERT INTO \"app_blood_temper\".\"Wave\"", "SELECT pg_notify", "SELECT \"id\", \"phase\""] {
+            let (got, took) = scope {
+                let server = fork { be_postgres(door, file, [Fault { on: on.clone(), code: SILENCE }], 1) }
+                let clock = std.sys.Clock.now()
+                let got = try {
+                    let s = dial(config, app, 200)?
+                    defer s.close()
+                    let read = on.starts_with("SELECT \"id\"")
+                    let said = if read { outcome(try s.read_record("Wave", "w1", owner(1_000))) } else { outcome(try s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)) }
+                    "$said, closed ${s.is_closed()}"
+                }
+                let took = (std.sys.Clock.now() - clock) / 1_000_000
+                let _ = std.tasks.Task.join_ok(move server)
+                (match got { .Ok(text) => text.clone(), .Err(why) => std.text.show(why) }, took)
+            }
+            assert got.contains("the server said nothing") && got.ends_with("closed true")
+            assert took >= 1_100 && took < 4_000
+        }
+    }
+}
+
 // ---- The same story, on the server made here and on a real one
 
 /// Everything a store does, on `bloody_temper` and then its next version.
@@ -718,5 +759,79 @@ test "stores that race on a real Postgres lose no move and make no record twice"
         assert (hall.event_seq, hall.get("told")) == (100, .Some(.VInt(100)))
         assert s.read_history("Hall", "h", 1, me)?.chain_valid
         clear(config, "arena_race")?
+    }
+}
+
+test "a real Postgres gives up a statement that waits too long, and the store goes on" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { return }
+        clear(config, "slow_story")?
+        let app = parsed(source("fixtures/bloody_temper.qnt")?.replace("module blood_temper", "module slow_story"))
+        {
+            let s = dial(config, app, 300)?
+            defer s.close()
+            let _ = s.apply_move("Wave", "w1", "plan", plan("One", 1), owner(1_000), .None)?
+            {
+                let other = pg.connect(config)?
+                defer other.close()
+                let _ = other.simple_query("BEGIN; SELECT 1 FROM \"app_slow_story\".\"Wave\" FOR UPDATE")?
+                let clock = std.sys.Clock.now()
+                let waited = try s.apply_move("Wave", "w1", "begin", [], owner(2_000), .None)
+                assert waited is .Err(why) && std.text.show(why).contains("57014")
+                assert (std.sys.Clock.now() - clock) / 1_000_000 < 1_300
+            }
+            assert !s.is_closed()
+            assert s.apply_move("Wave", "w1", "begin", [], owner(3_000), .None)?.event_seq == 2
+        }
+        clear(config, "slow_story")?
+    }
+}
+
+/// What is said of this automaton. Other tests may be at work on the same server.
+priv fn mine(words: Vec<Word>) -> Vec<Word> { [w.clone() for w in words if w.app == "heard_story"] }
+
+/// The first that is said of it within two seconds, whatever is said of others before.
+priv fn mine_next(mut ear: PgListener) -> Vec<Word> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let until = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        let words = mine(ear.hear(100)?)
+        if !words.is_empty() || std.sys.Clock.now() >= until { return words }
+    }
+}
+
+test "a listener on a real Postgres hears of moves and of deploys once they are committed" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { return }
+        clear(config, "heard_story")?
+        let app = parsed(source("fixtures/bloody_temper.qnt")?.replace("module blood_temper", "module heard_story"))
+        {
+            let conn = pg.connect(config)?
+            let ear = PgListener.open(move conn)?
+            defer ear.close()
+            let s = dial(config, app)?
+            defer s.close()
+            assert mine(ear.hear(20)?).is_empty()
+            // An id may have colons in it.
+            let _ = s.apply_move("Wave", "w:1", "plan", plan("One", 1), owner(1_000), .None)?
+            assert mine_next(mut ear)? == [Word { app: "heard_story", evolved: false, by: s.backend_pid() }]
+            assert (try s.apply_move("Wave", "w:1", "ship", progress("h", "", 1), owner(2_000), .None)).is_err()
+            assert mine(ear.hear(20)?).is_empty()
+            ear.check()?
+
+            let book_conn = pg.connect(config)?
+            let book = PgRegistry.open(move book_conn)?
+            defer book.close()
+            // A run that stopped halfway may have left it there.
+            let tidy = pg.connect(config)?
+            defer tidy.close()
+            let forget: str = "DELETE FROM \"public\".\"__temper_automatons\" WHERE \"name\" = 'heard_story'"
+            let _ = tidy.simple_query(forget)?
+            assert book.put(Automaton { name: "heard_story", quint_source: "x", version: 1, bundle_hash: "b", admitted_at: 1 }, .None)?
+            assert mine_next(mut ear)? == [Word { app: "heard_story", evolved: true, by: book.backend_pid() }]
+            assert book.put_surface("heard_story", "<p>", "text/html", 2)? == .Some(1)
+            assert mine_next(mut ear)? == [Word { app: "heard_story", evolved: true, by: book.backend_pid() }]
+            let _ = tidy.simple_query(forget)?
+        }
+        clear(config, "heard_story")?
     }
 }

@@ -19,6 +19,7 @@ Package {
     test_deps: [
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "tls.io", caps: [.Fs, .Net] }
+        Dep { name: "verify", caps: [] }
     ]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

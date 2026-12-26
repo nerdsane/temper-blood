@@ -1,0 +1,56 @@
+/// How a node hears at once of what the other nodes on its Postgres do.
+///
+/// Every transaction there that moves a record or changes an automaton says so when it commits. A task of its own
+/// listens on a connection of its own and wakes the loop, which then reads the tables as it would have anyway. So a
+/// word that is lost only makes a node later, and while this task can't listen the loop looks as often as it does on
+/// SQLite.
+namespace temper_serve
+
+/// How long the task waits for a word before it sees whether the node has ended.
+priv const EAR_MS: u64 = 500
+
+/// How long a server may say nothing before it is asked whether it is still there.
+priv const HUSH_MS: u64 = 5_000
+
+/// The server whose words are to be heard.
+pub struct Peers { priv config: pg.Config, priv roots: tls.TrustStore, priv timeout_ms: u64 }
+
+/// What to listen to, if other nodes can be heard at all.
+pub fn Backend.peers(b: Backend) -> Option<Peers> {
+    let .Postgres { config, roots, timeout_ms } = b else { return .None }
+    .Some(Peers { config: config.clone(), roots: roots.clone(), timeout_ms })
+}
+
+/// Put what the peers do in `done` until that is closed, and wake the loop that reads it.
+pub fn hear_peers(peers: Option<Peers>, done: std.sync.Channel<Finished>, bell: std.sys.Waker) needs { Outside } {
+    let .Some(p) = peers else { return }
+    while !done.is_closed() {
+        let ended = try listen_once(p, done, bell)
+        if ended is .Err(why) {
+            let _ = done.send(.Deaf { why: std.text.show(why) }).is_ok()
+            bell.wake()
+            std.sys.Clock.sleep(std.time.millis(REST_MS.to_i64()))
+        }
+    }
+}
+
+/// Listen on one connection for as long as it lasts.
+priv fn listen_once(p: Peers, done: std.sync.Channel<Finished>, bell: std.sys.Waker) needs { Outside } fails { temper_sqldb.StoreError } {
+    let conn = pg.connect_with_roots(p.config, p.roots.clone()) catch { why => fail temper_sqldb.StoreError.Postgres(why) }
+    let ear = temper_sqldb.PgListener.open(move conn, p.timeout_ms)?
+    defer ear.close()
+    let _ = done.send(.Listening).is_ok()
+    bell.wake()
+    let heard_ms = elapsed_ms()
+    while !done.is_closed() {
+        let words = ear.hear(EAR_MS)?
+        if !words.is_empty() {
+            heard_ms = elapsed_ms()
+            let _ = done.send(.Heard { words }).is_ok()
+            bell.wake()
+        } else if elapsed_ms() >= heard_ms + HUSH_MS {
+            ear.check()?
+            heard_ms = elapsed_ms()
+        }
+    }
+}

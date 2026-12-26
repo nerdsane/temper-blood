@@ -116,6 +116,12 @@ test "two nodes on one directory share a registry, and only one wins a version" 
         assert other.standing("arena")? == .None
         assert other.put(automaton("desk", 2), .Some(1))?
         assert !one.put(automaton("desk", 2), .Some(1))?
+        // What was proved is written down once, and only for the version it was proved of.
+        one.put_evidence("desk", "b1", "of another")?
+        one.put_evidence("desk", "b2", "proved")?
+        other.put_evidence("desk", "b2", "again")?
+        assert other.find("desk")? == .Some(Automaton { admitted_json: "proved", ..automaton("desk", 2) })
+        assert other.standing("desk")? == .Some(Automaton { quint_source: "", ..automaton("desk", 2) })
         assert one.put(automaton("arena", 1), .None)?
         assert briefly(one.list()?) == "arena@1, desk@2"
         assert one.put(automaton("desk", 2, true), .Some(2))?
@@ -138,6 +144,9 @@ priv fn shared_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs 
         defer r.close()
         said.push("${r.put(automaton(app.name, 1), .None)?} ${r.put(automaton(app.name, 1), .None)?} ${r.put(automaton(app.name, 2), .Some(1))?} ${r.put(automaton(app.name, 3), .Some(1))?}")
         said.push("${r.find(app.name)? == .Some(automaton(app.name, 2))} ${r.standing(app.name)? == .Some(Automaton { quint_source: "", ..automaton(app.name, 2) })} ${briefly([a.clone() for a in r.list()? if a.name == app.name])}")
+        r.put_evidence(app.name, "b1", "of another")?
+        r.put_evidence(app.name, "b2", "proved")?
+        said.push((r.find(app.name)? ?? automaton("nobody", 0)).admitted_json.clone())
         let _ = r.put(automaton(app.name, 2, true), .Some(2))?
         said.push("${r.find(app.name)?.is_some()} ${r.put(automaton(app.name, 3), .Some(2))?}")
     }
@@ -159,7 +168,7 @@ priv fn shared_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs 
 }
 
 priv fn shared_told(name: str) -> str {
-    "true false true false\ntrue true $name@2\ntrue false\nmade, nothing\nProbe p1 2.0 EffectKind.CallOutside target_health again=false, 0\n1 1\nmade, nothing\n2 tick_check Checking, 3 check_ok Idle"
+    "true false true false\ntrue true $name@2\nproved\ntrue false\nmade, nothing\nProbe p1 2.0 EffectKind.CallOutside target_health again=false, 0\n1 1\nmade, nothing\n2 tick_check Checking, 3 check_ok Idle"
 }
 
 test "two stores in Postgres share the work, and skip what the other has locked" {

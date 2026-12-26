@@ -1,0 +1,48 @@
+/// Reading back what was proved.
+namespace temper_admit
+
+test "what was proved of an automaton is read back whole, and only of the source it was proved of" {
+    provide { std.sys.Host } {
+        for name in ["bloody_temper", "watchloop", "dispatch_queue"] {
+            let source = fixture(name)?
+            let .Ok(a) = admit_quint(source, 3, AdmitConfig.default()) else { std.test.fail_msg("$name is refused"); return }
+            let kept = evidence_json(a)
+            let .Some(back) = recall(source, 3, [], a.bundle_hash, kept) else { std.test.fail_msg("$name is not recalled"); return }
+            assert back.bundle_hash == a.bundle_hash && back.app.version == 3
+            assert format_admit_sheet(back) == format_admit_sheet(a) && back.proofs == a.proofs
+
+            // Nothing written down, something else, less than all of it, and another checker's word.
+            for wrong in ["", "{}", "not JSON", kept[0..kept.len() / 2].clone(), kept.replace("\"checker\":\"${version()}\"", "\"checker\":\"0.0.0\"")] { assert recall(source, 3, [], a.bundle_hash, wrong).is_none() }
+            // Another source, another digest, and both of them another's.
+            let changed = "$source\n".replace(a.app.records[0].name, "${a.app.records[0].name}X")
+            assert recall(changed, 3, [], a.bundle_hash, kept).is_none()
+            assert recall(source, 3, [], "0".repeat(64), kept).is_none()
+            let .Ok(other) = read_only(changed) else { std.test.fail_msg("$name can't be read"); return }
+            assert recall(changed, 3, [], temper_ir.bundle_hash(other), kept).is_none()
+            // One who writes the right digest into it still has to have a proof for each record.
+            assert recall(changed, 3, [], temper_ir.bundle_hash(other), kept.replace(a.bundle_hash, temper_ir.bundle_hash(other))).is_none()
+        }
+    }
+}
+
+priv fn read_only(source: str) -> Result<temper_ir.AppIr, AdmitError> { try read(source, 3, []) }
+
+test "what is written down does not let in an automaton whose policy or types are wrong" {
+    provide { std.sys.Host } {
+        let source = fixture("bloody_temper")?
+        let .Ok(good) = admit_quint(source, 1, AdmitConfig.default()) else { std.test.fail_msg("refused"); return }
+        let kept = evidence_json(good)
+        // Nobody may deploy the next version, and a text is held against a number. All that was written down fits them.
+        for (from, to) in [("ChangesOfApp(AppDeploy)", "ChangesOfApp(AppGiveGrant)"), ("i.title != \"\"", "i.title != 3")] {
+            assert source.contains(from)
+            let changed = source.replace(from, to)
+            let .Ok(app) = read_only(changed) else { std.test.fail_msg("$to can't be read"); return }
+            let hash = temper_ir.bundle_hash(app)
+            assert hash != good.bundle_hash && recall(changed, 1, [], hash, kept.replace(good.bundle_hash, hash)).is_none()
+        }
+        // The same with nothing wrong in it is taken.
+        let fine = "$source\n".replace("\"A wave", "\"This wave")
+        let .Ok(app) = read_only(fine) else { std.test.fail_msg("it can't be read"); return }
+        assert recall(fine, 1, [], temper_ir.bundle_hash(app), kept.replace(good.bundle_hash, temper_ir.bundle_hash(app))).is_some()
+    }
+}

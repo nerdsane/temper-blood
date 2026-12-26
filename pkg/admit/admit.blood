@@ -39,7 +39,7 @@ pub struct Counterexample {
 
 /// A rule nothing broke. An invariant is checked on states and a step rule on transitions, so the
 /// other count is 0. With both at 0 the rule was never checked, and `exhaustive` is false.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct RuleVerdict {
     pub name: str,
     pub kind: temper_ir.RuleKind,
@@ -55,7 +55,7 @@ pub fn RuleVerdict.is_checked(r: RuleVerdict) -> bool { r.checked_states + r.che
 /// callers, times and input values it tried can lead to. They are samples picked from the automaton's
 /// own conditions, so it isn't a claim about every number or text there is. It is false where no run
 /// opened a record, since nothing was checked then.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct RecordProof {
     pub record_name: str,
     pub states_explored: u64,
@@ -135,7 +135,8 @@ priv fn read(source: str, version: u64, modules: Vec<ModuleSource>) -> temper_ir
     app
 }
 
-priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { AdmitError } {
+/// All that can be said against `app` without a walk.
+priv fn check_still(app: temper_ir.AppIr) fails { AdmitError } {
     if app.statements.is_empty() { fail .EmptyPolicy }
     let issues = temper_policy.check_policy(app)
     for r in app.rules {
@@ -150,6 +151,10 @@ priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { 
     if !issues.is_empty() { fail .PolicyIssues(issues) }
     let mistyped = temper_parse.check_types(app)
     if !mistyped.is_empty() { fail .TypeErrors(mistyped) }
+}
+
+priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { AdmitError } {
+    check_still(app)?
     let proofs: Vec<RecordProof> = []
     let advisories: Vec<str> = []
     let broken: Vec<Counterexample> = []

@@ -119,12 +119,14 @@ pub struct Outbound {
     /// What its path has to start with. It has no slash at its end.
     pub prefix: str,
     pub request: temper_modules.WireRequest,
-    /// The module that signs it first, with the keys it may use.
+    /// The keys its door may have.
+    pub keys: Map<str, str>,
+    /// The module that signs it first, with those keys.
     pub signer: Option<Signer>,
     pub deadline_ms: u64,
 }
 
-pub struct Signer { pub decl: temper_ir.ModuleDecl, pub keys: Map<str, str>, pub params: Map<str, str> }
+pub struct Signer { pub decl: temper_ir.ModuleDecl, pub params: Map<str, str> }
 
 /// A module to run for an effect of the automaton `app`.
 pub struct ModuleRun { pub app: str, pub effect: temper_sqldb.Effect, pub decl: temper_ir.ModuleDecl }
@@ -159,7 +161,7 @@ pub fn outbound(app: temper_ir.AppIr, edges: Edges, effect: temper_sqldb.Effect)
     let signer: Option<Signer> = .None
     if door.middleware is .Some(by) {
         let .Some(decl) = find_module(app, by) else { fail CannotCall { why: "the automaton has no module `$by`" } }
-        signer = .Some(Signer { decl, keys, params: params_map(door.params) })
+        signer = .Some(Signer { decl, params: params_map(door.params) })
     } else {
         for key in door.keys { headers.push(temper_modules.Header { name: key_header(key), value: keys.lookup(key) ?? "" }) }
     }
@@ -169,6 +171,7 @@ pub fn outbound(app: temper_ir.AppIr, edges: Edges, effect: temper_sqldb.Effect)
         site: "${origin.scheme}://${origin.host}:${origin.port}",
         prefix,
         request: temper_modules.WireRequest { method: ask.verb, path, headers, body: ask.body },
+        keys,
         signer,
         deadline_ms: door.deadline_ms,
     }

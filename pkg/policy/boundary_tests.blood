@@ -1,0 +1,305 @@
+/// Every policy that can be put together from a few statements, with every past that it lets happen, walked through
+/// with the functions that decide each request.
+///
+/// `World` says by itself, from the state alone, what each request should come to. The walk holds the real answers
+/// against that, in each state and for everyone who could ask.
+namespace temper_policy
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Who3 { Boss, Bot, Deputy, Hired, Nobody }
+
+priv const ALL: [Who3; 5] = [.Boss, .Bot, .Deputy, .Hired, .Nobody]
+
+/// Boss is a person and the owner. The others who matter are agents: Bot a `judge` with no role, Deputy with the owner's
+/// role, and Hired with that role too but hired for it alone.
+priv fn ctx_for(who: Who3, own_id: str) -> temper_ir.Ctx {
+    let ctx = match who {
+        .Boss => owner(),
+        .Bot => ctx_of(.Agent { actor: "bot", acting_for: "ana", kind: "judge" }),
+        .Deputy => temper_ir.Ctx { roles: ["owner"], ..ctx_of(.Agent { actor: "deputy", acting_for: "ana", kind: "helper" }) },
+        .Hired => temper_ir.Ctx { roles: ["owner"], only_roles: .Some(["owner"]), ..ctx_of(.Agent { actor: "hired", acting_for: "ana", kind: "helper" }) },
+        .Nobody => ctx_of(.Anonymous),
+    }
+    temper_ir.Ctx { now_ms: NOW, own_id: own_id.clone(), ..ctx }
+}
+
+priv fn Who3.is_agent(w: Who3) -> bool { w is .Bot | .Deputy | .Hired }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Does { Halt, Tick }
+
+priv fn Does.word(d: Does) -> str { if d is .Halt { "halt" } else { "tick" } }
+
+/// The automaton's own statements. Any of them may be there or not.
+priv fn own_statements() -> Vec<temper_ir.PolicyStmt> {
+    [
+        permit(.CallerPerson, moves_of("Probe", ["halt", "tick"])),
+        permit(.CallerAgent, moves_of("Probe", ["halt"])),
+        permit(.HasRole("owner"), moves_of("Probe", ["halt"])),
+        only_while(permit(.CallerAgentOfKind("judge"), moves_of("Probe", ["halt"])), "calm"),
+        when_past(permit(.CallerAgent, moves_of("Probe", ["halt"])), .Once { move_name: "tick", same_record: true }),
+        forbid(.CallerAgent, moves_of("Probe", ["halt"])),
+        only_while(forbid(.CallerPerson, moves_of("Probe", ["tick"])), "calm"),
+        permit(.HasRole("owner"), .ChangesOfApp(.AppSetStandingPolicy)),
+    ]
+}
+
+/// A rule put on while the automaton runs, and what it asks of the past.
+@derive(Copy, Eq, Hash, Show)
+priv enum Rail { Off, Capped, AfterTick, SinceHalt, UntilTick, CappedPerson }
+
+priv fn Rail.statement(r: Rail) -> Option<temper_ir.PolicyStmt> {
+    let agents = forbid(.CallerAgent, moves_of("Probe", ["halt"]))
+    .Some(match r {
+        .Off => return .None,
+        .Capped => when_past(agents, many_halts(2)),
+        .AfterTick => when_past(agents, .Once { move_name: "tick" }),
+        .SinceHalt => when_past(agents, .Since { trigger_move: "halt", reset_move: "tick" }),
+        .UntilTick => unless_past(agents, .Once { move_name: "tick" }),
+        .CappedPerson => when_past(forbid(.CallerPerson, moves_of("Probe", ["halt"])), many_halts(2)),
+    })
+}
+
+/// A move that was made: on p1, or on p2 if `other`. One that is `old` is out of every window.
+@derive(Copy, Eq, Hash, Show)
+priv struct Past { who: Who3, does: Does, other: bool, old: bool = false }
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    /// Which of the automaton's own statements are there, a bit for each.
+    own: u64,
+    rail: Rail,
+    calm: bool,
+    log: Vec<Past>,
+    /// Those whom the rail kept from halting, and who are the only ones to have acted since.
+    stuck: Vec<Who3>,
+}
+
+priv fn World.has(w: World, i: u64) -> bool { w.own & (1 << i) != 0 }
+
+/// Whether the rail speaks against a halt by `who`.
+priv fn World.rail_forbids(w: World, who: Who3) -> bool {
+    let about = if w.rail is .CappedPerson { who is .Boss } else { who.is_agent() }
+    if !about { return false }
+    match w.rail {
+        .Off => false,
+        .Capped | .CappedPerson => w.log.filter({ p => p.who == who && p.does is .Halt && !p.old }).len() >= 2,
+        .AfterTick => w.log.any({ p => p.does is .Tick }),
+        .SinceHalt => {
+            let open = false
+            for p in w.log { open = p.does is .Halt }
+            open
+        },
+        .UntilTick => !w.log.any({ p => p.does is .Tick }),
+    }
+}
+
+/// Whether anything forbids this.
+priv fn World.forbids(w: World, who: Who3, does: Does) -> bool {
+    match does {
+        .Halt => (w.has(5) && who.is_agent()) || w.rail_forbids(who),
+        .Tick => w.has(6) && w.calm && who is .Boss,
+    }
+}
+
+/// Whether anything permits this, whatever forbids it.
+priv fn World.permits(w: World, who: Who3, does: Does, other: bool) -> bool {
+    if does is .Tick { return who is .Boss && w.has(0) }
+    match who {
+        .Boss => w.has(0) || w.has(2),
+        .Bot | .Deputy => w.has(1) || (w.has(2) && who is .Deputy) || (w.has(3) && w.calm && who is .Bot) || (w.has(4) && w.log.any({ p => p.does is .Tick && p.other == other })),
+        // Hired for a role, so what every agent may do is not theirs to do.
+        .Hired => w.has(2),
+        .Nobody => false,
+    }
+}
+
+/// Whether the policy makes them an operator of the rails.
+priv fn World.manages(w: World, who: Who3) -> bool { w.has(7) && who is .Boss | .Deputy }
+
+/// A fault planted in the answers, to see that the walk finds it.
+@derive(Copy, Eq)
+priv enum Fault { Sound, OpenByDefault, PermitWins, RailIsAdvice, AnyoneLifts }
+
+/// The automatons with some of their statements, by `World.own`, while `rail` is on and after it is taken off. Those in
+/// `turned` have them the other way round, with the rail as the first. `asks` has who may ask, on p1 and on p2.
+priv struct Policies {
+    fault: Fault,
+    rail: Rail,
+    reach: Reach,
+    live: Vec<temper_ir.PolicyStmt>,
+    none: Vec<temper_ir.PolicyStmt>,
+    apps: Vec<temper_ir.AppIr>,
+    turned: Vec<temper_ir.AppIr>,
+    asks: Vec<temper_ir.Ctx>,
+    ids: Vec<str>,
+}
+
+/// How far a walk goes: over all statements with pasts of two moves, or with three moves over those statements that have
+/// to do with the past or with who may take a rail off.
+@derive(Copy, Eq)
+priv enum Reach { Wide, Deep }
+
+priv fn Reach.moves(r: Reach) -> u64 { if r is .Wide { 2 } else { 3 } }
+
+/// The statements 3, 5 and 6, which ask nothing of the past.
+priv const TIMELESS: u64 = 0b110_1000
+
+priv fn place_of(who: Who3, other: bool) -> u64 { (match who { .Boss => 0u64, .Bot => 1, .Deputy => 2, .Hired => 3, .Nobody => 4 }) * 2 + if other { 1 } else { 0 } }
+
+priv fn policies(fault: Fault, rail: Rail, reach: Reach) -> Policies {
+    let all = own_statements()
+    let apps: Vec<temper_ir.AppIr> = []
+    let turned: Vec<temper_ir.AppIr> = []
+    let live: Vec<temper_ir.PolicyStmt> = if rail.statement() is .Some(s) { [s] } else { [] }
+    for own in 0..(1u64 << all.len()) {
+        let some = [all[i].clone() for i in 0..all.len() if own & (1 << i) != 0]
+        apps.push(with_statements(some.clone()))
+        some.reverse()
+        let whole = live.clone()
+        whole.append_cloned(some)
+        turned.push(with_statements(whole))
+    }
+    let asks: Vec<temper_ir.Ctx> = []
+    for who in ALL { for id in ["p1", "p2"] { asks.push(ctx_for(who, id)) } }
+    let ids = [caller_id(c.principal) for c in asks]
+    Policies { fault, rail, reach, live, none: [], apps, turned, asks, ids }
+}
+
+/// What the log says, as whoever decides gets it: only the moves that the policy asks to be looked up.
+priv fn Policies.looked_up(m: Policies, w: World, app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, does: Does, ctx: temper_ir.Ctx) -> Vec<HistoryFact> {
+    let queries = move_needs(app, live, "Probe", does.word(), ctx)
+    let out: Vec<HistoryFact> = []
+    for i in 0..w.log.len() {
+        let p = w.log[i]
+        let id = if p.other { "p2" } else { "p1" }
+        let fact = HistoryFact { seq: i + 1, record: "Probe", record_id: id, move_name: p.does.word(), caller_id: m.ids[place_of(p.who, p.other)].clone(), at_ms: NOW - if p.old { 6 * MINUTE } else { 1_000 - i.to_i64() } }
+        if queries.any({ q => q.fits(fact) }) { out.push(fact) }
+    }
+    out
+}
+
+/// The real answer, with the planted fault.
+priv fn Policies.ask(m: Policies, w: World, who: Who3, does: Does, other: bool, turned: bool) -> Decision {
+    let ctx = m.asks[place_of(who, other)]
+    let holding: Vec<str> = if w.calm { ["calm"] } else { [] }
+    // Once the rail is off there is only the automaton's own policy to turn.
+    let among = turned && w.rail == m.rail
+    let app = if among { m.turned[w.own] } else { m.apps[w.own] }
+    let live = if among || w.rail is .Off { m.none } else { m.live }
+    let decided = decide_move_with_history(app, live, "Probe", does.word(), ctx, holding, m.looked_up(w, app, live, does, ctx))
+    match m.fault {
+        .OpenByDefault => if is_no_permit(decided) { .Allow } else { decided },
+        .PermitWins => if is_forbidden(decided) && w.permits(who, does, other) { .Allow } else { decided },
+        .RailIsAdvice => if is_forbidden(decided) && w.permits(who, does, other) && !w.has(5) { .Allow } else { decided },
+        _ => decided,
+    }
+}
+
+/// Whether `who` may take the rail off, by what the engine asks before it does that.
+priv fn Policies.may_take_off(m: Policies, w: World, who: Who3) -> bool {
+    let app = m.apps[w.own]
+    let ctx = m.asks[place_of(who, false)]
+    let may = decide_app_change_with_history(app, [], .AppDeploy, ctx, []).or(decide_app_change_with_history(app, [], .AppSetStandingPolicy, ctx, []))
+    may.is_allowed() && (m.fault is .AnyoneLifts || (w.rail.statement() is .Some(rule) && may_lift(rule, ctx)))
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Move { who: Who3, does: Does, other: bool }, TakeOff { who: Who3 }, Wait }
+
+impl verify.Named<Act> for Policies {
+    fn action_name(_m: Self, a: Act) -> str { match a { .Move { .. } => "move", .TakeOff { .. } => "take off", .Wait => "wait" } }
+}
+
+impl verify.Model<World, Act> for Policies {
+    fn init(m: Self, mut out: Vec<World>) {
+        for own in 0..m.apps.len() { for calm in [false, true] { if m.reach is .Wide || (own & TIMELESS == 0 && !calm) { out.push(World { own, rail: m.rail, calm, log: [], stuck: [] }.noted(.None)) } } }
+    }
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        for who in ALL {
+            if w.rail != .Off { out.push(.TakeOff { who }) }
+            if w.log.len() == m.reach.moves() { continue }
+            for does in [Does.Halt, Does.Tick] {
+                out.push(.Move { who, does, other: false })
+                // Which record a move was on matters for a tick, and for one who might get round a cap on another record.
+                if does is .Tick || who is .Bot { out.push(.Move { who, does, other: true }) }
+            }
+        }
+        if w.log.any({ p => !p.old }) { out.push(.Wait) }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        match a {
+            // Only what the policy allows is made.
+            .Move { who, does, other } => {
+                if !m.ask(w, who, does, other, false).is_allowed() { return .None }
+                let log = w.log.clone()
+                log.push(Past { who, does, other })
+                .Some(World { log, ..w.clone() }.noted(.Some(who)))
+            },
+            .TakeOff { who } => if m.may_take_off(w, who) { .Some(World { rail: .Off, ..w.clone() }.noted(.Some(who))) } else { .None },
+            // Then every move so far is out of the windows.
+            .Wait => .Some(World { log: [Past { old: true, ..p } for p in w.log], ..w.clone() }.noted(.None)),
+        }
+    }
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for who in ALL {
+            for does in [Does.Halt, Does.Tick] {
+                for other in [false, true] {
+                    let forbidden = w.forbids(who, does)
+                    let permitted = w.permits(who, does, other)
+                    for turned in [false, true] {
+                        let said = m.ask(w, who, does, other, turned)
+                        if !permitted && said.is_allowed() { broken.push(verify.FailureId.invariant("no permit", .Custom("default deny"))) }
+                        if forbidden && !is_forbidden(said) { broken.push(verify.FailureId.invariant("forbidden", .Custom("forbid wins"))) }
+                        // The walk would prove little if nothing were ever allowed.
+                        if permitted && !forbidden && !said.is_allowed() { broken.push(verify.FailureId.invariant("permitted", .Custom("permit counts"))) }
+                        if does is .Halt && w.stuck.contains(who) && !is_forbidden(said) { broken.push(verify.FailureId.invariant("stuck", .Custom("stays blocked"))) }
+                    }
+                }
+            }
+            let may = m.may_take_off(w, who)
+            if may && (!w.manages(who) || (who.is_agent() && !(w.rail is .CappedPerson))) { broken.push(verify.FailureId.invariant("rail", .Custom("lifted by one it is about"))) }
+        }
+    }
+}
+
+/// The same world with `stuck` brought up to date after what `by` did, or after something that nobody did. A person
+/// whom the policy makes an operator is never stuck: taking a rail off is theirs to do.
+priv fn World.noted(move w: World, by: Option<Who3>) -> World {
+    w.stuck = [who for who in ALL if !(who is .Boss && w.manages(who)) && (w.rail_forbids(who) || (w.stuck.contains(who) && by == .Some(who)))]
+    w
+}
+
+/// Walk through all that can come of every policy with this rail, and see that it is as many states, edges and moves
+/// deep as this, or the walk has become a smaller one.
+priv fn prove(rail: Rail, wide: (u64, u64, u32), deep: (u64, u64, u32)) needs { std.test.Asserts } {
+    for (reach, size) in [(Reach.Wide, wide), (Reach.Deep, deep)] {
+        let proof = walked(.Sound, rail, reach)
+        proof.clone().assert_proved()
+        let .Proved { stats: .Graph { states, edges, depth, .. } } = proof else { return }
+        std.test.assert_eq("$rail has $states states, $edges edges and is $depth deep", (states, edges, depth), size)
+    }
+}
+
+test "no permit means no and a forbid beats every permit, in every policy and past" { prove(.Off, (21532, 27088, 4), (16974, 24956, 5)) }
+
+test "an agent at its cap stays there, whatever it does" { prove(.Capped, (32298, 51398, 5), (25293, 45501, 6)) }
+
+test "an agent stopped by what happened once stays stopped" { prove(.AfterTick, (30750, 48560, 5), (20871, 36782, 6)) }
+
+test "an agent stopped since a move can't make the one that ends it" { prove(.SinceHalt, (24378, 36878, 5), (15993, 27131, 6)) }
+
+test "an agent that waits for a person's word can't give it" { prove(.UntilTick, (20122, 29502, 5), (14477, 24237, 6)) }
+
+test "a person at a cap stays there, unless the policy makes them its operator" { prove(.CappedPerson, (32298, 62164, 5), (25437, 54336, 6)) }
+
+test "the walk over policies finds each fault that is planted in it" {
+    verify.assert_all_break([
+        verify.breaks("open by default", walked(.OpenByDefault, .Capped, .Wide), op: .Some("no permit"), kind: .Some(.Custom("default deny"))),
+        verify.breaks("a permit wins", walked(.PermitWins, .Capped, .Wide), op: .Some("forbidden"), kind: .Some(.Custom("forbid wins"))),
+        verify.breaks("a live rule is advice", walked(.RailIsAdvice, .Capped, .Wide), op: .Some("forbidden"), kind: .Some(.Custom("forbid wins"))),
+        verify.breaks("anyone lifts a rule", walked(.AnyoneLifts, .Capped, .Wide), op: .Some("rail"), kind: .Some(.Custom("lifted by one it is about"))),
+    ])
+}
+
+priv fn walked(fault: Fault, rail: Rail, reach: Reach) -> verify.Proof<Act> { verify.spec<Policies, World, Act>(policies(fault, rail, reach)).try_explore(.{ name: "policy" }).verdict }

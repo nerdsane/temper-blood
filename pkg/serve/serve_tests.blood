@@ -376,7 +376,7 @@ priv fn shown_call(call: Outbound) -> str {
     let r = call.request
     let lines: Vec<str> = ["${r.method} ${call.site}${r.path}"]
     for h in r.headers { lines.push("${h.name}: ${h.value}") }
-    if call.signer is .Some(s) { for name in s.keys.keys_view() { lines.push("${s.decl.name} gets $name: ${s.keys.lookup(name) ?? ""}") } }
+    if call.signer is .Some(s) { for name in call.keys.keys_view() { lines.push("${s.decl.name} gets $name: ${call.keys.lookup(name) ?? ""}") } }
     lines.push(r.body.clone())
     std.text.join(lines, "\n")
 }

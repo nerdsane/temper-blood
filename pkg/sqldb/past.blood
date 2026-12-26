@@ -151,9 +151,8 @@ fn Here.write_rules(here: Here, rules: Vec<Guardrail>) -> SqlQuery {
     w.done()
 }
 
-/// An agent that a rule is about may not lift it, whatever else it may do.
 priv fn check_lift(g: Guardrail, ctx: temper_ir.Ctx) fails { StoreError } {
-    if ctx.principal is .Agent { .. } && temper_policy.who_matches(statement_of(g)?.who, ctx) { fail .Refused(refusal(.PolicyDenied, "an agent can't change or take off a rule that it is under", g.id)) }
+    if !temper_policy.may_lift(statement_of(g)?, ctx) { fail .Refused(refusal(.PolicyDenied, "an agent can't change or take off a rule that it is under", g.id)) }
 }
 
 /// Put a rule on, or in place of the one with its id. Without an `id` it gets one from its statement, so the same

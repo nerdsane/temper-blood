@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Native UniKon end to end: a temper-blood node and its gateway with --dynamic, and two people, Alice and Bob, who
 // stay on the same sockets while automatons are born, refused, evolved and given pages around them. The sources and
-// changes are the ones the UI offers. Exits 1 if any check fails, and leaves no process or file behind.
+// changes are the ones the UI offers. Everyone deploys and dresses with the token they signed in for, and Temper keeps
+// every page. Exits 1 if any check fails, and leaves no process or file behind.
 //
 //   blood build pkg/serve --release -o /tmp/temper-blood
 //   blood build pkg/gateway --release -o /tmp/temper-blood-gateway
@@ -70,7 +71,7 @@ const KEY_FILE = path.join(DIR, "public.pem");
 async function ask(url, { method = "GET", token, body, headers = {}, redirect = "manual" } = {}) {
   const answer = await fetch(url, {
     method, redirect, signal: AbortSignal.timeout(60_000),
-    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...headers },
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "Content-Type": typeof body === "string" ? "text/html; charset=utf-8" : "application/json" }), ...headers },
     body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
   });
   const text = await answer.text();
@@ -136,7 +137,7 @@ async function reaches(from, to, move, input, shows) {
 
 async function proveIt() {
   start("gateway", GATEWAY, ["serve", "--temper", TEMPER, "--issuer", GATE, "--listen", `127.0.0.1:${gatePort}`, "--dynamic", "--allow-constructor",
-    "--ui", `unikon=${UI}`, "--presence", "unikon/Workspace=join_room,leave_room", "--pubkey-out", KEY_FILE], { TEMPER_AUTH_TOKEN: OPERATOR });
+    "--ui", `unikon=${UI}`, "--presence", "unikon/Workspace=join_room,leave_room", "--pubkey-out", KEY_FILE]);
   const key = await until("the gateway's public key", async () => fs.readFileSync(KEY_FILE, "utf8"));
   fs.mkdirSync(path.join(DIR, "sql"));
   start("temper", BIN, ["serve", "--node", "n1", "--port", String(temperPort), "--sql-dir", path.join(DIR, "sql")],
@@ -261,7 +262,7 @@ async function proveIt() {
     for (const version of [1, 2]) {
       const from = [childA, childB].map((l) => l.heard.length);
       const html = `${nameTemplate(read("ui/templates/page.html"), CHILD).replaceAll("record_name", "Counter")}<!-- ${version} -->`;
-      wants(await api(`/${CHILD}/surface`, { method: "POST", token: alice.token, body: { html } }), 200);
+      wants(await api(`/${CHILD}/surface`, { method: "POST", token: alice.token, body: html }), 200);
       for (const [k, line] of [childA, childB].entries()) {
         const said = await line.hears("the new page", (m) => m.type === "EVOLVED", from[k]);
         assert.deepEqual([said.version, said.surface_version], [2, version]);
@@ -272,6 +273,21 @@ async function proveIt() {
       assert.match(page.headers.get("content-type"), /text\/html/);
     }
     assert.equal((await list()).find((a) => a.name === CHILD).ui, `/apps/${CHILD}/ui/`);
+  });
+  await check("Temper says who may give an automaton a page, and the gateway doesn't", async () => {
+    wants(await api(`/${CHILD}/surface`, { method: "POST", body: "<p>nobody's" }), 401);
+    wants(await api("/unikon/surface", { method: "POST", token: alice.token, body: "<p>a guest's" }), 403);
+    assert.equal((await list()).find((a) => a.name === CHILD).surface_version, 2);
+  });
+  await check("the page is Temper's: it has it itself, and so does a gateway that has just started", async () => {
+    const [own, kept] = [await ask(`${TEMPER}/automatons/${CHILD}/surface`), await ask(`${GATE}/apps/${CHILD}/ui/`)];
+    wants(own, 200);
+    assert.deepEqual([own.headers.get("x-temper-surface-version"), own.text], ["2", kept.text]);
+    const port = await freePort();
+    start("gateway2", GATEWAY, ["serve", "--temper", TEMPER, "--issuer", GATE, "--listen", `127.0.0.1:${port}`, "--dynamic"]);
+    const page = await until("the page at the other gateway", async () => { const got = await ask(`http://127.0.0.1:${port}/apps/${CHILD}/ui/`); return got.status === 200 && got; });
+    assert.equal(page.text, kept.text);
+    assert.deepEqual(fs.readdirSync(DIR).sort(), ["gateway.log", "gateway2.log", "public.pem", "sql", "temper.log"], "no gateway wrote anything but its key and its log");
   });
 
   console.log("\nUniKon changes itself, with both in its room");

@@ -114,6 +114,10 @@ pub fn eval_temporal(clause: temper_ir.TemporalClause, history: Vec<HistoryFact>
     }
 }
 
+/// Whether the caller, who may put rules on the automaton while it runs and take them off, may do so with this one. An
+/// agent that a rule is about may not lift it, whatever else it may do.
+pub fn may_lift(rule: temper_ir.PolicyStmt, ctx: temper_ir.Ctx) -> bool { !(ctx.principal is .Agent { .. } && who_matches(rule.who, ctx)) }
+
 /// Whether what the statement asks about the past lets it count.
 priv fn counts_after(s: temper_ir.PolicyStmt, history: Vec<HistoryFact>, ctx: temper_ir.Ctx, record_name: str) -> bool {
     if s.when_temporal is .Some(t) && !eval_temporal(t, history, ctx, record_name, ctx.own_id) { return false }

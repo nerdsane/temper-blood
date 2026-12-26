@@ -111,7 +111,7 @@ pub fn MoveIr.wire(m: MoveIr) -> view str { match m.wire_name { .Some(name) => n
 pub struct PredicateIr { pub name: str, pub expr: ExprId }
 
 /// `Invariant` holds of every row; `StepRule` relates a row before a move to the row after it.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
 pub enum RuleKind { Invariant, StepRule }
 
 @derive(Show)

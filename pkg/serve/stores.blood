@@ -13,8 +13,9 @@ pub bundle Outside = { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.
 pub enum Backend {
     /// SQLite files in this directory.
     Files { dir: str },
-    /// `roots` are the certificates that the server's is checked with, if it speaks TLS.
-    Postgres { config: pg.Config, roots: tls.TrustStore },
+    /// `roots` are the certificates that the server's is checked with, if it speaks TLS. No statement there takes longer
+    /// than `timeout_ms`.
+    Postgres { config: pg.Config, roots: tls.TrustStore, timeout_ms: u64 },
 }
 
 fn Backend.dialect(b: Backend) -> temper_sqldb.Dialect { if b is .Files { .. } { .Sqlite } else { .Postgres } }
@@ -75,9 +76,17 @@ fn OpenFile.close(move x: OpenFile) needs { std.sys.Fs } {
     store.close()
 }
 
+/// Whether this is the server's number for a connection of this node.
+pub fn Stores.is_own(s: Stores, pid: u32) -> bool {
+    (s.lines.len_linear() == 1 && s.lines[0].backend_pid() == pid) || (s.line_book.len_linear() == 1 && s.line_book[0].backend_pid() == pid)
+}
+
+/// How long a statement on the server may take.
+priv fn Stores.timeout_ms(s: Stores) -> u64 { if s.backend is .Postgres { timeout_ms, .. } { timeout_ms } else { temper_sqldb.PG_TIMEOUT_MS } }
+
 /// A new connection to the server.
 priv fn Stores.dial(mut s: Stores) -> pg.Conn needs { Outside } fails { temper_sqldb.StoreError } {
-    let .Postgres { config, roots } = s.backend else { fail temper_sqldb.StoreError.Postgres(.Closed) }
+    let .Postgres { config, roots, .. } = s.backend else { fail temper_sqldb.StoreError.Postgres(.Closed) }
     if elapsed_ms() < s.rest_ms { fail temper_sqldb.StoreError.Postgres(.Closed) }
     let dialled = try pg.connect_with_roots(config, roots.clone())
     match move dialled {
@@ -102,7 +111,7 @@ priv fn Stores.open_book(mut s: Stores) needs { Outside } fails { temper_sqldb.S
     }
     if s.line_book.len_linear() == 0 {
         let conn = s.dial()?
-        s.line_book.push_linear(temper_sqldb.PgRegistry.open(move conn)?)
+        s.line_book.push_linear(temper_sqldb.PgRegistry.open(move conn, s.timeout_ms())?)
     }
 }
 
@@ -129,6 +138,12 @@ pub fn Stores.find(mut s: Stores, name: str) -> Option<temper_sqldb.Automaton> n
 pub fn Stores.put(mut s: Stores, a: temper_sqldb.Automaton, was: Option<u64>) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
     s.open_book()?
     if s.backend is .Files { .. } { s.book[0].put(a, was)? } else { s.line_book[0].put(a, was)? }
+}
+
+/// Write down what was proved of the version with this digest, if nobody has.
+pub fn Stores.put_evidence(mut s: Stores, name: str, bundle: str, admitted_json: str) needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].put_evidence(name, bundle, admitted_json)? } else { s.line_book[0].put_evidence(name, bundle, admitted_json)? }
 }
 
 /// Put a surface in place of the automaton's, and give its version. `.None` if there is no such automaton.
@@ -165,7 +180,7 @@ priv fn Stores.turn(mut s: Stores, a: temper_admit.AdmittedApp) -> Option<u64> n
     let is_new = !s.made.contains(a.bundle_hash)
     if s.lines.len_linear() == 0 {
         let conn = s.dial()?
-        s.lines.push_linear(temper_sqldb.PgAppStore.open_app(move conn, a.app)?)
+        s.lines.push_linear(temper_sqldb.PgAppStore.open_app(move conn, a.app, s.timeout_ms())?)
     } else if is_new {
         s.lines[0].evolve(a.app)?
     } else if s.turned_to != a.bundle_hash {

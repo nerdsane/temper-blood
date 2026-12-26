@@ -389,8 +389,8 @@ priv enum Wait {
     Verdict { id: u64, since_ms: u64, keep_alive: bool },
     /// Its record to reach a position, or the time to be up.
     Position { place: Place, caller: Caller, min_position: u64, until_ms: u64, keep_alive: bool },
-    /// The workers to build or prove what it would deploy.
-    Deploy { id: u64, candidate: Candidate, until_ms: u64, keep_alive: bool },
+    /// A worker to judge what it would deploy.
+    Deploy { id: u64, until_ms: u64, keep_alive: bool },
 }
 
 /// Whether a read that waits for `min_position` got this answer too early. A record that is not there yet is
@@ -412,9 +412,14 @@ priv struct Watcher {
     told_ms: u64,
 }
 
-/// How often a watched automaton is asked for the moves of other nodes, how long a watcher hears nothing
-/// before a line says the connection stands, and how much may wait for one that does not read.
+/// How often a watched automaton is asked for the moves of other nodes.
 priv const LOOK_MS: u64 = 500
+
+/// How often it is asked, and a record that is waited for, while the other nodes are heard. A word can be lost.
+priv const HEARING_MS: u64 = 1_000
+
+/// How long a watcher hears nothing before a line says the connection stands, and how much may wait for one that does
+/// not read.
 priv const PING_MS: u64 = 15_000
 priv const BACKLOG_MAX: u64 = 1_048_576
 
@@ -450,6 +455,8 @@ pub linear struct Server {
     /// When to look for the moves of other nodes next, for watchers and for waiting reads.
     priv look_ms: u64,
     priv peek_ms: u64,
+    /// Whether other nodes are heard at once, or `.None` until that is known.
+    priv hears: Option<bool> = .None,
 }
 
 /// Serve this engine on 127.0.0.1. Port 0 takes any free one; `Server.port` says which.
@@ -612,13 +619,10 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         .Index => Answer { status: 200, body: INDEX_HTML.clone(), html: true },
         .Health => Answer { status: 200, body: std.json.encode(s.engine.health()) },
         .Status => s.engine.status(),
-        .Admit { source, modules, tenant } => {
-            let considered = s.engine.consider(source, modules, tenant)
-            return s.go_on(i, considered, keep_alive)
-        },
-        .Evolve { app, base, source, caller, modules } => {
-            let considered = s.engine.consider_next(app, base, source, caller, modules)
-            return s.go_on(i, considered, keep_alive)
+        .Admit { source, modules, tenant } => return s.have_judged(i, s.engine.propose(source, modules, tenant), keep_alive),
+        .Evolve { app, base, source, caller, modules } => match move s.engine.propose_next(app, base, source, caller, modules) {
+            .Ok(proposal) => return s.have_judged(i, proposal, keep_alive),
+            .Err(answer) => answer,
         },
         .Sheet { app, lines } => s.engine.sheet(app, lines),
         .OpenApi { app } => s.engine.open_api(app),
@@ -678,14 +682,11 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
     s.conns[i].answer(answer, keep_alive)
 }
 
-/// Deploy what connection `i` brought, or have it wait until a worker has built and proved what this node
-/// wants built and proved.
-priv fn Server.go_on(mut s: Server, i: u64, considered: Result<Candidate, Answer>, keep_alive: bool) needs { Outside } {
-    let candidate = match considered { .Ok(c) => c.clone(), .Err(answer) => { s.conns[i].answer(answer, keep_alive); return } }
-    let .Some(job) = s.engine.to_prepare(candidate, s.last_id + 1) else { s.conns[i].answer(s.engine.deploy(candidate), keep_alive); return }
+/// Have a worker judge what connection `i` brought, which waits until then.
+priv fn Server.have_judged(mut s: Server, i: u64, move proposal: Proposal, keep_alive: bool) needs { Outside } {
     s.last_id += 1
-    s.conns[i].waiting = .Some(.Deploy { id: s.last_id, candidate, until_ms: elapsed_ms() + temper_modules.BUILD_MS + ANSWER_MS, keep_alive })
-    s.backlog.add(job, temper_modules.BUILD_MS)
+    s.conns[i].waiting = .Some(.Deploy { id: s.last_id, until_ms: elapsed_ms() + temper_modules.BUILD_MS + ANSWER_MS, keep_alive })
+    s.backlog.add(.Judge { id: s.last_id, proposal, solver: s.engine.solver() }, temper_modules.BUILD_MS)
 }
 
 /// Retire an automaton, drop the work it asked for, and hang up on its watchers.
@@ -721,7 +722,7 @@ priv fn Server.read_again(mut s: Server, moved: Vec<str>) needs { Outside } {
         s.conns[i].waiting = .Some(wait)
     }
     // Many of them would keep the node from everything else, so it spends no more than a tenth of its time here.
-    if peeks { s.peek_ms = elapsed_ms() + std.num.max(PEEK_MS, (elapsed_ms() - start) * 10) }
+    if peeks { s.peek_ms = elapsed_ms() + std.num.max(if s.hears ?? false { HEARING_MS } else { PEEK_MS }, (elapsed_ms() - start) * 10) }
 }
 
 /// Send each watcher the moves it may hear of, and let go of those whose token or automaton has ended.
@@ -736,7 +737,7 @@ priv fn Server.tell_watchers(mut s: Server, moved: Vec<str>) needs { Outside } {
     let gone: Vec<str> = []
     // What this node did is told at once.
     let looks = now >= s.look_ms
-    if looks { s.look_ms = now + LOOK_MS }
+    if looks { s.look_ms = now + if s.hears ?? false { HEARING_MS } else { LOOK_MS } }
     for app in apps { if (looks || moved.contains(app)) && s.engine.look_around(app).is_some() { gone.push(app.clone()) } }
     let news = s.engine.take_news()
     for i in 0..s.conns.len_linear() {
@@ -794,7 +795,7 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
         }
         if s.conns[i].waiting is .Some(.Deploy { until_ms, keep_alive, .. }) && now >= until_ms {
             s.conns[i].waiting = .None
-            s.conns[i].answer(Answer.retry("its modules and proofs were not ready in time, and nothing was deployed"), keep_alive)
+            s.conns[i].answer(Answer.retry("it was not judged in time, and nothing was deployed"), keep_alive)
         }
         let done = s.conns[i].last && s.conns[i].sending.is_empty()
         let quiet = s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && now >= s.conns[i].active_ms + QUIET_MS
@@ -821,7 +822,7 @@ priv fn Server.reach_out(mut s: Server, jobs: std.sync.Channel<Order>) needs { O
             .Run { run } => s.finish(run_failed(run, "`${run.decl.name}` did not run: $busy")),
             .Verify { id, check } => s.finish(.Verified { id, check: check.clone(), verdict: .Err(.Timeout { module: check.decl.name.clone(), after_ms: MODULE_MS }) }),
             .Tell { telling } => s.finish(.Told { telling: telling.clone(), why: .Some(busy) }),
-            .Prepare { id, .. } => s.finish(.Prepared { id, said: .NotAsked { why: busy } }),
+            .Judge { id, .. } => s.finish(.Judged { id, judged: .Err(Answer.retry(busy)) }),
         }
     }
 }
@@ -844,10 +845,24 @@ priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
             s.conns[i].answer(s.engine.heard(check, verdict), keep_alive)
         },
         .Told { telling, why } => s.engine.told(telling, why),
-        .Prepared { id, said } => {
+        .Heard { words } => s.engine.overhear(words),
+        .Listening => {
+            s.hears = .Some(true)
+            // Nobody heard what was done until now.
+            s.peek_ms = 0
+            s.look_ms = 0
+        },
+        .Deaf { why } => {
+            // Said once, however often it is tried again.
+            if s.hears != .Some(false) { s.engine.report("other nodes are not heard at once: $why") }
+            s.hears = .Some(false)
+            s.peek_ms = 0
+            s.look_ms = 0
+        },
+        .Judged { id, judged } => {
             let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(.Deploy { id: its, .. }) && its == id }) else { return }
-            let .Some(.Deploy { candidate, keep_alive, .. }) = s.conns[i].waiting.take() else { return }
-            s.conns[i].answer(s.engine.deploy_prepared(candidate, said), keep_alive)
+            let .Some(.Deploy { keep_alive, .. }) = s.conns[i].waiting.take() else { return }
+            s.conns[i].answer(s.engine.deploy(judged), keep_alive)
         },
     }
 }

@@ -27,12 +27,11 @@ pub struct Config {
     pub rules: Rules = Rules {},
     /// Serve every automaton that Temper runs, and not only those that a flag names.
     pub dynamic: bool = false,
-    /// Let whoever is signed in deploy new automatons, and give one a page where Temper keeps none.
+    /// Pass requests to deploy a new automaton on to Temper.
     pub may_construct: bool = false,
-    /// What this gateway deploys new automatons with, if not the token of whoever asks.
-    pub temper_token: Option<str> = .None,
-    /// Where pages are kept that Temper does not keep.
-    pub surface_dir: Option<str> = .None,
+    /// For a lab only: a token of Temper's operator, which new automatons are deployed with in place of the token of
+    /// whoever asks.
+    pub dev_constructor_token: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -78,8 +77,7 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { BadArgs } {
             "--key-hex" => { c.key_hex = .Some(value) },
             "--pubkey-out" => { c.pubkey_out = .Some(value) },
             "--reader-subject" => { c.reader = value },
-            "--temper-token" => { c.temper_token = .Some(value) },
-            "--surface-dir" => { c.surface_dir = .Some(value) },
+            "--dev-constructor-token" => { c.dev_constructor_token = .Some(value) },
             "--ephemeral-min-ms" => { c.gap_ms = number_in(flag, value)? },
             "--keepalive-ms" => { c.patience_ms = number_in(flag, value)? },
             "--guest-ttl-secs" => { c.guest_secs = number_in(flag, value)? },
@@ -87,7 +85,8 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { BadArgs } {
         }
     }
     if c.temper.is_empty() || c.realm.issuer.is_empty() || (c.apps.is_empty() && !c.dynamic) { fail BadArgs { why: "serve needs --temper, --issuer and at least one --app, or --dynamic" } }
-    if !c.dynamic && (c.may_construct || c.surface_dir.is_some()) { fail BadArgs { why: "--allow-constructor and --surface-dir need --dynamic" } }
+    if c.may_construct && !c.dynamic { fail BadArgs { why: "--allow-constructor needs --dynamic" } }
+    if c.dev_constructor_token.is_some() && !c.may_construct { fail BadArgs { why: "--dev-constructor-token needs --allow-constructor" } }
     // With --dynamic a name that no --app gives may be that of an automaton to come.
     if !c.dynamic { c.check_names()? }
     c

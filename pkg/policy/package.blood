@@ -6,5 +6,8 @@ Package {
         Dep { name: "temper_ir", caps: [] }
     ]
     caps: []
+    test_deps: [
+        Dep { name: "verify", caps: [] }
+    ]
     test_caps: []
 }

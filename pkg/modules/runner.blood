@@ -57,7 +57,11 @@ pub fn run_verifying(
     config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>, params: Map<str, str> = Map.new(),
 ) -> VerifyOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     if !(decl.form is .Verifying) { fail wrong_form(decl) }
-    if config is .Disabled { return verify_by_params(decl.name, req, keys, params)? }
+    if config is .Disabled {
+        let said = verify_by_params(decl.name, req, keys, params)?
+        if repeats_key(said, keys) { fail bad(decl.name, "it repeats a key") }
+        return said
+    }
     let answer = ask(config, decl.name, envelope(.Verify, decl, "null", .Some(req.clone()), keys, params))?
     let said = std.json.decode<VerifyOutcome>(answer) catch { std.json.Bad { .. } =>
         fail bad(decl.name, "it does not have ok, reason and inputs_json")

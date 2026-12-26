@@ -535,6 +535,25 @@ pub fn Conn.poll_notification(mut c: Conn) -> Option<Notification> needs { std.s
     .None
 }
 
+/// Limits how long this connection waits for a server that stays silent, in the middle of an answer or of a flush.
+/// One that does is closed (`Conn.is_closed()`) and the call fails with `Error.Io`. `0` waits for ever, as a new
+/// connection does. A server that is still working says nothing either, so set its `statement_timeout` shorter.
+pub fn Conn.limit_silence(mut c: Conn, timeout_ms: u64) {
+    transport_limit_silence(mut c.transport, if timeout_ms == 0u64 { .None } else { .Some(std.u64.saturating_mul(timeout_ms, 1_000_000u64)) })
+}
+
+/// Waits until the server has sent something or has gone, for at most `timeout_ms`. First take what is there already:
+/// call `Conn.poll_notification` until it gives `.None`.
+pub fn Conn.wait_readable(mut c: Conn, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    try { transport_wait_readable(mut c.transport, std.u64.saturating_mul(timeout_ms, 1_000_000u64))? } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+}
+
 /// Dials a PostgreSQL server using `config`, performs `SSLRequest` / TLS 1.3 upgrade according
 /// to `config.sslmode` (loading system trust roots on demand via `std.sys.TlsRoots`), and
 /// completes the startup and authentication handshake.

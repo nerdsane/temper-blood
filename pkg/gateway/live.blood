@@ -8,18 +8,14 @@ namespace temper_gateway
 /// How often Temper is asked. A change that is made through this gateway is looked for at once.
 priv const LOOK_MS: u64 = 1_500
 
-/// An automaton, as Temper's `/status` gives it. `own_surface` is the number of the page that Temper keeps for it,
-/// and `surface` that of the page people see. No page is 0.
+/// An automaton, as Temper's `/status` gives it. `surface` is the number of the page that Temper keeps for it, and 0 is
+/// no page.
 @derive(Eq, Show)
-pub struct Automaton { pub name: str, pub version: u64, pub bundle_hash: str, pub own_surface: u64, pub surface: u64, pub said: Vec<(str, str)> }
+pub struct Automaton { pub name: str, pub version: u64, pub bundle_hash: str, pub surface: u64, pub said: Vec<(str, str)> }
 
 /// What Temper runs. `said` is what else the answer has, each member as JSON.
 @derive(Eq, Show)
 pub struct Status { pub said: Vec<(str, str)>, pub automatons: Vec<Automaton> }
-
-/// A page that this gateway keeps, because Temper does not.
-@derive(Eq, Show, std.Json)
-pub struct Surface { pub version: u64, pub html: str }
 
 /// A request that waits until it is known which automatons there are, and the token of its connection.
 priv struct Held { conn: u64, request: Request }
@@ -27,8 +23,6 @@ priv struct Held { conn: u64, request: Request }
 /// What the loop knows of the automatons.
 pub struct Live {
     priv status: Status = Status { said: [], automatons: [] },
-    /// The pages it keeps, and an empty one for each automaton whose file was looked for in vain.
-    priv surfaces: Map<str, Surface> = Map.new(),
     priv looking: bool = false,
     /// Something changed while Temper was being asked, so what it says may be older than that.
     priv again: bool = false,
@@ -56,13 +50,11 @@ pub fn Status.read(body: Vec<u8>) -> Option<Status> {
     while each.next(list) is .Some(one) {
         let name = text_in(one, "name") ?? ""
         if !is_id(name) { continue }
-        let own = count_in(one, "surface_version") ?? 0
         automatons.push(Automaton {
             name,
             version: count_in(one, "version") ?? 0,
             bundle_hash: text_in(one, "bundle_hash") ?? "",
-            own_surface: own,
-            surface: own,
+            surface: count_in(one, "surface_version") ?? 0,
             said: members_of(one).filter { m => m.0 != "surface_version" },
         })
     }
@@ -74,15 +66,6 @@ pub fn Status.changed(now: Status, old: Status) -> Vec<Automaton> {
     now.automatons.filter { a => old.automatons.any { was =>
         was.name == a.name && (was.version != a.version || was.bundle_hash != a.bundle_hash || was.surface != a.surface)
     } }
-}
-
-/// The page in a request's body: the body itself, or the `html` of a JSON object.
-pub fn html_in(body: Vec<u8>) -> Option<str> {
-    let text = std.text.from_utf8_slice(body.view_of()) catch { std.Malformed { .. } => return .None }
-    if text.trim().is_empty() { return .None }
-    if !text.trim().starts_with("{") { return .Some(text) }
-    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
-    text_in(doc.root(), "html")
 }
 
 // ---- Which automatons there are
@@ -150,11 +133,9 @@ fn Gateway.has_looked(mut g: Gateway, reply: Reply) needs { Loop } {
 }
 
 /// Know the automatons as they are now, and tell whoever has one open that is not what it was.
-priv fn Gateway.take_status(mut g: Gateway, status: Status) needs { std.sys.Clock, std.sys.Fs } {
-    let now = status.clone()
-    for a in mut now.automatons { if a.own_surface == 0 { a.surface = g.surface_of(a.name).version } }
-    let was = std.mem.replace(mut g.live.status, now.clone())
-    for a in now.changed(was) {
+priv fn Gateway.take_status(mut g: Gateway, status: Status) needs { std.sys.Clock } {
+    let was = std.mem.replace(mut g.live.status, status.clone())
+    for a in status.changed(was) {
         let is_new_version = was.automatons.any { old => old.name == a.name && (old.version != a.version || old.bundle_hash != a.bundle_hash) }
         let text = evolved_text(a)
         for k in 0..g.sockets.len() {
@@ -169,61 +150,15 @@ priv fn Gateway.take_status(mut g: Gateway, status: Status) needs { std.sys.Cloc
 
 // ---- Pages
 
-/// The page this gateway keeps for an automaton. Its version is 0 if there is none.
-priv fn Gateway.surface_of(mut g: Gateway, app: str) -> Surface needs { std.sys.Fs } {
-    if g.live.surfaces.get_cloned(app) is .Some(known) { return known }
-    let found = Surface { version: 0, html: "" }
-    if g.config.surface_dir is .Some(dir) && (try std.sys.Fs.read_regular_bounded("$dir/$app.json", FILE_MAX)).ok() is .Some(raw) {
-        found = std.json.decode_bytes(std.bytes.Bytes.into_vec(move raw)) catch { std.json.Bad { .. } => Surface { version: 0, html: "" } }
-    }
-    g.live.surfaces.insert(app.clone(), found.clone())
-    found
-}
-
 /// Start on a request for the page of an automaton that has no directory of its own. False if this is no such request.
 fn Gateway.serve_surface(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) -> bool needs { Loop } {
     if r.method != "GET" || parts.len() < 5 || !is_automatons(parts[1]) || parts[3] != "ui" || g.ui_dir(parts[2]).is_some() { return false }
     let .Some(name) = g.known_as(parts[2]) else { return false }
     // It is one file, which draws whatever paths it has.
     if parts[parts.len() - 1].contains(".") { return false }
-    g.read_page(i, g.temper_name(name), r)
+    // What the address has after a `?` is for the page's own code, and no business of Temper's.
+    g.pass(i, Request { query: "", ..r.clone() }, "/automatons/${g.temper_name(name)}/surface", false)
     true
-}
-
-priv fn Gateway.read_page(mut g: Gateway, i: u64, app: str, r: Request) {
-    g.conns[i].waiting = true
-    g.ask(.Pass { method: "GET", path: "/automatons/$app/surface", headers: passed_on(r), body: [] }, .Page { conn: g.conns[i].token, keep_alive: r.keep_alive, app: app.clone() })
-}
-
-/// Show the page that Temper keeps, or else the one kept here.
-fn Gateway.show_page(mut g: Gateway, conn: u64, keep_alive: bool, app: str, reply: Reply) needs { std.sys.Fs } {
-    if !(reply is .Passed { status: 404, .. }) { g.hand_back(conn, keep_alive, reply); return }
-    let its = g.surface_of(app)
-    let page = Answer { status: 200, kind: "text/html; charset=utf-8", headers: [("Cache-Control", "no-cache")], body: std.bytes.of_str(its.html) }
-    g.reply_to(conn, if its.version == 0 { Answer.refuse(404, "$app has no page yet") } else { page }, keep_alive)
-}
-
-/// Take Temper's word on a new page. If it keeps no pages, keep this one here.
-fn Gateway.dress(mut g: Gateway, conn: u64, keep_alive: bool, app: str, body: Vec<u8>, reply: Reply) needs { std.sys.Clock, std.sys.Fs } {
-    if !(reply is .Passed { status: 404, .. }) || !g.config.may_construct {
-        if reply is .Passed { status, .. } && status < 300 { g.look_soon() }
-        g.hand_back(conn, keep_alive, reply)
-        return
-    }
-    let answer = g.keep_page(app, body)
-    g.reply_to(conn, answer, keep_alive)
-}
-
-priv fn Gateway.keep_page(mut g: Gateway, app: str, body: Vec<u8>) -> Answer needs { std.sys.Clock, std.sys.Fs } {
-    let .Some(html) = html_in(body) else { return Answer.refuse(400, "the body should be the page's HTML, or a JSON object with it in html") }
-    let next = Surface { version: g.surface_of(app).version + 1, html }
-    if g.config.surface_dir is .Some(dir) {
-        let raw = std.bytes.of_str(std.json.encode(next))
-        std.sys.Fs.write_atomic("$dir/$app.json", raw.view_of()) catch { std.sys.IoError { .. } => return Answer.refuse(502, "the page can't be kept in --surface-dir") }
-    }
-    g.live.surfaces.insert(app.clone(), next.clone())
-    g.take_status(g.live.status.clone())
-    Answer.json(200, object([("ok", "true"), ("app", std.json.encode(app)), ("surface_version", "${next.version}")]))
 }
 
 // ---- /api/automatons
@@ -299,13 +234,7 @@ priv fn Gateway.start_api(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) -
         ("openapi", false) => g.pass(i, r, "/apps/$app/openapi.json", false),
         ("sheet", false) => g.pass(i, r, "/apps/$app/$$sheet", false),
         ("evolve", true) => g.pass(i, r, "/automatons/$app/evolve", true),
-        ("surface", false) => g.read_page(i, app, r),
-        ("surface", true) => {
-            // A page that Temper does not keep is kept here, and then nobody but this gateway asks who it is from.
-            if g.signed_in(r).is_none() { return .Some(Answer.refuse(401, "sign in to give an automaton a page")) }
-            g.conns[i].waiting = true
-            g.ask(.Pass { method: "POST", path: "/automatons/$app/surface", headers: passed_on(r), body: r.body.clone() }, .Dress { conn: g.conns[i].token, keep_alive: r.keep_alive, app, body: r.body.clone() })
-        },
+        ("surface", _) => g.pass(i, r, "/automatons/$app/surface", writes),
         _ => return .Some(Answer.refuse(404, "no such path")),
     }
     .None
@@ -317,12 +246,12 @@ priv fn Gateway.pass(mut g: Gateway, i: u64, r: Request, path: str, changes: boo
     g.ask(.Pass { method: r.method.clone(), path: whole, headers: passed_on(r), body: r.body.clone() }, .Pass { conn: g.conns[i].token, keep_alive: r.keep_alive, changes })
 }
 
-/// Have Temper deploy a new automaton. For someone this gateway signed in it uses its own token, if it has one, and
-/// anyone else has to bring one that Temper takes.
+/// Have Temper deploy a new automaton, as whoever asks. Only with `--dev-constructor-token` does someone this gateway
+/// signed in do it as the holder of that token.
 priv fn Gateway.construct(mut g: Gateway, i: u64, r: Request) -> Option<Answer> needs { Loop } {
     if !g.config.may_construct { return .Some(Answer.refuse(403, "this gateway deploys no new automatons")) }
     let sent = r.clone()
-    if g.config.temper_token is .Some(token) && g.signed_in(r).is_some() {
+    if g.config.dev_constructor_token is .Some(token) && g.signed_in(r).is_some() {
         sent.headers.retain { h => !is_same(h.0, "Authorization") }
         sent.headers.push(("Authorization", "Bearer $token"))
     }

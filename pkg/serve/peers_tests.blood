@@ -1,0 +1,349 @@
+/// Nodes that load, wait for and wake each other. Those on Postgres need one: name it in `TEMPER_PG_URL`. Each test
+/// there uses automatons of its own.
+namespace temper_serve
+
+// ---- A large automaton
+
+/// An automaton with `n` record types whose walks each go on until they have tried as much as a walk may.
+priv fn large(name: str, n: u64) -> str {
+    let text = "app $name {\n    roles: [\"owner\"]\n"
+    for i in 0..n {
+        text = "$text    record Desk$i {\n        status { Open, Shut }\n        a: i64\n        b: i64\n        c: i64\n        d: i64\n"
+        text = "$text        move open(a: i64) from FirstMove -> Open {\n            guard a >= 0 else \"From nothing up.\"\n            set a = a\n            set b = 0\n            set c = 0\n            set d = 0\n        }\n"
+        for f in ["a", "b", "c", "d"] { text = "$text        move more_$f(by: i64) from [Open] {\n            guard by > 0 && self.$f < 40 else \"That is enough.\"\n            set $f = self.$f + by\n        }\n" }
+        text = "$text        move shut() from [Open] -> Shut { }\n        invariant sums \"Nothing is less than nothing.\" { self.a >= 0 && self.b >= 0 && self.c >= 0 && self.d >= 0 }\n    }\n"
+    }
+    text = "$text    policy {\n        permit role(\"owner\") on app propose\n        permit role(\"owner\") on app deploy\n        permit role(\"owner\") on app delete\n"
+    for i in 0..n { text = "$text        permit role(\"owner\") on Desk$i read *\n        permit role(\"owner\") on Desk$i move [open, more_a, more_b, more_c, more_d, shut]\n" }
+    "$text    }\n}\n"
+}
+
+/// Have `a` admit a large automaton, and see how long that takes it, how long `b` takes to load it, and what `b` has then.
+priv fn load_there(mut a: Engine, mut b: Engine, name: str) -> (f64, f64) needs { Outside, std.test.Asserts } {
+    let start = std.sys.Clock.now()
+    let first = a.admit(large(name, 8))
+    let admitting = ms_since(start)
+    assert first.status == 200 && has(first.body, ["\"exhaustive\":false"])
+    let again = std.sys.Clock.now()
+    let sheet = b.sheet(name)
+    let loading = ms_since(again)
+    assert sheet.status == 200 && sheet == a.sheet(name)
+    let place = Place { app: name.clone(), record: "Desk7", id: "d" }
+    assert make(mut b, place, "open", "", "{\"a\":3}").status == 200 && has(look(mut a, place), ["\"a\":3"])
+    (admitting, loading)
+}
+
+test "a node loads what another one admitted without proving it again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-peers")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sql = dir.join("sql")?
+        let a = Engine.open("a", .Files { dir: sql.clone() }, Edges.none())?
+        defer Engine.close(move a)
+        let b = Engine.open("b", .Files { dir: sql.clone() }, Edges.none())?
+        defer Engine.close(move b)
+        let (admitting, loading) = load_there(mut a, mut b, "plant")
+        std.sys.Stdio.eprintln("in SQLite: admitted in $admitting ms, loaded by its peer in $loading ms")
+        assert loading < 200.0 && admitting > loading * 5.0
+
+        // A row from before anything was written down is proved once more, and then it is written down.
+        {
+            let db = bsqlite.Database.open_rw("$sql/_registry.db")?
+            defer db.close()
+            let _ = db.exec("UPDATE __temper_automatons SET admitted_json = ''")?
+        }
+        let c = Engine.open("c", .Files { dir: sql.clone() }, Edges.none())?
+        defer Engine.close(move c)
+        let start = std.sys.Clock.now()
+        assert c.sheet("plant") == a.sheet("plant") && ms_since(start) > loading * 5.0
+        let d = Engine.open("d", .Files { dir: sql }, Edges.none())?
+        defer Engine.close(move d)
+        let later = std.sys.Clock.now()
+        assert d.sheet("plant") == a.sheet("plant") && ms_since(later) < 200.0
+    }
+}
+
+test "a source that was changed in the database is not run, whatever was written down of it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-peers")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sql = dir.join("sql")?
+        let a = Engine.open("a", .Files { dir: sql.clone() }, Edges.none())?
+        defer Engine.close(move a)
+        assert a.admit(REFUNDS).status == 200
+        {
+            let db = bsqlite.Database.open_rw("$sql/_registry.db")?
+            defer db.close()
+            let _ = db.exec("UPDATE __temper_automatons SET quint_source = replace(quint_source, 'cents > 0 else', 'cents > -9 else')")?
+        }
+        let b = Engine.open("b", .Files { dir: sql }, Edges.none())?
+        defer Engine.close(move b)
+        assert b.sheet("refunds").status == 503 && std.text.join(b.take_troubles(), "").contains("no longer admitted")
+    }
+}
+
+// ---- Judging while others are served
+
+/// A connection to this server that never waits.
+priv fn client_of(s: Server) -> std.os.Fd needs { Outside } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()?), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// What `rounds_while` saw: how many requests were answered before the large automaton was, the slowest of them in
+/// milliseconds, and the answer about the large one.
+priv struct Rounds { count: u64, slowest_ms: f64, answer: str }
+
+/// Bring a large automaton on `big`, and until it is answered move and read records of `refunds` on `small`.
+priv fn rounds_while(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, big: std.os.Fd, small: std.os.Fd, line: str, body: str) -> Rounds needs { Outside, std.test.Asserts } fails { std.sys.IoError } {
+    send_text(big, sent(line, OWNER, body))?
+    let seen = Rounds { count: 0, slowest_ms: 0.0, answer: "" }
+    let got = std.bytes.Bytes.new()
+    let until = elapsed_ms() + 60_000
+    while elapsed_ms() < until {
+        let start = std.sys.Clock.now()
+        send_text(small, sent("POST /automatons/refunds/Refund/r${std.sys.Clock.now()}/ask", OWNER, "{\"cents\":5}"))?
+        assert has(hear(mut s, jobs, done, small, "}\n")?, ["HTTP/1.1 200 OK", "\"status\":\"Asked\""])
+        send_text(small, sent("GET /status", "", ""))?
+        assert has(hear(mut s, jobs, done, small, "}\n")?, ["HTTP/1.1 200 OK"])
+        let took = ms_since(start)
+        let _ = std.sys.Net.recv_upto(big, mut got, 1_048_576) catch { e => { if !would_block(e) { fail e } else { 0u64 } } }
+        if (got.to_str() ?? "").contains("}\n") { break }
+        seen.count += 1
+        if took > seen.slowest_ms { seen.slowest_ms = took }
+    }
+    seen.answer = got.to_str() ?? ""
+    seen
+}
+
+test "a node answers others while a worker judges a large automaton" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-peers")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, Edges.none())?
+        assert engine.admit(REFUNDS).status == 200
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        let big = client_of(server)?
+        defer std.sys.Net.close_quiet(move big)
+        let small = client_of(server)?
+        defer std.sys.Net.close_quiet(move small)
+        let bell = server.bell()?
+        defer std.sys.Waker.release(move bell)
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        let got = scope {
+            let crew = fork { do_jobs(jobs, done, bell, .Disabled) }
+            let got = try {
+                let first = rounds_while(mut server, jobs, done, big, small, "POST /automatons", large("plant", 8))?
+                let next = edited(large("plant", 8), "        permit role(\"owner\") on app delete\n", "")
+                let second = rounds_while(mut server, jobs, done, big, small, "POST /automatons/plant/evolve", std.json.encode(Proposed { base_version: 1, source: next }))?
+                [first, second]
+            }
+            jobs.close()
+            std.tasks.Task.join_ok(move crew)
+            got
+        }
+        let version: u64 = 0
+        for r in got? {
+            version += 1
+            assert has(r.answer, ["HTTP/1.1 200 OK", "\"ok\":true,\"app\":\"plant\",\"version\":$version"])
+            std.sys.Stdio.eprintln("version $version was judged while ${r.count} moves and reads were answered, the slowest pair in ${r.slowest_ms} ms")
+            assert r.count > 10 && r.slowest_ms < 250.0
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Proposed { base_version: u64, source: str }
+
+// ---- Waking each other on Postgres
+
+/// Drop what a test left of its automaton.
+priv fn clean_up(config: pg.Config, name: str) needs { Outside } fails { pg.Error } {
+    on_server(config, "DROP SCHEMA IF EXISTS \"app_$name\" CASCADE; DELETE FROM public.\"__temper_automatons\" WHERE name = '$name'")?
+}
+
+/// Let the server turn until it hears the other nodes, or does not.
+priv fn until_hears(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, hears: bool) -> bool needs { Outside } fails { std.sys.IoError } {
+    let until = elapsed_ms() + 10_000
+    while s.hears != .Some(hears) && elapsed_ms() < until { s.turn(jobs, done, TICK_MS)? }
+    s.hears == .Some(hears)
+}
+
+/// The middle one of these, and the greatest.
+priv fn middle_and_most(all: Vec<f64>) -> (f64, f64) {
+    let sorted = all.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    (sorted[sorted.len() / 2], sorted[sorted.len() - 1])
+}
+
+priv const WOKEN: str = "refunds_woken"
+
+test "a move on one node wakes who waits for it on another at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = std.sys.Env.var_non_empty("TEMPER_PG_URL") else { assert std.sys.Env.var_non_empty("TEMPER_PG_URL").is_none(); return }
+        let config = pg.Config.from_url(url)?
+        let a = pg_engine("a", config, "peers")?
+        defer Engine.close(move a)
+        clean_up(config, WOKEN)?
+        assert a.admit(edited(REFUNDS, "app refunds {", "app $WOKEN {")).status == 200
+
+        let backend = Backend.Postgres { config: pg.Config { application_name: "$WOKEN/b", ..config.clone() }, roots: tls.TrustStore.new(), timeout_ms: 5_000 }
+        let peers = backend.peers()
+        let engine = Engine.open("b", move backend, Edges.none())?
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        let reader = client_of(server)?
+        defer std.sys.Net.close_quiet(move reader)
+        let watcher = client_of(server)?
+        defer std.sys.Net.close_quiet(move watcher)
+        let bell = server.bell()?
+        defer std.sys.Waker.release(move bell)
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        let got = scope {
+            let ear = fork { hear_peers(peers, done, bell) }
+            let got = try {
+                assert until_hears(mut server, jobs, done, true)?
+                send_text(watcher, sent("GET /apps/$WOKEN/stream", OWNER, ""))?
+                assert has(hear(mut server, jobs, done, watcher, ": connected\n\n")?, ["HTTP/1.1 200 OK"])
+                let read_ms: Vec<f64> = []
+                let told_ms: Vec<f64> = []
+                for i in 0..20 {
+                    // The backstop looks once a second, so it is not what answers these.
+                    if i == 10 {
+                        // A connection that breaks is made again, and what follows is heard on that one.
+                        let cut = try on_server(config, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '$WOKEN/b' AND (query LIKE 'LISTEN%' OR query = 'SELECT 1')")
+                        assert cut.is_ok()
+                        assert until_hears(mut server, jobs, done, false)? && until_hears(mut server, jobs, done, true)?
+                    }
+                    let place = Place { app: WOKEN, record: "Refund", id: "r$i" }
+                    send_text(reader, sent("GET /apps/$WOKEN/tdata/Refund('r$i')", "$OWNER\r\nx-temper-min-position: 1", ""))?
+                    let wait = elapsed_ms() + 30
+                    while elapsed_ms() < wait { server.turn(jobs, done, 5)? }
+                    let start = std.sys.Clock.now()
+                    assert make(mut a, place, "ask", "", "{\"cents\":5}").status == 200
+                    let made = ms_since(start)
+                    let answer = hear(mut server, jobs, done, reader, "}\n")?
+                    read_ms.push(ms_since(start) - made)
+                    assert has(answer, ["HTTP/1.1 200 OK", "\"position\":1,"])
+                    if !hear_until(mut server, jobs, done, watcher, "\"id\":\"r$i\"")? { std.test.fail_msg("the watcher did not hear of r$i") }
+                    told_ms.push(ms_since(start) - made)
+                }
+                (read_ms, told_ms)
+            }
+            done.close()
+            std.tasks.Task.join_ok(move ear)
+            got
+        }
+        let (read_ms, told_ms) = got?
+        let (read, read_most) = middle_and_most(read_ms)
+        let (told, told_most) = middle_and_most(told_ms)
+        std.sys.Stdio.eprintln("after the move was acknowledged on its node, a read that waited on the other was answered in $read ms (at most $read_most), and a watcher there heard of it in $told ms (at most $told_most)")
+        assert read < 50.0 && told < 50.0
+        clean_up(config, WOKEN)?
+    }
+}
+
+/// `hear`, where what is wanted may have come with what was read before.
+priv fn hear_until(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, client: std.os.Fd, want: str) -> bool needs { Outside } fails { std.sys.IoError } { hear(mut s, jobs, done, client, want)?.contains(want) }
+
+test "a node on Postgres loads what another one admitted at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = std.sys.Env.var_non_empty("TEMPER_PG_URL") else { assert std.sys.Env.var_non_empty("TEMPER_PG_URL").is_none(); return }
+        let config = pg.Config.from_url(url)?
+        let a = pg_engine("a", config, "peers")?
+        defer Engine.close(move a)
+        let b = pg_engine("b", config, "peers")?
+        defer Engine.close(move b)
+        clean_up(config, "plant_shared")?
+        let (admitting, loading) = load_there(mut a, mut b, "plant_shared")
+        std.sys.Stdio.eprintln("in Postgres: admitted in $admitting ms, loaded by its peer in $loading ms")
+        assert loading < 200.0 && admitting > loading * 5.0
+        clean_up(config, "plant_shared")?
+    }
+}
+
+// ---- A database that does not answer
+
+test "a statement that takes too long is a 503, and the node goes on" {
+    provide { std.sys.Host } {
+        let .Some(url) = std.sys.Env.var_non_empty("TEMPER_PG_URL") else { assert std.sys.Env.var_non_empty("TEMPER_PG_URL").is_none(); return }
+        let config = pg.Config.from_url(url)?
+        let a = pg_engine("a", config, "refunds_slow", 300)?
+        defer Engine.close(move a)
+        clean_up(config, "refunds_slow")?
+        assert a.admit(edited(REFUNDS, "app refunds {", "app refunds_slow {")).status == 200
+        let place = Place { app: "refunds_slow", record: "Refund", id: "r" }
+        assert make(mut a, place, "ask", "", "{\"cents\":5}").status == 200
+        {
+            let other = pg.connect_with_roots(config, tls.TrustStore.new())?
+            defer other.close()
+            let _ = other.simple_query("BEGIN; SELECT 1 FROM \"app_refunds_slow\".\"Refund\" FOR UPDATE")?
+            let start = elapsed_ms()
+            let late = make(mut a, place, "agree", "", "{}")
+            assert late.status == 503 && has(late.body, ["the database gave no clear answer"])
+            assert elapsed_ms() - start < 2_000
+            assert std.text.join(a.take_troubles(), "").contains("57014")
+            // Others are answered meanwhile.
+            assert make(mut a, Place { id: "other", ..place.clone() }, "ask", "", "{\"cents\":5}").status == 200
+        }
+        assert make(mut a, place, "agree", "", "{}").status == 200
+        clean_up(config, "refunds_slow")?
+    }
+}
+
+/// A server that greets, says that it has kept whatever comes as a plain statement, and says nothing to anything else until
+/// its client leaves.
+priv fn half_postgres(door: std.os.Fd) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    let greeted = false
+    loop {
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return }
+        // After the first message, each is a letter and its length, and `Q` has a whole statement.
+        let is_plain = got.view_of()[0] == 'Q'
+        got.clear()
+        if greeted && !is_plain { continue }
+        let said: Vec<u8> = []
+        if greeted {
+            for b in std.bytes.of_str("C\0\0\0\x0bCOMMIT\0") { said.push(b) }
+        } else {
+            for b in std.bytes.of_str("R\0\0\0\x08\0\0\0\0") { said.push(b) }
+        }
+        for b in std.bytes.of_str("Z\0\0\0\x05I") { said.push(b) }
+        greeted = true
+        if (try std.sys.Net.send(fd, said.view_of())) is .Err(_) { return }
+    }
+}
+
+test "a server that has vanished without a word is a 503 in the end, not a node that hangs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let config = pg.Config { host: "127.0.0.1", port: std.sys.Net.local_port(door)?, user: "temper", database: "apps", sslmode: .Disable, connect_timeout_ms: DIAL_MS }
+        let got = scope {
+            let server = fork { half_postgres(door) }
+            let got = try {
+                let a = Engine.open("a", .Postgres { config, roots: tls.TrustStore.new(), timeout_ms: 200 }, Edges.none())?
+                defer Engine.close(move a)
+                let start = elapsed_ms()
+                let status = a.status().status
+                (status, elapsed_ms() - start, std.text.join(a.take_troubles(), ""))
+            }
+            std.tasks.Task.join_ok(move server)
+            got
+        }
+        let (status, took, why) = got?
+        assert status == 503 && took >= 1_000 && took < 3_000
+        assert has(why, ["the server said nothing"])
+    }
+}

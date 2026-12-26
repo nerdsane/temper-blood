@@ -15,7 +15,7 @@ temper-blood: runs automatons written in Blood or Quint
                      [--egress-override <destination>=http[s]://<host>:<port>]
                      [--vault-key <key>=<value>] [--vault-file <path>]
                      [--wasm-dir <dir>] [--module-runner-cmd <path>] [--module-runner-url <url>]
-                     [--blood-bin <path>] [--jwt-issuer <url>] [--smt-on-admit]
+                     [--blood-bin <path>] [--jwt-issuer <url>] [--smt-on-admit] [--pg-timeout-ms <ms>]
       Run one node, serving HTTP. Its automatons and their records are in a SQL database, a table for each
       record type. Any number of nodes may share one: each answers any request, and when one dies the others
       do the work it left. Each node needs a name of its own, and all of them the same overrides, keys,
@@ -24,6 +24,8 @@ temper-blood: runs automatons written in Blood or Quint
       --postgres-url postgres://<user>[:<password>]@<host>[:<port>]/<database>[?sslmode=disable] keeps them
       in Postgres, in a schema app_<name> for each automaton. Others on this machine can read a flag, so a
       URL with a password is better in TEMPER_PG_URL, which is used if no flag names a database.
+      No statement there takes longer than --pg-timeout-ms, or 5000 ms: the request gets a 503 then, and so
+      it does soon after that from a server that has vanished.
       --sql-dir keeps them in SQLite, in a file <dir>/<name>.db for each automaton. Nodes that share a
       directory have to be on one machine. --data <dir> is the same as --sql-dir <dir>/sql.
 
@@ -64,6 +66,7 @@ priv struct Serve {
     blood_bin: str = "",
     jwt_issuer: str = "",
     smt_on_admit: bool = false,
+    pg_timeout_ms: u64 = temper_sqldb.PG_TIMEOUT_MS,
 }
 
 @derive(Eq, Show)
@@ -97,6 +100,11 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
             "--module-runner-url" => {
                 let .Some(runner) = runner_at(value) else { fail BadArgs { why: "--module-runner-url should be on this machine, like http://127.0.0.1:8099/run" } }
                 s.runner_url = .Some(runner)
+            },
+            "--pg-timeout-ms" => {
+                // What the server takes is an `int`, and 0 is for ever there.
+                if (number ?? 0) == 0 || (number ?? 0) > 2_147_483_647 { fail BadArgs { why: "--pg-timeout-ms should be a number of milliseconds from 1" } }
+                s.pg_timeout_ms = number ?? 0
             },
             "--port" => {
                 if (number ?? 65_536) > 65_535 { fail BadArgs { why: "--port should be a number up to 65535" } }
@@ -245,9 +253,9 @@ priv fn open_backend(s: Serve) -> Backend needs { std.sys.Env, std.sys.TlsRoots 
     // The URL may hold a password, so it isn't repeated.
     let config = pg.Config.from_url(url) catch { _ => fail BadArgs { why: "the Postgres URL should be postgres://<user>:<password>@<host>:<port>/<database>" } }
     config.connect_timeout_ms = DIAL_MS
-    if config.sslmode is .Disable { return .Postgres { config, roots: tls.TrustStore.new() } }
+    if config.sslmode is .Disable { return .Postgres { config, roots: tls.TrustStore.new(), timeout_ms: s.pg_timeout_ms } }
     let roots = tls.TrustStore.system() catch { e => fail BadArgs { why: "cannot read this machine's certificates: $e" } }
-    .Postgres { config, roots }
+    .Postgres { config, roots, timeout_ms: s.pg_timeout_ms }
 }
 
 /// What runs this node's modules, or why nothing can.
@@ -304,6 +312,7 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
     edges.solver = solver
     for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
     let place = backend.place()
+    let peers = backend.peers()
     let engine = Engine.open(node, move backend, move edges) catch { why => return complain("cannot use the database at $place: ${std.text.show(why)}") }
     let server = Server.open_bound(move engine, bind, port, move gate) catch { std.sys.IoError { .. } => return complain("cannot listen on ${bind.text()}:$port") }
     defer Server.close(move server)
@@ -317,9 +326,12 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
     std.sys.Stdio.eprintln("temper-blood: node $node serves http://${bind.text()}:$bound from $place")
     scope {
         let crew = fork { do_jobs(jobs, done, bell, runner) }
+        let ear = fork { hear_peers(peers, done, bell) }
         let end = run(mut server, jobs, done)
         jobs.close()
         std.tasks.Task.join_ok(move crew)
+        done.close()
+        std.tasks.Task.join_ok(move ear)
         end
     }
 }

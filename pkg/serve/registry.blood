@@ -217,8 +217,23 @@ priv fn modules_in(sent: Option<Map<str, str>>) -> Vec<temper_admit.ModuleSource
     modules
 }
 
-/// A version that is admitted and has yet to be deployed. What else has to be so of it, a worker finds out
-/// meanwhile, because a build or a proof can take a minute.
+/// A version that somebody asks for, with all that it takes to judge it. That can take a minute and needs no
+/// database, so a worker does it while the node goes on.
+pub struct Proposal {
+    priv source: str,
+    /// All its modules that come as source, and those of them that this request brought.
+    priv modules: Vec<temper_admit.ModuleSource>,
+    pub sent: Vec<temper_admit.ModuleSource>,
+    priv tenant: str,
+    /// The version it would replace, and the one it was written on. A new automaton has neither.
+    priv old: Option<temper_ir.AppIr> = .None,
+    priv base: u64 = 0,
+    priv by: Caller = Caller {},
+    priv dialect: temper_sqldb.Dialect,
+    priv now_ms: i64,
+}
+
+/// A version that is admitted and has yet to be deployed.
 pub struct Candidate {
     priv admitted: temper_admit.AdmittedApp,
     priv admit_ms: f64,
@@ -226,94 +241,69 @@ pub struct Candidate {
     priv row: temper_sqldb.Automaton,
     priv was: Option<u64>,
     /// Who asks for a new version.
-    priv by: Caller = Caller {},
-    /// The modules that this request brought, for whoever builds them.
-    priv sent: Vec<temper_admit.ModuleSource>,
+    priv by: Caller,
     /// What a solver found, or `.None` if nobody has asked one.
     priv proofs: Option<Vec<temper_admit.SmtRecordProof>> = .None,
 }
 
-/// Admit an automaton that is new to the database and deploy it as version 1, unless a worker has to look at it
-/// first. The same one sent again gets the same answer.
+/// Admit an automaton that is new to the database and deploy it as version 1. The same one sent again gets the same
+/// answer. This and `evolve` do all of it here and now. A server has its workers judge.
 pub fn Engine.admit(mut e: Engine, source: str, modules: Vec<temper_admit.ModuleSource> = [], tenant: str = "") -> Answer needs { Outside } {
-    match e.consider(source, modules, tenant) { .Ok(c) => e.deploy(c), .Err(answer) => answer.clone() }
+    e.deploy(e.propose(source, modules, tenant).judge())
 }
 
 /// Deploy a source as the version after `base`, if that is still the current one. Only a caller the
 /// automaton's own policy lets propose and deploy may.
 pub fn Engine.evolve(mut e: Engine, name: str, base: u64, source: str, caller: Caller, modules: Vec<temper_admit.ModuleSource> = []) -> Answer needs { Outside } {
-    match e.consider_next(name, base, source, caller, modules) { .Ok(c) => e.deploy(c), .Err(answer) => answer.clone() }
+    match e.propose_next(name, base, source, caller, modules) { .Ok(p) => e.deploy(p.judge()), .Err(answer) => answer.clone() }
 }
 
-/// Admit an automaton as version 1, of whichever tenant is named.
-pub fn Engine.consider(mut e: Engine, source: str, modules: Vec<temper_admit.ModuleSource>, tenant: str) -> Result<Candidate, Answer> needs { Outside } {
+/// Propose an automaton as version 1, of whichever tenant is named.
+pub fn Engine.propose(mut e: Engine, source: str, modules: Vec<temper_admit.ModuleSource>, tenant: str) -> Proposal needs { std.sys.Clock } {
+    Proposal { source: source.clone(), modules: modules.clone(), sent: modules.clone(), tenant: tenant.clone(), dialect: e.stores.backend.dialect(), now_ms: e.now().to_i64() }
+}
+
+/// Propose a source as the version after `base`, if this caller may. A module that it names and that is not sent again
+/// stays as it was.
+pub fn Engine.propose_next(mut e: Engine, name: str, base: u64, source: str, caller: Caller, sent: Vec<temper_admit.ModuleSource>) -> Result<Proposal, Answer> needs { Outside } {
+    try {
+        let i = e.load(name)?
+        // Asked again when it is deployed. One who may not is told before anything is proved or built.
+        if e.kept_from(i, [.AppPropose, .AppDeploy], caller)? is .Some(refused) { return .Err(refused) }
+        let .Some(row) = e.stores.find(name)? else { return .Err(no_automaton(name)) }
+        let modules = sent.clone()
+        for m in modules_of(row) { if !sent.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
+        .Ok(Proposal { modules, sent: sent.clone(), old: .Some(e.loaded[i].admitted.app.clone()), base, by: caller.clone(), ..e.propose(source, [], row.tenant) })
+    } catch { Turned { answer } => .Err(answer), why => .Err(e.answer_for(name, why)) }
+}
+
+/// Admit it, or say why not.
+pub fn Proposal.judge(p: Proposal) -> Result<Candidate, Answer> needs { std.sys.Clock } {
     let start = std.sys.Clock.now()
-    let admitted = match move temper_admit.admit_quint(source, 1, admit_with(modules)) {
-        .Ok(a) => a,
-        .Err(why) => return .Err(not_admitted(why)),
-    }
+    let config = admit_with(p.modules)
+    let judged = if p.old is .Some(old) { temper_admit.admit_evolution(old, p.source, p.base, config) } else { temper_admit.admit_quint(p.source, 1, config) }
+    let admitted = match move judged { .Ok(a) => a, .Err(why) => return .Err(not_admitted(why)) }
     let admit_ms = ms_since(start)
-    if (try temper_sqldb.schema_ddl(admitted.app, e.stores.backend.dialect())) is .Err(why) { return .Err(no_tables(why)) }
-    .Ok(e.candidate(admitted, admit_ms, source, tenant, .None, modules, modules))
-}
-
-/// Admit a source as the version after `base`. A module that it names and that is not sent again stays as it was.
-pub fn Engine.consider_next(mut e: Engine, name: str, base: u64, source: str, caller: Caller, sent: Vec<temper_admit.ModuleSource>) -> Result<Candidate, Answer> needs { Outside } {
-    e.next_version(name, base, source, caller, sent) catch { Turned { answer } => .Err(answer), why => .Err(e.answer_for(name, why)) }
-}
-
-priv fn Engine.next_version(mut e: Engine, name: str, base: u64, source: str, caller: Caller, sent: Vec<temper_admit.ModuleSource>) -> Result<Candidate, Answer> needs { Outside } fails { temper_sqldb.StoreError, Turned } {
-    let i = e.load(name)?
-    let old = e.loaded[i].admitted.clone()
-    // Asked again when it is deployed. One who may not is told before anything is proved or built.
-    if e.kept_from(i, [.AppPropose, .AppDeploy], caller)? is .Some(refused) { return .Err(refused) }
-    let .Some(row) = e.stores.find(name)? else { return .Err(no_automaton(name)) }
-    let modules = sent.clone()
-    for m in modules_of(row) { if !sent.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
-    let start = std.sys.Clock.now()
-    let admitted = match move temper_admit.admit_evolution(old.app, source, base, admit_with(modules)) {
-        .Ok(a) => a,
-        .Err(why) => return .Err(not_admitted(why)),
-    }
-    let admit_ms = ms_since(start)
-    if admitted.app.name != name { return .Err(Answer.refuse(422, "the source is of the automaton `${admitted.app.name}`, not of `$name`")) }
-    if (try temper_sqldb.evolve_ddl(old.app, admitted.app, e.stores.backend.dialect())) is .Err(why) { return .Err(no_tables(why)) }
-    .Ok(Candidate { by: caller.clone(), ..e.candidate(admitted, admit_ms, source, row.tenant, .Some(old.app.version), modules, sent) })
-}
-
-priv fn Engine.candidate(
-    mut e: Engine, admitted: temper_admit.AdmittedApp, admit_ms: f64, source: str, tenant: str, was: Option<u64>, modules: Vec<temper_admit.ModuleSource>, sent: Vec<temper_admit.ModuleSource>,
-) -> Candidate needs { std.sys.Clock } {
+    let its = admitted.app
+    if p.old is .Some(old) && its.name != old.name { return .Err(Answer.refuse(422, "the source is of the automaton `${its.name}`, not of `${old.name}`")) }
+    let tables = if p.old is .Some(old) { try temper_sqldb.evolve_ddl(old, its, p.dialect) } else { try temper_sqldb.schema_ddl(its, p.dialect) }
+    if tables is .Err(why) { return .Err(no_tables(why)) }
     let row = temper_sqldb.Automaton {
-        name: admitted.app.name.clone(),
-        version: admitted.app.version,
+        name: its.name.clone(),
+        version: its.version,
         bundle_hash: admitted.bundle_hash.clone(),
-        quint_source: source.clone(),
-        admitted_at: e.now().to_i64(),
-        tenant: tenant.clone(),
-        modules: object([(m.file.clone(), std.json.encode(m.source)) for m in modules]),
+        quint_source: p.source.clone(),
+        admitted_at: p.now_ms,
+        tenant: p.tenant.clone(),
+        modules: object([(m.file.clone(), std.json.encode(m.source)) for m in p.modules]),
+        admitted_json: temper_admit.evidence_json(admitted),
     }
-    Candidate { admitted: admitted.clone(), admit_ms, row, was, sent: sent.clone() }
+    .Ok(Candidate { was: if p.old is .Some(old) { .Some(old.version) } else { .None }, by: p.by.clone(), admitted, admit_ms, row })
 }
 
-/// What a worker has to do before `c` can be deployed, if anything. The connection waiting on `id` brought it.
-pub fn Engine.to_prepare(e: Engine, c: Candidate, id: u64) -> Option<Job> {
-    if e.edges.solver.is_none() && (e.edges.compiler.is_none() || c.sent.is_empty()) { return .None }
-    let proof: Option<ProofAsk> = if e.edges.solver is .Some(solver) { .Some(ProofAsk { app: c.admitted.app.clone(), solver: solver.clone() }) } else { .None }
-    .Some(.Prepare { id, modules: c.sent.clone(), proof })
-}
-
-/// Deploy a version that a worker has looked at, or say why not.
-pub fn Engine.deploy_prepared(mut e: Engine, c: Candidate, said: Prepared) -> Answer needs { Outside } {
-    match said {
-        .Ready { proofs } => e.deploy(Candidate { proofs: .Some(proofs.clone()), ..c.clone() }),
-        .NotBuilt { why } => not_built(why),
-        .NotAsked { why } => Answer.retry(why),
-    }
-}
-
-/// Deploy a version, or say why not.
-pub fn Engine.deploy(mut e: Engine, c: Candidate) -> Answer needs { Outside } {
+/// Deploy a version that was judged, or say why not.
+pub fn Engine.deploy(mut e: Engine, judged: Result<Candidate, Answer>) -> Answer needs { Outside } {
+    let c = match judged { .Ok(c) => c, .Err(answer) => return answer.clone() }
     e.deploy_now(c) catch { Turned { answer } => answer, why => e.answer_for(c.admitted.app.name, why) }
 }
 

@@ -1,0 +1,281 @@
+/// Every request that a few changes make of a good one, walked through with the functions that decide whether it gets in.
+///
+/// A walk starts from a request with a good token, and changes one thing at a time: who signed the token, who it is from
+/// and for, when it holds, what header it is in, whose path is asked for and how.
+namespace temper_serve
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Sig {
+    Right,
+    /// Signed with a key that is not the node's.
+    OtherKey,
+    /// Signed for other claims than those it has.
+    Bent,
+    /// `alg` is `none`, and nothing is signed.
+    Unsigned,
+    /// The other algorithm, with what the node has for its key.
+    Crossed,
+    /// There is no token.
+    Absent,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum From { Ours, Other, Missing }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum For { Us, Other, Missing, UsAmong, NotAmong }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum When { Live, Ended, Endless, Early }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Path { Own, Theirs, Nobodys, Bare }
+
+/// A request, and what the node that gets it asks of tokens.
+@derive(Copy, Eq, Hash, Show)
+priv struct Sent {
+    /// Whether the node has an issuer and an audience to look for.
+    by_issuer: bool,
+    by_audience: bool,
+    sig: Sig,
+    iss: From,
+    aud: For,
+    time: When,
+    /// The token is one more that a read has to be allowed for, next to a good one.
+    also: bool,
+    path: Path,
+    post: bool,
+}
+
+priv const SIGS: [Sig; 6] = [.Right, .OtherKey, .Bent, .Unsigned, .Crossed, .Absent]
+priv const FROMS: [From; 3] = [.Ours, .Other, .Missing]
+priv const FORS: [For; 5] = [.Us, .Other, .Missing, .UsAmong, .NotAmong]
+priv const WHENS: [When; 4] = [.Live, .Ended, .Endless, .Early]
+priv const PATHS: [Path; 4] = [.Own, .Theirs, .Nobodys, .Bare]
+
+/// When each request comes, in seconds since 1970.
+priv const NOW_S: u64 = 1_000
+
+/// Whether the token is one that this node has to take, by what was put in it.
+priv fn Sent.is_good(w: Sent) -> bool {
+    w.sig is .Right && w.time is .Live && (!w.by_issuer || w.iss is .Ours) && (!w.by_audience || w.aud is .Us | .UsAmong)
+}
+
+/// The claims of a token, for `who`.
+priv fn claims_of(who: str, w: Sent) -> str {
+    let iss = match w.iss { .Ours => ",\"iss\":\"https://id.example\"", .Other => ",\"iss\":\"https://other.example\"", .Missing => "" }
+    let aud = match w.aud {
+        .Us => ",\"aud\":\"unikon\"",
+        .Other => ",\"aud\":\"other\"",
+        .Missing => "",
+        .UsAmong => ",\"aud\":[\"other\",\"unikon\"]",
+        .NotAmong => ",\"aud\":[\"other\",\"unikon2\"]",
+    }
+    let time = match w.time {
+        .Live => ",\"exp\":${NOW_S + 60}",
+        .Ended => ",\"exp\":${NOW_S - 1}",
+        .Endless => "",
+        .Early => ",\"exp\":${NOW_S + 60},\"nbf\":${NOW_S + 1}",
+    }
+    "{\"sub\":\"$who\"$iss$aud$time}"
+}
+
+priv const ES256: str = "{\"alg\":\"ES256\",\"typ\":\"JWT\"}"
+priv const NODE_KEY: [u8; 32] = [7; 32]
+priv const THIEFS_KEY: [u8; 32] = [9; 32]
+
+priv fn unpadded(raw: Vec<u8>) -> str { std.enc.base64_str(raw, .UrlNoPad) }
+
+/// A token as `token` makes them, but signed with a P-256 key.
+priv fn es_token(claims: str, key: [u8; 32]) -> str {
+    let signed = "${unpadded(bytes(ES256))}.${unpadded(bytes(claims))}"
+    let der = tls.ecdsa_p256_sign(key, std.crypto.sha256(bytes(signed)))
+    // Two numbers, each with its length before it, and with a zero in front or without those it starts with.
+    let tag: Vec<u8> = []
+    let at: u64 = 2
+    for _ in 0..2 {
+        let end = at + 2 + der[at + 1].to_u64()
+        let digits = der.slice(at + 2, end)
+        for _ in digits.len()..32 { tag.push(0) }
+        for b in digits.slice(std.num.max(digits.len(), 32) - 32, digits.len()) { tag.push(b) }
+        at = end
+    }
+    "$signed.${unpadded(tag)}"
+}
+
+priv fn point_of(key: [u8; 32]) -> Vec<u8> {
+    let point = std.bytes.Bytes.with_capacity(65)
+    tls.p256_public(key, mut point)
+    point.into_vec()
+}
+
+@derive(Copy, Eq, Show)
+priv enum Alg { Hs, Es }
+
+/// A fault planted in the gate, to see that the walk finds it.
+@derive(Copy, Eq)
+priv enum Slip { Sound, AnyIssuer, AnyAudience, ClockBehind, AnyTenant }
+
+/// `tokens` has the token of every kind of request, by `Sent.kind`. `rows` has the automaton `album` of the tenant t1, and
+/// one of no tenant. A walk is over the nodes that have an issuer to look for, or over those without.
+priv struct Gates { slip: Slip, alg: Alg, by_issuer: bool, point: Vec<u8>, tokens: Vec<str>, good: str, rows: Vec<temper_sqldb.Automaton> }
+
+/// The place of a request's token among all of them.
+priv fn Sent.kind(w: Sent) -> u64 {
+    let sig = match w.sig { .Right => 0u64, .OtherKey => 1, .Bent => 2, .Unsigned => 3, .Crossed => 4, .Absent => 5 }
+    let iss = match w.iss { .Ours => 0u64, .Other => 1, .Missing => 2 }
+    let aud = match w.aud { .Us => 0u64, .Other => 1, .Missing => 2, .UsAmong => 3, .NotAmong => 4 }
+    let time = match w.time { .Live => 0u64, .Ended => 1, .Endless => 2, .Early => 3 }
+    ((sig * FROMS.len() + iss) * FORS.len() + aud) * WHENS.len() + time
+}
+
+priv fn a_token(alg: Alg, w: Sent, who: str) -> str {
+    let claims = claims_of(who, w)
+    let right = if alg is .Hs { token(HS256, claims, "k") } else { es_token(claims, NODE_KEY) }
+    match w.sig {
+        .Right => right,
+        .OtherKey => if alg is .Hs { token(HS256, claims, "k2") } else { es_token(claims, THIEFS_KEY) },
+        .Bent => {
+            let parts = right.split(".")
+            "${parts[0]}.${unpadded(bytes(claims_of("rita", w)))}.${parts[2]}"
+        },
+        .Unsigned => "${unpadded(bytes("{\"alg\":\"none\"}"))}.${unpadded(bytes(claims))}.",
+        // The public key is there for all to see, so it can be taken for a secret. A shared one can be made a key of.
+        .Crossed => if alg is .Es {
+            let signed = "${unpadded(bytes(HS256))}.${unpadded(bytes(claims))}"
+            "$signed.${unpadded(std.slice.to_vec(std.crypto.hmac_sha256(point_of(NODE_KEY), bytes(signed))))}"
+        } else {
+            es_token(claims, std.crypto.sha256(bytes("k")))
+        },
+        .Absent => "",
+    }
+}
+
+priv const GOOD: Sent = Sent { by_issuer: true, by_audience: true, sig: .Right, iss: .Ours, aud: .Us, time: .Live, also: false, path: .Own, post: false }
+
+priv fn gates(slip: Slip, alg: Alg, by_issuer: bool) -> Gates {
+    let tokens: Vec<str> = []
+    for sig in SIGS { for iss in FROMS { for aud in FORS { for time in WHENS { tokens.push(a_token(alg, Sent { sig, iss, aud, time, ..GOOD }, "kim")) } } } }
+    let row = temper_sqldb.Automaton { name: "album", version: 1, bundle_hash: "", quint_source: "", admitted_at: 0, tenant: "t1" }
+    Gates { slip, alg, by_issuer, point: point_of(NODE_KEY), tokens, good: a_token(alg, GOOD, "rita"), rows: [row.clone(), temper_sqldb.Automaton { tenant: "", ..row }] }
+}
+
+/// What the node's own check says of this request.
+priv fn Gates.answer(m: Gates, w: Sent) -> Result<Admitted, Answer> {
+    let gate = Gate {
+        jwt_secret: if m.alg is .Hs { .Some("k") } else { .None },
+        es256_key: if m.alg is .Es { .Some(m.point.clone()) } else { .None },
+        issuer: if w.by_issuer && !(m.slip is .AnyIssuer) { .Some("https://id.example") } else { .None },
+        audience: if w.by_audience && !(m.slip is .AnyAudience) { .Some("unikon") } else { .None },
+    }
+    let its = m.tokens[w.kind()]
+    // What a client says of itself must not count, so it is always there.
+    let headers: Vec<(str, str)> = [("X-Caller-Person", "rita"), ("X-Caller-Role", "owner")]
+    if w.also {
+        headers.push(("Authorization", "Bearer ${m.good}"))
+        headers.push((ALSO.clone(), its.clone()))
+    } else if !its.is_empty() {
+        headers.push(("Authorization", "Bearer $its"))
+    }
+    let request = Request { method: if w.post { "POST" } else { "GET" }, path: path_of(w.path), headers, body: [], keep_alive: true }
+    gate.check(request, NOW_S * 1_000 - if m.slip is .ClockBehind { 2_000 } else { 0 })
+}
+
+priv fn path_of(p: Path) -> str {
+    match p {
+        .Own => "/tenants/t1/automatons/album/surface",
+        .Theirs => "/tenants/t2/automatons/album/surface",
+        .Nobodys => "/%74enants/t2/apps/album/surface",
+        .Bare => "/automatons/album/surface",
+    }
+}
+
+/// Whether the automaton is there for this path, as the server finds out before it does anything for a request.
+priv fn Gates.is_there(m: Gates, p: Path) -> bool {
+    let .Some((tenant, app)) = tenant_and_app(path_of(p)) else { return true }
+    m.slip is .AnyTenant || (app == "album" && belongs(.Some(m.rows[if p is .Nobodys { 1u64 } else { 0 }].clone()), tenant))
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Change { Signs(Sig), From(From), For(For), Holds(When), Asks(Path), Also, Method }
+
+impl verify.Named<Change> for Gates {
+    fn action_name(_m: Self, a: Change) -> str {
+        match a { .Signs(_) => "signature", .From(_) => "issuer", .For(_) => "audience", .Holds(_) => "time", .Asks(_) => "path", .Also => "header", .Method => "method" }
+    }
+}
+
+impl verify.Model<Sent, Change> for Gates {
+    fn init(m: Self, mut out: Vec<Sent>) {
+        for by_audience in [false, true] { out.push(Sent { by_issuer: m.by_issuer, by_audience, ..GOOD }) }
+    }
+    fn actions(_m: Self, w: Sent, mut out: Vec<Change>) {
+        for sig in SIGS { if sig != w.sig { out.push(.Signs(sig)) } }
+        for iss in FROMS { if iss != w.iss { out.push(.From(iss)) } }
+        for aud in FORS { if aud != w.aud { out.push(.For(aud)) } }
+        for time in WHENS { if time != w.time { out.push(.Holds(time)) } }
+        for path in PATHS { if path != w.path { out.push(.Asks(path)) } }
+        out.push(.Also)
+        out.push(.Method)
+    }
+    fn step(_m: Self, w: Sent, a: Change) -> Option<Sent> {
+        .Some(match a {
+            .Signs(sig) => Sent { sig, ..w },
+            .From(iss) => Sent { iss, ..w },
+            .For(aud) => Sent { aud, ..w },
+            .Holds(time) => Sent { time, ..w },
+            .Asks(path) => Sent { path, ..w },
+            .Also => Sent { also: !w.also, ..w },
+            .Method => Sent { post: !w.post, ..w },
+        })
+    }
+    fn check(m: Self, w: Sent, mut broken: Vec<verify.FailureId>) {
+        // Another tenant's automaton is not there, whoever asks.
+        if m.is_there(w.path) != (w.path is .Own | .Bare) { broken.push(verify.FailureId.invariant("path", .Custom("another tenant's"))) }
+        let kim = Caller { person: .Some("kim") }
+        match m.answer(w) {
+            .Ok(a) => {
+                if w.sig is .Absent && !w.also {
+                    // Without a token a caller is nobody, and what nobody may do is up to the policy.
+                    if a.caller != (Caller {}) { broken.push(verify.FailureId.invariant("no token", .Custom("is somebody"))) }
+                } else {
+                    if !w.is_good() { broken.push(verify.FailureId.invariant("a wrong token", .Custom("gets in"))) }
+                    let who = if w.also { Caller { person: .Some("rita"), also: [kim] } } else { kim }
+                    if a.caller != who || (w.also && w.post) { broken.push(verify.FailureId.invariant("a token", .Custom("is another's"))) }
+                }
+            },
+            .Err(refused) => {
+                // Only a read is for more than one caller.
+                let status: u64 = if w.also && w.post { 400 } else { 401 }
+                if refused.status != status || (status == 401 && (w.is_good() || (w.sig is .Absent && !w.also))) { broken.push(verify.FailureId.invariant("a good token", .Custom("is turned away"))) }
+            },
+        }
+    }
+}
+
+priv fn walk_requests(slip: Slip, alg: Alg = .Hs, by_issuer: bool = true) -> verify.Proof<Change> { verify.spec<Gates, Sent, Change>(gates(slip, alg, by_issuer)).try_explore(.{ name: "gate" }).verdict }
+
+priv fn prove_gate(alg: Alg, by_issuer: bool) needs { std.test.Asserts } {
+    let proof = walk_requests(.Sound, alg, by_issuer)
+    proof.clone().assert_proved()
+    let .Proved { stats: .Graph { states, edges, depth, .. } } = proof else { return }
+    // Every kind of request there is, each reached by every one that differs from it in one thing.
+    std.test.assert_eq("$states states, $edges edges, $depth deep", (states, edges, depth), (11_520, 218_880, 8))
+}
+
+test "a shared secret's node lets in no token that is wrong in anything, however wrong" {
+    for by_issuer in [false, true] { prove_gate(.Hs, by_issuer) }
+}
+
+test "a public key's node lets in no token that is wrong in anything, however wrong" { prove_gate(.Es, true) }
+
+test "a public key's node with no issuer to look for lets in no token that is wrong in anything else" { prove_gate(.Es, false) }
+
+test "the walk over requests finds each fault that is planted in it" {
+    verify.assert_all_break([
+        verify.breaks("any issuer", walk_requests(.AnyIssuer), op: .Some("a wrong token"), kind: .Some(.Custom("gets in"))),
+        verify.breaks("any audience", walk_requests(.AnyAudience), op: .Some("a wrong token"), kind: .Some(.Custom("gets in"))),
+        verify.breaks("a clock behind", walk_requests(.ClockBehind), op: .Some("a wrong token"), kind: .Some(.Custom("gets in"))),
+        verify.breaks("any tenant", walk_requests(.AnyTenant), op: .Some("path"), kind: .Some(.Custom("another tenant's"))),
+    ])
+}

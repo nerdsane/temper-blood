@@ -136,9 +136,9 @@ test "an agent deploys three versions in ten minutes and no more, and a person s
         std.sys.Clock.Test.advance(std.time.millis(600_001))
         assert b.evolve("refunds", 5, try_of(5), bot).status == 200
         // Two that were both admitted for one version: the second finds that the first is there.
-        let .Ok(one) = a.consider_next("refunds", 6, try_of(6), owner(), []) else { std.test.fail_msg("not admitted"); return }
-        let .Ok(two) = b.consider_next("refunds", 6, try_of(7), owner(), []) else { std.test.fail_msg("not admitted"); return }
-        assert a.deploy(one).status == 200 && b.deploy(two).status == 409
+        let .Ok(one) = a.propose_next("refunds", 6, try_of(6), owner(), []) else { std.test.fail_msg("not admitted"); return }
+        let .Ok(two) = b.propose_next("refunds", 6, try_of(7), owner(), []) else { std.test.fail_msg("not admitted"); return }
+        assert a.deploy(one.judge()).status == 200 && b.deploy(two.judge()).status == 409
         assert pays(mut b, "r1") == 200
     }
 }

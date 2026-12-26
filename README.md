@@ -161,7 +161,7 @@ policy {
 - `evolve` is a new version of the automaton, and `*` is any move. Clauses are only about the past, and only on moves and on changes of the automaton: one on a read is refused.
 - The log is read in the transaction that makes the move, under a lock. In SQLite every move of an automaton waits its turn anyway. In Postgres a move that some rule looks back for waits for the others of that kind, and any other move does not. So calls at the same time can't get past a cap.
 
-**Rules on a running automaton.** Whoever may deploy the automaton or set its standing policy can put a rule on it and take it off, with no new version. Such a rule only forbids and has to have a clause. It holds from the next move on, on every node, and stays through new versions. A caller whom a rule stops can't change it.
+**Rules on a running automaton.** Whoever may deploy the automaton or set its standing policy can put a rule on it and take it off, with no new version. Such a rule only forbids and has to have a clause. It holds from the next move on, on every node, and stays through new versions. An agent that a rule is about can't take it off, whatever roles it has. A person whom the policy lets do so can, also where the rule is about them.
 
 ```sh
 curl -X POST -H 'X-Caller-Role: owner' -H 'X-Caller-Person: ada' \
@@ -280,16 +280,19 @@ A notice is saved with its move and leaves after the commit, so it is sent altho
 
 ### The stream
 
-Each move is `event: move` with `data: {"app","record","id","move","status","seq"}`. A watcher hears only of records they may read something of, and `status` is null if they may not read that. Moves of this node come at once, and those of other nodes within half a second. Every move comes, also when several are quick. The stream ends when the token it came with does, and when the automaton is retired. It does not say what was missed while nobody was connected: read the list again after connecting.
+Each move is `event: move` with `data: {"app","record","id","move","status","seq"}`. A watcher hears only of records they may read something of, and `status` is null if they may not read that. Moves of this node come at once. So do those of other nodes in Postgres, and in SQLite they come within half a second. Every move comes, also when several are quick. The stream ends when the token it came with does, and when the automaton is retired. It does not say what was missed while nobody was connected: read the list again after connecting.
 
 ## How it holds together
 
 - A move is one transaction. It locks the record's row, checks the move, and writes the row, the event, the timers, the effects and the `req_id`. The answer leaves after the commit. Two nodes that move one record wait for each other in the database, so no node owns a record and any node can answer.
 - Calls through doors, messages to other records and intents are saved with the move that asks for them. They leave after the commit, and what the answer does is a move too. A node takes a due timer or an effect for itself in the database (`FOR UPDATE SKIP LOCKED` in Postgres), so no two nodes do the same one. If the node dies its claim runs out, and another node takes it over.
 - The registry holds each automaton's version, its Quint text and whether it is retired. Each request asks it, so a version deployed on one node is the one every node answers with. A node that still had the version before finds out inside its transaction and starts again.
+- What was proved of an automaton is kept beside its source in the registry (`admitted_json`). Another node checks that the source is the one that was proved, and its policy and types, and does not take the walk again. A row from before that has it proved once more, by the first node that needs it.
+- Admission and building modules run on workers, two at a time, and the node answers other requests meanwhile. A client that hangs up before its automaton is judged gets nothing deployed.
 - A new version changes the tables with `ALTER TABLE ... ADD COLUMN` in the transaction that deploys it.
 - Retiring marks the automaton in the registry. Its tables and its source stay, and the name is not used again.
-- A read may wait for a record to come to a position, with `x-temper-min-position`. A move on this node wakes it at once. For moves of other nodes it asks the database every 25 ms.
+- A read may wait for a record to come to a position, with `x-temper-min-position`. A move on this node wakes it at once.
+- In Postgres each move tells the other nodes with `pg_notify('temper_events', '<app>:<record>:<id>:<seq>')` in its own transaction, and each deploy and each page with `temper_evolved`. A node listens on one more connection. What waits for a word also looks for itself once a second, in case one was lost. While a node can't listen, and in SQLite, it asks every 25 ms for a read that waits and every 500 ms for a stream.
 
 ## Measured
 
@@ -308,7 +311,10 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | Admission of `counter.blood` and of `order.blood` | 0.2 ms and 1.9 ms |
 | Admission of an automaton of 18 record types and 4,019 lines | 8.0 to 8.7 s. Bounded for the larger records |
 | Deploying an automaton with one small Blood module | 0.5 to 1.1 s, nearly all of it the compiler. Other requests took 3 to 30 ms meanwhile |
-| All packages | 502 tests pass, 0 lint findings, no `unsafe` |
+| The same automaton's first answer from another node, which reads what was proved | A node with it and two more starts in 0.15 to 0.22 s. With nothing written down that takes 8.3 to 8.7 s |
+| Moves and reads of another automaton on the same node while that one is judged | median 0.86 and 0.59 ms, at most 62 ms |
+| A read that waits on one node for a move on another, in Postgres | 1.1 and 2.1 ms after the mover has its answer in two runs of 200, at most 11 ms |
+| All packages | 530 tests pass, 0 lint findings, no `unsafe` |
 
 How long one request takes over HTTP, for a `GameRoom` of the Castle Siege automaton, in milliseconds as median / 95th percentile. Each row is 100 to 1,000 requests of one run. Other runs of the same rows came out up to three times faster or slower, but for the moves in SQLite.
 
@@ -330,7 +336,9 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - `X-Event-Id` is not signed. Someone who holds a signed request can send it again under another event id, so a hook's move should be one that does no harm twice, or take its `id` from the body.
 - Tenants share the names of automatons and the keys of the node. A token does not say whose tenant its caller is: the policy of each automaton has to.
 - **A node does one thing at a time.** It talks to its database on the thread that serves requests, so a slow query holds up every request of that node. More nodes on one Postgres share the work.
-- A Postgres that goes away without closing its connection can hold a node up for as long as the system keeps the connection open, because a query has no time limit of its own. One that closes it is a 503 until it is back.
+- A statement in Postgres is given up after `--pg-timeout-ms`, 5 seconds if it is not given, and the request is a 503. A server that has vanished without closing its connection is given up a second later. Until then that node answers nobody.
+- Postgres commits transactions that notify one after the other, so the moves of all automatons in one database queue for a moment at their commit.
+- Whoever can write to the registry's table can write down a proof that nobody made. The source, its policy and its types are still checked.
 - Every move of an automaton in SQLite waits for the one before it, whichever records they are on.
 - Nodes' clocks should agree. One that is more than 5 seconds behind can make moves that the streams of other nodes miss, and it does timers late.
 - A node that can't reach its database when it starts exits. Something has to start it again.
@@ -339,7 +347,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - Looking up a name can't be cut short. It holds one of the 16 workers for as long as the system takes, and nothing else.
 - Modules run outside the node. `tools/wasm_runner.mjs` gives them no clock, files or network, and needs `node`. A module gets 10 seconds, with the time it waits for its turn.
 - If a module's `source_hash` is not the start of its file's BLAKE3, it does not run.
-- A key given with `--vault-key` can be read in the process list, and one in a vault file can't. Neither is in a log, a record or an answer.
+- A key given with `--vault-key` can be read in the process list, and one in a vault file can't. Neither is in a log, a record or an answer. If a door's answer or a hook's inputs repeat a key they were given, nothing of them is kept. That finds the key as it is, and not one that a door or a module has changed first.
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
 - The event hash covers the move, statuses, cause and time. It does not cover the caller or the row, so a change to those alone is not found.
 - The SMT proof is made by `admit --smt`, and by a node with `--smt-on-admit`. The node answers other requests while the solver works. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
@@ -347,7 +355,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - The walk tries small collections as inputs: none, one item and two. A record type with many inputs or states is walked in part, and the sheet then says `Bounded`: its rules held on what was reached, which is no proof for the rest.
 - A door may be called more than once for one effect, with the same `Idempotency-Key` each time if it `honours_keys`. A door with `at_most_once` is not called again: the outcome is unknown.
 - An answer that comes late can be taken by a later check that waits for the same move. The automaton has to tell them apart if that matters.
-- Events and `req_id`s are kept for ever, and reading a log reads all of it. Admission runs on the serving thread, so a node answers nothing else while it checks an automaton. That is about 8 s for the largest one tried, and as long again on each other node when it first needs it.
+- Events and `req_id`s are kept for ever, and reading a log reads all of it.
 - Files go through the serving thread too, which is why they are small.
 - A webhook goes on with the roles its owner had when they named it. Delete it when they lose them. It may name a private address, as a door may.
 - A module that comes as source gets and gives JSON as text. What it gives is checked when it runs, and not when it is deployed. Tests in its source are not run.

@@ -439,6 +439,7 @@ fn Here.write(here: Here, rec: temper_ir.RecordIr, work: Work, made: Made, is_ne
         }
         out.push(here.post(made.entry, i, parcel, by))
     }
+    if here.dialect is .Postgres { out.push(announce(MOVED, "${here.app.name}:${rec.name}:$id:${made.entry.seq}")) }
     out
 }
 
