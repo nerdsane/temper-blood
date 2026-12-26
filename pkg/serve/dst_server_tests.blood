@@ -1,0 +1,654 @@
+/// The Postgres of the simulation in `dst_tests.blood`. It speaks the wire protocol to the real client of a node, keeps
+/// its rows in SQLite, and does what the store counts on a Postgres for at READ COMMITTED: rows that a transaction
+/// wrote or read `FOR UPDATE` stay locked until it ends, a statement that meets a locked row waits or skips it, nobody sees
+/// what isn't committed, and a deadlock or a statement that waits too long fails.
+///
+/// SQLite has one transaction at a time and a Postgres has many. So each client's writes are written down, and
+/// before a statement of another one is run, the open transaction is rolled back and that one's are made again. Its
+/// locks are held meanwhile, so they come out the same.
+namespace temper_serve
+
+/// A row or a table that a transaction holds until it ends.
+struct SimLock { what: str, by: u64, table: bool }
+
+@derive(Copy, Eq, Show)
+enum SimTurn { Idle, Open, Failed }
+
+struct SimWrite { sql: str, params: Vec<Option<str>> }
+
+/// What a statement came to. `rows` are texts as the server sends them.
+struct SimAnswer { names: Vec<str> = [], oids: Vec<u32> = [], rows: Vec<Vec<Option<str>>> = [], tag: str, code: str = "" }
+
+/// One connection.
+struct SimClient {
+    /// The number the server gives it.
+    pid: u64,
+    node: u64,
+    fd: i32,
+    got: Vec<u8> = [],
+    at: u64 = 0,
+    greeted: bool = false,
+    prepared: Map<str, str>,
+    bound: SimWrite,
+    answer: Option<SimAnswer> = .None,
+    /// Everything up to the next `Sync` is passed over after an error.
+    skipping: bool = false,
+    turn: SimTurn = .Idle,
+    reading: bool = false,
+    writes: Vec<SimWrite> = [],
+    words: Vec<(str, str)> = [],
+    /// Whom its statement waits for, since when, and how many transactions had ended then.
+    waits_for: Option<u64> = .None,
+    since_ns: u64 = 0,
+    ended: u64 = 0,
+}
+
+/// A transaction that was kept.
+struct SimKept { pid: u64, node: u64, writes: Vec<SimWrite>, words: Vec<(str, str)> }
+
+/// What a turn of a client came to.
+@derive(Copy, Eq, Show)
+enum SimStep {
+    /// It has its answer.
+    Told,
+    /// A row it needs is another's.
+    Waits,
+    /// It has sent nothing whole.
+    Quiet,
+}
+
+/// What goes wrong with the next statement of a client.
+@derive(Copy, Eq, Show)
+enum SimSlip {
+    Nothing,
+    /// It fails with a serialization failure.
+    Lost,
+    /// The server gives the statement up, as one that took too long.
+    Late,
+}
+
+linear struct SimServer {
+    db: bsqlite.Database,
+    clients: Vec<SimClient>,
+    locks: Vec<SimLock>,
+    /// Whose transaction SQLite has open.
+    open_for: Option<u64>,
+    next_pid: u64,
+    next_place: u64,
+    ended: u64,
+    now_ns: u64,
+    kept: Vec<SimKept>,
+    /// What the simulation itself can't do. There should be none.
+    broken: Vec<str>,
+    counts: SimServed,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+struct SimServed { statements: u64 = 0, commits: u64 = 0, waits: u64 = 0, skipped: u64 = 0, races: u64 = 0, deadlocks: u64 = 0, timeouts: u64 = 0, switches: u64 = 0 }
+
+priv fn sim_server() -> SimServer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw_with_key(std.crypto.SipKey.from_bytes([7; 16]))?
+    errdefer db.close()
+    let _ = db.exec("CREATE TABLE sim_schemas (name TEXT PRIMARY KEY)")?
+    SimServer { db: move db, clients: [], locks: [], open_for: .None, next_pid: 100, next_place: 0, ended: 0, now_ns: 0, kept: [], broken: [], counts: SimServed {} }
+}
+
+fn SimServer.close(move s: SimServer) needs { std.sys.Fs } {
+    let SimServer { db, .. } = move s
+    db.close()
+}
+
+// ---- Connections
+
+fn SimServer.connect(mut s: SimServer, node: u64, fd: i32) -> u64 {
+    s.next_pid += 1
+    s.clients.push(SimClient { pid: s.next_pid, node, fd, prepared: Map.new(), bound: SimWrite { sql: "", params: [] } })
+    s.next_pid
+}
+
+fn SimServer.place_of(s: SimServer, pid: u64) -> Option<u64> { s.clients.find_index { c => c.pid == pid } }
+
+/// The client is gone. What it had begun is undone.
+fn SimServer.hang_up(mut s: SimServer, pid: u64) needs { std.sys.Fs } {
+    let .Some(i) = s.place_of(pid) else { return }
+    s.finish(i)
+    let _ = s.clients.try_remove(i)
+}
+
+/// End a client's transaction without keeping anything that isn't kept yet.
+fn SimServer.finish(mut s: SimServer, i: u64) needs { std.sys.Fs } {
+    let pid = s.clients[i].pid
+    if s.open_for == .Some(pid) { s.put_down() }
+    s.locks.retain { l => l.by != pid }
+    s.clients[i].turn = .Idle
+    s.clients[i].reading = false
+    s.clients[i].writes = []
+    s.clients[i].words = []
+    s.clients[i].waits_for = .None
+    s.ended += 1
+}
+
+// ---- Whose transaction SQLite has
+
+fn SimServer.put_down(mut s: SimServer) needs { std.sys.Fs } {
+    if (try s.db.exec("ROLLBACK")) is .Err(why) { s.broken.push("ROLLBACK: ${std.text.show(why)}") }
+    s.open_for = .None
+}
+
+/// Have the database as client `i` sees it, in a transaction if it wrote or is about to.
+fn SimServer.look_as(mut s: SimServer, i: u64, writes: bool) needs { std.sys.Fs } {
+    let pid = s.clients[i].pid
+    if s.open_for == .Some(pid) { return }
+    if s.open_for.is_some() { s.put_down() }
+    if s.clients[i].writes.is_empty() && !writes { return }
+    if (try s.db.exec("BEGIN")) is .Err(why) { s.broken.push("BEGIN: ${std.text.show(why)}") }
+    s.open_for = .Some(pid)
+    if s.clients[i].writes.is_empty() { return }
+    s.counts.switches += 1
+    for w in s.clients[i].writes {
+        if s.change(w) is .Err(why) { s.broken.push("made again, ${w.sql} came to ${std.text.show(why)}") }
+    }
+}
+
+/// The database as it was kept, for the simulation to look at.
+fn SimServer.rows(mut s: SimServer, sql: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    if s.open_for.is_some() { s.put_down() }
+    match (try s.db.query(sql)) {
+        .Ok(set) => [[cell_words(v) ?? "" for v in row.vals] for row in set.rows],
+        .Err(why) => { s.broken.push("$sql: ${std.text.show(why)}"); [] },
+    }
+}
+
+fn SimServer.change(mut s: SimServer, w: SimWrite) -> Result<i64, bsqlite.Error> needs { std.sys.Fs } {
+    if w.params.is_empty() { return match (try s.db.exec(w.sql)) { .Ok(_) => .Ok(0), .Err(why) => .Err(why) } }
+    let values = values_of(w.params)
+    try s.db.exec_params(w.sql, values.view_of())
+}
+
+priv fn values_of(params: Vec<Option<str>>) -> Vec<bsqlite.OwnedVal> { [if p is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null } for p in params] }
+
+priv fn cell_words(v: bsqlite.OwnedVal) -> Option<str> {
+    if v.is_null() { return .None }
+    .Some(if v.as_i64() is .Some(n) { "$n" } else { v.as_str() ?? "" })
+}
+
+// ---- Locks
+
+/// The columns that say which row of a table is which.
+priv fn key_columns(table: str) -> Vec<str> {
+    if table.ends_with("__meta") { return ["key"] }
+    if table.ends_with("__events") { return ["record", "record_id", "seq"] }
+    if table.ends_with("__timers") { return ["record", "record_id", "name"] }
+    if table.ends_with("__outbox") { return ["record", "record_id", "seq", "n"] }
+    if table.ends_with("__idempotency") { return ["record", "record_id", "key"] }
+    if table.ends_with("__blobs") { return ["record", "record_id", "digest"] }
+    if table.ends_with("__notices") { return ["hook", "record", "record_id", "seq"] }
+    if table.ends_with("__temper_automatons") || table == "sim_schemas" { return ["name"] }
+    if table.ends_with("__versions") { return ["name", "version"] }
+    if table.ends_with("__sets") { return ["record"] }
+    if table.ends_with("__changes") { return ["record", "record_id"] }
+    if table.ends_with("__vault") { return ["handle"] }
+    ["id"]
+}
+
+/// Who else holds this row.
+fn SimServer.holder(s: SimServer, what: str, pid: u64) -> Option<u64> {
+    let i = s.locks.find_index({ l => !l.table && l.by != pid && l.what == what })?
+    .Some(s.locks[i].by)
+}
+
+fn SimServer.hold(mut s: SimServer, what: str, pid: u64) {
+    if !s.locks.any({ l => !l.table && l.by == pid && l.what == what }) { s.locks.push(SimLock { what: what.clone(), by: pid, table: false }) }
+}
+
+/// Take a table, alone if it is about to be changed. Gives whom that has to wait for.
+fn SimServer.take_table(mut s: SimServer, table: str, pid: u64, alone: bool) -> Option<u64> {
+    let name = if alone { "alone $table" } else { "with others $table" }
+    if s.locks.any({ l => l.table && l.by == pid && l.what == name }) { return .None }
+    for l in s.locks {
+        if l.table && l.by != pid && (l.what == "alone $table" || alone && l.what == "with others $table") { return .Some(l.by) }
+    }
+    s.locks.push(SimLock { what: name, by: pid, table: true })
+    .None
+}
+
+// ---- Statements
+
+@derive(Copy, Eq, Show)
+struct SimWait { on: u64 }
+
+/// Postgres's words for tables, types and texts as SQLite takes them. A schema is a part of its tables' names.
+priv fn for_sqlite(sql: str) -> str {
+    let out = sql.clone()
+    if out.contains(" DEFAULT E'") { out = out.replace(" DEFAULT E'", " DEFAULT '").replace("\\\\", "\\") }
+    if out.starts_with("CREATE INDEX IF NOT EXISTS \"") {
+        // An index is of its table's schema in Postgres, and SQLite has all of them in one place.
+        let table = named_after(sql, " ON ")
+        out = once(out, "CREATE INDEX IF NOT EXISTS \"", "CREATE INDEX IF NOT EXISTS \"${table.split(".")[0]}.")
+    }
+    for (theirs, ours) in [("\".\"", "."), (" FOR UPDATE SKIP LOCKED", ""), (" FOR UPDATE", ""), (" COLLATE \"C\"", ""), (" USING hash", ""), (" IS DISTINCT FROM ", " IS NOT "), ("\"place\"", "rowid"), ("$$", "?")] {
+        out = out.replace(theirs, ours)
+    }
+    out
+}
+
+/// The table that is named after the first `word`: `app_desk.Job`.
+priv fn named_after(sql: str, word: str) -> str {
+    let at = std.text.find(sql, word) catch { std.NotFound => return "" }
+    let rest = sql[at + word.len()..sql.len()].clone().replace("\".\"", ".")
+    if !rest.starts_with("\"") { return rest.split(" ")[0].clone() }
+    rest.split("\"")[1].clone()
+}
+
+/// `text` with `to` in the place of the first `from`.
+priv fn once(text: str, from: str, to: str) -> str {
+    let at = std.text.find(text, from) catch { std.NotFound => return text.clone() }
+    "${text[0..at]}$to${text[at + from.len()..text.len()]}"
+}
+
+priv fn words_at_start(sql: str, n: u64) -> str {
+    let words = sql.split(" ")
+    std.text.join([words[i].clone() for i in 0..std.num.min(n, words.len())], " ")
+}
+
+/// Run one statement of client `i`.
+fn SimServer.run(mut s: SimServer, i: u64, sql: str, params: Vec<Option<str>>, slip: SimSlip) -> SimAnswer needs { std.sys.Fs } fails { SimWait } {
+    let first = words_at_start(sql, 1)
+    let pid = s.clients[i].pid
+    s.counts.statements += 1
+    if first == "ROLLBACK" || (first == "COMMIT" && s.clients[i].turn is .Failed) { s.finish(i); return SimAnswer { tag: "ROLLBACK" } }
+    if s.clients[i].turn is .Failed { return SimAnswer { tag: "", code: "25P02" } }
+    if slip is .Lost {
+        s.counts.races += 1
+        // A commit that fails ends the transaction too.
+        if first == "COMMIT" { s.finish(i); return SimAnswer { tag: "", code: "40001" } }
+        return s.fail_with(i, "40001")
+    }
+    if slip is .Late { s.counts.timeouts += 1; return s.fail_with(i, "57014") }
+    if first == "COMMIT" { return s.commit(i) }
+    if first == "BEGIN" {
+        s.clients[i].turn = .Open
+        s.clients[i].reading = sql.contains("READ ONLY")
+        return SimAnswer { tag: "BEGIN" }
+    }
+    if first is "SET" | "LISTEN" { return SimAnswer { tag: first } }
+    if sql.starts_with("SELECT pg_notify(") {
+        s.clients[i].words.push((params[0].clone() ?? "", params[1].clone() ?? ""))
+        return SimAnswer { names: ["pg_notify"], oids: [pg.TEXT], rows: [[.Some("")]], tag: "SELECT 1" }
+    }
+    let alone = s.clients[i].turn is .Idle
+    let answer: SimAnswer = if first == "SELECT" { s.select(i, sql, params)? } else { s.write(i, sql, params)? }
+    if !answer.code.is_empty() { return s.fail_with(i, answer.code) }
+    if alone { let _ = s.commit(i) }
+    s.locks.retain { l => !alone || l.by != pid }
+    answer
+}
+
+fn SimServer.fail_with(mut s: SimServer, i: u64, code: str) -> SimAnswer needs { std.sys.Fs } {
+    if s.clients[i].turn is .Idle { s.finish(i) } else {
+        // Its locks are gone with it at once, and nothing of it is kept.
+        s.finish(i)
+        s.clients[i].turn = .Failed
+    }
+    SimAnswer { tag: "", code: code.clone() }
+}
+
+fn SimServer.commit(mut s: SimServer, i: u64) -> SimAnswer needs { std.sys.Fs } {
+    if !s.clients[i].writes.is_empty() {
+        s.look_as(i, true)
+        if (try s.db.exec("COMMIT")) is .Err(why) { s.broken.push("COMMIT: ${std.text.show(why)}") }
+        s.open_for = .None
+        s.counts.commits += 1
+        s.kept.push(SimKept { pid: s.clients[i].pid, node: s.clients[i].node, writes: s.clients[i].writes.clone(), words: s.clients[i].words.clone() })
+    }
+    s.finish(i)
+    SimAnswer { tag: "COMMIT" }
+}
+
+/// The rows a client reads. `FOR UPDATE` takes them, and waits for those that another has or passes them over.
+fn SimServer.select(mut s: SimServer, i: u64, sql: str, params: Vec<Option<str>>) -> SimAnswer needs { std.sys.Fs } fails { SimWait } {
+    let pid = s.clients[i].pid
+    let table = named_after(sql, " FROM ")
+    if s.take_table(table, pid, false) is .Some(on) { fail SimWait { on } }
+    s.look_as(i, false)
+    let skips = sql.ends_with(" FOR UPDATE SKIP LOCKED")
+    let plain = for_sqlite(sql)
+    let top: u64 = std.u64.MAX
+    if skips && plain.contains(" LIMIT ?") {
+        // How many are taken is counted after the locked ones are passed over.
+        let n = plain.split(" LIMIT ?")[1].clone()
+        top = std.num.parse_u64(params[(std.num.parse_u64(n) ?? 1) - 1].clone() ?? "") ?? 0
+        plain = "$plain * 0 - 1"
+    }
+    let values = values_of(params)
+    let got = try s.db.query_params(plain, values.view_of())
+    let set = match move got { .Ok(set) => set, .Err(why) => return SimAnswer { tag: "", code: s.code_of(why, sql) } }
+    let names: Vec<str> = [c.name.clone() for c in set.columns]
+    let oids: Vec<u32> = [column_oid(c.decl, c.name) for c in set.columns]
+    let rows: Vec<Vec<Option<str>>> = []
+    if skips {
+        let at: Vec<u64> = [names.find_index({ n => n == k }) ?? 0 for k in key_columns(table)]
+        for row in set.rows {
+            if rows.len() == top { break }
+            let what = "$table ${std.text.join([cell_words(row.vals[k]) ?? "" for k in at], "\n")}"
+            if s.holder(what, pid).is_some() { s.counts.skipped += 1; continue }
+            s.hold(what, pid)
+            rows.push([cell_as(row.vals[k], oids[k]) for k in 0..oids.len()])
+        }
+        return SimAnswer { names, oids, rows, tag: "SELECT ${rows.len()}" }
+    }
+    if sql.ends_with(" FOR UPDATE") { s.take_rows(i, table, plain[std.text.find(plain, " FROM ") ?? 0..plain.len()], params)? }
+    for row in set.rows { rows.push([cell_as(row.vals[k], oids[k]) for k in 0..oids.len()]) }
+    SimAnswer { names, oids, rows, tag: "SELECT ${rows.len()}" }
+}
+
+/// Take the rows of `table` that `rest`, a `FROM` and what follows it, finds.
+fn SimServer.take_rows(mut s: SimServer, i: u64, table: str, rest: str, params: Vec<Option<str>>) needs { std.sys.Fs } fails { SimWait } {
+    let pid = s.clients[i].pid
+    let values = values_of(params)
+    let keys = std.text.join(["\"$k\"" for k in key_columns(table)], ", ")
+    let got = try s.db.query_params("SELECT $keys$rest", values.view_of())
+    let .Ok(set) = got else { return }
+    for row in set.rows {
+        let what = "$table ${std.text.join([cell_words(v) ?? "" for v in row.vals], "\n")}"
+        if s.holder(what, pid) is .Some(on) { fail SimWait { on } }
+        s.hold(what, pid)
+    }
+}
+
+fn SimServer.write(mut s: SimServer, i: u64, sql: str, params: Vec<Option<str>>) -> SimAnswer needs { std.sys.Fs } fails { SimWait } {
+    let pid = s.clients[i].pid
+    let first = words_at_start(sql, 1)
+    let two = words_at_start(sql, 2)
+    let text = for_sqlite(sql)
+    let tag: str = two.clone()
+    match first {
+        "INSERT" => {
+            let table = named_after(sql, "INSERT INTO ")
+            if s.take_table(table, pid, false) is .Some(on) { fail SimWait { on } }
+            let listed = text[(std.text.find(text, "(") ?? 0) + 1..std.text.find(text, ")") ?? 0].clone()
+            let columns = listed.replace("\"", "").split(", ")
+            // `"__sets"."position"` is of the table that is written, whose name has its schema in it here.
+            text = text.replace("\"${table.split(".")[1]}.", "\"$table\".\"")
+            if text.contains(") SELECT ") {
+                // Rows that are copied from another table: only those that aren't there yet can be in another's way.
+                let keys = std.text.join(["\"$k\"" for k in key_columns(table)], ", ")
+                let from = (std.text.find(text, ") SELECT ") ?? 0) + 2
+                let to = std.text.find(text, " ON CONFLICT ") catch { std.NotFound => text.len() }
+                s.look_as(i, false)
+                s.take_rows(i, table, " FROM (WITH \"new\" ($listed) AS (${text[from..to]}) SELECT * FROM \"new\") WHERE ($keys) NOT IN (SELECT $keys FROM \"$table\")", params)?
+            } else {
+                let what = "$table ${std.text.join([params[columns.find_index({ c => c == k }) ?? 0].clone() ?? "" for k in key_columns(table)], "\n")}"
+                if s.holder(what, pid) is .Some(on) { fail SimWait { on } }
+                s.hold(what, pid)
+            }
+            if table.ends_with("__events") {
+                // Its place comes from a sequence, which goes on whatever becomes of the transaction.
+                s.next_place += 1
+                text = once(once(text, "(", "(rowid, "), "VALUES (", "VALUES (${s.next_place}, ")
+            }
+            tag = "INSERT 0 1"
+        },
+        "UPDATE" | "DELETE" => {
+            let table = if first == "UPDATE" { named_after(sql, "UPDATE ") } else { named_after(sql, "DELETE FROM ") }
+            if s.take_table(table, pid, false) is .Some(on) { fail SimWait { on } }
+            s.look_as(i, false)
+            let at = std.text.find(text, " WHERE ") catch { std.NotFound => text.len() }
+            s.take_rows(i, table, " FROM \"$table\"${text[at..text.len()]}", params)?
+            tag = first.clone()
+        },
+        "CREATE" | "ALTER" | "DROP" => if two == "CREATE SCHEMA" {
+            let name = named_after(sql, "EXISTS ")
+            s.look_as(i, false)
+            if !s.finds("SELECT 1 FROM sim_schemas WHERE name = '$name'") {
+                let what = "sim_schemas $name"
+                if s.holder(what, pid) is .Some(on) { fail SimWait { on } }
+                s.hold(what, pid)
+                text = "INSERT INTO sim_schemas (name) VALUES ('$name')"
+            } else { return SimAnswer { tag } }
+        } else {
+            let table = if two == "CREATE INDEX" { named_after(sql, " ON ") } else if two == "DROP INDEX" { named_after(sql, "EXISTS ") } else if first == "CREATE" { named_after(sql, "EXISTS ") } else { named_after(sql, "TABLE ") }
+            s.look_as(i, false)
+            let there = s.finds("SELECT 1 FROM sqlite_master WHERE name = '$table'")
+            if two == "CREATE TABLE" && there { return SimAnswer { tag } }
+            let made = s.clients[i].waits_for.is_some() && two == "CREATE TABLE"
+            if s.take_table(table, pid, true) is .Some(on) { fail SimWait { on } }
+            if made && there { return SimAnswer { tag: "", code: "23505" } }
+            // SQLite numbers the rows of every table by itself.
+            if sql.contains(" ADD COLUMN IF NOT EXISTS \"place\"") || sql.ends_with("(\"place\")") { return SimAnswer { tag } }
+            if sql.contains(" ADD COLUMN IF NOT EXISTS ") {
+                let column = sql.split("ADD COLUMN IF NOT EXISTS ")[1].split(" ")[0].clone()
+                if s.finds("SELECT 1 FROM sqlite_master WHERE name = '$table' AND instr(sql, '$column') > 0") { return SimAnswer { tag } }
+                text = text.replace(" IF NOT EXISTS", "")
+            }
+        },
+        _ => { s.broken.push("a statement nobody here knows: $sql"); return SimAnswer { tag: "", code: "42601" } },
+    }
+    s.look_as(i, true)
+    let w = SimWrite { sql: text, params: params.clone() }
+    match s.change(w) {
+        .Ok(n) => {
+            s.clients[i].writes.push(w)
+            SimAnswer { tag: if first is "UPDATE" | "DELETE" { "$tag $n" } else { tag } }
+        },
+        .Err(why) => SimAnswer { tag: "", code: s.code_of(why, sql) },
+    }
+}
+
+fn SimServer.finds(mut s: SimServer, sql: str) -> bool needs { std.sys.Fs } { (try s.db.query(sql)) is .Ok(set) && set.rows.len() > 0 }
+
+/// Two transactions that make the same row are the only failure that the store may meet here.
+fn SimServer.code_of(mut s: SimServer, why: bsqlite.Error, sql: str) -> str {
+    if why is .Constraint { s.counts.races += 1; return "23505" }
+    let text = std.text.show(why)
+    // A node at an older version may ask for a column that has another name by now.
+    if text.contains("no such column") { return "42703" }
+    if text.contains("no such table") { return "42P01" }
+    s.broken.push("$sql: $text")
+    "42601"
+}
+
+/// The type a column was declared with. What is worked out has none, and is a count here.
+priv fn column_oid(decl: str, name: str) -> u32 {
+    if decl.starts_with("BIGINT") || name.starts_with("COUNT") || name.starts_with("MIN") || name == "rowid" { return pg.INT8 }
+    if decl.starts_with("BOOLEAN") { return pg.BOOL }
+    if decl.starts_with("JSONB") { pg.JSONB } else { pg.TEXT }
+}
+
+priv fn cell_as(v: bsqlite.OwnedVal, oid: u32) -> Option<str> {
+    let text = cell_words(v)?
+    .Some(if oid != pg.BOOL { text } else if text is "true" | "1" { "t" } else { "f" })
+}
+
+// ---- The wire
+
+priv fn big_endian(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() { n = n * 256 + b[i].to_u64() }
+    n
+}
+
+/// The text up to the next zero byte, which `at` then goes past.
+priv fn text_to_zero(b: [u8], mut at: u64) -> str {
+    let start = at
+    while b[at] != 0 { at += 1 }
+    at += 1
+    std.text.from_utf8_lossy(b[start..at - 1])
+}
+
+priv fn say(tag: u8, body: [u8], mut out: Vec<u8>) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn say_ready(turn: SimTurn, mut out: Vec<u8>) { say('Z', [match turn { .Idle => 'I', .Open => 'T', .Failed => 'E' }], mut out) }
+
+priv fn say_columns(a: SimAnswer, mut out: Vec<u8>) {
+    if a.names.is_empty() { say('n', [], mut out); return }
+    let b: Vec<u8> = []
+    b.push_u16_be(a.names.len().to_u16())
+    for i in 0..a.names.len() {
+        b.push_str(a.names[i])
+        b.push_byte(0)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+        b.push_u32_be(a.oids[i])
+        b.push_u16_be(8)
+        b.push_u32_be(0xffff_ffff)
+        b.push_u16_be(0)
+    }
+    say('T', b.view_of(), mut out)
+}
+
+priv fn say_rows(a: SimAnswer, mut out: Vec<u8>) {
+    for row in a.rows {
+        let b: Vec<u8> = []
+        b.push_u16_be(row.len().to_u16())
+        for cell in row {
+            if cell is .Some(text) { b.push_u32_be(text.len().to_u32()); b.push_str(text) } else { b.push_u32_be(0xffff_ffff) }
+        }
+        say('D', b.view_of(), mut out)
+    }
+    say('C', std.bytes.of_str("${a.tag}\0").view_of(), mut out)
+}
+
+priv fn say_error(code: str, mut out: Vec<u8>) { say('E', std.bytes.of_str("SERROR\0VERROR\0C$code\0Mno\0\0").view_of(), mut out) }
+
+/// The next whole message of client `i`, if it has come: its tag, and where its body starts and ends. The first one of
+/// all has no tag.
+fn SimClient.next(c: SimClient) -> Option<(u8, u64, u64)> {
+    let head: u64 = if c.greeted { 5 } else { 4 }
+    if c.got.len() < c.at + head { return .None }
+    let size = big_endian(c.got[c.at + head - 4..c.at + head])
+    let end = c.at + head - 4 + size
+    if c.got.len() < end { return .None }
+    .Some((if c.greeted { c.got[c.at] } else { 0 }, c.at + head, end))
+}
+
+/// The statement that client `i` waits to have answered, as far as it has come.
+fn SimServer.asked(s: SimServer, i: u64) -> str {
+    let c = s.clients[i]
+    let at = c.at
+    let text: str = ""
+    while c.greeted && c.got.len() >= at + 5 {
+        let end = at + 1 + big_endian(c.got[at + 1..at + 5])
+        if c.got.len() < end { break }
+        if c.got[at] == 'Q' { let from = at + 5; return text_to_zero(c.got.view_of(), mut from) }
+        if c.got[at] == 'B' {
+            let from = at + 5
+            let _ = text_to_zero(c.got.view_of(), mut from)
+            let name = text_to_zero(c.got.view_of(), mut from)
+            text = c.prepared.get(name) ?? text
+        }
+        if c.got[at] == 'P' {
+            let from = at + 5
+            let _ = text_to_zero(c.got.view_of(), mut from)
+            text = text_to_zero(c.got.view_of(), mut from)
+        }
+        at = end
+    }
+    text
+}
+
+/// Answer the client up to the next point where it hears that the server is ready. What is said goes to `out`.
+fn SimServer.serve(mut s: SimServer, i: u64, slip: SimSlip, mut out: Vec<u8>) -> SimStep needs { std.sys.Fs } {
+    let told = false
+    loop {
+        let .Some((tag, start, end)) = s.clients[i].next() else { return if told { .Told } else { .Quiet } }
+        let b: Vec<u8> = s.clients[i].got[start..end].to_vec()
+        let at: u64 = 0
+        if !s.clients[i].greeted {
+            s.clients[i].greeted = true
+            s.clients[i].at = end
+            say('R', [0, 0, 0, 0], mut out)
+            let key: Vec<u8> = []
+            key.push_u32_be(s.clients[i].pid.to_u32())
+            key.push_u32_be(0)
+            say('K', key.view_of(), mut out)
+            say_ready(.Idle, mut out)
+            return .Told
+        }
+        let ready = false
+        match tag {
+            'S' => { s.clients[i].skipping = false; ready = true },
+            'Q' => {
+                let got = s.attempt(i, text_to_zero(b.view_of(), mut at), [], slip) catch { SimWait { .. } => return .Waits }
+                if got.code.is_empty() { if !got.names.is_empty() { say_columns(got, mut out) }; say_rows(got, mut out) } else { say_error(got.code, mut out) }
+                ready = true
+            },
+            'P' => if !s.clients[i].skipping {
+                let name = text_to_zero(b.view_of(), mut at)
+                s.clients[i].prepared.insert(name, text_to_zero(b.view_of(), mut at))
+                say('1', [], mut out)
+            },
+            'B' => if !s.clients[i].skipping {
+                let _ = text_to_zero(b.view_of(), mut at)
+                let sql = s.clients[i].prepared.get(text_to_zero(b.view_of(), mut at)) ?? ""
+                // Every value comes as text here, so how each is written needn't be read.
+                at += 2 + 2 * big_endian(b[at..at + 2])
+                let count = big_endian(b[at..at + 2])
+                at += 2
+                let params: Vec<Option<str>> = []
+                for _ in 0..count {
+                    let size = big_endian(b[at..at + 4])
+                    at += 4
+                    if size == 0xffff_ffff { params.push(.None); continue }
+                    params.push(.Some(std.text.from_utf8_lossy(b[at..at + size])))
+                    at += size
+                }
+                s.clients[i].bound = SimWrite { sql, params }
+                s.clients[i].answer = .None
+                say('2', [], mut out)
+            },
+            'D' | 'E' => if !s.clients[i].skipping {
+                if s.clients[i].answer.is_none() {
+                    let asked = s.clients[i].bound.clone()
+                    let got = s.attempt(i, asked.sql, asked.params, slip) catch { SimWait { .. } => return .Waits }
+                    s.clients[i].answer = .Some(got)
+                }
+                if s.clients[i].answer is .Some(got) {
+                    if !got.code.is_empty() { say_error(got.code, mut out); s.clients[i].skipping = true } else if tag == 'D' { say_columns(got, mut out) } else { say_rows(got, mut out) }
+                }
+            },
+            'C' => if !s.clients[i].skipping { say('3', [], mut out) },
+            _ => (),
+        }
+        s.clients[i].at = end
+        if ready {
+            say_ready(s.clients[i].turn, mut out)
+            if s.clients[i].at == s.clients[i].got.len() { s.clients[i].got.clear(); s.clients[i].at = 0 }
+            told = true
+            return .Told
+        }
+    }
+}
+
+/// Run a statement, or have the client wait. One that waits in a ring, or for too long, fails instead.
+fn SimServer.attempt(mut s: SimServer, i: u64, sql: str, params: Vec<Option<str>>, slip: SimSlip) -> SimAnswer needs { std.sys.Fs } fails { SimWait } {
+    let on: u64 = try {
+        let got = s.run(i, sql, params, slip)?
+        s.clients[i].waits_for = .None
+        return got
+    } catch { SimWait { on } => on }
+    if s.clients[i].waits_for.is_none() {
+        s.counts.waits += 1
+        s.clients[i].since_ns = s.now_ns
+    }
+    s.clients[i].waits_for = .Some(on)
+    s.clients[i].ended = s.ended
+    let next: Option<u64> = .Some(on)
+    for _ in 0..s.clients.len() {
+        let .Some(pid) = next else { break }
+        if pid == s.clients[i].pid { s.counts.deadlocks += 1; return s.fail_with(i, "40P01") }
+        next = if s.place_of(pid) is .Some(at) { s.clients[at].waits_for } else { .None }
+    }
+    if s.now_ns >= s.clients[i].since_ns + temper_sqldb.PG_TIMEOUT_MS * 1_000_000 { s.counts.timeouts += 1; return s.fail_with(i, "57014") }
+    fail SimWait { on }
+}
+
+/// Whether a statement of client `i` may come to something now that it didn't before.
+fn SimServer.may_go(s: SimServer, i: u64) -> bool {
+    let c = s.clients[i]
+    c.next().is_some() && (c.waits_for.is_none() || c.ended != s.ended || s.now_ns >= c.since_ns + temper_sqldb.PG_TIMEOUT_MS * 1_000_000)
+}

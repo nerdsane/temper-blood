@@ -1,0 +1,252 @@
+/// The book the simulation keeps: what each kept transaction did, and whether that may be.
+///
+/// It is told of transactions, not of nodes. Nothing here knows how the store or the engine work, only what the
+/// automaton in `dst_desk_tests.blood` says and what the README promises of a node.
+namespace temper_serve
+
+/// The fields of a job that count something, and the move that counts there.
+priv const COUNTED: [(str, str); 16] = [
+    ("arm", "armed"), ("fire", "fired"), ("tell", "sent"), ("write", "sent"), ("count", "counted"), ("told_it", "told"), ("not_told", "untold"), ("hear", "heard"),
+    ("ask_bank", "asked"), ("bank_yes", "answered"), ("bank_no", "failed"), ("bank_unsure", "unsure"), ("send_mail", "mailed"), ("mail_out", "delivered"), ("mail_lost", "lost"), ("pay", "paid"),
+]
+
+/// The moves that a job makes only while it is open.
+priv const ONLY_OPEN: [str; 11] = ["add", "arm", "fire", "tell", "write", "hear", "ask_bank", "send_mail", "pay", "shut", "open"]
+
+/// Something a client asks for, once, however often it has to ask.
+struct SimAsk {
+    tag: u64,
+    place: Place,
+    move_name: str,
+    inputs: str,
+    /// Asked by someone whom the policy lets do nothing.
+    stranger: bool = false,
+    /// The record's number and hash that it left, once that is kept.
+    kept: Option<(u64, str)> = .None,
+    /// The status that the client was told last, if it was told anything.
+    told: Option<u64> = .None,
+    /// Its answer is final.
+    done: bool = false,
+    /// It is with a node now.
+    out: bool = false,
+    again_ns: u64 = 0,
+}
+
+/// A job as it has to be.
+struct SimJob {
+    seq: u64 = 0,
+    hash: str = "",
+    phase: str = "",
+    n: i64 = 0,
+    tag: i64 = 0,
+    counts: Map<str, i64>,
+    /// When its timer is due, if it is armed.
+    due_ms: Option<i64> = .None,
+    hashes: Vec<str> = [],
+}
+
+/// An automaton as the registry and its tables have it.
+struct SimApp { name: str, tenant: str, version: u64 = 0, bundle: str = "", tables: u64 = 0, changes: u64 = 0, pays: Vec<i64> = [] }
+
+struct Book {
+    asks: Vec<SimAsk> = [],
+    jobs: Map<str, SimJob>,
+    apps: Vec<SimApp>,
+    /// How many messages were sent to each job.
+    sent_to: Map<str, i64>,
+    /// When each effect was claimed last, and by which node.
+    claims: Map<str, i64>,
+    holders: Map<str, u64>,
+    wrong: Vec<str> = [],
+    events: u64 = 0,
+    claimed: u64 = 0,
+    reclaims: u64 = 0,
+}
+
+priv fn new_book() -> Book {
+    Book { jobs: Map.new(), apps: [SimApp { name: "desk_a", tenant: "tenant-a" }, SimApp { name: "desk_b", tenant: "tenant-b" }], sent_to: Map.new(), claims: Map.new(), holders: Map.new() }
+}
+
+fn Book.must(mut b: Book, holds: bool, what: str) { if !holds { b.wrong.push(what.clone()) } }
+
+fn Book.app(b: Book, name: str) -> Option<u64> { b.apps.find_index { a => a.name == name } }
+
+/// A job as it stands, or as one that nobody has opened.
+fn Book.job(b: Book, key: str) -> SimJob { if (try b.jobs.get(key)) is .Ok(j) { j.clone() } else { SimJob { counts: Map.new() } } }
+
+fn SimJob.count(j: SimJob, name: str) -> i64 { j.counts.get(name) ?? 0 }
+
+priv fn whole(text: Option<str>) -> i64 { std.num.parse_i64(text.clone() ?? "") ?? -1 }
+
+priv fn number_of(doc: std.json.DocNode, name: str) -> i64 { if doc.get(name) is .Some(n) { n.as_i64() ?? -1 } else { -1 } }
+
+/// Read a transaction that was kept, in the order of its statements.
+fn Book.read(mut b: Book, t: SimKept) {
+    for w in t.writes {
+        let table = named_after(w.sql, if w.sql.starts_with("UPDATE") { "UPDATE " } else if w.sql.starts_with("DELETE") { "DELETE FROM " } else { "INTO " })
+        let parts = table.split(".")
+        if parts.len() != 2 { continue }
+        let name: str = if parts[0].starts_with("app_") { parts[0][4..parts[0].len()].clone() } else { "" }
+        if w.sql.starts_with("INSERT") && parts[1] == "__temper_automatons" { b.deployed(w.params) }
+        let .Some(app) = b.app(name) else { continue }
+        if w.sql.starts_with("INSERT") && parts[1] == "__events" { b.event(app, w.params) }
+        if w.sql.starts_with("INSERT") && parts[1] == "__meta" && w.params.len() == 2 && w.params[0] == .Some("version") {
+            let version = whole(w.params[1])
+            b.must(version >= b.apps[app].tables.to_i64() && version <= b.apps[app].version.to_i64(), "the tables of $name went from version ${b.apps[app].tables} to $version, and the registry has ${b.apps[app].version}")
+            b.apps[app].tables = std.num.max(version, 0).to_u64()
+        }
+        if w.sql.starts_with("INSERT") && parts[1] == "__outbox" { b.claims.insert("$name ${effect_key(w.params, 0)}", 0) }
+        if w.sql.starts_with("UPDATE") && parts[1] == "__outbox" && w.sql.contains("\"claimed_ms\" = ?1") { b.claimed(name, w.params, t.node) }
+        if w.sql.starts_with("DELETE") && parts[1] == "__outbox" {
+            let key = "$name ${effect_key(w.params, 0)}"
+            let holder = b.holders.get(key) ?? 99
+            b.must(holder == t.node, "what came of the effect $key was said by node ${t.node}, and node $holder has it")
+        }
+    }
+}
+
+/// The key of an effect among the values of a statement: its record, id, number and place.
+priv fn effect_key(params: Vec<Option<str>>, from: u64) -> str { std.text.join([params[i].clone() ?? "" for i in from..from + 4], ":") }
+
+/// A claim holds until it runs out.
+fn Book.claimed(mut b: Book, app: str, params: Vec<Option<str>>, node: u64) {
+    let key = "$app ${effect_key(params, 1)}"
+    let now = whole(params[0])
+    let before = b.claims.get(key) ?? 0
+    b.claimed += 1
+    if before > 0 {
+        b.reclaims += 1
+        // Every door here has two seconds, and a claim on it two more. No other claim is shorter.
+        b.must(now - before >= 4_000, "the effect $key was claimed again after ${now - before} ms")
+    }
+    b.holders.insert(key.clone(), node)
+    b.claims.insert(key, now)
+}
+
+/// A row of the registry: `name version bundle_hash quint_source admitted_at deleted tenant ..`.
+fn Book.deployed(mut b: Book, params: Vec<Option<str>>) {
+    let name = params[0].clone() ?? ""
+    let version = std.num.max(whole(params[1]), 0).to_u64()
+    let tenant = params[6].clone() ?? ""
+    let .Some(i) = b.app(name) else { b.apps.push(SimApp { name, tenant, version, bundle: params[2].clone() ?? "" }); return }
+    b.must(version == b.apps[i].version + 1, "$name went from version ${b.apps[i].version} to $version")
+    b.must(tenant == b.apps[i].tenant, "$name of ${b.apps[i].tenant} was deployed by $tenant")
+    b.apps[i].version = version
+    b.apps[i].bundle = params[2].clone() ?? ""
+}
+
+/// An event: `record record_id seq prev_hash event_hash move_name from_status to_status principal cause now_ms row`.
+fn Book.event(mut b: Book, app: u64, params: Vec<Option<str>>) {
+    let name = b.apps[app].name.clone()
+    let p: Vec<str> = [text.clone() ?? "" for text in params]
+    b.events += 1
+    if p[0] == "__app" { b.apps[app].changes += 1; return }
+    let key = "$name:${p[1]}"
+    let what = "$key#${p[2]} ${p[5]}"
+    let j = b.job(key)
+    let now = whole(.Some(p[10].clone()))
+
+    // The log goes on from where it was, and nobody else wrote in between.
+    b.must(p[2] == "${j.seq + 1}", "$what comes after #${j.seq}")
+    b.must(p[3] == j.hash, "$what follows another event than the last")
+    b.must(p[6] == j.phase, "$what goes from `${p[6]}`, and the job was `${j.phase}`")
+    b.must((p[5] == "open") == (j.seq == 0), "$what is made on a job at #${j.seq}")
+    if ONLY_OPEN.any({ name => name == p[5] }) && p[5] != "open" { b.must(j.phase == "Open", "$what is made on a job that is ${j.phase}") }
+
+    let doc = std.json.Doc.parse(p[11]) catch { std.json.Bad { .. } => { b.wrong.push("$what has no row"); return } }
+    let row = doc.root()
+    let next = SimJob { seq: j.seq + 1, hash: p[4].clone(), phase: p[7].clone(), n: j.n, tag: j.tag, counts: j.counts.clone(), due_ms: j.due_ms, hashes: j.hashes.clone() }
+    next.hashes.push(p[4].clone())
+
+    // A move that a client asked for is made once, and only as it was asked for.
+    if p[9] == "request" {
+        let tag = number_of(row, "tag")
+        if b.asks.find_index({ a => a.tag.to_i64() == tag }) is .Some(i) {
+            let a = b.asks[i].clone()
+            b.must(a.kept.is_none(), "$what is request $tag, which was made before as #${if a.kept is .Some(k) { k.0 } else { 0 }}")
+            b.must(a.place.app == name && a.place.id == p[1] && a.move_name == p[5], "$what is not what request $tag asked for")
+            b.must(!a.stranger, "$what is request $tag, from someone who may not")
+            b.must(!(a.done && a.told != .Some(200)), "$what is request $tag, which was refused")
+            b.asks[i].kept = .Some((next.seq, next.hash.clone()))
+            if p[5] == "add" { next.n += number_in_text(a.inputs, "by") }
+        } else { b.wrong.push("$what is request $tag, which nobody made") }
+        next.tag = tag
+    } else {
+        b.must(p[9] == (match p[5] { "fire" => "timer", "count" => "intent", "hear" => "message", _ => "effect_answer" }), "$what was caused by ${p[9]}")
+    }
+
+    match p[5] {
+        "arm" => { next.due_ms = .Some(now + DESK_WAIT_MS) },
+        "fire" => {
+            b.must(j.due_ms is .Some(due) && now >= due, "$what fires at $now, and the timer is due at ${std.text.show(j.due_ms)}")
+            next.due_ms = .None
+        },
+        "shut" => { next.due_ms = .None },
+        "tell" | "write" => {
+            let to = if row.get("to") is .Some(n) { n.as_str() ?? "" } else { "" }
+            b.sent_to.insert(to.clone(), (b.sent_to.get(to) ?? 0) + 1)
+        },
+        "hear" => b.must(j.count("heard") < (b.sent_to.get(key) ?? 0), "$what hears more than the ${b.sent_to.get(key) ?? 0} messages it was sent"),
+        "pay" => {
+            let lately = [t for t in b.apps[app].pays if t >= now - PAY_WINDOW_MS].len()
+            b.must(lately < PAY_CAP, "$what is made after $lately others in ten seconds")
+            b.apps[app].pays.push(now)
+        },
+        _ => (),
+    }
+
+    // Every count in the row is the one before, and one more for this move.
+    for (called, field) in COUNTED { if called == p[5] { next.counts.insert(field.clone(), j.count(field) + 1) } }
+    for (_, field) in COUNTED { b.must(number_of(row, field) == next.count(field), "$what leaves $field at ${number_of(row, field)}, not ${next.count(field)}") }
+    b.must(number_of(row, "n") == next.n, "$what leaves n at ${number_of(row, "n")}, not ${next.n}")
+    // Nothing is answered that wasn't asked, or answered twice.
+    b.must(next.count("answered") + next.count("failed") + next.count("unsure") <= next.count("asked"), "$what is a second answer of the bank")
+    b.must(next.count("delivered") + next.count("lost") <= next.count("mailed"), "$what is a second answer of the mail")
+    b.must(next.count("told") + next.count("untold") <= next.count("sent"), "$what is a second answer to a message")
+    b.must(next.count("counted") <= next.count("sent"), "$what counts a message twice")
+    let mark = if row.get("mark") is .Some(n) { n.as_str() ?? "" } else { "" }
+    b.must(mark == "mark-$name", "$what holds `$mark`")
+    // A node that hasn't heard of a version yet writes nothing once the tables are at it.
+    for k in 2..b.apps[app].tables + 1 { b.must(number_of(row, "more_$k") == k.to_i64(), "$what lacks what version $k added") }
+    b.jobs.insert(key, next)
+}
+
+priv fn number_in_text(text: str, name: str) -> i64 {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return -1 }
+    number_of(doc.root(), name)
+}
+
+/// A client was told `answer` to request `i`.
+fn Book.told(mut b: Book, i: u64, answer: Answer) {
+    let a = b.asks[i].clone()
+    let what = "request ${a.tag}, ${a.move_name} on ${a.place.app}:${a.place.id},"
+    b.asks[i].out = false
+    b.asks[i].told = .Some(answer.status)
+    if answer.status == 503 { return }
+    b.asks[i].done = true
+    if answer.status == 200 {
+        // What a client is told was done is there, and stays there.
+        if a.kept is .Some((seq, hash)) {
+            b.must(member(answer.body, "event_seq") == "$seq" && member(answer.body, "event_hash") == hash, "$what is #$seq, and its client was told ${answer.body}")
+        } else { b.wrong.push("$what was confirmed, and is not there") }
+        return
+    }
+    b.must(a.kept.is_none(), "$what is there, and its client was told ${answer.status} ${answer.body}")
+    // 400 is for a move from a place that has none such: a job that nobody has opened yet.
+    b.must(answer.status is 403 | 409 | 422 || (answer.status == 400 && answer.body.contains("\"PlaceRefused\"")), "$what was answered with ${answer.status} ${answer.body}")
+    if a.stranger { b.must(answer.status == 403, "$what of a stranger was answered with ${answer.status}") }
+}
+
+/// What a read of a job says is some state the job was in, and none from before the read began.
+fn Book.shown(mut b: Book, place: Place, from: u64, answer: Answer) {
+    if answer.status == 503 { return }
+    let key = "${place.app}:${place.id}"
+    let j = b.job(key)
+    if answer.status == 404 { b.must(from == 0, "$key was not found, and was at #$from"); return }
+    b.must(answer.status == 200, "a read of $key was answered with ${answer.status} ${answer.body}")
+    if answer.status != 200 { return }
+    let seq = std.num.max(whole(.Some(member(answer.body, "event_seq"))), 0).to_u64()
+    b.must(seq >= from && seq <= j.seq, "a read of $key says #$seq, and the job went from #$from to #${j.seq}")
+    if seq >= 1 && seq <= j.seq { b.must(member(answer.body, "event_hash") == j.hashes[seq - 1], "a read of $key says another #$seq than was kept") }
+    for a in b.apps { if a.name != place.app && answer.body.contains("mark-${a.name}") { b.wrong.push("a read of $key shows what is of ${a.name}") } }
+}

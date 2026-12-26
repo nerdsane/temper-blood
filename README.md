@@ -355,7 +355,7 @@ Each move is `event: move` with `data: {"app","record","id","move","status","seq
 ## How it holds together
 
 - A move is one transaction. It locks the record's row, checks the move, and writes the row, the event, the timers, the effects and the `req_id`. The answer leaves after the commit. Two nodes that move one record wait for each other in the database, so no node owns a record and any node can answer.
-- Calls through doors, messages to other records and intents are saved with the move that asks for them. They leave after the commit, and what the answer does is a move too. A node takes a due timer or an effect for itself in the database (`FOR UPDATE SKIP LOCKED` in Postgres), so no two nodes do the same one. If the node dies its claim runs out, and another node takes it over.
+- Calls through doors, messages to other records and intents are saved with the move that asks for them. They leave after the commit, and what the answer does is a move too. A node takes a due timer or an effect for itself in the database (`FOR UPDATE SKIP LOCKED` in Postgres), so no two nodes do the same one. If the node dies its claim runs out, and another node takes it over. From then on only what that one makes of it counts.
 - The registry holds each automaton's version, its Quint text and whether it is retired. Each request asks it, so a version deployed on one node is the one every node answers with. A node that still had the version before finds out inside its transaction and starts again.
 - What was proved of an automaton is kept beside its source in the registry (`admitted_json`). Another node checks that the source is the one that was proved, and its policy and types, and does not take the walk again. A row from before that has it proved once more, by the first node that needs it.
 - Admission and building modules run on workers, two at a time, and the node answers other requests meanwhile. A client that hangs up before its automaton is judged gets nothing deployed.
@@ -365,6 +365,21 @@ Each move is `event: move` with `data: {"app","record","id","move","status","seq
 - Retiring marks the automaton in the registry. Its tables and its source stay, and the name is not used again.
 - A read may wait for a record to come to a position, with `x-temper-min-position`. A move on this node wakes it at once.
 - In Postgres each move tells the other nodes with `pg_notify('temper_events', '<app>:<record>:<id>:<seq>')` in its own transaction, and each deploy and each page with `temper_evolved`. A node listens on one more connection. What waits for a word also looks for itself once a second, in case one was lost. While a node can't listen, and in SQLite, it asks every 25 ms for a read that waits and every 500 ms for a stream.
+
+### Under faults
+
+`pkg/serve/dst_tests.blood` runs two or three whole nodes in one process, in simulated time. Their clock, network, poller and random bytes are handlers of Blood's effects, and the rest is the code that serves requests, Postgres client included. From a seed it kills nodes, cuts and stalls connections, has transactions fail, sets clocks wrong, loses notifications and deploys versions meanwhile. A second account of what each transaction may do checks every one that is kept, and at the end everything asked for has to be done.
+
+```sh
+# 160 seeds in a minute and a half, and what they reached. Without the variable it is 10
+TEMPER_DST_SEEDS=160 blood test pkg/serve -k "for every seed of the sweep" --release --show-output --timeout 900
+# One seed, with its story if it fails
+blood test pkg/serve -k "every promise holds under faults" --release --seed 12
+# Take checks out of the store one by one, and see that a seed notices
+node pkg/serve/dst_mutations.mjs --seeds 300
+```
+
+The server is a model of Postgres at READ COMMITTED, kept in SQLite, and not Postgres. The HTTP calls through doors, the connection that listens for notifications, TLS, webhooks and modules are not simulated. A seed means another run once the code has changed.
 
 ## Measured
 

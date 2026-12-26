@@ -1,0 +1,936 @@
+/// Deterministic simulation: whole nodes on one database, with everything around them going wrong, from a seed.
+///
+/// Two or three `Engine`s run as they are in production, through the real Postgres client. Their clock, network,
+/// poller and random bytes are handlers of `dst_node_tests.blood`, the server is the one in `dst_server_tests.blood`,
+/// and this file decides who goes on, how late, and what breaks. `dst_book_tests.blood` checks every transaction
+/// that is kept. Once the faults stop, everything that was asked for has to have come to an end.
+///
+/// A failure says its seed, and the same seed gives the same run: `blood test pkg/serve -k "holds under faults" --release --seed <n>`.
+/// `dst_mutations.mjs` breaks the store on purpose, and has this find it.
+namespace temper_serve
+
+priv const MS: u64 = 1_000_000
+
+/// How long the faults go on, and how long after them everything may take to come to rest.
+priv const FAULTY_MS: u64 = 12_000
+priv const REST_WITHIN_MS: u64 = 120_000
+
+/// The start of the simulated wall clock, in 2026.
+priv const EPOCH_NS: i64 = 1_798_000_000_000_000_000
+
+/// The largest difference between a node's clock and the true time. Two nodes' clocks may differ by less than
+/// `OVERLAP_MS`.
+priv const SKEW_MS: u64 = 2_400
+
+priv const DESKS: [str; 2] = ["desk_a", "desk_b"]
+priv const JOBS: [str; 3] = ["j1", "j2", "j3"]
+
+/// How often each kind of fault comes, in a thousand times that it could. A seed has some kinds and not others.
+@derive(Show)
+struct SimPlan {
+    kill_before: u64 = 0,
+    kill_after: u64 = 0,
+    kill_idle: u64 = 0,
+    cut_before: u64 = 0,
+    cut_after: u64 = 0,
+    lost: u64 = 0,
+    late: u64 = 0,
+    stall: u64 = 0,
+    freeze: u64 = 0,
+    refuse: u64 = 0,
+    split: u64 = 0,
+    deaf: u64 = 0,
+    leap: u64 = 0,
+    skewed: bool = false,
+    evolves: bool = false,
+}
+
+/// What went wrong on purpose.
+@derive(Eq, Show, std.Json)
+struct SimFaults {
+    kills_mid_transaction: u64 = 0,
+    kills_mid_claim: u64 = 0,
+    kills_mid_upgrade: u64 = 0,
+    kills_after_commit: u64 = 0,
+    kills_idle: u64 = 0,
+    starts: u64 = 0,
+    cuts_before: u64 = 0,
+    cuts_after: u64 = 0,
+    commits_unanswered: u64 = 0,
+    serialization_failures: u64 = 0,
+    statements_given_up: u64 = 0,
+    stalled_replies: u64 = 0,
+    frozen_nodes: u64 = 0,
+    back_at_takeover: u64 = 0,
+    dials_refused: u64 = 0,
+    splits: u64 = 0,
+    words_lost: u64 = 0,
+    words_twice: u64 = 0,
+    clock_leaps: u64 = 0,
+    skewed_clocks: u64 = 0,
+    doors_silent: u64 = 0,
+    doors_failed: u64 = 0,
+}
+
+/// The simulator's end of a node.
+linear struct SimLink {
+    side: std.sync.Shared<std.sync.Mutex<SimSide>>,
+    needs_: std.sync.Channel<SimNeed>,
+    told: std.sync.Sink<SimOrder>,
+}
+
+/// What a node is busy with, for whoever waits for it.
+@derive(Copy, Eq, Show)
+enum SimBusy {
+    Nothing,
+    Ask(u64),
+    /// A read of `DESKS[app]`'s `JOBS[job]`, which was at `from` when it began.
+    Look { app: u64, job: u64, from: u64 },
+    Evolve { app: u64, base: u64 },
+    Whose { theirs: bool },
+    Fresh { tenant: u64 },
+}
+
+struct SimNode {
+    need: SimNeed,
+    up: bool = false,
+    busy: SimBusy = .Nothing,
+    /// Which run of the process this is.
+    run: u64 = 0,
+    /// It does nothing before then: it is frozen, or it has nothing to do.
+    next_ns: u64 = 0,
+    skew_ns: i64 = 0,
+    /// Nobody reaches the server from here until then.
+    split_ns: u64 = 0,
+    settles: Vec<SimOrder> = [],
+}
+
+/// Something that happens at a time by itself.
+enum SimLater {
+    /// The server's words reach the node.
+    Say { node: u64, fd: i32, bytes: Vec<u8> },
+    /// The server finds that a client is gone.
+    Bury { pid: u64 },
+    /// A door's answer reaches the node that called.
+    Answer { node: u64, run: u64, app: str, effect: temper_sqldb.Effect, outcome: Outcome },
+    Hear { node: u64, words: Vec<temper_sqldb.Word> },
+}
+
+struct SimDue { at_ns: u64, what: SimLater }
+
+/// What a seed came to.
+struct SimResult { wrong: Vec<str>, trace: Vec<str>, print: u64, steps: u64, faults: SimFaults, served: SimServed, seen: SimSeen }
+
+/// The states that a run has to reach for it to say anything.
+@derive(Eq, Show, std.Json)
+struct SimSeen {
+    asked: u64 = 0,
+    confirmed: u64 = 0,
+    refused: u64 = 0,
+    asked_again: u64 = 0,
+    confirmed_after_doubt: u64 = 0,
+    reads: u64 = 0,
+    events: u64 = 0,
+    timers_fired: u64 = 0,
+    messages_heard: u64 = 0,
+    door_calls: u64 = 0,
+    door_calls_again: u64 = 0,
+    evolved: u64 = 0,
+    evolutions_refused: u64 = 0,
+    /// Two nodes at once were asked for the same version, and for the same new name.
+    versions_raced: u64 = 0,
+    names_raced: u64 = 0,
+    names_taken: u64 = 0,
+    effects_claimed: u64 = 0,
+    claims_run_out: u64 = 0,
+    simulated_ms: u64 = 0,
+}
+
+linear struct Sim {
+    server: SimServer,
+    book: Book,
+    random: u64,
+    now_ns: u64,
+    plan: SimPlan,
+    faults: SimFaults = SimFaults {},
+    seen: SimSeen = SimSeen {},
+    nodes: Vec<SimNode> = [],
+    later: Vec<SimDue> = [],
+    /// Whether faults still happen.
+    faulty: bool = false,
+    /// A node in the middle of a read, which sees the database as it was at its start. Nobody else goes on meanwhile.
+    reads_now: Option<u64> = .None,
+    /// The calls each door got, by the effect that made them, and by the key that came with them.
+    door_calls: Map<str, u64>,
+    door_keys: Map<str, str>,
+    next_tag: u64 = 1,
+    evolve_ns: u64 = 0,
+    /// When the last job of each automaton is opened. Until then what the others tell it is turned away.
+    late_ns: u64 = 0,
+    fresh: u64 = 0,
+    trace: Vec<str> = [],
+    print: u64 = 0xcbf2_9ce4_8422_2325,
+    steps: u64 = 0,
+}
+
+// ---- Chance
+
+fn Sim.below(mut m: Sim, n: u64) -> u64 { if n == 0 { 0 } else { next_random(mut m.random) % n } }
+
+/// Whether something happens that does so `rate` times in a thousand, and only while things go wrong.
+fn Sim.slips(mut m: Sim, rate: u64) -> bool { m.faulty && rate > 0 && m.below(1_000) < rate }
+
+/// Each kind of fault is in about half of the seeds, so that some runs are nearly quiet and others are not, and no kind
+/// always hides another.
+priv fn plan_of(mut random: u64) -> SimPlan {
+    let rates: Vec<u64> = []
+    for most in [12u64, 12, 6, 12, 12, 15, 10, 25, 6, 150, 4, 300, 4] { rates.push(if next_random(mut random) % 2 == 0 { 0 } else { 1 + next_random(mut random) % most }) }
+    SimPlan {
+        kill_before: rates[0], kill_after: rates[1], kill_idle: rates[2], cut_before: rates[3], cut_after: rates[4], lost: rates[5], late: rates[6],
+        stall: rates[7], freeze: rates[8], refuse: rates[9], split: rates[10], deaf: rates[11], leap: rates[12],
+        skewed: next_random(mut random) % 2 == 0, evolves: next_random(mut random) % 3 != 0,
+    }
+}
+
+/// Say what happened. All of it makes the print of the run, and what is `routine` is left out of the story.
+fn Sim.note(mut m: Sim, what: str, routine: bool = false) {
+    let line = "${m.now_ns / 1_000} $what"
+    for b in std.bytes.of_str(line).view_of() { m.print = (m.print ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    if routine { return }
+    m.trace.push(line)
+    if m.trace.len() > 4_000 { m.trace = m.trace[2_000..].to_vec() }
+}
+
+// ---- The nodes
+
+/// Give node `n` the baton, and take it back.
+fn Sim.go(mut m: Sim, links: Vec<SimLink>, n: u64, move order: SimOrder) needs { std.sys.Fs } {
+    let now = m.now_ns
+    let wall = EPOCH_NS + now.to_i64() + m.nodes[n].skew_ns
+    std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { if !s.dead { s.now_ns = now; s.wall_ns = wall } })
+    let _ = links[n].told.send(move order).is_ok()
+    m.nodes[n].need = links[n].needs_.recv() ?? SimNeed.Order { done: SimDone { open: false } }
+    m.fetch(links, n)
+    if m.nodes[n].need is .Order { done } { m.came_to(n, done.clone()) }
+}
+
+/// Take what node `n` sent, and see which connections it closed.
+fn Sim.fetch(mut m: Sim, links: Vec<SimLink>, n: u64) needs { std.sys.Fs } {
+    let sent: Vec<(i32, Vec<u8>, bool)> = std.sync.Shared.with_mutex<SimSide, Vec<(i32, Vec<u8>, bool)>>(links[n].side, |mut s: SimSide| -> Vec<(i32, Vec<u8>, bool)> {
+        let out: Vec<(i32, Vec<u8>, bool)> = []
+        for i in 0..s.lines.len() {
+            out.push((s.lines[i].fd, s.lines[i].sent.clone(), s.lines[i].closed))
+            s.lines[i].sent.clear()
+        }
+        s.lines.retain { l => !l.closed }
+        out
+    })
+    for (fd, bytes, closed) in sent {
+        let .Some(i) = m.server.clients.find_index({ c => c.node == n && c.fd == fd }) else { continue }
+        m.server.clients[i].got.push_bytes(bytes.view_of())
+        if closed { m.server.hang_up(m.server.clients[i].pid) }
+    }
+}
+
+/// Cut connection `fd` of node `n`. The node hears of it when it next listens there.
+priv fn cut(links: Vec<SimLink>, n: u64, fd: i32) {
+    std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { for i in 0..s.lines.len() { if s.lines[i].fd == fd { s.lines[i].cut = true } } })
+}
+
+/// Whether node `n` has something to go on with.
+priv fn has_heard(links: Vec<SimLink>, n: u64) -> bool {
+    std.sync.Shared.with_mutex<SimSide, bool>(links[n].side, |mut s: SimSide| -> bool { s.lines.any { l => !l.closed && (l.cut || l.heard.len() > l.at) } })
+}
+
+/// `kill -9`. The process does nothing more, and its connections end, some of them only after a while.
+fn Sim.kill(mut m: Sim, links: Vec<SimLink>, n: u64) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { s.dead = true })
+    let undone: Vec<str> = []
+    for c in m.server.clients { if c.node == n { for w in c.writes { undone.push(w.sql.clone()) } } }
+    if undone.any({ sql => sql.contains("SET \"claimed_ms\"") }) { m.faults.kills_mid_claim += 1 }
+    if m.nodes[n].busy is .Evolve { .. } || undone.any({ sql => sql.contains("ALTER TABLE") }) { m.faults.kills_mid_upgrade += 1 }
+    if m.nodes[n].busy is .Ask(i) { m.doubt(i) }
+    m.nodes[n].busy = .Nothing
+    let left = [c.pid for c in m.server.clients if c.node == n]
+    let linger = if m.below(3) == 0 { m.below(3_000) * MS } else { 0 }
+    for pid in left { if linger == 0 { m.server.hang_up(pid) } else { m.later.push(SimDue { at_ns: m.now_ns + linger, what: .Bury { pid } }) } }
+    // What is left of the process runs to its end without touching anything.
+    for _ in 0..1_000 {
+        if m.nodes[n].need is .Order { .. } { break }
+        let _ = links[n].told.send(.Resume).is_ok()
+        m.nodes[n].need = links[n].needs_.recv() ?? SimNeed.Order { done: SimDone { open: false } }
+    }
+    let _ = links[n].told.send(.Close).is_ok()
+    m.nodes[n].need = links[n].needs_.recv() ?? SimNeed.Order { done: SimDone { open: false } }
+    let random = next_random(mut m.random)
+    std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { let fd = s.next_fd; s = SimSide { next_fd: fd, random } })
+    m.nodes[n].up = false
+    m.nodes[n].run += 1
+    m.nodes[n].settles = []
+    m.nodes[n].next_ns = m.now_ns + (20 + m.below(4_000)) * MS
+    if m.reads_now == .Some(n) { m.reads_now = .None }
+}
+
+/// Node `n` stands still for a while, and doesn't know it.
+fn Sim.freeze(mut m: Sim, n: u64) {
+    m.faults.frozen_nodes += 1
+    m.nodes[n].next_ns = m.now_ns + (200 + m.below(9_000)) * MS
+    if m.reads_now == .Some(n) { m.reads_now = .None }
+    m.note("n$n stands still for ${(m.nodes[n].next_ns - m.now_ns) / MS} ms")
+}
+
+/// Nobody knows whether request `i` was done.
+fn Sim.doubt(mut m: Sim, i: u64) {
+    m.book.asks[i].out = false
+    m.book.asks[i].again_ns = m.now_ns + m.below(2_000) * MS
+}
+
+/// Node `n` has done what it was told to do.
+fn Sim.came_to(mut m: Sim, n: u64, done: SimDone) {
+    if !m.nodes[n].up && done.open { m.nodes[n].up = true }
+    if !done.open { m.nodes[n].up = false; m.nodes[n].next_ns = m.now_ns + 200 * MS } else { m.nodes[n].next_ns = m.now_ns + (1 + m.below(TICK_MS)) * MS }
+    for t in done.troubles {
+        m.note("n$n says: $t")
+        // No run may leave a store that can't be read.
+        if t.contains("Corrupt") || t.contains("can't be loaded") || t.contains("does not fit") || t.contains("has no door") { m.book.wrong.push("n$n says: $t") }
+    }
+    for c in done.calls { m.call(n, c) }
+    let busy = std.mem.replace(mut m.nodes[n].busy, .Nothing)
+    let .Some(answer) = done.answer else {
+        if busy is .Whose { theirs } && !theirs { m.note("n$n finds whose it is") } else if busy is .Whose { .. } { m.book.wrong.push("n$n shows a tenant the automaton of another") }
+        return
+    }
+    m.note("n$n answers ${std.text.show(busy)}: ${answer.status} ${if answer.status == 200 { member(answer.body, "event_seq") } else { answer.body }}")
+    match busy {
+        .Ask(i) => {
+            if m.book.asks[i].told == .Some(503) && answer.status == 200 { m.seen.confirmed_after_doubt += 1 }
+            m.book.told(i, answer)
+            if answer.status == 503 { m.doubt(i) } else if answer.status == 200 { m.seen.confirmed += 1 } else { m.seen.refused += 1 }
+            for a in DESKS { if a != m.book.asks[i].place.app && answer.body.contains("mark-$a") { m.book.wrong.push("the answer to request ${m.book.asks[i].tag} shows what is of $a") } }
+        },
+        .Look { app, job, from } => { m.seen.reads += 1; m.book.shown(desk_job(app, job), from, answer) },
+        .Evolve { app, base } => {
+            if answer.status == 200 {
+                m.seen.evolved += 1
+                m.book.must(m.book.apps[app].version >= base + 1, "version ${base + 1} of ${DESKS[app]} was confirmed, and the registry has ${m.book.apps[app].version}")
+            } else {
+                m.seen.evolutions_refused += 1
+                m.book.must(answer.status is 409 | 503, "version ${base + 1} of ${DESKS[app]} was answered with ${answer.status} ${answer.body}")
+            }
+        },
+        .Whose { theirs } => m.book.must(answer.status == 503 || (theirs && answer.status == 404), "n$n answers ${answer.status} to whose an automaton is"),
+        .Fresh { tenant } => if answer.status != 200 { m.book.must(answer.status is 403 | 404 | 409 | 503, "a new automaton was answered with ${answer.status} ${answer.body}") } else {
+            m.seen.names_taken += 1
+            let hash = member(answer.body, "bundle_hash")
+            let .Some(i) = m.book.app("fresh") else { m.book.wrong.push("fresh was deployed, and is not there"); return }
+            m.book.must(m.book.apps[i].tenant == "tenant-$tenant" && m.book.apps[i].bundle == hash, "fresh was confirmed to tenant-$tenant, and is ${m.book.apps[i].tenant}'s")
+        },
+        .Nothing => (),
+    }
+}
+
+priv fn desk_job(app: u64, job: u64) -> Place { Place { app: DESKS[app].clone(), record: "Job", id: JOBS[job].clone() } }
+
+/// Node `n` calls through a door. It hears something within the door's deadline, or gives up then.
+fn Sim.call(mut m: Sim, n: u64, c: Outbound) {
+    let name = effect_name(c.app, c.effect)
+    let before = m.door_calls.get(name) ?? 0
+    m.door_calls.insert(name.clone(), before + 1)
+    m.seen.door_calls += 1
+    if before > 0 { m.seen.door_calls_again += 1 }
+    let key: str = ""
+    for h in c.request.headers { if h.name == "Idempotency-Key" { key = h.value.clone() } }
+    if c.effect.target == "mail" { m.book.must(before == 0, "$name goes to a door that may be called once, for the ${before + 1}th time") } else {
+        // A door drops what comes with a key that it has had.
+        m.book.must(!key.is_empty() && (m.door_keys.get(key) ?? name) == name, "$name goes out with the key `$key` of ${m.door_keys.get(key) ?? "nothing"}")
+        for (theirs, whose) in m.door_keys.entries() { m.book.must(whose != name || theirs == key, "$name goes out with two keys") }
+        m.door_keys.insert(key, name.clone())
+    }
+    let luck = if m.faulty { m.below(10) } else { 9 }
+    let outcome: Outcome = if luck == 0 { .Unknown } else if luck == 1 { .Failed } else { .Applied }
+    if luck == 0 { m.faults.doors_silent += 1 } else if luck == 1 { m.faults.doors_failed += 1 }
+    let after = if luck == 0 { 2_000 } else { 1 + m.below(1_900) }
+    m.note("n$n calls ${c.effect.target} for $name: ${std.text.show(outcome)} after $after ms")
+    m.later.push(SimDue { at_ns: m.now_ns + after * MS, what: .Answer { node: n, run: m.nodes[n].run, app: c.app.clone(), effect: c.effect.clone(), outcome } })
+}
+
+// ---- What there is to do
+
+/// Give node `n` something to do. It has nothing now.
+fn Sim.employ(mut m: Sim, links: Vec<SimLink>, n: u64) needs { std.sys.Fs } {
+    if !m.nodes[n].up {
+        m.faults.starts += 1
+        m.note("n$n starts")
+        m.go(links, n, .Open { name: "n$n" })
+        return
+    }
+    if m.slips(m.plan.kill_idle) { m.faults.kills_idle += 1; m.note("n$n is killed"); m.kill(links, n); return }
+    if m.nodes[n].settles.try_remove(0) is .Some(order) { m.go(links, n, move order); return }
+    let waiting = [i for i in 0..m.book.asks.len() if !m.book.asks[i].done && !m.book.asks[i].out && m.book.asks[i].again_ns <= m.now_ns]
+    let roll = m.below(10)
+    if m.faulty && m.below(2) == 0 && m.nodes.find_index({ k => k.busy is .Evolve { .. } }) is .Some(k) && m.nodes[k].busy is .Evolve { app, base } && m.book.apps[app].version == base {
+        // Another node is asked for the same version at once.
+        m.seen.versions_raced += 1
+        m.nodes[n].busy = .Evolve { app, base }
+        m.note("n$n is asked for version ${base + 1} of ${DESKS[app]} too")
+        m.go(links, n, .Evolve { app: DESKS[app].clone(), base, source: desk(DESKS[app], DESKS[1 - app], base + 1) })
+        return
+    }
+    if !waiting.is_empty() && roll < 5 {
+        let i = waiting[m.below(waiting.len())]
+        let a = m.book.asks[i].clone()
+        if a.told.is_some() || a.kept.is_some() { m.seen.asked_again += 1 }
+        m.book.asks[i].out = true
+        m.nodes[n].busy = .Ask(i)
+        m.note("n$n is asked: request ${a.tag}, ${a.move_name} on ${a.place.name()} ${a.inputs}")
+        let caller = if a.stranger { Caller { person: .Some("mallory") } } else { sim_owner() }
+        m.go(links, n, .Ask { place: a.place, command: .Move { caller, move_name: a.move_name, req_id: .Some("r${a.tag}"), inputs: a.inputs } })
+        return
+    }
+    if m.faulty && roll == 5 {
+        let (app, job) = (m.below(2), m.below(3))
+        let at = desk_job(app, job)
+        let from = m.book.job("${at.app}:${at.id}").seq
+        m.nodes[n].busy = .Look { app, job, from }
+        m.note("n$n is asked to show ${at.name()}")
+        m.go(links, n, .Ask { place: at, command: .Read { caller: sim_owner() } })
+        return
+    }
+    if m.faulty && m.plan.evolves && roll == 6 && m.now_ns >= m.evolve_ns {
+        let app = m.below(2)
+        let base = m.book.apps[app].version
+        m.evolve_ns = m.now_ns + (2_000 + m.below(4_000)) * MS
+        if base < 5 {
+            m.nodes[n].busy = .Evolve { app, base }
+            m.note("n$n is asked for version ${base + 1} of ${DESKS[app]}")
+            m.go(links, n, .Evolve { app: DESKS[app].clone(), base, source: desk(DESKS[app], DESKS[1 - app], base + 1) })
+            return
+        }
+    }
+    if m.faulty && m.fresh < 2 && m.now_ns > 3_000 * MS && (roll == 7 || (m.fresh == 1 && m.nodes.any({ k => k.busy is .Fresh { .. } }))) {
+        // Two tenants want the same name, often at once.
+        m.fresh += 1
+        if m.nodes.any({ k => k.busy is .Fresh { .. } }) { m.seen.names_raced += 1 }
+        m.nodes[n].busy = .Fresh { tenant: m.fresh }
+        m.note("n$n is asked for a new automaton by tenant-${m.fresh}")
+        m.go(links, n, .Admit { source: FRESH.replace("@N@", "${m.fresh}"), tenant: "tenant-${m.fresh}" })
+        return
+    }
+    if m.faulty && roll == 8 && m.below(4) == 0 {
+        let app = m.below(2)
+        let theirs = m.below(2) == 0
+        m.nodes[n].busy = .Whose { theirs }
+        m.go(links, n, .Whose { tenant: if theirs { m.book.apps[1 - app].tenant.clone() } else { m.book.apps[app].tenant.clone() }, app: DESKS[app].clone() })
+        return
+    }
+    m.go(links, n, .Tick)
+}
+
+/// An automaton that two tenants deploy under the same name.
+priv const FRESH: str = """
+app fresh {
+    roles: ["owner"]
+    record Card {
+        status CardStatus { Held }
+        cents: i64
+        move hold(cents: i64) from FirstMove -> Held { guard cents > @N@ else "More than that." set cents = cents }
+    }
+    policy { permit role("owner") on Card move [hold] permit role("owner") on app propose permit role("owner") on app deploy }
+}
+"""
+
+/// Think of a request that some client makes.
+fn Sim.wish(mut m: Sim) {
+    let tag = m.next_tag
+    m.next_tag += 1
+    let app = m.below(2)
+    let job = m.below(if m.now_ns < m.late_ns { 2 } else { 3 })
+    let place = desk_job(app, job)
+    let first = !m.book.asks.any({ a => a.place == place && a.move_name == "open" })
+    let called: str = if first { "open" } else {
+        ["add", "add", "arm", "arm", "tell", "tell", "write", "write", "ask_bank", "ask_bank", "send_mail", "send_mail", "pay", "pay", "pay", "add", "open", "arm", "write", "shut"][m.below(if m.next_tag > 40 { 20 } else { 19 })].clone()
+    }
+    let inputs: str = match called {
+        "open" => "{\"mark\":\"mark-${place.app}\",\"tag\":$tag}",
+        "add" => "{\"by\":${1 + m.below(9)},\"tag\":$tag}",
+        "tell" | "write" => {
+            let to = JOBS[m.below(3)].clone()
+            "{\"to\":\"$to\",\"name\":\"${if called == "tell" { DESKS[app] } else { DESKS[1 - app] }}:$to\",\"tag\":$tag}"
+        },
+        _ => "{\"tag\":$tag}",
+    }
+    m.seen.asked += 1
+    m.book.asks.push(SimAsk { tag, place, move_name: called, inputs, stranger: m.below(25) == 0 && !first })
+}
+
+/// Ask for several moves at one time that get into each other's way: two jobs that tell each other something, so that
+/// each move takes both, a payment on every job, when only some of them may be made, or a timer set again and again.
+fn Sim.wish_together(mut m: Sim) {
+    let (app, job) = (m.below(2), m.below(3))
+    let other = (job + 1 + m.below(2)) % 3
+    let together: Vec<(str, u64, str)> = match m.below(3) {
+        0 => [("tell", job, "\"to\":\"${JOBS[other]}\",\"name\":\"${DESKS[app]}:${JOBS[other]}\","), ("tell", other, "\"to\":\"${JOBS[job]}\",\"name\":\"${DESKS[app]}:${JOBS[job]}\",")],
+        1 => [("pay", 0, ""), ("pay", 1, ""), ("pay", 2, "")],
+        _ => [("arm", job, "") for _ in 0..4],
+    }
+    for i in 0..together.len() {
+        let (called, on, inputs) = together[i]
+        let tag = m.next_tag
+        m.next_tag += 1
+        m.seen.asked += 1
+        // Each time the timer is set comes a little after it was due.
+        let again_ns = if called == "arm" { m.now_ns + i * (DESK_WAIT_MS.to_u64() + m.below(20)) * MS } else { 0 }
+        m.book.asks.push(SimAsk { tag, place: desk_job(app, on), move_name: called.clone(), inputs: "{$inputs\"tag\":$tag}", again_ns })
+    }
+}
+
+// ---- The server
+
+/// Run what client `i` sent, or have something happen to it.
+fn Sim.answer(mut m: Sim, links: Vec<SimLink>, i: u64) needs { std.sys.Fs } {
+    let c = m.server.clients[i]
+    let (n, pid, fd) = (c.node, c.pid, c.fd)
+    let sql = m.server.asked(i)
+    let what: str = if sql.is_empty() { "hello" } else { sql[0..std.num.min(sql.len(), 90)].clone().replace("\n", " ") }
+    let in_turn = c.turn is .Open
+    let writes = !c.writes.is_empty()
+    let reading = c.reading
+    let claims = c.writes.any({ w => w.sql.contains("SET \"claimed_ms\"") })
+    let looks = c.reading || (!in_turn && !(what == "COMMIT")) || what.starts_with("BEGIN")
+    // A claim is two or three statements, and hardly ever hit otherwise.
+    if m.slips(m.plan.kill_before * (if claims { 40 } else if writes { 5 } else { 1 })) {
+        if in_turn { m.faults.kills_mid_transaction += 1 }
+        m.note("n$n is killed before: $what")
+        m.kill(links, n)
+        return
+    }
+    if m.slips(m.plan.cut_before) {
+        m.faults.cuts_before += 1
+        m.note("n$n is cut off before: $what")
+        cut(links, n, fd)
+        m.server.hang_up(pid)
+        if m.reads_now == .Some(n) { m.reads_now = .None }
+        return
+    }
+    let slip: SimSlip = if !in_turn || what == "ROLLBACK" { .Nothing } else if m.slips(m.plan.lost) { .Lost } else if what != "COMMIT" && m.slips(m.plan.late) { .Late } else { .Nothing }
+    if slip is .Lost { m.faults.serialization_failures += 1 }
+    if slip is .Late { m.faults.statements_given_up += 1 }
+    m.server.now_ns = m.now_ns
+    let out: Vec<u8> = []
+    let step = m.server.serve(i, slip, mut out)
+    let taken_over = m.book.reclaims
+    m.kept()
+    // Whoever had a claim may come back at the very moment that another node takes it over.
+    if m.book.reclaims > taken_over {
+        for k in 0..m.nodes.len() {
+            if k != n && m.nodes[k].up && !(m.nodes[k].need is .Order { .. }) && m.nodes[k].next_ns > m.now_ns && m.below(2) == 0 { m.nodes[k].next_ns = m.now_ns; m.faults.back_at_takeover += 1 }
+        }
+    }
+    if !m.server.place_of(pid).is_some() { return }
+    let turn = m.server.clients[i].turn
+    m.reads_now = if turn is .Open && m.server.clients[i].reading { .Some(n) } else { .None }
+    m.note("n$n #$pid ${std.text.show(step)}${if slip is .Nothing { "" } else { " ${std.text.show(slip)}" }}: $what", looks && step is .Told && slip is .Nothing)
+    if step is .Told {
+        // The end of a transaction is where most can go wrong: something is done, and the node has still to act on it.
+        let edge: u64 = if what is "COMMIT" | "ROLLBACK" && !reading { 8 } else { 1 }
+        if m.slips(m.plan.freeze * edge) { m.freeze(n) }
+        if m.slips(m.plan.kill_after * edge) {
+            if what == "COMMIT" && writes { m.faults.kills_after_commit += 1 } else if turn is .Open { m.faults.kills_mid_transaction += 1 }
+            m.note("n$n is killed after that")
+            m.kill(links, n)
+            return
+        }
+        if m.slips(m.plan.cut_after * edge) {
+            m.faults.cuts_after += 1
+            if what == "COMMIT" && writes { m.faults.commits_unanswered += 1 }
+            m.note("n$n is cut off after that")
+            cut(links, n, fd)
+            m.server.hang_up(pid)
+            if m.reads_now == .Some(n) { m.reads_now = .None }
+            return
+        }
+    }
+    if out.is_empty() { return }
+    let wait = if m.slips(m.plan.stall) { m.faults.stalled_replies += 1; (100 + m.below(8_000)) * MS } else if m.faulty && !m.server.clients[i].reading && m.below(10) == 0 { m.below(40) * MS } else { m.below(800) * 1_000 }
+    if wait > 100 * MS && m.reads_now == .Some(n) { m.reads_now = .None }
+    m.later.push(SimDue { at_ns: m.now_ns + wait, what: .Say { node: n, fd, bytes: out } })
+}
+
+/// Read what was kept, and pass its words on.
+fn Sim.kept(mut m: Sim) needs { std.sys.Fs } {
+    for t in std.mem.replace(mut m.server.kept, []) {
+        for w in t.writes { if w.sql.starts_with("INSERT INTO \"app_") && w.sql.contains("__events\"") && w.params.len() > 5 { m.note("kept: ${w.params[0].clone() ?? ""} ${named_after(w.sql, "INTO ")} ${w.params[1].clone() ?? ""}#${w.params[2].clone() ?? ""} ${w.params[5].clone() ?? ""}") } }
+        m.book.read(t)
+        let words: Vec<temper_sqldb.Word> = []
+        for (channel, text) in t.words {
+            let word = temper_sqldb.Word { app: text.split(":")[0].clone(), evolved: channel == "temper_evolved", by: t.pid.to_u32() }
+            if !words.contains(word) { words.push(word) }
+        }
+        if words.is_empty() { continue }
+        for n in 0..m.nodes.len() {
+            if m.slips(m.plan.deaf) { m.faults.words_lost += 1; continue }
+            m.later.push(SimDue { at_ns: m.now_ns + m.below(300) * MS, what: .Hear { node: n, words: words.clone() } })
+            if m.slips(m.plan.deaf) { m.faults.words_twice += 1; m.later.push(SimDue { at_ns: m.now_ns + m.below(3_000) * MS, what: .Hear { node: n, words: words.clone() } }) }
+        }
+        // What the tables hold is what the log says.
+        for (key, j) in m.book.jobs.entries() {
+            let parts = key.split(":")
+            if !t.writes.any({ w => w.params.len() > 1 && w.params[1] == .Some(parts[1].clone()) && w.sql.contains("app_${parts[0]}.__events") }) { continue }
+            let row = m.server.rows("SELECT phase, event_seq, event_hash, tag, n FROM \"app_${parts[0]}.Job\" WHERE id = '${parts[1]}'")
+            m.book.must(row == [[j.phase.clone(), "${j.seq}", j.hash.clone(), "${j.tag}", "${j.n}"]], "the row of $key is ${std.text.show(row)}, and its log ends at #${j.seq} ${j.phase} tag ${j.tag} n ${j.n}")
+        }
+    }
+}
+
+// ---- Steps
+
+@derive(Copy)
+enum SimMove { Due(u64), Serve(u64), Wake(u64), Dial(u64), Employ(u64) }
+
+/// All that could happen now.
+fn Sim.moves(m: Sim, links: Vec<SimLink>) -> Vec<SimMove> {
+    let out: Vec<SimMove> = []
+    for i in 0..m.later.len() { if m.later[i].at_ns <= m.now_ns { out.push(.Due(i)) } }
+    for i in 0..m.server.clients.len() {
+        let c = m.server.clients[i]
+        if m.reads_now is .Some(n) && n != c.node { continue }
+        if m.server.may_go(i) { out.push(.Serve(i)) }
+    }
+    for n in 0..m.nodes.len() {
+        if m.reads_now is .Some(it) && it != n { continue }
+        let its = m.nodes[n]
+        match its.need {
+            .Order { .. } => if its.next_ns <= m.now_ns { out.push(.Employ(n)) },
+            .Dial { .. } => if its.next_ns <= m.now_ns { out.push(.Dial(n)) },
+            .Hear { until_ns } => if its.next_ns <= m.now_ns && (has_heard(links, n) || (until_ns is .Some(at) && at <= m.now_ns)) { out.push(.Wake(n)) },
+        }
+    }
+    out
+}
+
+/// When something happens next, if nothing does now.
+fn Sim.next_time(m: Sim, links: Vec<SimLink>) -> u64 {
+    let at = std.u64.MAX
+    for l in m.later { at = std.num.min(at, l.at_ns) }
+    for c in m.server.clients { if c.waits_for.is_some() { at = std.num.min(at, c.since_ns + temper_sqldb.PG_TIMEOUT_MS * MS) } }
+    for n in 0..m.nodes.len() {
+        let its = m.nodes[n]
+        let then = match its.need { .Hear { until_ns } => if has_heard(links, n) { its.next_ns } else { std.num.max(until_ns ?? std.u64.MAX, its.next_ns) }, _ => its.next_ns }
+        at = std.num.min(at, then)
+    }
+    at
+}
+
+fn Sim.step(mut m: Sim, links: Vec<SimLink>) needs { std.sys.Fs } {
+    m.steps += 1
+    let moves = m.moves(links)
+    if moves.is_empty() {
+        // Whoever is in the middle of a read may be waiting for something that takes long. The others go on then.
+        if m.reads_now.is_some() && m.next_time(links) > m.now_ns + 5 * MS { m.reads_now = .None; return }
+        let at = m.next_time(links)
+        if at == std.u64.MAX || at <= m.now_ns { m.now_ns += MS } else { m.now_ns = at }
+        return
+    }
+    m.now_ns += m.below(200) * 1_000
+    match moves[m.below(moves.len())] {
+        .Due(i) => {
+            let .Some(it) = m.later.try_remove(i) else { return }
+            m.happen(links, it.what)
+        },
+        .Serve(i) => m.answer(links, i),
+        .Wake(n) => {
+            if m.slips(m.plan.freeze) { m.freeze(n); return }
+            m.go(links, n, .Resume)
+        },
+        .Dial(n) => m.dial(links, n),
+        .Employ(n) => {
+            if m.slips(m.plan.leap) {
+                m.faults.clock_leaps += 1
+                m.nodes[n].skew_ns = (m.below(2 * SKEW_MS).to_i64() - SKEW_MS.to_i64()) * 1_000_000
+                m.note("n$n has its clock set to ${m.nodes[n].skew_ns / 1_000_000} ms off")
+            }
+            if m.slips(m.plan.split) {
+                m.faults.splits += 1
+                m.nodes[n].split_ns = m.now_ns + (100 + m.below(5_000)) * MS
+                m.note("n$n loses the server for ${(m.nodes[n].split_ns - m.now_ns) / MS} ms")
+                for c in [(c.pid, c.fd) for c in m.server.clients if c.node == n] { cut(links, n, c.1); m.server.hang_up(c.0) }
+            }
+            m.employ(links, n)
+        },
+    }
+}
+
+fn Sim.happen(mut m: Sim, links: Vec<SimLink>, what: SimLater) needs { std.sys.Fs } {
+    match what {
+        .Say { node, fd, bytes } => {
+            std.sync.Shared.with_mutex<SimSide, ()>(links[node].side, |mut s: SimSide| { for i in 0..s.lines.len() { if s.lines[i].fd == fd { s.lines[i].heard.push_bytes(bytes.view_of()) } } })
+        },
+        .Bury { pid } => m.server.hang_up(pid),
+        .Answer { node, run, app, effect, outcome } => {
+            // Nobody is there any more to take it, if the process that asked isn't.
+            if m.nodes[node].run == run { m.nodes[node].settles.push(.Settle { app: app.clone(), effect: effect.clone(), outcome, answer: "{}" }) }
+        },
+        .Hear { node, words } => if m.nodes[node].up { m.nodes[node].settles.push(.Overhear { words: words.clone() }) },
+    }
+}
+
+/// A node reaches the server, or not.
+fn Sim.dial(mut m: Sim, links: Vec<SimLink>, n: u64) needs { std.sys.Fs } {
+    let .Dial { wait_ns } = m.nodes[n].need else { return }
+    let fd = std.sync.Shared.with_mutex<SimSide, i32>(links[n].side, |mut s: SimSide| -> i32 { s.next_fd += 1; s.next_fd })
+    if m.now_ns < m.nodes[n].split_ns || m.slips(m.plan.refuse) {
+        m.faults.dials_refused += 1
+        // It hears so at once, or never and gives up.
+        let late = m.below(2) == 0
+        if late { m.now_ns += 0; m.nodes[n].next_ns = m.now_ns + wait_ns }
+        std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { s.dialled = .Err(if late { std.os.ETIMEDOUT } else { std.os.ECONNREFUSED }) })
+        m.note("n$n reaches no server${if late { " and waits" } else { "" }}")
+        if late { m.nodes[n].need = .Hear { until_ns: .Some(m.now_ns + wait_ns) }; return }
+    } else {
+        std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { s.lines.push(SimLine { fd }); s.dialled = .Ok(fd) })
+        let pid = m.server.connect(n, fd)
+        m.note("n$n is #$pid")
+    }
+    m.go(links, n, .Resume)
+}
+
+// ---- A run
+
+/// What is still to be done. A message that was turned away stays in the outbox for people to see.
+priv const STILL_TO_DO: [str; 2] = ["__outbox\" WHERE state = 'pending'", "__timers\""]
+
+fn Sim.is_at_rest(mut m: Sim) -> bool needs { std.sys.Fs } {
+    if !m.nodes.all({ n => n.up && n.need is .Order { .. } && n.settles.is_empty() }) || m.book.asks.any({ a => !a.done }) || !m.later.is_empty() { return false }
+    for app in DESKS { for table in STILL_TO_DO { if m.server.rows("SELECT COUNT(*) FROM \"app_$app.$table")[0][0] != "0" { return false } } }
+    true
+}
+
+/// Everybody is told everything, and nothing is left to do.
+fn Sim.check_end(mut m: Sim) needs { std.sys.Fs } {
+    for a in m.book.asks { m.book.must((a.told == .Some(200)) == a.kept.is_some(), "request ${a.tag} ended at ${std.text.show(a.told)}, and is ${if a.kept.is_some() { "" } else { "not " }}there") }
+    let (told, heard) = (0i64, 0i64)
+    for (key, j) in m.book.jobs.entries() {
+        told += j.count("told")
+        heard += j.count("heard")
+        for (all, parts) in [("asked", ["answered", "failed", "unsure"]), ("mailed", ["delivered", "lost", "lost"]), ("sent", ["told", "untold", "untold"])] {
+            let sum = j.count(parts[0]) + j.count(parts[1]) + (if parts[2] == parts[1] { 0 } else { j.count(parts[2]) })
+            m.book.must(sum == j.count(all), "$key $all ${j.count(all)} times, and heard back $sum times")
+        }
+        m.book.must(j.count("counted") == j.count("sent"), "$key sent ${j.count("sent")} times, and counted ${j.count("counted")}")
+        m.book.must(j.due_ms.is_none(), "the timer of $key was due at ${std.text.show(j.due_ms)} and never fired")
+        let log = m.server.rows("SELECT seq, event_hash FROM \"app_${key.split(":")[0]}.__events\" WHERE record_id = '${key.split(":")[1]}' AND record = 'Job' ORDER BY seq")
+        m.book.must(log == [["${i + 1}", j.hashes[i].clone()] for i in 0..j.hashes.len()], "the log of $key is not what was kept")
+    }
+    m.book.must(told == heard, "$told messages were delivered, and $heard were heard")
+}
+
+/// Nobody is let off for longer than this once nothing goes wrong: a node that lost the server has it back.
+priv const BACK_WITHIN_MS: u64 = 30_000
+
+/// Have node `n` do something, again and again while it says that it can't now.
+fn Sim.insist(mut m: Sim, links: Vec<SimLink>, n: u64, order: SimOrder) -> Option<Answer> needs { std.sys.Fs } {
+    let start = m.now_ns
+    loop {
+        m.go(links, n, order.clone())
+        let got: Option<Answer> = m.finish_order(links, n)
+        if !(got is .Some(a) && a.status == 503) || m.now_ns - start > BACK_WITHIN_MS * MS { return got }
+        m.now_ns += TICK_MS * MS
+        m.go(links, n, .Tick)
+        let _ = m.finish_order(links, n)
+    }
+}
+
+/// Have every node show every job and its log, at the version that the registry has.
+fn Sim.look_everywhere(mut m: Sim, links: Vec<SimLink>) needs { std.sys.Fs } {
+    for n in 0..m.nodes.len() {
+        for app in 0..2 {
+            for job in 0..3 {
+                let at = desk_job(app, job)
+                let key = "${at.app}:${at.id}"
+                let j = m.book.job(key)
+                if j.seq == 0 { continue }
+                for which in 0..2 {
+                    m.nodes[n].busy = .Nothing
+                    let last: Option<Answer> = m.insist(links, n, .Ask { place: at.clone(), command: if which == 0 { .Read { caller: sim_owner() } } else { .Events { caller: sim_owner() } } })
+                    let .Some(a) = last else { m.book.wrong.push("n$n gives no answer about $key at the end"); continue }
+                    if which == 0 {
+                        m.book.shown(at, j.seq, a)
+                        m.book.must(member(a.body, "app_version") == "${m.book.apps[app].version}", "n$n runs version ${member(a.body, "app_version")} of ${at.app}, and the registry has ${m.book.apps[app].version}")
+                    } else { m.book.must(a.status == 200 && member(a.body, "chain_valid") == "true", "the log of $key does not hold together: ${a.status}") }
+                }
+            }
+        }
+    }
+}
+
+/// Go on until node `n` has done what it was told, and give its answer.
+fn Sim.finish_order(mut m: Sim, links: Vec<SimLink>, n: u64) -> Option<Answer> needs { std.sys.Fs } {
+    for _ in 0..20_000 {
+        if m.nodes[n].need is .Order { done } { return done.answer.clone() }
+        for k in 0..m.nodes.len() { if k != n && m.nodes[k].need is .Order { .. } { m.nodes[k].next_ns = m.now_ns + 1_000 * MS } }
+        m.step(links)
+    }
+    .None
+}
+
+/// Run one order on node 0 to its end, with nothing going wrong.
+fn Sim.prepare(mut m: Sim, links: Vec<SimLink>, move order: SimOrder) needs { std.sys.Fs } {
+    m.go(links, 0, move order)
+    let got = m.finish_order(links, 0)
+    if !(got is .Some(a) && a.status == 200) { m.book.wrong.push("the start failed: ${if got is .Some(a) { a.body.clone() } else { "no answer" }}") }
+}
+
+priv fn simulate(seed: u64) -> SimResult needs { std.tasks.Tasks, std.sys.Fs } fails { bsqlite.Error } {
+    let random = seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(0x1234_5678)
+    let plan = plan_of(mut random)
+    let m = Sim { server: sim_server()?, book: new_book(), random, now_ns: 1_000 * MS, plan, door_calls: Map.new(), door_keys: Map.new() }
+    let links = Vec.new_linear<SimLink>()
+    let sides = Vec.new_linear<std.sync.Shared<std.sync.Mutex<SimSide>>>()
+    let batons = Vec.new_linear<std.sync.Shared<std.sync.Mutex<SimBaton>>>()
+    let count = 2 + m.below(2)
+    for n in 0..count {
+        let needs_ = std.sync.Channel.unbounded<SimNeed>()
+        let orders = std.sync.Channel.unbounded<SimOrder>()
+        let told = orders.sink()
+        batons.push_linear(std.sync.Shared.new_mutex<SimBaton>(SimBaton { needs_: needs_.sink(), orders: move orders }))
+        let side = std.sync.Shared.new_mutex<SimSide>(SimSide { random: next_random(mut m.random) })
+        sides.push_linear(side.share())
+        links.push_linear(SimLink { side: move side, needs_: move needs_, told: move told })
+        m.nodes.push(SimNode { need: .Hear { until_ns: .None } })
+        if m.plan.skewed {
+            m.faults.skewed_clocks += 1
+            m.nodes[n].skew_ns = (m.below(2 * SKEW_MS).to_i64() - SKEW_MS.to_i64()) * 1_000_000
+        }
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for n in 0..count { tasks.push_linear(fork { run_node(sides[n].share(), batons[n].share()) }) }
+        for n in 0..count { m.nodes[n].need = links[n].needs_.recv() ?? SimNeed.Hear { until_ns: .None } }
+        m.run(links)
+        for n in 0..count { std.sync.Shared.with_mutex<SimSide, ()>(links[n].side, |mut s: SimSide| { s.dead = true }) }
+        for n in 0..count {
+            while !(m.nodes[n].need is .Order { .. }) {
+                let _ = links[n].told.send(.Resume).is_ok()
+                m.nodes[n].need = links[n].needs_.recv() ?? SimNeed.Order { done: SimDone {} }
+            }
+            let _ = links[n].told.send(.Stop).is_ok()
+        }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    Vec.drain_with(move links) { move l => {
+        let SimLink { side, needs_, told } = move l
+        std.sync.Shared.release_mutex(move side)
+        std.sync.Channel.release(move needs_)
+        std.sync.Sink.release(move told)
+    } }
+    Vec.drain_with(move sides) { move s => std.sync.Shared.release_mutex(move s) }
+    Vec.drain_with(move batons) { move held => std.sync.Shared.release_mutex_with(move held) { move b => b.release() } }
+    let Sim { server, book, faults, seen, trace, print, steps, now_ns, .. } = move m
+    seen.events = book.events
+    seen.effects_claimed = book.claimed
+    seen.claims_run_out = book.reclaims
+    seen.simulated_ms = now_ns / MS
+    for (_, j) in book.jobs.entries() { seen.timers_fired += j.count("fired").to_u64(); seen.messages_heard += j.count("heard").to_u64() }
+    let wrong = book.wrong.clone()
+    for b in server.broken { wrong.push("the simulation can't go on: $b") }
+    let served = server.counts
+    server.close()
+    SimResult { wrong, trace, print, steps, faults, served, seen }
+}
+
+fn Sim.run(mut m: Sim, links: Vec<SimLink>) needs { std.sys.Fs } {
+    m.go(links, 0, .Open { name: "n0" })
+    let _ = m.finish_order(links, 0)
+    for app in 0..2 { m.prepare(links, .Admit { source: desk(DESKS[app], DESKS[1 - app], 1), tenant: m.book.apps[app].tenant.clone() }) }
+    for app in DESKS { m.prepare(links, .Rule { app: app.clone(), statement: PAY_RULE }) }
+    if !m.book.wrong.is_empty() { return }
+
+    m.faulty = true
+    let begun = m.now_ns
+    m.late_ns = begun + m.below(FAULTY_MS / 2) * MS
+    let next_wish = m.now_ns
+    let resting = false
+    while m.book.wrong.is_empty() && m.server.broken.is_empty() {
+        if m.now_ns - begun < FAULTY_MS * MS {
+            if m.now_ns >= next_wish {
+                if m.next_tag > 12 && m.below(4) == 0 { m.wish_together() } else { m.wish() }
+                next_wish = m.now_ns + m.below(350) * MS
+            }
+        } else if m.faulty {
+            m.faulty = false
+            m.note("nothing goes wrong from here on")
+        }
+        m.step(links)
+        if !m.faulty && m.steps % 16 == 0 && m.is_at_rest() { resting = true; break }
+        if m.now_ns - begun > (FAULTY_MS + REST_WITHIN_MS) * MS || m.steps > 2_000_000 { break }
+    }
+    if !m.book.wrong.is_empty() || !m.server.broken.is_empty() { return }
+    if !resting {
+        let left: Vec<str> = []
+        for a in m.book.asks { if !a.done { left.push("request ${a.tag} has no answer") } }
+        for app in DESKS { for table in STILL_TO_DO { for row in m.server.rows("SELECT * FROM \"app_$app.$table") { left.push("$app $table ${std.text.join(row, " ")}") } } }
+        for n in 0..m.nodes.len() { left.push("n$n up ${m.nodes[n].up}, busy ${std.text.show(m.nodes[n].busy)}") }
+        m.book.wrong.push("it doesn't come to rest: ${std.text.join(left, "; ")}")
+        return
+    }
+    m.check_end()
+    m.look_everywhere(links)
+    // By now each node has closed whatever connection it had given up on.
+    let held = [l.what.clone() for l in m.server.locks]
+    m.book.must(held.is_empty(), "nothing goes on, and this is still locked: ${std.text.join(held, ", ")}")
+}
+
+/// The end of the story, for a failure.
+fn SimResult.story(r: SimResult, seed: u64, lines: u64) -> str {
+    let from = std.u64.saturating_sub(r.trace.len(), lines)
+    "seed $seed: ${std.text.join(r.wrong, "\n")}\n${std.text.join(r.trace[from..].to_vec(), "\n")}"
+}
+
+/// Add the numbers of `one`, a flat record of counts, to those in `all`.
+priv fn add_up(mut all: Map<str, u64>, one: std.json.DocNode) {
+    let members = one.fields()
+    while members.next(one) is .Some(member) {
+        let name = member.key_str()
+        let before = all.get(name) ?? 0
+        all.insert(name, before + (member.value.as_u64() ?? 0))
+    }
+}
+
+test "every promise holds under faults" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let r = simulate(seed)?
+        if !r.wrong.is_empty() { std.sys.Stdio.eprintln(r.story(seed, 120)); std.test.fail_msg("seed $seed: ${r.wrong[0]}") }
+    }
+}
+
+/// How many seeds the sweep takes if `TEMPER_DST_SEEDS` doesn't say, and with how many it has to reach everything.
+/// A tenth of them it runs a second time.
+priv const SEEDS: u64 = 10
+priv const ENOUGH: u64 = 160
+
+test "every promise holds under faults, for every seed of the sweep" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let all: Map<str, u64> = Map.new()
+        let steps: u64 = 0
+        // One number for all the runs, to compare two sweeps by.
+        let print: u64 = 0
+        let slowest: u64 = 0
+        let seeds = std.num.parse_u64(std.sys.Env.var("TEMPER_DST_SEEDS") ?? "") ?? SEEDS
+        for seed in 1..seeds + 1 {
+            let begun = std.sys.Clock.now()
+            let r = simulate(seed)?
+            slowest = std.num.max(slowest, std.sys.Clock.now() - begun)
+            if !r.wrong.is_empty() { std.sys.Stdio.eprintln(r.story(seed, 60)); std.test.fail_msg("seed $seed: ${r.wrong[0]}") }
+            if seed <= seeds / 10 { std.test.assert_eq("the same seed gives the same run", simulate(seed)?.print, r.print) }
+            steps += r.steps
+            print = print.wrapping_mul(31).wrapping_add(r.print)
+            for text in [std.json.encode(r.faults), std.json.encode(r.served), std.json.encode(r.seen)] { add_up(mut all, std.json.Doc.parse(text)?.root()) }
+        }
+        std.sys.Stdio.eprintln("$seeds seeds, ${seeds / 10} of them twice, $steps steps in ${(std.sys.Clock.now() - start) / 1_000_000} ms, the slowest in ${slowest / 1_000_000} ms, print $print")
+        for (name, count) in all.entries() { std.sys.Stdio.eprintln("  $name $count") }
+        if seeds < ENOUGH { return }
+        // A sweep in which one of these never came says nothing about it.
+        for (name, count) in all.entries() { if count == 0 { std.test.fail_msg("$name was never reached") } }
+    }
+}
