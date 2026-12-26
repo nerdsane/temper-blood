@@ -64,6 +64,8 @@ test "one store claims an effect at a time, and its first answer is the one that
         assert [told_of(e) for e in second] == ["Probe p1 2.0 EffectKind.CallOutside target_health again=true"]
 
         let fine: Vec<(str, Vec<temper_ir.FieldVal>)> = [("check_ok", [input("score", .VInt(90)), input("cost", .VInt(2))])]
+        // It is the other one's now, so what the first has to say about it is too old.
+        assert came(one.complete_outbox(first[0], fine, 6_900)?) == "nothing"
         assert came(other.complete_outbox(second[0], fine, 7_000)?) == "made"
         assert came(one.complete_outbox(first[0], fine, 7_000)?) == "nothing"
         assert look(mut one, "SELECT phase, spent FROM \"Probe\"")? == ["Idle|2"]

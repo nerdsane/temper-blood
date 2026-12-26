@@ -52,6 +52,8 @@ pub struct Effect {
     pub paths: temper_ir.EffectPaths,
     /// Whether someone claimed it before and never said what came of it. It may have been carried out.
     pub again: bool,
+    /// When it was claimed, which is what tells this claim from a later one.
+    pub claimed_ms: i64,
 }
 
 /// A timer that is armed. A record's own timers and the ones its status armed may share a name.
@@ -225,7 +227,7 @@ priv fn run_claim<E>(here: Here, kinds: Vec<EffectKind>, top: u64, now_ms: i64, 
         let paths = read_paths(cell_text(c, 10)?) ?? fail StoreError.Corrupt { what: "an effect's paths" }
         let e = Effect {
             record: cell_text(c, 0)?, id: cell_text(c, 1)?, seq: cell_int(c, 2)?.to_u64(), n: cell_int(c, 3)?.to_u64(), kind: kind_of(cell_text(c, 4)?)?, target: cell_text(c, 5)?,
-            target_record: cell_text(c, 6)?, target_id: cell_text(c, 7)?, move_name: cell_text(c, 8)?, inputs: cell_text(c, 9)?, paths, again: cell_int(c, 11)? != 0,
+            target_record: cell_text(c, 6)?, target_id: cell_text(c, 7)?, move_name: cell_text(c, 8)?, inputs: cell_text(c, 9)?, paths, again: cell_int(c, 11)? != 0, claimed_ms: now_ms,
         }
         let taken = Writer { dialect: here.dialect }
         taken.push("UPDATE ${here.table("__outbox")} SET \"claimed_ms\" = ")
@@ -237,13 +239,14 @@ priv fn run_claim<E>(here: Here, kinds: Vec<EffectKind>, top: u64, now_ms: i64, 
 }
 
 /// The end of a statement about one effect.
-fn Here.this_effect(here: Here, move start: Writer, e: Effect) -> SqlQuery {
+fn Here.this_effect(here: Here, move start: Writer, e: Effect, lock: bool = false) -> SqlQuery {
     let w = move start
     let keys: Vec<(str, SqlParam)> = [("record", .Text(e.record.clone())), ("record_id", .Text(e.id.clone())), ("seq", .Int(e.seq.to_i64())), ("n", .Int(e.n.to_i64()))]
     for i in 0..keys.len() {
         w.push("${if i == 0 { " WHERE " } else { " AND " }}${quoted(keys[i].0, here.dialect)} = ")
         w.bind(keys[i].1.clone())
     }
+    if lock && here.dialect is .Postgres { w.push(" FOR UPDATE") }
     w.done()
 }
 
@@ -255,16 +258,18 @@ priv fn read_paths(text: str) -> Option<temper_ir.EffectPaths> {
 
 /// Take an effect out of the outbox, and make the first of `moves` that can be made on its record. Without
 /// `moves` the effect is one of this database's own, an intent or a message, and is carried out itself.
-/// `.None` if the effect had its answer before.
+/// `.None` if the effect had its answer before, or if someone else claimed it since. What they make of it counts
+/// then: an old answer may be about how things were before, such as a message that nobody could take yet.
 priv fn run_effect<E>(here: Here, e: Effect, moves: Option<Vec<(str, Vec<temper_ir.FieldVal>)>>, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Worked> fails { StoreError, E } {
     let rec = here.record(e.record)?
     let stored = read_first(rec, ask(here.load(rec, e.id, true))?)?
     let standing = ask(here.version())?
     here.check_version(standing)?
     let find = Writer { dialect: here.dialect }
-    find.push("SELECT \"caller\", \"state\" FROM ${here.table("__outbox")}")
-    let rows = ask(here.this_effect(move find, e))?
-    if rows.is_empty() || cell_text(rows[0], 1)? != "pending" { return .None }
+    find.push("SELECT \"caller\", \"state\", \"claimed_ms\" FROM ${here.table("__outbox")}")
+    // Locked, or someone could claim it between this and the `DELETE`.
+    let rows = ask(here.this_effect(move find, e, true))?
+    if rows.is_empty() || cell_text(rows[0], 1)? != "pending" || cell_int(rows[0], 2)? != e.claimed_ms { return .None }
     let gone = Writer { dialect: here.dialect }
     gone.push("DELETE FROM ${here.table("__outbox")}")
     let _ = ask(here.this_effect(move gone, e))?

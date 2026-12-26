@@ -385,7 +385,7 @@ priv fn shown_call(call: Outbound) -> str {
 priv fn request_for(source: str, edges: Edges, inputs: str) -> str needs { std.test.Asserts } {
     let .Ok(a) = temper_admit.admit_quint(source, 1, temper_admit.AdmitConfig.default()) else { std.test.fail_msg("not admitted"); return "" }
     let effect = temper_sqldb.Effect {
-        record: "Probe", id: "p", seq: 1, n: 0, kind: .CallOutside, target: "target_health", target_record: "", target_id: "", move_name: "", inputs: inputs.clone(), paths: temper_ir.EffectPaths.none(), again: false,
+        record: "Probe", id: "p", seq: 1, n: 0, kind: .CallOutside, target: "target_health", target_record: "", target_id: "", move_name: "", inputs: inputs.clone(), paths: temper_ir.EffectPaths.none(), again: false, claimed_ms: 0,
     }
     let made = try outbound(a.app, edges, effect)
     match made {
