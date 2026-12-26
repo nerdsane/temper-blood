@@ -44,14 +44,14 @@ test "OData $metadata routes cleanly and renders EDMX/CSDL XML for a pure-Blood 
         let o2 = Place { app: "shop", record: "Order", id: "o2" }
         let o3 = Place { app: "shop", record: "Order", id: "o3" }
         assert e.ask(o1, .Move { caller: alice.clone(), move_name: "create", req_id: .None, inputs: "{\"total_cents\":500,\"internal_margin\":50}" }).status == 200
-        assert e.ask(o2, .Move { caller: bob.clone(), move_name: "create", req_id: .None, inputs: "{\"total_cents\":900,\"internal_margin\":90}" }).status == 200
+        assert e.ask(o2, .Move { caller: bob, move_name: "create", req_id: .None, inputs: "{\"total_cents\":900,\"internal_margin\":90}" }).status == 200
         assert e.ask(o3, .Move { caller: alice.clone(), move_name: "create", req_id: .None, inputs: "{\"total_cents\":1200,\"internal_margin\":120}" }).status == 200
         assert e.ask(o3, .Move { caller: alice.clone(), move_name: "submit", req_id: .None, inputs: "{}" }).status == 200
 
         let ask = ListAsk.parse("$$filter=not+(status+eq+'Expired')+and+total_cents+in+(500,1200)&$$select=status,total_cents")
         assert ask is .Ok(_)
         if ask is .Ok(q) {
-            let alice_page = e.list("shop", "Order", q.clone(), alice)
+            let alice_page = e.list("shop", "Order", q, alice)
             assert alice_page.status == 200
             assert alice_page.body.contains("\"count\":2")
             assert alice_page.body.contains("\"id\":\"o1\"")
