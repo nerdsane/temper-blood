@@ -1,0 +1,293 @@
+/// The node side of the simulation in `dst_tests.blood`: a whole `Engine`, unchanged, whose clock, network, poller
+/// and random bytes are handlers made here.
+///
+/// Each node runs in a fork of its own. The simulator and its nodes pass one baton: a handler that would have to wait
+/// gives the baton up and gets it back when the simulator says so. So one of them runs at a time, the simulator
+/// decides which, and the same seed gives the same run, though these are real threads.
+namespace temper_serve
+
+/// One socket of a node. What the node sent stays in `sent` until the simulator takes it.
+struct SimLine {
+    fd: i32,
+    sent: Vec<u8> = [],
+    /// What the server said that the node hasn't read yet. `at` is how far it was read.
+    heard: Vec<u8> = [],
+    at: u64 = 0,
+    /// The server side is gone. What was heard before is still there to read.
+    cut: bool = false,
+    closed: bool = false,
+    eager: bool = false,
+}
+
+/// What a node and the simulator share. Only the one with the baton touches it.
+struct SimSide {
+    now_ns: u64 = 1_000_000_000,
+    wall_ns: i64 = 0,
+    /// The process was killed. Nothing it does from then on has any effect outside it.
+    dead: bool = false,
+    lines: Vec<SimLine> = [],
+    next_fd: i32 = 100,
+    /// What came of the last dial.
+    dialled: Result<i32, i32> = .Ok(0),
+    random: u64,
+}
+
+/// Why a node gave up the baton.
+enum SimNeed {
+    /// It waits for its network, until then if there is a time.
+    Hear { until_ns: Option<u64> },
+    Dial { wait_ns: u64 },
+    /// It has done what it was told, and waits for an order.
+    Order { done: SimDone },
+}
+
+/// What a node does when nobody waits on it for anything else.
+enum SimOrder {
+    /// Go on from where you gave up the baton.
+    Resume,
+    Open { name: str },
+    Close,
+    Tick,
+    Ask { place: Place, command: Command },
+    Admit { source: str, tenant: str },
+    Evolve { app: str, base: u64, source: str },
+    Settle { app: str, effect: temper_sqldb.Effect, outcome: Outcome, answer: str },
+    Overhear { words: Vec<temper_sqldb.Word> },
+    Rule { app: str, statement: str },
+    Whose { tenant: str, app: str },
+    Stop,
+}
+
+/// What came of an order.
+struct SimDone { answer: Option<Answer> = .None, calls: Vec<Outbound> = [], troubles: Vec<str> = [], open: bool = true }
+
+/// A node's end of the baton. The simulator has the other one.
+linear struct SimBaton { needs_: std.sync.Sink<SimNeed>, orders: std.sync.Channel<SimOrder> }
+
+fn SimBaton.release(move b: SimBaton) {
+    let SimBaton { needs_, orders } = move b
+    std.sync.Sink.release(move needs_)
+    std.sync.Channel.release(move orders)
+}
+
+fn SimBaton.give(b: SimBaton, move need: SimNeed) -> SimOrder {
+    let _ = b.needs_.send(move need).is_ok()
+    b.orders.recv() catch { std.sync.ChannelClosed => .Stop }
+}
+
+priv fn sim_io(code: i32) -> std.sys.IoError { std.sys.io_of(code, "") }
+
+fn SimSide.line(s: SimSide, fd: i32) -> u64 fails { std.sys.IoError } {
+    if s.dead { fail sim_io(std.os.ECONNRESET) }
+    s.lines.find_index({ l => l.fd == fd && !l.closed }) ?? fail sim_io(std.os.EBADF)
+}
+
+/// Take what was heard on `fd` into `into`. `.None` if the node has to wait for it.
+fn SimSide.read(mut s: SimSide, fd: i32, mut into: std.bytes.Bytes, max: u64) -> Option<u64> fails { std.sys.IoError } {
+    let i = s.line(fd)?
+    let waiting = s.lines[i].heard.len() - s.lines[i].at
+    if waiting == 0 {
+        if s.lines[i].cut { return .Some(0) }
+        if s.lines[i].eager { fail sim_io(std.os.EAGAIN) }
+        return .None
+    }
+    let n = std.num.min(waiting, max)
+    let at = s.lines[i].at
+    into.push_bytes(s.lines[i].heard[at..at + n])
+    s.lines[i].at += n
+    if n == waiting { s.lines[i].heard.clear(); s.lines[i].at = 0 }
+    .Some(n)
+}
+
+fn SimSide.write(mut s: SimSide, fd: i32, bytes: Vec<u8>) fails { std.sys.IoError } {
+    let i = s.line(fd)?
+    if s.lines[i].cut { fail sim_io(std.os.ECONNRESET) }
+    s.lines[i].sent.push_bytes(bytes.view_of())
+}
+
+/// Whether `fd` has something to read, or has ended.
+fn SimSide.is_ready(s: SimSide, fd: i32) -> bool { s.lines.any { l => l.fd == fd && !l.closed && (l.cut || l.heard.len() > l.at) } }
+
+// ---- The handlers
+
+priv layer SimClock(side: std.sync.Shared<std.sync.Mutex<SimSide>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex<SimSide, u64>(side, |mut s: SimSide| -> u64 { s.now_ns }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sync.Shared.with_mutex<SimSide, i64>(side, |mut s: SimSide| -> i64 { s.wall_ns }) } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    // No node sleeps: whatever waits in it waits for its network.
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer SimRandom(side: std.sync.Shared<std.sync.Mutex<SimSide>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sync.Shared.with_mutex<SimSide, Vec<u8>>(side, |mut s: SimSide| -> Vec<u8> {
+            let out: Vec<u8> = []
+            for _ in 0..n { out.push((next_random(mut s.random) >> 56).to_u8()) }
+            out
+        })
+    }
+}
+
+priv layer SimDns: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { [host.clone()] }
+}
+
+priv layer SimNet(side: std.sync.Shared<std.sync.Mutex<SimSide>>, baton: std.sync.Shared<std.sync.Mutex<SimBaton>>): std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        if sim_dead(side) { fail sim_io(std.os.ECONNRESET) }
+        let wait_ns: u64 = if timeout is .Some(t) { (t.sec * 1_000_000_000 + t.nsec).to_u64() } else { 60_000_000_000 }
+        sim_give(baton, .Dial { wait_ns })
+        let dialled = std.sync.Shared.with_mutex<SimSide, Result<i32, i32>>(side, |mut s: SimSide| -> Result<i32, i32> { if s.dead { .Err(std.os.ECONNRESET) } else { s.dialled } })
+        match dialled { .Ok(fd) => std.os.from_raw(fd), .Err(code) => fail sim_io(code) }
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex<SimSide, ()>(side, |mut s: SimSide| { let i = s.line(raw)?; s.lines[i].eager = on })
+    }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { sim_write(side, fd.borrow().raw_fd(), bytes.to_vec())? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        sim_write(side, fd.borrow().raw_fd(), tx.view_of()[from..].to_vec())?
+        tx.len() - from
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let both = a.to_vec()
+        both.push_bytes(b)
+        let n = both.len()
+        sim_write(side, fd.borrow().raw_fd(), both)?
+        n
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        loop {
+            let got = std.sync.Shared.with_mutex<SimSide, Option<u64>>(side, |mut s: SimSide| -> Option<u64> { s.read(raw, mut into, max)? })
+            if got is .Some(n) { return n }
+            sim_give(baton, .Hear { until_ns: .None })
+        }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex<SimSide, u64>(side, |mut s: SimSide| -> u64 { let i = s.line(raw)?; s.lines[i].heard.len() - s.lines[i].at })
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail sim_io(std.os.ENOTSUP) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        std.sync.Shared.with_mutex<SimSide, ()>(side, |mut s: SimSide| { for i in 0..s.lines.len() { if s.lines[i].fd == raw { s.lines[i].closed = true } } })
+    }
+}
+
+/// `std.sys.Poll.Test` keeps what is registered, and whether it is ready is what the node has heard.
+priv layer SimPoll(side: std.sync.Shared<std.sync.Mutex<SimSide>>, baton: std.sync.Shared<std.sync.Mutex<SimBaton>>): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? } }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let start = std.sync.Shared.with_mutex<SimSide, u64>(side, |mut s: SimSide| -> u64 { s.now_ns })
+        let until: Option<u64> = if timeout_ns is .Some(ns) { .Some(std.u64.saturating_add(start, ns)) } else { .None }
+        loop {
+            out.clear()
+            if sim_dead(side) { fail sim_io(std.os.EBADF) }
+            for fd in std.sync.Shared.with_mutex<SimSide, Vec<i32>>(side, |mut s: SimSide| -> Vec<i32> { [l.fd for l in s.lines if !l.closed] }) {
+                let .Some(want) = std.sys.test_poll_interest(p, fd) else { continue }
+                let ready = std.sync.Shared.with_mutex<SimSide, bool>(side, |mut s: SimSide| -> bool { s.is_ready(fd) })
+                let readable = ready && want.contains(.Readable)
+                let writable = want.contains(.Writable)
+                // Every poller of the client watches one socket, under this token.
+                if readable || writable { out.push(std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable, writable, hangup: false, error: false }) }
+            }
+            if !out.is_empty() { return out.len() }
+            let now = std.sync.Shared.with_mutex<SimSide, u64>(side, |mut s: SimSide| -> u64 { s.now_ns })
+            if until is .Some(end) && now >= end { return 0 }
+            sim_give(baton, .Hear { until_ns: until })
+        }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? } }
+}
+
+priv fn sim_dead(side: view std.sync.Shared<std.sync.Mutex<SimSide>>) -> bool { std.sync.Shared.with_mutex<SimSide, bool>(side, |mut s: SimSide| -> bool { s.dead }) }
+
+priv fn sim_write(side: view std.sync.Shared<std.sync.Mutex<SimSide>>, fd: i32, bytes: Vec<u8>) fails { std.sys.IoError } {
+    std.sync.Shared.with_mutex<SimSide, ()>(side, |mut s: SimSide| { s.write(fd, bytes)? })
+}
+
+/// Give the baton up in the middle of something, and wait for it.
+priv fn sim_give(baton: view std.sync.Shared<std.sync.Mutex<SimBaton>>, move need: SimNeed) {
+    std.sync.Shared.with_mutex<SimBaton, ()>(baton, |mut b: SimBaton| { let _ = b.give(move need) })
+}
+
+/// SplitMix64.
+priv fn next_random(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+// ---- The node
+
+/// Run a node until it is told to stop.
+priv fn run_node(move side: std.sync.Shared<std.sync.Mutex<SimSide>>, move baton: std.sync.Shared<std.sync.Mutex<SimBaton>>) {
+    provide { std.sys.Fs.Empty, SimDns, SimClock(side), SimRandom(side), SimNet(side, baton), SimPoll(side, baton) } {
+        obey(baton)
+    }
+    std.sync.Shared.release_mutex(move side)
+    std.sync.Shared.release_mutex_with(move baton) { move b => b.release() }
+}
+
+priv fn obey(baton: view std.sync.Shared<std.sync.Mutex<SimBaton>>) needs { Outside } {
+    let engines = Vec.new_linear<Engine>()
+    let done = SimDone { open: false }
+    loop {
+        let told = std.mem.replace(mut done, SimDone { open: false })
+        let order = std.sync.Shared.with_mutex<SimBaton, SimOrder>(baton, |mut b: SimBaton| -> SimOrder { b.give(.Order { done: told }) })
+        if order is .Stop { break }
+        if order is .Close { if engines.try_remove(0) is .Some(e) { e.close() } }
+        if order is .Open { name } {
+            match move (try Engine.open(name, .Postgres { config: sim_config(), roots: tls.TrustStore.new(), timeout_ms: temper_sqldb.PG_TIMEOUT_MS }, Edges.none())) {
+                .Ok(e) => engines.push_linear(move e),
+                .Err(why) => done.troubles.push("it can't start: ${std.text.show(why)}"),
+            }
+        }
+        if engines.len_linear() == 0 { continue }
+        done.answer = carry_out_order(mut engines[0], order)
+        done.open = true
+        done.calls = engines[0].take_calls()
+        done.troubles.append_move(engines[0].take_troubles())
+    }
+    Vec.drain_with(move engines) { move e => e.close() }
+}
+
+priv fn carry_out_order(mut e: Engine, order: SimOrder) -> Option<Answer> needs { Outside } {
+    match order {
+        .Tick => { e.tick(Room.all()); .None },
+        .Ask { place, command } => .Some(e.ask(place, command)),
+        .Admit { source, tenant } => .Some(e.admit(source, [], tenant)),
+        .Evolve { app, base, source } => .Some(e.evolve(app, base, source, sim_owner())),
+        .Settle { app, effect, outcome, answer } => { e.settle(app, effect, outcome, answer); .None },
+        .Overhear { words } => { e.overhear(words); .None },
+        .Whose { tenant, app } => e.not_of(tenant, app),
+        .Rule { app, statement } => .Some(e.guardrails(app, sim_owner(), .Put { ask: RuleAsk { statement: statement.clone(), id: .Some("cap") } })),
+        _ => .None,
+    }
+}
+
+priv fn sim_config() -> pg.Config { pg.Config { host: "10.0.0.1", port: 5432, user: "temper", database: "apps", sslmode: .Disable } }
+
+priv fn sim_owner() -> Caller { Caller { person: .Some("rita"), roles: ["owner", "operator"] } }

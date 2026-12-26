@@ -1,0 +1,159 @@
+/// What the simulation in `dst_tests.blood` runs, and what must hold of it.
+///
+/// Two automatons of two tenants have the same records under the same ids and write to each other. Everything a move can
+/// set off counts something in its record. `Book` reads each transaction that was kept, works out by itself what the
+/// next row has to be, and says what is wrong with the one it finds.
+namespace temper_serve
+
+/// How long the timer waits, and the cap that the live rule puts on `pay`.
+priv const DESK_WAIT_MS: i64 = 700
+priv const PAY_WINDOW_MS: i64 = 10_000
+priv const PAY_CAP: u64 = 3
+priv const PAY_RULE: str = "forbid person on Job move [pay] when temporal count(Job.pay, within 10s) >= 3"
+
+priv const DESK: str = r#"
+module job_record {
+  import temper.* from "./temper"
+
+  type JobId = Id
+  type Phase = Open | Shut
+  type Row = {
+    phase: Phase, mark: str, tag: int, to: str, n: int, armed: int, fired: int, sent: int, counted: int, told: int, untold: int,
+    heard: int, asked: int, answered: int, failed: int, unsure: int, mailed: int, delivered: int, lost: int, paid: int,@FIELDS@
+  }
+  type Msg = NoMsgs
+  type Ask = { method: str, path: str, body: str }
+  type OpenIn = { mark: str, tag: int }
+  type AddIn = { by: int, tag: int }
+  type TagIn = { tag: int }
+  type ToIn = { to: JobId, name: str, tag: int }
+
+  pure val record: RecordDecl = { name: "Job", status: "phase" }
+@INITIAL@  pure val moves: List[MoveDecl[Phase]] = [
+    { name: "open", from: FirstMove },
+    { name: "add", from: Statuses([Open]) },
+    { name: "arm", from: Statuses([Open]) },
+    { name: "fire", from: Statuses([Open]) },
+    { name: "tell", from: Statuses([Open]) },
+    { name: "write", from: Statuses([Open]) },
+    { name: "count", from: Statuses([Open, Shut]) },
+    { name: "hear", from: Statuses([Open]) },
+    { name: "told_it", from: Statuses([Open, Shut]) },
+    { name: "not_told", from: Statuses([Open, Shut]) },
+    { name: "ask_bank", from: Statuses([Open]) },
+    { name: "bank_yes", from: Statuses([Open, Shut]) },
+    { name: "bank_no", from: Statuses([Open, Shut]) },
+    { name: "bank_unsure", from: Statuses([Open, Shut]) },
+    { name: "send_mail", from: Statuses([Open]) },
+    { name: "mail_out", from: Statuses([Open, Shut]) },
+    { name: "mail_lost", from: Statuses([Open, Shut]) },
+    { name: "pay", from: Statuses([Open]) },
+    { name: "shut", from: Statuses([Open]) },
+  ]
+  pure val timers: List[TimerDecl] = [{ name: "soon", fires: "fire", when: WaitFor(millis(700)) }]
+  pure val tell_paths: Paths = { applied: Some("told_it"), failed: Some("not_told"), unknown: None, refused: None }
+  pure val bank_paths: Paths = { applied: Some("bank_yes"), failed: Some("bank_no"), unknown: Some("bank_unsure"), refused: Some("bank_no") }
+  pure val mail_paths: Paths = { applied: Some("mail_out"), failed: Some("mail_lost"), unknown: Some("mail_lost"), refused: Some("mail_lost") }
+
+  pure def open_guard(i: OpenIn, c: Ctx): bool = true
+  pure def open_apply(i: OpenIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: {
+      phase: Open, mark: i.mark, tag: i.tag, to: "", n: 0, armed: 0, fired: 0, sent: 0, counted: 0, told: 0, untold: 0,
+      heard: 0, asked: 0, answered: 0, failed: 0, unsure: 0, mailed: 0, delivered: 0, lost: 0, paid: 0,@VALUES@
+    },
+    follow: [],
+  }
+  pure def add_guard(t: Row, i: AddIn, c: Ctx): bool = require(i.by > 0, "Add something.")
+  pure def add_apply(t: Row, i: AddIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, n: t.n + i.by, tag: i.tag }, follow: [] }
+  pure def arm_guard(t: Row, i: TagIn, c: Ctx): bool = true
+  pure def arm_apply(t: Row, i: TagIn, c: Ctx): Move[Row, Do, Msg, Ask] =
+    { next: { ...t, armed: t.armed + 1, tag: i.tag }, follow: [ArmTimer({ timer: "soon", input: DoFire(Nothing) })] }
+  pure def fire_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_timer(c), "It fires by itself.")
+  pure def fire_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, fired: t.fired + 1 }, follow: [] }
+  pure def tell_guard(t: Row, i: ToIn, c: Ctx): bool = true
+  pure def tell_apply(t: Row, i: ToIn, c: Ctx): Move[Row, Do, Msg, Ask] =
+    { next: { ...t, sent: t.sent + 1, to: i.name, tag: i.tag }, follow: [Intent(DoCount(Nothing)), SendToRecord({ to: i.to, msg: DoHear(Nothing), paths: tell_paths })] }
+  pure def write_guard(t: Row, i: ToIn, c: Ctx): bool = true
+  pure def write_apply(t: Row, i: ToIn, c: Ctx): Move[Row, Do, Msg, Ask] =
+    { next: { ...t, sent: t.sent + 1, to: i.name, tag: i.tag }, follow: [Intent(DoCount(Nothing)), SendToApp({ alias: "other", to: i.to, msg: DoHear(Nothing), paths: tell_paths })] }
+  pure def count_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_intent(c), "It counts by itself.")
+  pure def count_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, counted: t.counted + 1 }, follow: [] }
+  pure def hear_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_message(c), "Another job says it.")
+  pure def hear_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, heard: t.heard + 1 }, follow: [] }
+  pure def told_it_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The other job answers.")
+  pure def told_it_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, told: t.told + 1 }, follow: [] }
+  pure def not_told_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The other job answers.")
+  pure def not_told_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, untold: t.untold + 1 }, follow: [] }
+  pure def ask_bank_guard(t: Row, i: TagIn, c: Ctx): bool = true
+  pure def ask_bank_apply(t: Row, i: TagIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { ...t, asked: t.asked + 1, tag: i.tag },
+    follow: [CallOutside({ destination: "bank", request: { method: "POST", path: "/pay", body: "" }, paths: bank_paths })],
+  }
+  pure def bank_yes_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The bank answers.")
+  pure def bank_yes_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, answered: t.answered + 1 }, follow: [] }
+  pure def bank_no_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The bank answers.")
+  pure def bank_no_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, failed: t.failed + 1 }, follow: [] }
+  pure def bank_unsure_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The bank answers.")
+  pure def bank_unsure_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, unsure: t.unsure + 1 }, follow: [] }
+  pure def send_mail_guard(t: Row, i: TagIn, c: Ctx): bool = true
+  pure def send_mail_apply(t: Row, i: TagIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { ...t, mailed: t.mailed + 1, tag: i.tag },
+    follow: [CallOutside({ destination: "mail", request: { method: "POST", path: "/send", body: "" }, paths: mail_paths })],
+  }
+  pure def mail_out_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The mail answers.")
+  pure def mail_out_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, delivered: t.delivered + 1 }, follow: [] }
+  pure def mail_lost_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_effect_answer(c), "The mail answers.")
+  pure def mail_lost_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, lost: t.lost + 1 }, follow: [] }
+  pure def pay_guard(t: Row, i: TagIn, c: Ctx): bool = true
+  pure def pay_apply(t: Row, i: TagIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, paid: t.paid + 1, tag: i.tag }, follow: [] }
+  pure def shut_guard(t: Row, i: TagIn, c: Ctx): bool = true
+  pure def shut_apply(t: Row, i: TagIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, phase: Shut, tag: i.tag }, follow: [CancelTimer("soon")] }
+
+  val counts: bool = rule(every(job_record_rows, j => j.n >= 0), "A job never has less than nothing.")
+}
+
+module @NAME@ {
+  import temper.* from "./temper"
+  import job_record as job_record
+
+  pure val roles: List[str] = ["owner"]
+  pure val imports: List[ImportDecl] = [{ alias: "other", app: "@OTHER@", moves: [{ record: "Job", move: "hear" }] }]
+  pure val doors: List[DoorDecl] = [
+    DestinationDoor({
+      name: "bank", deadline: seconds(2), honours_keys: true, may_carry_personal_data: false, at_most_once: false,
+      reach: ReachEndpoint({ scheme: PlainHttp, host: "bank.example.com", port: 80, path_prefix: "/" }), middleware: None, keys: [],
+    }),
+    DestinationDoor({
+      name: "mail", deadline: seconds(2), honours_keys: false, may_carry_personal_data: false, at_most_once: true,
+      reach: ReachEndpoint({ scheme: PlainHttp, host: "mail.example.com", port: 80, path_prefix: "/" }), middleware: None, keys: [],
+    }),
+  ]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Job", moves: ["open", "add", "arm", "tell", "write", "ask_bank", "send_mail", "pay", "shut"] }), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ReadsOf({ record: "Job", fields: AllFields }), when: Always },
+    { decide: Permit, who: CallerApp, what: MovesOf({ record: "Job", moves: ["fire", "count", "hear", "told_it", "not_told", "bank_yes", "bank_no", "bank_unsure", "mail_out", "mail_lost"] }), when: Always },
+  ]
+}
+"#
+
+/// The automaton `name` at `version`. Each version after the first gives a job one more field.
+priv fn desk(name: str, other: str, version: u64) -> str {
+    let fields = std.text.join([" more_$k: int," for k in 2..version + 1], "")
+    let values = std.text.join([" more_$k: $k," for k in 2..version + 1], "")
+    let initial: str = if version == 1 { "" } else {
+        "  pure val initial: Row = { phase: Open, mark: \"\", tag: 0, to: \"\", n: 0, armed: 0, fired: 0, sent: 0, counted: 0, told: 0, untold: 0, heard: 0, asked: 0, answered: 0, failed: 0, unsure: 0, mailed: 0, delivered: 0, lost: 0, paid: 0,$values }\n"
+    }
+    DESK.replace("@FIELDS@", fields).replace("@VALUES@", values).replace("@INITIAL@", initial).replace("@NAME@", name).replace("@OTHER@", other)
+}
+
+test "the simulation's automaton is admitted, and so are its next versions" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let first = match move temper_admit.admit_quint(desk("desk_a", "desk_b", 1), 1, temper_admit.AdmitConfig.default()) { .Ok(a) => a, .Err(why) => { std.test.fail_msg(admit_error_text(why)); return } }
+        let second = match move temper_admit.admit_evolution(first.app, desk("desk_a", "desk_b", 2), 1, temper_admit.AdmitConfig.default()) { .Ok(a) => a, .Err(why) => { std.test.fail_msg(admit_error_text(why)); return } }
+        std.test.assert_eq("version", second.app.version, 2)
+        std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000} ms")
+    }
+}
