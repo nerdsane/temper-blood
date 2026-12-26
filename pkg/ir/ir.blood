@@ -293,7 +293,13 @@ pub enum ModuleForm { Pure, Calling(Vec<str>), Signing, Verifying }
 
 /// `source_hash` is the digest of the module's source, so one verified once stays verified.
 @derive(Eq, Hash, Show)
-pub struct ModuleDecl { pub name: str, pub source_hash: str, pub form: ModuleForm }
+pub struct ModuleDecl {
+    pub name: str,
+    pub source_hash: str,
+    pub form: ModuleForm,
+    pub input_ty: Option<FieldType> = .None,
+    pub answer_ty: Option<FieldType> = .None,
+}
 
 /// What the hash of a module that comes as source begins with. Any other is the hash of what was built.
 priv const FROM_SOURCE: str = "blood:"
