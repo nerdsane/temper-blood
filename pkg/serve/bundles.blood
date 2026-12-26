@@ -147,7 +147,10 @@ priv fn Engine.propose_bundle_once(mut e: Engine, app: str, ask: BundleAsk, call
     let i = e.load(app)?
     // What it does not bring again is what it had.
     let modules = bundle.modules.clone()
-    for m in modules_of(row) { if !modules.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
+    for m in modules_of(row) {
+        let keeps = source.contains("\"@${m.file}\"") || source.contains("\"${temper_admit.module_sha256(m.source)}\"")
+        if !modules.any({ s => s.file == m.file }) && keeps { modules.push(m.clone()) }
+    }
     Proposal { modules, old: .Some(e.loaded[i].admitted.app.clone()), base: row.version, ..p }
 }
 

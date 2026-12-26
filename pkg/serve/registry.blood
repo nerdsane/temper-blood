@@ -296,7 +296,10 @@ pub fn Engine.propose_next(mut e: Engine, name: str, base: u64, source: str, cal
         if e.kept_from(i, [.AppPropose, .AppDeploy], caller)? is .Some(refused) { return .Err(refused) }
         let .Some(row) = e.stores.find(name)? else { return .Err(no_automaton(name)) }
         let modules = sent.clone()
-        for m in modules_of(row) { if !sent.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
+        for m in modules_of(row) {
+            let keeps = source.contains("\"@${m.file}\"") || source.contains("\"${temper_admit.module_sha256(m.source)}\"")
+            if !sent.any({ s => s.file == m.file }) && keeps { modules.push(m.clone()) }
+        }
         .Ok(Proposal { modules, sent: sent.clone(), old: .Some(e.loaded[i].admitted.app.clone()), base, by: caller.clone(), ..e.propose(source, [], row.tenant) })
     } catch { Turned { answer } => .Err(answer), why => .Err(e.answer_for(name, why)) }
 }

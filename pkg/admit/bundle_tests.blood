@@ -26,6 +26,18 @@ test "an app is bound to the source of its modules, not to their names" {
     }
 }
 
+test "a bundled module matches a 64-hex SHA-256 source_hash and refuses mismatched bytes" {
+    provide { std.sys.Host } {
+        let sha = module_sha256(COUNT)
+        let source = changed(fixture("watchloop")?, "source_hash: \"a7c91e04b51288f0\"", "source_hash: \"$sha\"")
+        let .Ok(admitted) = with_sources(source, [("door_auth.blood", COUNT)]) else { std.test.fail_msg("refused valid sha256 module"); return }
+        let .Some(decl) = admitted.app.modules.find({ m => m.name == "door_auth" }) else { std.test.fail_msg("no module"); return }
+        assert decl.source_hash == temper_ir.module_hash(COUNT)
+        let .Err(.Modules(why)) = with_sources(source, [("door_auth.blood", "$COUNT\n")]) else { std.test.fail_msg("accepted tampered sha256 module"); return }
+        assert why.any({ w => w.contains("no module of the automaton names `door_auth.blood`") })
+    }
+}
+
 test "a module's source that does not fit its app is refused, and says which" {
     provide { std.sys.Host } {
         let named = with_file("door_auth.blood")?

@@ -24,19 +24,38 @@ pub fn source_file(decl: temper_ir.ModuleDecl) -> Option<str> {
     .Some(decl.source_hash[1..decl.source_hash.len()].clone())
 }
 
-/// Put the hash of its source in the place of each module's file name, and say what does not fit: a name with
-/// no source, a source that nobody names, and a file name that is none.
+/// Whether `text` is a 64-character lowercase SHA-256 hex digest, as a bundle packer writes in place of `@<name>.blood`.
+priv fn is_sha256_hex(text: str) -> bool {
+    text.len() == 64 && std.bytes.of_str(text).all { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+}
+
+/// The lowercase SHA-256 hex digest of a module's source bytes.
+pub fn module_sha256(source: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(source)))
+}
+
+/// Put the hash of its source in the place of each module's file name (or its SHA-256 digest), and say what does not
+/// fit: a name with no source, a source that nobody names, and a file name that is none.
 priv fn bind_modules(mut app: temper_ir.AppIr, modules: Vec<ModuleSource>) -> Vec<str> {
     let wrong: Vec<str> = []
     let named: Vec<str> = []
     for i in 0..app.modules.len() {
-        let .Some(file) = source_file(app.modules[i]) else { continue }
-        named.push(file.clone())
-        if !is_module_file(file) { wrong.push("the module `${app.modules[i].name}` names `$file`, which should be a plain name and `$ENDING`"); continue }
-        if modules.find({ m => m.file == file }) is .Some(found) {
-            app.modules[i].source_hash = temper_ir.module_hash(found.source)
-        } else {
-            wrong.push("the module `${app.modules[i].name}` names `$file`, whose source did not come with the automaton")
+        if source_file(app.modules[i]) is .Some(file) {
+            named.push(file.clone())
+            if !is_module_file(file) { wrong.push("the module `${app.modules[i].name}` names `$file`, which should be a plain name and `$ENDING`"); continue }
+            if modules.find({ m => m.file == file }) is .Some(found) {
+                app.modules[i].source_hash = temper_ir.module_hash(found.source)
+            } else {
+                wrong.push("the module `${app.modules[i].name}` names `$file`, whose source did not come with the automaton")
+            }
+            continue
+        }
+        if is_sha256_hex(app.modules[i].source_hash) {
+            let want = app.modules[i].source_hash.clone()
+            if modules.find({ m => module_sha256(m.source) == want }) is .Some(found) {
+                named.push(found.file.clone())
+                app.modules[i].source_hash = temper_ir.module_hash(found.source)
+            }
         }
     }
     for i in 0..modules.len() {

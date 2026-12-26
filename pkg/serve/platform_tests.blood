@@ -203,6 +203,32 @@ test "a bundle is one file or many in frames, and its hash is of every byte" {
     }
 }
 
+test "a bundle whose spec names modules by SHA-256 admits and carries them into the next version" {
+    let mod_src = "namespace module\npub fn call(envelope: str) -> str { envelope }\n"
+    let sha = temper_admit.module_sha256(mod_src)
+    let raw = provide { std.sys.Host } { fixture("watchloop")? }
+    let v1_spec = raw.replace("source_hash: \"a7c91e04b51288f0\"", "source_hash: \"$sha\"").replace("HasRole(\"owner\")", "CallerPerson")
+    let v2_spec = "$v1_spec\n"
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = Engine.open("a", .Files { dir: SQL_DIR.clone() }, sealed_edges())?
+        defer Engine.close(move e)
+        let tenant = member(ask_run(mut e, 200, "", "POST /tenants", runners_word(), "{\"name\":\"sha\"}").body, "tenant")
+        let _ = ask_run(mut e, 200, "", "POST /tenants/$tenant/issuers", runners_word(), bind_body("sha", ",\"signs_people_in\":true,\"manages_apps\":true"))
+        let ada = tenants_word("sha", "ada")
+        let app = member(ask_run(mut e, 200, "", "POST /apps", with_key(ada, "make"), "{\"readable_name\":\"Watch\"}").body, "app")
+        let b1 = "${v1_spec.len()} app.qnt\n$v1_spec\n${mod_src.len()} modules/door_auth.blood\n$mod_src\n"
+        let d1 = bundle_digest(bytes(b1))
+        let first = ask_run(mut e, 200, "", "POST /apps/$app/bundles", "${with_key(ada, "v1")}\r\nx-temper-claimed-bundle: $d1", b1)
+        assert has(first.body, ["\"bundle\":\"$d1\"", "\"nodes_confirmed\":true"])
+        // v2 carries forward the unchanged SHA-256 module without resending modules/door_auth.blood.
+        let b2 = "64 parent\n$d1\n${v2_spec.len()} app.qnt\n$v2_spec\n"
+        let d2 = bundle_digest(bytes(b2))
+        let second = ask_run(mut e, 200, "", "POST /apps/$app/bundles", with_key(ada, "v2"), b2)
+        assert has(second.body, ["\"bundle\":\"$d2\"", "\"nodes_confirmed\":true"])
+    }
+}
+
 // ---- Files that a page sends
 
 /// Whether a page of `origin` that asks first may send a file to `at`.
