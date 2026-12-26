@@ -1,0 +1,178 @@
+/// The JSON form of an automaton's `$sheet`: its readable lines together with the structured transitions,
+/// follow-ons, timers and policy table that callers use to describe an app.
+namespace temper_serve
+
+priv fn sheet_json(its: temper_admit.AdmittedApp, text: str, proved_with_solver: bool) -> str {
+    let app = its.app
+    let lines = sheet_lines(app, text)
+    object([
+        ("lines", std.json.encode(lines)),
+        ("transitions", array(sheet_transitions(app))),
+        ("follow_ons", array(sheet_follow_ons(app))),
+        ("timers", array(sheet_timers(app))),
+        ("moved_by", "[]"),
+        ("receipt", proof_receipt(its, proved_with_solver)),
+    ])
+}
+
+/// The sheet's readable lines, with the structured status meanings and "Who may make each move" table
+/// appended so description builders can read both the state diagrams and the policy rows.
+priv fn sheet_lines(app: temper_ir.AppIr, text: str) -> Vec<str> {
+    let out = text.lines()
+    for r in app.records {
+        let rows: Vec<str> = []
+        for mark in r.marks {
+            if mark is .StatusSays { status, says } {
+                let s = says.replace("|", "/").replace("\n", " ").replace("\r", " ")
+                rows.push("| $status | no | $s |")
+            }
+        }
+        if !rows.is_empty() {
+            out.push("## State diagram of ${r.name}, by ${r.status_field}")
+            for row in rows { out.push(row.clone()) }
+        }
+    }
+    out.push("## Who may make each move")
+    out.push("| action | principal | from | decision |")
+    out.push("| --- | --- | --- | --- |")
+    for stmt in app.statements {
+        let .MovesOf { record, moves } = stmt.what else { continue }
+        let .Some(r) = app.find_record(record) else { continue }
+        let who = sheet_principal(stmt.who)
+        let decision = if stmt.decide is .Permit { "permit" } else { "forbid" }
+        for move_name in moves {
+            let .Some(mv) = r.find_move(move_name) else { continue }
+            let action = mv.wire()
+            if mv.from.starts() { out.push("| $action | $who | absent | $decision |") }
+            for st in mv.from.statuses() { out.push("| $action | $who | $st | $decision |") }
+        }
+    }
+    out
+}
+
+priv fn sheet_principal(who: temper_ir.Who) -> str {
+    match who {
+        .HasRole(role) => "role $role",
+        .InGroup(group) => "group $group",
+        .CallerPerson => "any person, guests included",
+        .CallerAgent => "any agent acting for a person",
+        .CallerAgentOfKind(kind) => "an agent of kind $kind",
+        .CallerApp => "any app, this one included",
+        .CallerPlatform => "platform",
+        .CallerHook => "hook",
+        .CallerAnonymous => "anyone",
+    }
+}
+
+priv fn sheet_transitions(app: temper_ir.AppIr) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.records {
+        let init: str = if r.initial_row is .Some(row) { row.status.clone() } else { "" }
+        for mv in r.moves {
+            let action = mv.wire()
+            match mv.from {
+                .FirstMove | .Imported => out.push(edge_json(r.name, .None, action, target_status(app, mv, ""))),
+                .Opening(_) => out.push(edge_json(r.name, .None, action, target_status(app, mv, init))),
+                .Statuses(_) => {},
+            }
+            for st in mv.from.statuses() {
+                out.push(edge_json(r.name, .Some(st.clone()), action, target_status(app, mv, st)))
+            }
+        }
+    }
+    out
+}
+
+priv fn edge_json(record: str, from: Option<str>, action: str, to: Option<str>) -> str {
+    object([
+        ("record", quoted(record)),
+        ("from", opt_quoted(from)),
+        ("action", quoted(action)),
+        ("to", opt_quoted(to)),
+    ])
+}
+
+priv fn opt_quoted(value: Option<str>) -> str {
+    match value { .Some(s) => quoted(s), .None => "null" }
+}
+
+priv fn target_status(app: temper_ir.AppIr, mv: temper_ir.MoveIr, was: str) -> Option<str> {
+    let .Some(id) = mv.next_status else { return if was.is_empty() { .None } else { .Some(was.clone()) } }
+    if app.exprs.node(id) is .Lit(.VStatus(s)) { .Some(s.clone()) } else { .None }
+}
+
+priv fn sheet_follow_ons(app: temper_ir.AppIr) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.records {
+        for mv in r.moves {
+            if mv.follow.is_empty() { continue }
+            let items: Vec<str> = []
+            collect_follows(mv.follow, mut items)
+            if !items.is_empty() {
+                out.push(object([
+                    ("record", quoted(r.name)),
+                    ("action", quoted(mv.wire())),
+                    ("follow_ons", array(items)),
+                ]))
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_follows(follows: Vec<temper_ir.FollowOn>, mut out: Vec<str>) {
+    for f in follows {
+        match f {
+            .Intent { move_name, .. } => out.push(object([("kind", "\"intent\""), ("asks", quoted(move_name))])),
+            .ArmTimer { timer_name, .. } => out.push(object([("kind", "\"arm_timer\""), ("asks", quoted(timer_name))])),
+            .CancelTimer { .. } => {},
+            .SendToRecord { target_record, move_name, paths, if_missing, .. } => out.push(follow_with_paths(
+                if if_missing { "make" } else { "message" },
+                move_name,
+                .Some(target_record.clone()),
+                paths,
+            )),
+            .SendToApp { target_record, move_name, paths, .. } => out.push(follow_with_paths("message", move_name, .Some(target_record.clone()), paths)),
+            .CallOutside { destination, paths, .. } => out.push(follow_with_paths("outside_call", destination, .None, paths)),
+            .RunModule { mod_name, paths, .. } => out.push(follow_with_paths("module", mod_name, .None, paths)),
+            .If { then_f, else_f, .. } => {
+                collect_follows(then_f, mut out)
+                collect_follows(else_f, mut out)
+            },
+        }
+    }
+}
+
+priv fn follow_with_paths(kind: str, asks: str, record: Option<str>, paths: temper_ir.EffectPaths) -> str {
+    let members: Vec<(str, str)> = [("kind", quoted(kind)), ("asks", quoted(asks))]
+    if record is .Some(r) { members.push(("record", quoted(r))) }
+    members.push(("applied", std.json.encode(paths.applied)))
+    members.push(("failed", std.json.encode(paths.failed)))
+    members.push(("unknown", std.json.encode(paths.unknown)))
+    members.push(("refused", std.json.encode(paths.refused)))
+    object(members)
+}
+
+priv fn sheet_timers(app: temper_ir.AppIr) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.records {
+        for st in r.status_timers {
+            out.push(object([
+                ("record", quoted(r.name)),
+                ("name", quoted(st.name)),
+                ("status", quoted(st.while_in)),
+                ("fires", quoted(st.fires)),
+                ("after_ms", "${st.after_ms}"),
+            ]))
+        }
+        for td in r.timers {
+            out.push(object([
+                ("record", quoted(r.name)),
+                ("name", quoted(td.name)),
+                ("fires", quoted(td.fires)),
+                ("after_ms", "0"),
+            ]))
+        }
+    }
+    out
+}

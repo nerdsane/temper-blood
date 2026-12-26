@@ -36,7 +36,8 @@ pub enum GrantDone { At { position: u64 }, NotDeclared, HeldAlready, NotHeld, Ov
 /// every role that may deploy the automaton.
 priv fn given_by(app: temper_ir.AppIr, kind: GrantKind, value: str) -> Option<Holding> {
     match kind {
-        .Role | .Approver => if app.roles.contains(value) { .Some(Holding { roles: [value.clone()], groups: [] }) } else { .None },
+        .Role => if app.roles.contains(value) { .Some(Holding { roles: [value.clone()], groups: [] }) } else { .None },
+        .Approver => if value == "true" || value.is_empty() { .Some(Holding { roles: [], groups: [] }) } else if app.roles.contains(value) { .Some(Holding { roles: [value.clone()], groups: [] }) } else { .None },
         .Group | .Class => if app.groups.contains(value) { .Some(Holding { roles: [], groups: [value.clone()] }) } else { .None },
         .Ownership => {
             let roles = owner_roles(app)

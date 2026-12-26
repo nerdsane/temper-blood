@@ -248,7 +248,7 @@ pub fn Engine.sheet(mut e: Engine, app: str, lines: bool = false) -> Answer need
     let text = temper_admit.format_admit_sheet(its)
     let bundle: str = e.loaded[i].digest.clone()
     if !lines { return Answer { status: 200, body: text, plain: true, bundle } }
-    Answer { status: 200, body: object([("lines", std.json.encode(text.lines())), ("receipt", proof_receipt(its, e.edges.prover.is_some()))]), bundle }
+    Answer { status: 200, body: sheet_json(its, text, e.edges.prover.is_some()), bundle }
 }
 
 /// The OpenAPI document of an automaton.

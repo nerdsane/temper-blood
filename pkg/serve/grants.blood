@@ -43,6 +43,12 @@ priv fn grant_in(body: Vec<u8>, caller: Caller, of_tenant: bool) -> Result<tempe
             continue
         }
         if name == "issuer" && member.value.is_null() { continue }
+        if name == "approver" && member.value.as_bool() is .Some(flag) {
+            if !flag || kind.is_some() { return .Err(bad) }
+            kind = .Some(.Approver)
+            value = "true"
+            continue
+        }
         let .Some(said) = member.value.as_str() else { return .Err(bad) }
         if said.len() > ID_MAX || std.bytes.of_str(said).contains(0) { return .Err(bad) }
         if name == "subject" { subject = said; continue }
