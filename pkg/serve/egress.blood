@@ -1,0 +1,211 @@
+/// The calls that a module makes while it runs, for one that is declared to call destinations.
+///
+/// The module runs in another process, which has no key and no way out of its own. This side listens for it at an
+/// address of this machine that is there for as long as that one run, under a nonce that no other run has. What the
+/// module asks for is made here, through the door of the destination it names: the door's own keys are taken, its
+/// middleware signs with them in a run of its own, and only what the door answered goes back, without any key it
+/// repeats. A destination that the module is not declared for has no way here, so it is refused.
+namespace temper_serve
+
+priv const RUN_ENDED: u64 = 1
+priv const ASKED: u64 = 2
+
+/// How long the module's runner has for sending one request. It is on this machine, and sends it at once.
+priv const HEARING_ASK_MS: u64 = 5_000
+
+/// What a module's own run came to, and what whoever runs this node should hear of its calls.
+priv struct CallingRun { made: Result<temper_modules.PureOutcome, temper_modules.ModuleError>, troubles: Vec<str> }
+
+/// Run a module that calls destinations, and make its calls until it ends.
+priv fn run_with_calls(runner: temper_modules.RunnerConfig, run: ModuleRun, until_ms: u64) -> CallingRun needs { Abroad, std.tasks.Tasks } {
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(32) catch { e => return no_bridge(run, "it has no random bytes: $e") })
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{}) catch { std.sys.IoError { .. } => return no_bridge(run) }
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return no_bridge(run) }
+    defer close_poller(mut poller)
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: ASKED }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.local_port(listener)?
+    } catch { std.sys.IoError { .. } => return no_bridge(run) }
+    let ended = poller.waker(std.sys.Token { raw: RUN_ENDED }) catch { std.sys.IoError { .. } => return no_bridge(run) }
+    defer std.sys.Waker.release(move ended)
+
+    let bridge = temper_modules.EgressBridge { url: "http://127.0.0.1:$port/", nonce: nonce.clone() }
+    scope {
+        let module = fork {
+            let made = try temper_modules.run_calling(within(runner, left_ms(until_ms), run.calls_ms()), run.decl, run.effect.inputs, bridge)
+            ended.wake()
+            made
+        }
+        let troubles = make_calls(runner, run, nonce, listener, mut poller, until_ms)
+        CallingRun { made: std.tasks.Task.join_ok(move module), troubles }
+    }
+}
+
+priv fn no_bridge(run: ModuleRun, why: str = "nothing here is free to listen at") -> CallingRun {
+    CallingRun { made: .Err(.ExecutionFailed { module: run.decl.name.clone(), why: "this node can't listen for its calls: $why" }), troubles: [] }
+}
+
+/// Make each call that comes with the nonce, one after another, until the run ends. A module waits for each.
+priv fn make_calls(
+    runner: temper_modules.RunnerConfig, run: ModuleRun, nonce: str, listener: std.os.Fd, mut poller: std.sys.Poller, until_ms: u64,
+) -> Vec<str> needs { Abroad } {
+    let troubles: Vec<str> = []
+    let made: u64 = 0
+    loop {
+        let events: Vec<std.sys.PollEvent> = []
+        // With nobody to make its calls, the module's time runs out.
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None) catch { std.sys.IoError { .. } => return troubles }
+        if events.any({ e => e.token.raw == RUN_ENDED }) { return troubles }
+        loop {
+            let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
+            defer std.sys.Net.close_quiet(move fd)
+            let answer = match hear_ask(fd, nonce) {
+                .Ok(body) => {
+                    made += 1
+                    let (reply, trouble) = call_for(runner, run, body, made, until_ms)
+                    if trouble is .Some(why) { troubles.push(why) }
+                    Answer { status: 200, body: reply }
+                },
+                .Err(turned) => turned,
+            }
+            send_answer(fd, answer)
+        }
+    }
+}
+
+/// The body of the one request on this connection, if it is this run's module that sends it.
+priv fn hear_ask(fd: std.os.Fd, nonce: str) -> Result<Vec<u8>, Answer> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let ends_ms = elapsed_ms() + HEARING_ASK_MS
+    let late = Answer.refuse(408, "the request did not come")
+    let heard = std.bytes.Bytes.new()
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return .Err(late) }
+    loop {
+        match parse_request(heard.view_of(), .Some(FILE_MAX)) {
+            .Partial => {},
+            .Bad { answer } => return .Err(answer),
+            .Whole { request, .. } => {
+                let known = request.header("Authorization") is .Some(said) && std.crypto.ct_eq(std.bytes.of_str(said), std.bytes.of_str("Bearer $nonce"))
+                if !known || request.method != "POST" { return .Err(Answer.refuse(403, "this is for the module of one run")) }
+                return .Ok(request.body)
+            },
+        }
+        let n = std.sys.Net.recv_upto(fd, mut heard, 65_536) catch { e => {
+            if !would_block(e) || !is_ready(fd, .Readable, ends_ms) { return .Err(late) }
+            continue
+        } }
+        if n == 0 { return .Err(late) }
+    }
+}
+
+priv fn send_answer(fd: std.os.Fd, answer: Answer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let ends_ms = elapsed_ms() + HEARING_ASK_MS
+    let out = std.bytes.Bytes.new()
+    write_response(mut out, answer, false)
+    let sent: u64 = 0
+    while sent < out.len() {
+        sent += std.sys.Net.send_from(fd, out, sent) catch { e => {
+            if !would_block(e) || !is_ready(fd, .Writable, ends_ms) { return }
+            continue
+        } }
+    }
+}
+
+/// Wait until `fd` is ready, and say whether it was in time.
+priv fn is_ready(fd: std.os.Fd, want: std.sys.InterestFlag, ends_ms: u64) -> bool needs { std.sys.Clock, std.sys.Poll } {
+    let left = left_ms(ends_ms)
+    if left == 0 { return false }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer close_poller(mut poller)
+    let events: Vec<std.sys.PollEvent> = []
+    let woke = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: ASKED }, std.sys.Interest.of(want))?
+        std.sys.Poll.wait(mut poller, mut events, .Some(left * 1_000_000))?
+    }
+    woke is .Ok(n) && n > 0
+}
+
+// ---- One call
+
+/// Make one call of a module, the `nth` of its run, and say in JSON what came of it. The second is for whoever runs this
+/// node: it names no key's value.
+priv fn call_for(runner: temper_modules.RunnerConfig, run: ModuleRun, body: Vec<u8>, nth: u64, until_ms: u64) -> (str, Option<str>) needs { Abroad } {
+    let .Some((name, ask)) = module_ask(body) else { return ("\"Refused\"", .Some(run.said("it asked for a call that does not read as one"))) }
+    let through = "its call to `$name`"
+    let .Some(found) = run.reach.find({ r => r.name == name }) else { return ("\"Refused\"", .Some(run.said("it asked for a call to `$name`, which it is not declared for"))) }
+    let way = match found.way { .Ok(way) => way.clone(), .Err(CannotCall { why }) => return ("\"Refused\"", .Some(run.said("$through: $why"))) }
+    let call = way.request(ask, "${effect_name(run.app, run.effect)}/$nth") catch { CannotCall { why } => return ("\"Refused\"", .Some(run.said("$through: $why"))) }
+    let ends_ms = std.num.min(until_ms, elapsed_ms() + call.deadline_ms)
+    let (request, end_ms) = signed_request(runner, call, ends_ms) catch { Unsigned { why, .. } => return ("\"Refused\"", .Some(run.said("$through: $why"))) }
+    match move (try send_through(call, request, end_ms)) {
+        .Ok(answer) => match without_keys(answer, call, request) {
+            .Some(clean) => (clean, .None),
+            .None => ("\"Unknown\"", .Some(run.said("$through: its answer repeats a key, so the module was not given it"))),
+        },
+        .Err(.TooLarge { status, bytes, .. }) => ("{\"TooLarge\":{\"status\":$status,\"bytes\":$bytes}}", .None),
+        .Err(e) => (if e.may_have_happened() { "\"Unknown\"" } else { "{\"Failed\":0}" }, .Some(run.said("$through: $e"))),
+    }
+}
+
+priv fn ModuleRun.said(r: ModuleRun, what: str) -> str { "${effect_name(r.app, r.effect)}: the module `${r.decl.name}`: $what" }
+
+/// What a module asks for, and of which destination.
+priv fn module_ask(body: Vec<u8>) -> Option<(str, DoorAsk)> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let n = doc.root()
+    let ask = DoorAsk { verb: n.get("method")?.as_str()?, path: under_a_door(n.get("path")?.as_str()?), body: temper_modules.body_bytes("", .Some(n.get("body")?.as_str()?))? }
+    if !is_method(ask.verb) { return .None }
+    let all = n.get("headers")?
+    let pairs = all.elems()
+    while pairs.next(all) is .Some(pair) { ask.headers.push(temper_modules.Header { name: pair.at(0)?.as_str()?, value: pair.at(1)?.as_str()? }) }
+    .Some((n.get("destination")?.as_str()?, ask))
+}
+
+/// A path as a module gives it, which goes on from the door's own: nothing, a query, or more of the path with a slash
+/// before it or not.
+priv fn under_a_door(path: str) -> str { if path.is_empty() || path.starts_with("?") || path.starts_with("/") { path.clone() } else { "/$path" } }
+
+/// The shortest word that a signer took out of a key, and that is kept from a module.
+priv const SECRET_WORD_LEN: u64 = 8
+
+/// A door's answer in JSON with the name of a key wherever it repeated one, or `.None` if it still has one in it. A key
+/// may be a whole sign-in of which the signer sent one part, so what it sent of a key is kept back too.
+priv fn without_keys(answer: temper_remote.HttpResponse, call: Outbound, request: temper_modules.WireRequest) -> Option<str> {
+    let secrets: Vec<(str, str)> = []
+    for name in call.keys.keys_view() { if call.keys.lookup(name) is .Some(key) && !key.is_empty() { secrets.push((name.clone(), key)) } }
+    let whole = secrets.len()
+    for h in request.headers {
+        for word in h.value.split(" ") {
+            if word.len() < SECRET_WORD_LEN || call.request.headers.any({ own => own.value.contains(word) }) { continue }
+            for i in 0..whole { if secrets[i].1 != word && secrets[i].1.contains(word) { secrets.push((secrets[i].0.clone(), word.clone())) } }
+        }
+    }
+    let parts: Map<str, str> = Map.new()
+    for i in 0..secrets.len() { parts.insert("$i", secrets[i].1.clone()) }
+
+    let headers: Vec<str> = []
+    for h in answer.headers {
+        let (name, value) = (named(h.name, secrets), named(h.value, secrets))
+        if temper_modules.holds_key(value, parts) { return .None }
+        headers.push("[${std.json.encode(name)},${std.json.encode(value)}]")
+    }
+    let (text, base64) = temper_modules.body_parts(answer.body)
+    let body = if base64 is .Some(bytes) {
+        // What is not text can't have a word put in it.
+        if temper_modules.holds_key(std.text.from_utf8_lossy(answer.body), parts) { return .None }
+        bytes
+    } else {
+        let kept = named(text, secrets)
+        if temper_modules.holds_key(kept, parts) { return .None }
+        std.enc.base64_str(std.bytes.of_str(kept), .Standard)
+    }
+    .Some("{\"Answered\":{\"status\":${answer.status},\"headers\":[${std.text.join(headers, ",")}],\"body\":\"$body\"}}")
+}
+
+/// `text` with each secret's name in its place.
+priv fn named(text: str, secrets: Vec<(str, str)>) -> str {
+    let out: str = text.clone()
+    for (name, secret) in secrets { out = out.replace(secret, name) }
+    out
+}

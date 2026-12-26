@@ -49,7 +49,8 @@ pub enum HttpError {
     Timeout { host: str, sent: bool },
     /// The connection broke or ended before the answer did.
     Cut { host: str, reason: str, sent: bool },
-    TooLarge { host: str, limit: u64 },
+    /// It answered with this status, and with at least this many bytes.
+    TooLarge { host: str, limit: u64, status: u64, bytes: u64 },
     BadResponse { host: str, reason: str },
 }
 
@@ -435,7 +436,7 @@ priv fn Reply.step(mut r: Reply) -> bool fails { HttpError } {
         .ChunkSize => {
             let .Some(line) = r.line()? else { return false }
             let size = chunk_size(line) ?? { fail r.bad("a chunk has no size") }
-            if size > r.limit - r.body.len() { fail .TooLarge { host: r.host.clone(), limit: r.limit } }
+            if size > r.limit - r.body.len() { fail r.too_large(std.u64.saturating_add(r.body.len(), size)) }
             r.part = if size == 0 { .Trailer } else { .Chunk { left: size } }
             true
         }
@@ -462,10 +463,12 @@ priv fn Reply.step(mut r: Reply) -> bool fails { HttpError } {
 
 priv fn Reply.bad(r: Reply, reason: str) -> HttpError { .BadResponse { host: r.host.clone(), reason: reason.clone() } }
 
+priv fn Reply.too_large(r: Reply, bytes: u64) -> HttpError { .TooLarge { host: r.host.clone(), limit: r.limit, status: r.status, bytes } }
+
 /// Move up to `most` bytes to the body, and say how many there were.
 priv fn Reply.keep(mut r: Reply, most: u64) -> u64 fails { HttpError } {
     let n = std.num.min(most, r.got.len() - r.at)
-    if n > r.limit - r.body.len() { fail .TooLarge { host: r.host.clone(), limit: r.limit } }
+    if n > r.limit - r.body.len() { fail r.too_large(r.body.len() + n) }
     r.body.push_bytes(r.got.view_range(r.at, r.at + n))
     r.at += n
     n
@@ -524,7 +527,7 @@ priv fn Reply.read_head(mut r: Reply, head: str) fails { HttpError } {
     if r.no_body || r.status == 204 || r.status == 304 { r.part = .Whole; return }
     if chunked { r.part = .ChunkSize; return }
     let .Some(n) = length else { r.part = .ToEnd; return }
-    if n > r.limit { fail .TooLarge { host: r.host.clone(), limit: r.limit } }
+    if n > r.limit { fail r.too_large(n) }
     r.part = .Body { left: n }
 }
 

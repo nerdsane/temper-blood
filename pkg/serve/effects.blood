@@ -45,6 +45,16 @@ priv fn call_hold_ms(app: temper_ir.AppIr) -> u64 {
     slowest + CLAIM_MARGIN_MS
 }
 
+/// How long a claim on the automaton's modules lasts: as long as the one that waits for the slowest doors may take.
+priv fn run_hold_ms(app: temper_ir.AppIr) -> u64 {
+    let slowest: u64 = 0
+    for m in app.modules {
+        let .Calling(destinations) = m.form else { continue }
+        for name in destinations { if find_door(app, name) is .Some(d) { slowest = std.num.max(slowest, d.deadline_ms) } }
+    }
+    MODULE_MS + slowest + CLAIM_MARGIN_MS
+}
+
 // ---- Doors
 
 /// Where this node's doors lead, and the keys it holds for them. A key's value goes into a request
@@ -134,52 +144,101 @@ pub struct Outbound {
 pub struct Signer { pub decl: temper_ir.ModuleDecl, pub params: Map<str, str> }
 
 /// A module to run for an effect of the automaton `app`.
-pub struct ModuleRun { pub app: str, pub effect: temper_sqldb.Effect, pub decl: temper_ir.ModuleDecl }
+pub struct ModuleRun {
+    pub app: str,
+    pub effect: temper_sqldb.Effect,
+    pub decl: temper_ir.ModuleDecl,
+    /// The doors it may ask for, which are those its declaration names, each as this node can call it. The keys in them
+    /// stay on this side of its calls.
+    pub reach: Vec<WayTo> = [],
+}
+
+/// A destination by its name, and the way there, or why there is none.
+pub struct WayTo { pub name: str, pub way: Result<Way, CannotCall> }
+
+/// How much longer than a module that calls nobody this run may take: as long as its slowest door.
+fn ModuleRun.calls_ms(r: ModuleRun) -> u64 {
+    let slowest: u64 = 0
+    for one in r.reach { if one.way is .Ok(way) { slowest = std.num.max(slowest, way.deadline_ms) } }
+    slowest
+}
 
 /// Why a call can't be made at all.
 @derive(Eq, Show)
 pub struct CannotCall { pub why: str }
 
-/// The request that an effect makes through its door. `overrides` is of `Edges`, and `vault` has the automaton's keys.
-pub fn outbound(app: temper_ir.AppIr, overrides: Map<str, Origin>, vault: Map<str, str>, effect: temper_sqldb.Effect) -> Outbound fails { CannotCall } {
-    let name = effect.target
-    let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the automaton has no door `$name`" } }
-    let origin = if overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
-    let ask = read_ask(effect.inputs)?
-    let prefix = without_slash(door.path_prefix)
-    let path = "$prefix${ask.path}"
-    if !stays_under(path, prefix) { fail CannotCall { why: "the request's path is not one a door may be given" } }
+/// A door of an automaton as this node calls it, with the keys it may have. So it has no `Show`.
+pub struct Way {
+    priv app: str,
+    priv effect: temper_sqldb.Effect,
+    priv origin: Origin,
+    priv prefix: str,
+    priv honours_keys: bool,
+    priv keys: Map<str, str>,
+    priv signer: Option<Signer>,
+    priv deadline_ms: u64,
+}
 
-    // A signature may cover the host, so whoever signs is told it.
-    let usual: u16 = if origin.scheme == "https" { 443 } else { 80 }
-    let headers: Vec<temper_modules.Header> = [
-        temper_modules.Header { name: "Host", value: if origin.port == usual { origin.host.clone() } else { "${origin.host}:${origin.port}" } },
-        temper_modules.Header { name: "Accept", value: "application/json" },
-    ]
-    if door.honours_keys {
-        // The same for every sending of this effect, and safe in a header whatever the record's id is.
-        let hash = std.hash.blake3(std.bytes.of_str(effect_name(app.name, effect)))
-        headers.push(temper_modules.Header { name: "Idempotency-Key", value: std.enc.hex_str(hash[0..16]) })
-    }
-    if !ask.body.is_empty() { headers.push(temper_modules.Header { name: "Content-Type", value: "application/json" }) }
+/// The way through the door `name`, for an effect of `app`. `overrides` is of `Edges`, and `vault` has the automaton's
+/// keys.
+priv fn way_through(app: temper_ir.AppIr, overrides: Map<str, Origin>, vault: Map<str, str>, effect: temper_sqldb.Effect, name: str) -> Way fails { CannotCall } {
+    let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the automaton has no door `$name`" } }
     let keys = keys_for(vault, door.keys) catch { NoSuchKey { key } => fail CannotCall { why: "the door `$name` needs the key `$key`, which this node does not have" } }
     let signer: Option<Signer> = .None
     if door.middleware is .Some(by) {
         let .Some(decl) = find_module(app, by) else { fail CannotCall { why: "the automaton has no module `$by`" } }
         signer = .Some(Signer { decl, params: params_map(door.params) })
-    } else {
-        for key in door.keys { headers.push(temper_modules.Header { name: key_header(key), value: keys.lookup(key) ?? "" }) }
     }
-    Outbound {
+    Way {
         app: app.name.clone(),
         effect: effect.clone(),
-        site: "${origin.scheme}://${origin.host}:${origin.port}",
-        prefix,
-        request: temper_modules.WireRequest { method: ask.verb, path, headers, body: ask.body },
+        origin: if overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() },
+        prefix: without_slash(door.path_prefix),
+        honours_keys: door.honours_keys,
         keys,
         signer,
         deadline_ms: door.deadline_ms,
     }
+}
+
+/// The request that asks `ask` this way. `once` names the asking, the same however often it is sent.
+fn Way.request(w: Way, ask: DoorAsk, once: str) -> Outbound fails { CannotCall } {
+    let path = "${w.prefix}${ask.path}"
+    if !stays_under(path, w.prefix) { fail CannotCall { why: "the request's path is not one a door may be given" } }
+    // A signature may cover the host, so whoever signs is told it.
+    let usual: u16 = if w.origin.scheme == "https" { 443 } else { 80 }
+    let headers: Vec<temper_modules.Header> = [temper_modules.Header { name: "Host", value: if w.origin.port == usual { w.origin.host.clone() } else { "${w.origin.host}:${w.origin.port}" } }]
+    // The host is the door's, and the connection and its framing are this server's.
+    headers.append_cloned([h.clone() for h in ask.headers if !["Host", "Connection", "Content-Length", "Transfer-Encoding"].any({ own => is_header(h.name, own) })])
+    if w.honours_keys {
+        // Safe in a header whatever the record's id is.
+        let hash = std.hash.blake3(std.bytes.of_str(once))
+        headers.push(temper_modules.Header { name: "Idempotency-Key", value: std.enc.hex_str(hash[0..16]) })
+    }
+    if w.signer.is_none() { for key in w.keys.keys_view() { headers.push(temper_modules.Header { name: key_header(key), value: w.keys.lookup(key) ?? "" }) } }
+    let (body, body_base64) = temper_modules.body_parts(ask.body)
+    Outbound {
+        app: w.app.clone(),
+        effect: w.effect.clone(),
+        site: "${w.origin.scheme}://${w.origin.host}:${w.origin.port}",
+        prefix: w.prefix.clone(),
+        request: temper_modules.WireRequest { method: ask.verb.clone(), path, headers, body, body_base64 },
+        keys: w.keys.clone(),
+        signer: w.signer.clone(),
+        deadline_ms: w.deadline_ms,
+    }
+}
+
+/// The request that an effect makes through its door. `overrides` is of `Edges`, and `vault` has the automaton's keys.
+pub fn outbound(app: temper_ir.AppIr, overrides: Map<str, Origin>, vault: Map<str, str>, effect: temper_sqldb.Effect) -> Outbound fails { CannotCall } {
+    let ask = read_ask(effect.inputs)?
+    way_through(app, overrides, vault, effect, effect.target)?.request(ask, effect_name(app.name, effect))?
+}
+
+/// The ways to the destinations that a module is declared for, and to no other.
+priv fn reach_of(app: temper_ir.AppIr, overrides: Map<str, Origin>, vault: Map<str, str>, effect: temper_sqldb.Effect, decl: temper_ir.ModuleDecl) -> Vec<WayTo> {
+    let .Calling(destinations) = decl.form else { return [] }
+    [WayTo { name: name.clone(), way: try way_through(app, overrides, vault, effect, name) } for name in destinations]
 }
 
 priv fn find_module(app: temper_ir.AppIr, name: str) -> Option<temper_ir.ModuleDecl> {
@@ -209,8 +268,10 @@ priv fn params_map(params: Vec<temper_ir.DoorParam>) -> Map<str, str> {
 /// The header a door's key goes in: `X-Key-probe-token` for `probe_token`.
 priv fn key_header(key: str) -> str { "X-Key-${key.replace("_", "-")}" }
 
-/// What an automaton asks of a door.
-priv struct DoorAsk { verb: str = "GET", path: str = "/", body: str = "" }
+/// What an automaton or a module of it asks of a door.
+priv struct DoorAsk { verb: str = "GET", path: str = "/", headers: Vec<temper_modules.Header> = [], body: Vec<u8> = [] }
+
+priv fn is_method(verb: str) -> bool { verb is "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" }
 
 priv fn read_ask(inputs: str) -> DoorAsk fails { CannotCall } {
     let doc = std.json.Doc.parse(inputs) catch { std.json.Bad { .. } => fail CannotCall { why: "the request does not read back" } }
@@ -223,12 +284,14 @@ priv fn read_ask(inputs: str) -> DoorAsk fails { CannotCall } {
         match name {
             "method" => { ask.verb = text },
             "path" => { ask.path = text },
-            "body" => { ask.body = text },
+            "body" => ask.body.push_bytes(std.bytes.of_str(text)),
             _ => fail CannotCall { why: "a request has a method, a path and a body, and no `$name`" },
         }
     }
-    if !(ask.verb is "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") { fail CannotCall { why: "the request's method is not one this server sends" } }
+    if !is_method(ask.verb) { fail CannotCall { why: "the request's method is not one this server sends" } }
     if !ask.path.starts_with("/") { fail CannotCall { why: "the request's path does not start with a slash" } }
+    ask.headers.push(temper_modules.Header { name: "Accept", value: "application/json" })
+    if !ask.body.is_empty() { ask.headers.push(temper_modules.Header { name: "Content-Type", value: "application/json" }) }
     ask
 }
 

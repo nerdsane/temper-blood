@@ -1,0 +1,710 @@
+/// The two packages that go around a module written against the types of its contract:
+///
+///     namespace module
+///
+///     pub fn call(input: temper.Input) -> Option<temper.Answer> { ... }
+///
+/// `temper` holds those types, spelled from what the automaton declares, and the services a module may ask for:
+/// `temper.Debug` for any of them, and `temper.Egress` for one that calls destinations. `glue` reads the input out of
+/// the envelope of `protocol.blood`, asks the module, and writes its answer. A module that returns `.None` answers
+/// `null`.
+///
+/// A type is named by where it stands: the items of the list `kept` in the answer are `Answer_kept_item`.
+namespace temper_modules
+
+// ---- The types of a contract
+
+/// How a type is spelled, and so how it is read and written.
+@derive(Eq)
+priv enum Shape {
+    Bool,
+    Signed,
+    Unsigned,
+    Text,
+    List(Shape),
+    /// A map, as a list of pairs.
+    Map(Shape, Shape),
+    /// A type that is declared under this name.
+    Named(str),
+}
+
+/// A type that `temper` declares.
+priv enum Declared {
+    Record { name: str, fields: Vec<(str, Shape)> },
+    Sum { name: str, cases: Vec<(str, Option<Shape>)> },
+    /// `None`, or `Some` that holds this.
+    Maybe { name: str, holds: Shape },
+}
+
+priv fn Declared.name(d: Declared) -> str { match d { .Record { name, .. } | .Sum { name, .. } | .Maybe { name, .. } => name.clone() } }
+
+/// The shape of `ty`, which stands at `path`. Each type in it that needs a name is added to `declared`.
+priv fn shape_of(ty: temper_ir.FieldType, path: str, mut declared: Vec<Declared>) -> Shape fails { Unfit } {
+    let made: Declared = match ty {
+        .TBool => return .Bool,
+        .TInt | .TTime => return .Signed,
+        .TMillis => return .Unsigned,
+        // A file is its hash here, as it is in a record.
+        .TStr | .TStatus | .TId(_) | .TUser | .TBlob => return .Text,
+        .TList(item) | .TSet(item) => return .List(shape_of(item, "${path}_item", mut declared)?),
+        .TMap(key, value) => {
+            let of_key = shape_of(key, "${path}_key", mut declared)?
+            return .Map(of_key, shape_of(value, "${path}_value", mut declared)?)
+        },
+        .TOpt(inner) => .Maybe { name: path.clone(), holds: shape_of(inner, "${path}_Some", mut declared)? },
+        .TRecord(fields) => {
+            let held: Vec<(str, Shape)> = []
+            for f in fields { held.push((plain(f.name)?, shape_of(f.ty, "${path}_${f.name}", mut declared)?)) }
+            .Record { name: path.clone(), fields: held }
+        },
+        .TSum { cases, .. } => {
+            let held: Vec<(str, Option<Shape>)> = []
+            for c in cases {
+                let holds: Option<Shape> = if c.payload is .Some(of) { .Some(shape_of(of, "${path}_${c.tag}", mut declared)?) } else { .None }
+                held.push((plain(c.tag)?, holds))
+            }
+            .Sum { name: path.clone(), cases: held }
+        },
+    }
+    // `a_b` in one record, and `b` in its record `a`, would be one name for two types.
+    if declared.any({ d => d.name() == path }) { fail Unfit { why: "its contract has two types that both come to the name temper.$path" } }
+    declared.push(made)
+    .Named(path.clone())
+}
+
+/// A name that goes into generated text has to be one word of it.
+priv fn plain(name: str) -> str fails { Unfit } {
+    let bytes = std.bytes.of_str(name)
+    if name.is_empty() || (bytes[0] >= '0' && bytes[0] <= '9') || !bytes.all({ b => is_word_byte(b) && b < 128 }) {
+        fail Unfit { why: "its contract has the name `$name`, which isn't one in Blood" }
+    }
+    name.clone()
+}
+
+/// A type as `glue` spells it, where `within` is `temper.`, or as `temper` does, where it is empty.
+priv fn spelled(shape: Shape, within: str) -> str {
+    match shape {
+        .Bool => "bool",
+        .Signed => "i64",
+        .Unsigned => "u64",
+        .Text => "str",
+        .List(item) => "Vec<${spelled(item, within)}>",
+        .Map(key, value) => "Vec<(${spelled(key, within)}, ${spelled(value, within)})>",
+        .Named(name) => "$within$name",
+    }
+}
+
+priv fn declaration(d: Declared) -> str {
+    let out: str = "\n@derive(Eq, Show)\n"
+    match d {
+        .Record { name, fields } => {
+            out.push("pub struct $name {\n")
+            for (field, shape) in fields { out.push("    r#$field: ${spelled(shape, "")},\n") }
+        },
+        .Sum { name, cases } => {
+            out.push("pub enum $name {\n")
+            for (tag, holds) in cases { out.push(if holds is .Some(shape) { "    r#$tag(${spelled(shape, "")}),\n" } else { "    r#$tag,\n" }) }
+        },
+        .Maybe { name, holds } => out.push("pub enum $name {\n    r#None,\n    r#Some(${spelled(holds, "")}),\n"),
+    }
+    out.push("}\n")
+    out
+}
+
+// ---- Reading and writing them
+
+/// Every shape in a type, each once. Its place here is its number in the names of the functions of `glue`.
+priv struct Crossing { shapes: Vec<Shape>, declared: Vec<Declared> }
+
+priv fn Crossing.of(top: str, move declared: Vec<Declared>) -> Crossing {
+    let shapes: Vec<Shape> = [.Named(top.clone())]
+    let at: u64 = 0
+    while at < shapes.len() {
+        let inner: Vec<Shape> = []
+        match shapes[at] {
+            .Bool | .Signed | .Unsigned | .Text => {},
+            .List(item) => inner.push(item.clone()),
+            .Map(key, value) => {
+                inner.push(key.clone())
+                inner.push(value.clone())
+            },
+            .Named(name) => for d in declared {
+                if d.name() != name { continue }
+                match d {
+                    .Record { fields, .. } => for f in fields { inner.push(f.1.clone()) },
+                    .Sum { cases, .. } => for c in cases { if c.1 is .Some(holds) { inner.push(holds.clone()) } },
+                    .Maybe { holds, .. } => inner.push(holds.clone()),
+                }
+            },
+        }
+        for shape in inner { if !shapes.contains(shape) { shapes.push(shape.clone()) } }
+        at += 1
+    }
+    Crossing { shapes, declared }
+}
+
+priv fn Crossing.number(c: Crossing, shape: Shape) -> u64 {
+    for i in 0..c.shapes.len() { if c.shapes[i] == shape { return i } }
+    // `of` has put every shape in.
+    c.shapes.len()
+}
+
+priv fn Crossing.declared_as(c: Crossing, name: str) -> Option<Declared> {
+    for d in c.declared { if d.name() == name { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn Crossing.is_maybe(c: Crossing, shape: Shape) -> bool { shape is .Named(name) && c.declared_as(name) is .Some(.Maybe { .. }) }
+
+/// The functions that read each shape out of JSON, as `temper_sqldb.value_json` writes it.
+priv fn Crossing.readers(c: Crossing) -> str {
+    let out: str = ""
+    for i in 0..c.shapes.len() {
+        out.push("\npriv fn read_$i(n: std.json.DocNode) -> Option<${spelled(c.shapes[i], "temper.")}> {\n")
+        out.push(c.reader(c.shapes[i]))
+        out.push("}\n")
+    }
+    out
+}
+
+priv fn Crossing.reader(c: Crossing, shape: Shape) -> str {
+    match shape {
+        .Bool => "    n.as_bool()\n",
+        .Signed => "    n.as_i64()\n",
+        .Unsigned => "    n.as_u64()\n",
+        .Text => "    n.as_str()\n",
+        .List(item) => {
+            let read = c.number(item)
+            """
+                if !n.is_array() { return .None }
+                let items: ${spelled(shape, "temper.")} = []
+                let elems = n.elems()
+                while elems.next(n) is .Some(e) { items.push(read_$read(e)?) }
+                .Some(items)
+
+            """
+        },
+        // It is an object if its keys are texts or cases that hold nothing, and else a list of pairs.
+        .Map(key, value) => {
+            let (of_key, of_value) = (c.number(key), c.number(value))
+            """
+                let items: ${spelled(shape, "temper.")} = []
+                if n.is_object() {
+                    let members = n.fields()
+                    while members.next(n) is .Some(m) {
+                        let key = std.json.Doc.parse(std.json.encode(m.key_str())) catch { std.json.Bad { .. } => return .None }
+                        items.push((read_$of_key(key.root())?, read_$of_value(m.value)?))
+                    }
+                    return .Some(items)
+                }
+                if !n.is_array() { return .None }
+                let pairs = n.elems()
+                while pairs.next(n) is .Some(pair) { items.push((read_$of_key(pair.at(0)?)?, read_$of_value(pair.at(1)?)?)) }
+                .Some(items)
+
+            """
+        },
+        .Named(name) => {
+            let .Some(d) = c.declared_as(name) else { return "" }
+            c.named_reader(d)
+        },
+    }
+}
+
+priv fn Crossing.named_reader(c: Crossing, d: Declared) -> str {
+    match d {
+        .Record { name, fields } => {
+            let out: str = "    if !n.is_object() { return .None }\n    .Some(temper.$name {\n"
+            for (field, shape) in fields {
+                let read = c.number(shape)
+                // One that may be none can be left out.
+                out.push(if c.is_maybe(shape) {
+                    "        r#$field: if n.get(\"$field\") is .Some(m) { read_$read(m)? } else { .r#None },\n"
+                } else {
+                    "        r#$field: read_$read(n.get(\"$field\")?)?,\n"
+                })
+            }
+            out.push("    })\n")
+            out
+        },
+        .Sum { cases, .. } => {
+            let (bare, holding): (str, str) = ("", "")
+            for (tag, holds) in cases {
+                if holds is .Some(shape) {
+                    holding.push("        \"$tag\" => .Some(.r#$tag(read_${c.number(shape)}(m.value)?)),\n")
+                } else {
+                    bare.push("        \"$tag\" => return .Some(.r#$tag),\n")
+                }
+            }
+            """
+                if n.as_str() is .Some(tag) {
+                    match tag {
+            $bare            _ => return .None,
+                    }
+                }
+                if !n.is_object() || n.len() != 1 { return .None }
+                let members = n.fields()
+                let m = members.next(n)?
+                match m.key_str() {
+            $holding        _ => .None,
+                }
+
+            """
+        },
+        .Maybe { holds, .. } => {
+            let read = c.number(holds)
+            // An option in an option is in a list, so that `Some(None)` is not `None`.
+            let from = if c.is_maybe(holds) { "n.at(0)?" } else { "n" }
+            "    if n.is_null() { return .Some(.r#None) }\n    .Some(.r#Some(read_$read($from)?))\n"
+        },
+    }
+}
+
+/// The functions that write each shape as JSON that `temper_sqldb.json_value` reads.
+priv fn Crossing.writers(c: Crossing) -> str {
+    let out: str = ""
+    for i in 0..c.shapes.len() {
+        out.push("\npriv fn write_$i(mut out: str, value: ${spelled(c.shapes[i], "temper.")}) {\n")
+        out.push(c.writer(c.shapes[i]))
+        out.push("}\n")
+    }
+    out
+}
+
+priv fn Crossing.writer(c: Crossing, shape: Shape) -> str {
+    match shape {
+        .Bool | .Signed | .Unsigned => "    out.push(\"$$value\")\n",
+        .Text => "    out.push(std.json.encode(value))\n",
+        .List(item) => {
+            let write = c.number(item)
+            """
+                out.push("[")
+                for i in 0..value.len() {
+                    if i > 0 { out.push(",") }
+                    write_$write(mut out, value[i])
+                }
+                out.push("]")
+
+            """
+        },
+        // A list of pairs will do for any map.
+        .Map(key, value) => {
+            let (of_key, of_value) = (c.number(key), c.number(value))
+            """
+                out.push("[")
+                for i in 0..value.len() {
+                    out.push(if i > 0 { ",[" } else { "[" })
+                    write_$of_key(mut out, value[i].0)
+                    out.push(",")
+                    write_$of_value(mut out, value[i].1)
+                    out.push("]")
+                }
+                out.push("]")
+
+            """
+        },
+        .Named(name) => {
+            let .Some(d) = c.declared_as(name) else { return "" }
+            c.named_writer(d)
+        },
+    }
+}
+
+priv fn Crossing.named_writer(c: Crossing, d: Declared) -> str {
+    match d {
+        .Record { fields, .. } => {
+            let out: str = "    out.push(\"{\")\n"
+            for i in 0..fields.len() {
+                let comma = if i > 0 { "," } else { "" }
+                out.push("    out.push(\"$comma\\\"${fields[i].0}\\\":\")\n    write_${c.number(fields[i].1)}(mut out, value.r#${fields[i].0})\n")
+            }
+            out.push("    out.push(\"}\")\n")
+            out
+        },
+        .Sum { cases, .. } => {
+            let out: str = "    match value {\n"
+            for (tag, holds) in cases {
+                out.push(if holds is .Some(shape) {
+                    "        .r#$tag(held) => {\n            out.push(\"{\\\"$tag\\\":\")\n            write_${c.number(shape)}(mut out, held)\n            out.push(\"}\")\n        },\n"
+                } else {
+                    "        .r#$tag => out.push(\"\\\"$tag\\\"\"),\n"
+                })
+            }
+            out.push("    }\n")
+            out
+        },
+        .Maybe { holds, .. } => {
+            let (opens, closes) = if c.is_maybe(holds) { ("out.push(\"[\")\n            ", "\n            out.push(\"]\")") } else { ("", "") }
+            "    match value {\n        .r#None => out.push(\"null\"),\n        .r#Some(held) => {\n            ${opens}write_${c.number(holds)}(mut out, held)$closes\n        },\n    }\n"
+        },
+    }
+}
+
+// ---- The workspace
+
+/// The files a compiler builds a typed module from, each with where it goes.
+priv fn typed_workspace(decl: temper_ir.ModuleDecl, source: str) -> Vec<(str, str)> fails { Unfit } {
+    audit(source)?
+    let calls = decl.form is .Calling(_)
+    let (types, glue) = match decl.form {
+        .Signing => (SIGNING_TYPES.clone(), "$SEALED_GLUE$SIGNING_GLUE"),
+        .Verifying => (VERIFYING_TYPES.clone(), "$SEALED_GLUE$VERIFYING_GLUE"),
+        .Pure | .Calling(_) => around(decl)?,
+    }
+    if decl.form is .Calling(destinations) {
+        if destinations.is_empty() { fail Unfit { why: "it calls out, and its contract names no destination" } }
+        let cases: Vec<(str, Option<Shape>)> = []
+        glue.push("\npriv fn destination_name(of: temper.EgressDestination) -> str {\n    match of {\n")
+        for d in destinations {
+            cases.push((plain(d)?, .None))
+            glue.push("        .r#$d => \"$d\",\n")
+        }
+        glue.push("    }\n}\n$EGRESS_LAYER")
+        types.push(declaration(.Sum { name: "EgressDestination", cases }))
+        types.push(EGRESS_TYPES)
+    }
+    // Blood says `move` where a value is given away too.
+    let asks = if keeps_its_input(source)? { "module.call(move input)" } else { "module.call(input)" }
+    let entry = GLUE_ENTRY.replace("LAYERS", if calls { "Host, HostDebug, HostEgress" } else { "Host, HostDebug" }).replace("ASKS", asks)
+    [
+        ("workspace.blood", "Workspace { members: [\"temper\", \"module\", \"glue\"] }\n"),
+        ("temper/package.blood", "Package { name: \"temper\", caps: [] }\n"),
+        ("temper/temper.blood", "namespace temper\n$types$DEBUG_SERVICE"),
+        ("module/package.blood", "Package { name: \"module\", caps: [], deps: [Dep { name: \"temper\", caps: [] }] }\n"),
+        ("module/module.blood", source.clone()),
+        ("glue/package.blood", TYPED_GLUE_PACKAGE.clone()),
+        ("glue/glue.blood", "${GLUE_OPENS.replace("EGRESS", if calls { "    fn egress(asks: [u8]) -> u64 = \"temper_ask_egress\"\n" } else { "" })}$GLUE_RUNTIME$glue$entry"),
+        ("glue/shim.c", "$SHIM${if calls { SHIM_EGRESS } else { "" }}"),
+    ]
+}
+
+/// The types and the glue of a module that works on what an effect names: its input is the envelope's `input`, and
+/// its answer the object that the move which hears it takes its inputs from.
+priv fn around(decl: temper_ir.ModuleDecl) -> (str, str) fails { Unfit } {
+    let .Some(input) = decl.input_ty else { fail Unfit { why: "it is written against temper.Input, and its contract does not say what that is" } }
+    let .Some(answer) = decl.answer_ty else { fail Unfit { why: "it is written against temper.Answer, and its contract does not say what that is" } }
+    if !(input is .TRecord(_)) || !(answer is .TRecord(_)) { fail Unfit { why: "its contract's input and answer have to be records" } }
+    let read: Vec<Declared> = []
+    let written: Vec<Declared> = []
+    let _ = shape_of(input, "Input", mut read)?
+    let _ = shape_of(answer, "Answer", mut written)?
+    let types: str = ""
+    for d in read { types.push(declaration(d)) }
+    for d in written { types.push(declaration(d)) }
+    (types, "${Crossing.of("Input", read).readers()}${Crossing.of("Answer", written).writers()}$PLAIN_GLUE")
+}
+
+priv const DEBUG_SERVICE: str = """
+
+/// A message for whoever runs this node. It says whether the message was taken.
+pub service Debug { fn message(text: [u8]) -> bool }
+
+"""
+
+priv const EGRESS_TYPES: str = """
+
+@derive(Eq, Show)
+pub enum EgressMethod { r#Get, r#Head, r#Post, r#Put, r#Patch, r#Delete }
+
+@derive(Eq, Show)
+pub struct EgressRequest {
+    r#destination: EgressDestination,
+    r#method: EgressMethod,
+    r#path: str,
+    r#headers: Vec<(str, str)>,
+    r#body: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct EgressAnswer { r#status: u64, r#headers: Vec<(str, str)>, r#body: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct EgressTooLarge { r#status: u64, r#bytes: u64 }
+
+/// How a call ended: with an answer of any status, not at all since nobody was there to hear it, refused before it was
+/// sent, in a way that nobody knows, or with more than is handed to a module.
+@derive(Eq, Show)
+pub enum EgressReply {
+    r#Answered(EgressAnswer),
+    r#Failed(u64),
+    r#Refused,
+    r#Unknown,
+    r#TooLarge(EgressTooLarge),
+}
+
+/// One call to a destination that the contract names. No key is in what is asked or in what comes back.
+pub service Egress { fn call(request: EgressRequest) -> EgressReply }
+
+"""
+
+priv const SIGNING_TYPES: str = """
+
+@derive(Eq, Show)
+pub struct Input_request_headers_item { r#name: str, r#value: str }
+
+@derive(Eq, Show)
+pub struct Input_request { r#method: str, r#path: str, r#headers: Vec<Input_request_headers_item>, r#body: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct Input {
+    r#now: i64,
+    r#params: Vec<(str, str)>,
+    r#random: Vec<u8>,
+    r#request: Input_request,
+    r#secrets: Vec<(str, Vec<u8>)>,
+}
+
+@derive(Eq, Show)
+pub struct Answer_headers_item { r#name: str, r#value: str }
+
+@derive(Eq, Show)
+pub struct Answer { r#method: str, r#path: str, r#headers: Vec<Answer_headers_item>, r#body: Vec<u8> }
+
+"""
+
+priv const VERIFYING_TYPES: str = """
+
+@derive(Eq, Show)
+pub struct Input_request_headers_item { r#name: str, r#value: str }
+
+@derive(Eq, Show)
+pub struct Input_request { r#method: str, r#path: str, r#headers: Vec<Input_request_headers_item>, r#body: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct Input {
+    r#now: i64,
+    r#params: Vec<(str, str)>,
+    r#request: Input_request,
+    r#secrets: Vec<(str, Vec<u8>)>,
+}
+
+/// `VerifiedAt` has the time the sender signed, in milliseconds since 1970.
+@derive(Eq, Show)
+pub enum Answer { r#Refused, r#Verified, r#VerifiedAt(i64) }
+
+"""
+
+priv const TYPED_GLUE_PACKAGE: str = """
+Package {
+    name: "glue"
+    entry: "glue.the_call"
+    caps: []
+    deps: [Dep { name: "temper", caps: [] }, Dep { name: "module", caps: [] }]
+    ffi: Ffi { symbols: ["alloc", "call", "temper_*"], common: Link { c_sources: ["shim.c"] } }
+}
+
+"""
+
+priv const GLUE_OPENS: str = """
+namespace glue
+
+extern service Host {
+    fn room(size: u64) -> u32 = "temper_room"
+    fn copy_in(mut into: [u8], from: u64) = "temper_copy_in"
+    fn copy_out(from: [u8], into: u32) = "temper_copy_out"
+    fn debug(text: [u8]) -> u32 = "temper_say_debug"
+EGRESS}
+
+"""
+
+priv const GLUE_RUNTIME: str = """
+
+priv layer HostDebug: temper.Debug needs { Host } { fn message(text: [u8]) -> bool { Host.debug(text) != 0 } }
+
+"""
+
+/// Around a module that works on an effect's inputs. An envelope it can't read stops the call.
+priv const PLAIN_GLUE: str = """
+
+priv fn input_of(n: std.json.DocNode) -> Option<temper.Input> { read_0(n.get("input")?) }
+
+priv fn answer_text(answer: Option<temper.Answer>, _now: i64, _body: str) -> str {
+    let .Some(held) = answer else { return "null" }
+    let out: str = ""
+    write_0(mut out, held)
+    out
+}
+
+"""
+
+/// What the glue around a module that is handed keys shares.
+priv const SEALED_GLUE: str = """
+
+priv fn texts_of(n: std.json.DocNode) -> Option<Vec<(str, str)>> {
+    let held: Vec<(str, str)> = []
+    let members = n.fields()
+    while members.next(n) is .Some(m) { held.push((m.key_str(), m.value.as_str()?)) }
+    .Some(held)
+}
+
+priv fn secrets_of(n: std.json.DocNode) -> Option<Vec<(str, Vec<u8>)>> {
+    let held: Vec<(str, Vec<u8>)> = []
+    let members = n.fields()
+    while members.next(n) is .Some(m) { held.push((m.key_str(), bytes_of(m.value.as_str()?))) }
+    .Some(held)
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let held: Vec<u8> = []
+    held.push_bytes(std.bytes.of_str(text))
+    held
+}
+
+priv fn request_of(n: std.json.DocNode) -> Option<temper.Input_request> {
+    let headers: Vec<temper.Input_request_headers_item> = []
+    let all = n.get("headers")?
+    let items = all.elems()
+    while items.next(all) is .Some(h) { headers.push(temper.Input_request_headers_item { name: h.get("name")?.as_str()?, value: h.get("value")?.as_str()? }) }
+    let body = if n.get("body_base64") is .Some(sealed) { unpacked(sealed.as_str()?)? } else { bytes_of(n.get("body")?.as_str()?) }
+    .Some(temper.Input_request { method: n.get("method")?.as_str()?, path: n.get("path")?.as_str()?, headers, body })
+}
+
+priv fn unpacked(text: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)).ok() }
+
+"""
+
+priv const SIGNING_GLUE: str = r#"
+priv fn input_of(n: std.json.DocNode) -> Option<temper.Input> {
+    .Some(temper.Input {
+        now: n.get("now_ms")?.as_i64()?,
+        params: texts_of(n.get("params")?)?,
+        random: unpacked(n.get("random")?.as_str()?)?,
+        request: request_of(n.get("request")?)?,
+        secrets: secrets_of(n.get("keys")?)?,
+    })
+}
+
+priv fn answer_text(answer: Option<temper.Answer>, _now: i64, _body: str) -> str {
+    let .Some(signed) = answer else { return "null" }
+    let out: str = "{\"method\":${std.json.encode(signed.method)},\"path\":${std.json.encode(signed.path)},\"headers\":["
+    for i in 0..signed.headers.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${std.json.encode(signed.headers[i].name)},\"value\":${std.json.encode(signed.headers[i].value)}}")
+    }
+    // What is not text goes as base64, both ways.
+    match (try std.text.from_utf8_slice(signed.body)) {
+        .Ok(text) => out.push("],\"body\":${std.json.encode(text)}}"),
+        .Err(_) => out.push("],\"body\":\"\",\"body_base64\":\"${std.enc.base64_str(signed.body, .Standard)}\"}"),
+    }
+    out
+}
+"#
+
+/// A time that the sender signed is believed for five minutes either way, so that nobody sends a request again later.
+priv const VERIFYING_GLUE: str = r#"
+priv const FRESH_MS: i64 = 300_000
+
+priv fn input_of(n: std.json.DocNode) -> Option<temper.Input> {
+    .Some(temper.Input {
+        now: n.get("now_ms")?.as_i64()?,
+        params: texts_of(n.get("params")?)?,
+        request: request_of(n.get("request")?)?,
+        secrets: secrets_of(n.get("keys")?)?,
+    })
+}
+
+priv fn answer_text(answer: Option<temper.Answer>, now: i64, body: str) -> str {
+    let why = match answer {
+        .Some(.r#Verified) => "",
+        .Some(.r#VerifiedAt(at)) => if at > now - FRESH_MS && at < now + FRESH_MS { "" } else { "it was signed at another time than now" },
+        .Some(.r#Refused) => "its signature is not right",
+        .None => "nothing could tell whether its signature is right",
+    }
+    if !why.is_empty() { return "{\"ok\":false,\"reason\":\"$why\",\"inputs_json\":\"\"}" }
+    "{\"ok\":true,\"reason\":\"\",\"inputs_json\":${std.json.encode(body)}}"
+}
+"#
+
+/// A module's call, as the host is asked to make it. The host refuses what it can't read, and an answer of the host's
+/// that can't be read says nothing of whether the call was made.
+priv const EGRESS_LAYER: str = r#"
+priv fn method_name(of: temper.EgressMethod) -> str {
+    match of { .r#Get => "GET", .r#Head => "HEAD", .r#Post => "POST", .r#Put => "PUT", .r#Patch => "PATCH", .r#Delete => "DELETE" }
+}
+
+priv fn reply_of(text: str) -> Option<temper.EgressReply> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let n = doc.root()
+    if n.as_str() is .Some(word) { return if word == "Refused" { .Some(.r#Refused) } else { .None } }
+    if n.get("Failed") is .Some(why) { return .Some(.r#Failed(why.as_u64()?)) }
+    if n.get("TooLarge") is .Some(told) { return .Some(.r#TooLarge(temper.EgressTooLarge { status: told.get("status")?.as_u64()?, bytes: told.get("bytes")?.as_u64()? })) }
+    let told = n.get("Answered")?
+    let headers: Vec<(str, str)> = []
+    let all = told.get("headers")?
+    let pairs = all.elems()
+    while pairs.next(all) is .Some(pair) { headers.push((pair.at(0)?.as_str()?, pair.at(1)?.as_str()?)) }
+    let body = (try std.enc.base64_decode_vec(std.bytes.of_str(told.get("body")?.as_str()?), .Standard)).ok()?
+    .Some(.r#Answered(temper.EgressAnswer { status: told.get("status")?.as_u64()?, headers, body }))
+}
+
+priv layer HostEgress: temper.Egress needs { Host } {
+    fn call(request: temper.EgressRequest) -> temper.EgressReply {
+        let out: str = "{\"destination\":\"${destination_name(request.destination)}\",\"method\":\"${method_name(request.method)}\",\"path\":${std.json.encode(request.path)},\"headers\":["
+        for i in 0..request.headers.len() {
+            if i > 0 { out.push(",") }
+            out.push("[${std.json.encode(request.headers[i].0)},${std.json.encode(request.headers[i].1)}]")
+        }
+        out.push("],\"body\":\"${std.enc.base64_str(request.body, .Standard)}\"}")
+        let at = Host.egress(std.bytes.of_str(out))
+        let held: Vec<u8> = Vec.filled(at & 0xffff_ffff, 0u8)
+        if held.len() > 0 { Host.copy_in(mut held, at >> 32) }
+        reply_of(std.text.from_utf8_lossy(held)) ?? .r#Unknown
+    }
+}
+"#
+
+/// The way in, which `tools/wasm_runner.mjs` knows. It runs the module once, whatever its answer, since a call it
+/// makes may not be made twice.
+priv const GLUE_ENTRY: str = """
+
+@export("call")
+pub fn the_call(envelope: [u8]) -> u64 {
+    provide { LAYERS } {
+        let doc = std.json.Doc.parse_bytes(envelope) catch { std.json.Bad { .. } => {
+            assert false
+            return 0
+        } }
+        let n = doc.root()
+        let .Some(input) = input_of(n) else {
+            assert false
+            return 0
+        }
+        let now = if n.get("now_ms") is .Some(at) { at.as_i64() ?? 0 } else { 0 }
+        let body = if n.get("request") is .Some(asked) && asked.get("body") is .Some(text) { text.as_str() ?? "" } else { "" }
+        let answer: Option<temper.Answer> = ASKS
+        let said = answer_text(answer, now, body)
+        let to = Host.room(said.len())
+        Host.copy_out(std.bytes.of_str(said), to)
+        (to.to_u64() << 32) | said.len()
+    }
+}
+
+"""
+
+/// What Blood has no words for: the names of this module's imports and exports, and memory that the host writes in.
+priv const SHIM: str = """
+typedef __SIZE_TYPE__ size_t;
+typedef unsigned long long u64;
+void *blood_alloc(unsigned size, unsigned align);
+void *temper_room(u64 size) {
+    if (size > 0xffffffffull) __builtin_trap();
+    void *at = blood_alloc(size ? (unsigned)size : 1, 16);
+    if (!at) __builtin_trap();
+    return at;
+}
+__attribute__((export_name("alloc")))
+void *temper_alloc(unsigned size) { return temper_room(size); }
+void temper_copy_in(unsigned char *into, size_t length, u64 from) { __builtin_memcpy(into, (const unsigned char *)(size_t)from, length); }
+void temper_copy_out(const unsigned char *from, size_t length, unsigned char *into) { __builtin_memcpy(into, from, length); }
+__attribute__((import_module("env"), import_name("temper_debug")))
+int the_debug(const unsigned char *at, size_t length);
+unsigned temper_say_debug(const unsigned char *at, size_t length) { return the_debug(at, length) != 0; }
+
+"""
+
+priv const SHIM_EGRESS: str = """
+__attribute__((import_module("env"), import_name("temper_egress")))
+u64 the_egress(const unsigned char *at, size_t length);
+u64 temper_ask_egress(const unsigned char *at, size_t length) { return the_egress(at, length); }
+
+"""

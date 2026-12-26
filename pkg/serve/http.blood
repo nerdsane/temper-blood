@@ -32,8 +32,8 @@ pub const BODY_MAX: u64 = 1_048_576
 /// page an automaton shows may be as long.
 pub const FILE_MAX: u64 = 8_388_608
 
-/// The first request in what a connection has sent.
-pub fn parse_request(sent: [u8]) -> Parsed {
+/// The first request in what a connection has sent. Its body may be as long as its path says, or as `longest`.
+pub fn parse_request(sent: [u8], longest: Option<u64> = .None) -> Parsed {
     let .Some(end) = head_end(sent) else {
         return if sent.len() > HEAD_MAX { bad(431, "the request's headers are too long") } else { .Partial }
     }
@@ -72,7 +72,7 @@ pub fn parse_request(sent: [u8]) -> Parsed {
     let plain = percent_decode(path) ?? ""
     let is_file = first[0] == "PUT" && plain.ends_with("/$$value") || first[0] == "POST" && (plain.ends_with("/surface") || plain.ends_with("/bundles"))
     if is_socket_path(plain) { add_query_token(mut headers, first[1]) }
-    let most = if is_file { FILE_MAX } else { BODY_MAX }
+    let most = longest ?? if is_file { FILE_MAX } else { BODY_MAX }
     if size > most { return bad(413, "the body is longer than $most bytes") }
     let used = end + 4 + size
     if sent.len() < used { return .Partial }

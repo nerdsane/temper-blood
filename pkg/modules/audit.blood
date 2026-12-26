@@ -1,0 +1,180 @@
+/// What a module's source may hold, for a module that is written against the types of its contract. It is read
+/// before the compiler sees it: the package it is built in is allowed nothing, and this refuses the few ways of
+/// Blood to reach past that. A comment or a text that only mentions one of them is fine.
+namespace temper_modules
+
+/// Why a source has no build. It speaks of the source alone, which holds no key.
+@derive(Eq, Show)
+priv struct Unfit { why: str }
+
+/// The parts of the standard library that reach past the compiler's checks, ask the host for something, or answer
+/// by the machine, the threads or the process they are in.
+priv const HOST_LIBRARIES: [str; 9] = ["Unsafe", "cpu", "ffi", "hot", "os", "perf", "rt", "sys", "tasks"]
+
+/// The attributes that change nothing but the item they are on. `@export` and `@c_fn`, say, name a function for C.
+priv const ATTRIBUTES: [str; 7] = ["budget", "cold", "derive", "inline", "overflow", "skip", "tag"]
+
+/// Whether `source` is written against the generated `temper`, and not for an envelope of JSON.
+priv fn is_typed(source: str) -> bool fails { Unfit } {
+    // What can't be divided into words has no build either, and the compiler says better where it is wrong.
+    if !source.contains("temper") { return false }
+    let words = words_of(source)?
+    has_run(words, ["temper", "."])
+}
+
+/// Whether `call` takes its input as its own, `move input`. A call has to say so too.
+priv fn keeps_its_input(source: str) -> bool fails { Unfit } { has_run(words_of(source)?, ["pub", "fn", "call", "(", "move"]) }
+
+/// Refuse a source that holds more than one module's own code.
+priv fn audit(source: str) fails { Unfit } {
+    let words = words_of(source)?
+    let opens = words.len() >= 2 && words[0] == "namespace" && words[1] == "module" && (words.len() == 2 || words[2] != ".")
+    let spaces: u64 = 0
+    for w in words { if w == "namespace" { spaces += 1 } }
+    if !opens || spaces != 1 { fail Unfit { why: "it must open with `namespace module` and hold no other namespace" } }
+    for i in 0..words.len() {
+        if words[i] == "extern" { fail Unfit { why: "it names `extern`, which declares a function of the host's, and only generated text may" } }
+        if words[i] == "std" && i + 2 < words.len() && words[i + 1] == "." && HOST_LIBRARIES.any({ l => l == words[i + 2] }) {
+            fail Unfit { why: "it names std.${words[i + 2]}, and a module reaches no host: it has temper.Debug, and a module that calls has temper.Egress" }
+        }
+        if words[i] == "@" && !(i + 1 < words.len() && ATTRIBUTES.any({ a => a == words[i + 1] })) {
+            let named = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+            fail Unfit { why: "it has the attribute @$named, and a module's may be only @budget, @cold, @derive, @inline, @overflow, @skip or @tag" }
+        }
+    }
+}
+
+priv fn has_run(words: Vec<str>, run: [str]) -> bool {
+    for from in 0..words.len() {
+        if from + run.len() > words.len() { return false }
+        let same = true
+        for i in 0..run.len() { if words[from + i] != run[i] { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+// ---- The words of a source
+
+/// What the scan is inside of: code, with how many braces are open since it began, or a text that `${..}` goes back
+/// to, with how many quotes close it.
+@derive(Copy)
+priv enum Inside { Code(u64), Text(u64) }
+
+/// Each word and mark of `source` in order, as the compiler divides them, without comments. A text is one `"`, and
+/// after it come the words in its holes, since those are code. `r#name` is `name`.
+priv fn words_of(source: str) -> Vec<str> fails { Unfit } {
+    let text = std.bytes.of_str(source)
+    let words: Vec<str> = []
+    let inside: Vec<Inside> = [.Code(0)]
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        let last = inside.len() - 1
+        let quotes = if inside[last] is .Text(n) { n } else { 0 }
+        if quotes > 0 {
+            if quotes_at(text, at) >= quotes {
+                inside.truncate(last)
+                at += quotes
+            } else if starts(text, at, "$$$$") {
+                at += 2
+            } else if b == '\\' {
+                at += 2
+            } else if starts(text, at, "$${") {
+                inside.push(.Code(0))
+                at += 2
+            } else if b == '$' {
+                // `$name` and `$r#name` are code too.
+                let from = at + 1
+                let end = word_end(text, from)
+                words.push(source[from..end].clone())
+                at = end
+            } else {
+                at += 1
+            }
+            continue
+        }
+        if starts(text, at, "//") {
+            while at < text.len() && text[at] != '\n' && text[at] != '\r' { at += 1 }
+        } else if literal_end(text, at)? is .Some(end) {
+            words.push("\"")
+            at = end
+        } else if b == '"' {
+            let opened: u64 = if quotes_at(text, at) >= 3 { 3 } else { 1 }
+            words.push("\"")
+            inside.push(.Text(opened))
+            at += opened
+        } else if is_word_byte(b) {
+            let from = if starts(text, at, "r#") { at + 2 } else { at }
+            let end = word_end(text, from)
+            words.push(source[from..end].clone())
+            at = end
+        } else {
+            if b > ' ' { words.push(source[at..at + 1].clone()) }
+            if inside[last] is .Code(open) {
+                if b == '{' {
+                    inside[last] = .Code(open + 1)
+                } else if b == '}' && open > 0 {
+                    inside[last] = .Code(open - 1)
+                } else if b == '}' && last > 0 {
+                    inside.truncate(last)
+                } else if b == '}' {
+                    fail Unfit { why: "it closes more than it opens" }
+                }
+            }
+            at += 1
+        }
+    }
+    if inside.len() == 1 && inside[0] is .Code(0) { return words }
+    fail Unfit { why: "it leaves a brace or a text open" }
+}
+
+/// Where a literal with no hole ends, if one starts here: a raw text, which ends at its quote and as many `#` as it
+/// opened with, or a byte text, a C text or a character.
+priv fn literal_end(text: [u8], at: u64) -> Option<u64> fails { Unfit } {
+    let unended = Unfit { why: "it leaves a text or a character open" }
+    if text[at] == 'r' {
+        let marks: u64 = 0
+        while at + 1 + marks < text.len() && text[at + 1 + marks] == '#' { marks += 1 }
+        let from = at + 1 + marks
+        if from >= text.len() || text[from] != '"' { return .None }
+        for end in from + 1..text.len() {
+            if text[end] != '"' { continue }
+            let closing: u64 = 0
+            while closing < marks && end + 1 + closing < text.len() && text[end + 1 + closing] == '#' { closing += 1 }
+            if closing == marks { return .Some(end + 1 + marks) }
+        }
+        fail unended
+    }
+    let quoted = starts(text, at, "b\"") || starts(text, at, "c\"")
+    if !quoted && text[at] != '\'' { return .None }
+    let closes = if quoted { '"' } else { '\'' }
+    let i = if quoted { at + 2 } else { at + 1 }
+    while i < text.len() {
+        if text[i] == closes { return .Some(i + 1) }
+        i += if text[i] == '\\' { 2 } else { 1 }
+    }
+    fail unended
+}
+
+/// How many quotes in a row start here, up to three.
+priv fn quotes_at(text: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    while n < 3 && at + n < text.len() && text[at + n] == '"' { n += 1 }
+    n
+}
+
+priv fn starts(text: [u8], at: u64, with: str) -> bool {
+    let want = std.bytes.of_str(with)
+    if at + want.len() > text.len() { return false }
+    for i in 0..want.len() { if text[at + i] != want[i] { return false } }
+    true
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128 }
+
+priv fn word_end(text: [u8], from: u64) -> u64 {
+    let end = from
+    while end < text.len() && is_word_byte(text[end]) { end += 1 }
+    end
+}

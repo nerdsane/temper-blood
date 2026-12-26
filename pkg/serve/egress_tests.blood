@@ -1,0 +1,276 @@
+/// The calls a module makes while it runs: what goes out through its doors, and what it hears of them. They need
+/// `node` on the PATH.
+namespace temper_serve
+
+/// A parcel is sent by a module that asks a courier. The courier's door is signed for with a key, and a second door
+/// is not the module's.
+const PARCELS: str = r#"
+module parcel_record {
+  import temper.* from "./temper"
+
+  type ParcelId = Id
+  type Stage = Sending | Sent | Lost | Unsure
+  type Row = { stage: Stage, place: str, status: int, said: str }
+  type Msg = NoMsgs
+  type Ask = AskCarrier({ place: str })
+  type SendIn = { place: str }
+  type SentIn = { came: { Answered: { status: int, headers: List[List[str]], body: str } } }
+
+  pure val record: RecordDecl = { name: "Parcel", status: "stage" }
+  pure val moves: List[MoveDecl[Stage]] = [
+    { name: "send", from: FirstMove },
+    { name: "sent", from: Statuses([Sending]) },
+    { name: "lost", from: Statuses([Sending]) },
+    { name: "unsure", from: Statuses([Sending]) },
+  ]
+  pure val paths: ModulePaths = { applied: ["sent"], failed: ["lost"], unknown: ["unsure"], refused: ["lost"] }
+
+  pure def send_guard(i: SendIn, c: Ctx): bool = require(i.place != "", "A parcel goes somewhere.")
+  pure def send_apply(i: SendIn, c: Ctx): Move[Row, Do, Msg, Ask] = {
+    next: { stage: Sending, place: i.place, status: 0, said: "" },
+    follow: [RunModule({ mod: "carrier", input: AskCarrier({ place: i.place }), paths: paths })],
+  }
+  pure def sent_guard(t: Row, i: SentIn, c: Ctx): bool = require(by_module_answer(c), "The carrier sends it.")
+  pure def sent_apply(t: Row, i: SentIn, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Sent, status: i.came.Answered.status, said: i.came.Answered.body }, follow: [] }
+  pure def lost_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_module_answer(c), "Only the carrier loses it.")
+  pure def lost_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Lost }, follow: [] }
+  pure def unsure_guard(t: Row, i: NoInput, c: Ctx): bool = require(by_module_answer(c), "Only the carrier is unsure.")
+  pure def unsure_apply(t: Row, i: NoInput, c: Ctx): Move[Row, Do, Msg, Ask] = { next: { ...t, stage: Unsure }, follow: [] }
+
+  val placed: bool = rule(every(parcel_record_rows, p => p.place != ""), "Every parcel goes somewhere.")
+}
+
+module parcels {
+  import temper.* from "./temper"
+  import parcel_record as parcel_record
+
+  type CarrierIn = { place: str }
+  type CarrierOut = { came: { Answered: { status: int, headers: List[List[str]], body: str } } }
+  pure val roles: List[str] = ["owner"]
+  pure val modules: List[ModuleDecl] = [
+    { name: "carrier", source_hash: "", form: CallingModule(["courier"]), input: "CarrierIn", answer: "CarrierOut", constraints: [] },
+    { name: "bearer", source_hash: "", form: SigningModule, input: "", answer: "" },
+  ]
+  pure val integrations: List[IntegrationDecl] = [
+    KeyDoor({ name: "shop_key" }),
+    DestinationDoor({
+      name: "courier", deadline: seconds(10), honours_keys: false, may_carry_personal_data: false, at_most_once: true,
+      reach: ReachEndpoint({ scheme: PlainHttp, host: "courier.example.com", port: 80, path_prefix: "/v1" }),
+      middleware: Some("bearer"), keys: ["shop_key"],
+    }),
+    DestinationDoor({
+      name: "bank", deadline: seconds(10), honours_keys: false, may_carry_personal_data: false, at_most_once: true,
+      reach: ReachEndpoint({ scheme: PlainHttp, host: "bank.example.com", port: 80, path_prefix: "/" }), middleware: None, keys: [],
+    }),
+  ]
+  pure val statements: List[Statement] = [
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppPropose), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ChangesOfApp(AppDeploy), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: MovesOf({ record: "Parcel", moves: ["send", "sent", "lost", "unsure"] }), when: Always },
+    { decide: Permit, who: HasRole("owner"), what: ReadsOf({ record: "Parcel", fields: AllFields }), when: Always },
+  ]
+}
+"#
+
+/// What a module asks of `to`.
+priv fn asking(to: str, path: str, body: str) -> str {
+    "{\"destination\":\"$to\",\"method\":\"POST\",\"path\":\"$path\",\"headers\":[[\"X-Trace\",\"7\"],[\"Host\",\"elsewhere\"]],\"body\":\"${std.enc.base64_str(std.bytes.of_str(body), .Standard)}\"}"
+}
+
+/// A node with this courier and its key.
+priv fn courier_edges(port: u16) -> Edges {
+    let edges = Edges.none()
+    for name in ["courier", "bank"] { edges.overrides.insert(name.clone(), Origin { scheme: "http", host: "127.0.0.1", port }) }
+    edges.vault.insert("shop_key", SHOP_KEY.clone())
+    edges
+}
+
+/// Hear `n` requests one after another, and answer each with what it was sent as its key.
+priv fn keep_courier(door: std.os.Fd, n: u64) -> Vec<Asked> needs { std.sys.Net, std.sys.Poll } {
+    let heard: Vec<Asked> = []
+    for _ in 0..n {
+        let .Some(fd) = next_caller(door) else { return heard }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(asked) = read_from(fd) else { return heard }
+        let said = "your key is ${asked.said("authorization")}"
+        let _ = try send_text(fd, "HTTP/1.1 201 Created\r\nX-Key: ${asked.said("authorization")}\r\nContent-Length: ${said.len()}\r\n\r\n$said")
+        heard.push(asked)
+    }
+    heard
+}
+
+test "a module's call leaves through its door with the door's key, and the module hears no key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-calls")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.write(dir.join("carrier.wasm")?, calling_guest(asking("courier", "parcels", "to the sea")))?
+        std.sys.Fs.write(dir.join("bearer.wasm")?, bearer_guest())?
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        let lines: Vec<Line> = [
+            Line { text: sent("POST /apps", "", PARCELS) }
+            Line { text: sent("POST /apps/parcels/Parcel/p1/send", OWNER, "{\"place\":\"the sea\"}") }
+            Line { text: sent("GET /apps/parcels/Parcel/p1", OWNER, ""), want: "\"pending_effects\":0" }
+            Line { text: sent("GET /apps/parcels/Parcel/p1/events", OWNER, "") }
+        ]
+        let at = dir.join("one")?
+        let (told, asked) = scope {
+            let courier = fork { keep_courier(door, 1) }
+            let heard: Option<Vec<str>> = try converse(at, courier_edges(port), wasm_runner(dir.path()), lines)
+            (heard, std.tasks.Task.join_ok(move courier))
+        }
+        let .Some(heard) = told else { std.test.fail_msg("the node did not start"); return }
+        let clean = std.enc.base64_str(std.bytes.of_str("your key is Bearer shop_key"), .Standard)
+        assert heard[4] == "" && has(heard[2], ["\"stage\":\"Sent\"", "\"status\":201", "\"said\":\"$clean\""]) && has(heard[3], ["\"move\":\"sent\""])
+        for text in heard { assert !text.contains(SHOP_KEY) }
+
+        assert asked.len() == 1
+        assert asked[0].method == "POST" && asked[0].target == "/v1/parcels" && asked[0].said("authorization") == "Bearer $SHOP_KEY"
+        // The host is the door's, whatever the module says of it.
+        assert std.text.from_utf8_lossy(asked[0].body) == "to the sea" && asked[0].said("host") == "127.0.0.1:$port"
+    }
+}
+
+/// A runner that is no module at all, and tries what it can with the address and the nonce it is given. It answers
+/// with what each try came to, and whether it was told a key.
+priv const PRYING: str = "let told = ''; process.stdin.on('data', (d) => { told += d }).on('end', async () => {
+  const { egress: { url, nonce }, envelope } = JSON.parse(told), came = {}
+  const send = async (name, by, body, method = 'POST') => { const a = await fetch(url, { method, body, headers: by ? { authorization: 'Bearer ' + by } : {} }); came[name] = a.status + ' ' + (await a.text()).trim() }
+  const ask = (destination, path, method = 'POST') => JSON.stringify({ destination, method, path, headers: [], body: '' })
+  await send('nobody', '', ask('courier', 'a')); await send('guessed', '0'.repeat(64), ask('courier', 'a')); await send('read', nonce, undefined, 'GET')
+  await send('other', nonce, ask('bank', 'a')); await send('unknown', nonce, ask('moon', 'a')); await send('words', nonce, 'courier'); await send('verb', nonce, ask('courier', 'a', 'TRACE'))
+  await send('climbs', nonce, ask('courier', '../../a')); await send('good', nonce, ask('courier', 'a'))
+  came.told_key = told.includes('sk-shop'); came.told_way = envelope.includes(nonce); came.url = url; came.nonce = nonce
+  console.log(JSON.stringify(came)) })"
+
+test "a run's calls are for its own destinations, and for whoever has its nonce" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let parsed = temper_parse.parse_spec(PARCELS, 1)
+        assert parsed.is_ok()
+        let .Ok(app) = parsed else { return }
+        let edges = courier_edges(9)
+        let effect = temper_sqldb.Effect {
+            record: "Parcel", id: "p1", seq: 1, n: 0, kind: .RunModule, target: "carrier", target_record: "", target_id: "", move_name: "", inputs: "{\"place\":\"the sea\"}",
+            paths: temper_ir.EffectPaths.none(), again: false, claimed_ms: 0,
+        }
+        let .Some(decl) = find_module(app, "carrier") else { std.test.fail_msg("no carrier"); return }
+        let reach = reach_of(app, edges.overrides, edges.vault, effect, decl)
+        let run = ModuleRun { app: "parcels", effect, decl, reach }
+        let runner: temper_modules.RunnerConfig = .Process { cmd: ["node", "-e", PRYING.clone(), "--"], wasm_dir: "", timeout_ms: 20_000, max_output_bytes: BODY_MAX }
+        let ended = run_with_calls(runner, run, elapsed_ms() + 20_000)
+        let .Ok(out) = ended.made else { std.test.fail_msg("it did not run"); return }
+        let said = out.output_json
+        for name in ["nobody", "guessed", "read"] { assert said.contains("\"$name\":\"403 ") }
+        for name in ["other", "unknown", "words", "verb", "climbs"] { assert said.contains("\"$name\":\"200 \\\"Refused\\\"\"") }
+        // Its signer runs through this runner too and is no signer, so even the good one was not sent.
+        assert has(said, ["\"good\":\"200 \\\"Refused\\\"\"", "\"told_key\":false", "\"told_way\":false"])
+        // Whoever runs this node hears of each, but for those that nobody can have made for this run.
+        assert ended.troubles.len() == 6 && has(std.text.join(ended.troubles, "\n"), ["a call to `bank`, which it is not declared for", "a call to `moon`"])
+        for t in ended.troubles { assert !t.contains(SHOP_KEY) }
+
+        // Its address is gone with it.
+        let doc = std.json.Doc.parse(said)?
+        let .Some(url) = doc.root().get("url") else { std.test.fail_msg("no address"); return }
+        let port = std.num.parse_u64((url.as_str() ?? "").replace("http://127.0.0.1:", "").replace("/", ""))?
+        let gone = match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); false },
+            .Err(_) => true,
+        }
+        assert gone
+    }
+}
+
+test "a module that may have made its calls once does not make them twice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-calls")?
+        defer std.r#test.TempDir.close(move dir)?
+        let e = Engine.open("a", .Files { dir: dir.path() }, courier_edges(9))?
+        defer Engine.close(move e)
+        let gate = Gate {}
+        assert web(mut e, gate, sent("POST /apps", "", PARCELS)).status == 200
+        assert web(mut e, gate, sent("POST /apps/parcels/Parcel/p1/send", OWNER, "{\"place\":\"the sea\"}")).status == 200
+        e.tick(Room.all())
+        let runs = e.take_runs()
+        assert runs.len() == 1 && runs[0].reach.len() == 1 && runs[0].calls_ms() == 10_000
+        // Whoever had it is gone, and its claim has run out.
+        let effect = temper_sqldb.Effect { again: true, ..runs[0].effect.clone() }
+        let .Ok(app) = temper_parse.parse_spec(PARCELS, 1) else { return }
+        e.run_module(app, effect, Map.new())
+        assert e.take_runs().is_empty() && has(web(mut e, gate, sent("GET /apps/parcels/Parcel/p1", OWNER, "")).body, ["\"stage\":\"Unsure\""])
+    }
+}
+
+/// An answer of a door, and a call whose signer took a word out of a longer key.
+priv fn heard_from(body: Vec<u8>, header: str = "") -> Option<str> {
+    let keys: Map<str, str> = Map.new()
+    keys.insert("sign_in", "{\"token\":\"tok-88123456\",\"short\":\"ab\"}")
+    keys.insert("shop_key", SHOP_KEY.clone())
+    let plain = temper_modules.WireRequest { method: "GET", path: "/", headers: [], body: "" }
+    let signed = temper_modules.WireRequest { headers: [temper_modules.Header { name: "Authorization", value: "Bearer tok-88123456" }], ..plain.clone() }
+    let effect = temper_sqldb.Effect {
+        record: "Parcel", id: "p1", seq: 1, n: 0, kind: .RunModule, target: "", target_record: "", target_id: "", move_name: "", inputs: "{}", paths: temper_ir.EffectPaths.none(), again: false, claimed_ms: 0,
+    }
+    let call = Outbound { app: "parcels", effect, site: "http://x", prefix: "", request: plain, keys, signer: .None, deadline_ms: 1 }
+    without_keys(temper_remote.HttpResponse { status: 200, headers: [temper_remote.Header { name: "X-Said", value: header.clone() }], body: body.clone() }, call, signed)
+}
+
+test "a door that repeats a key, or what was signed out of one, tells the module only its name" {
+    let body = "\"body\":\"${std.enc.base64_str(std.bytes.of_str("shop_key and sign_in, ab"), .Standard)}\""
+    assert heard_from(bytes("$SHOP_KEY and tok-88123456, ab"), "Bearer tok-88123456") is .Some(said) && has(said, ["[\"X-Said\",\"Bearer sign_in\"]", body])
+    // In bytes that are not text there is no word to put in its place.
+    let raw: Vec<u8> = [0, 255, 7]
+    assert heard_from(raw) is .Some(said) && has(said, ["\"body\":\"AP8H\""])
+    raw.push_bytes(std.bytes.of_str(SHOP_KEY))
+    assert heard_from(raw).is_none()
+}
+
+/// A module that asks its host for `ask`, once, and answers `{"came":<what came of it>}`, put together as in
+/// `pkg/modules`'s tests.
+priv fn calling_guest(ask: str) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    push_section(mut out, 1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7e])
+    let import: Vec<u8> = [1, 3, 'e', 'n', 'v', 13]
+    import.push_bytes(std.bytes.of_str("temper_egress"))
+    import.push_bytes([0, 1])
+    push_section(mut out, 2, import)
+    push_section(mut out, 3, [2, 0, 1])
+    push_section(mut out, 5, [1, 0, 4])
+    let next: Vec<u8> = [1, 0x7f, 1]
+    push_code(mut next, "const:$ENVELOPE_AT end", [])
+    push_section(mut out, 6, next)
+    push_section(mut out, 7, [3, 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 5, 'a', 'l', 'l', 'o', 'c', 0, 1, 4, 'c', 'a', 'l', 'l', 0, 2])
+
+    let opens = "{\"came\":"
+    let to = ANSWER_AT + opens.len()
+    let alloc: Vec<u8> = [0]
+    push_code(mut alloc, "next next get:0 add set_next end", [])
+    // One more local, an i64: what came, as its place << 32 | its length.
+    let call: Vec<u8> = [1, 1, 0x7e]
+    push_code(mut call, "const:$TEXTS_AT const:${ask.len()}", [])
+    call.push_bytes([0x10, 0, 0x21, 2])
+    push_code(mut call, "const:$to", [])
+    call.push_bytes([0x20, 2, 0x42, 32, 0x88, 0xa7, 0x20, 2, 0xa7])
+    push_code(mut call, "copy const:$to", [])
+    call.push_bytes([0x20, 2, 0xa7])
+    push_code(mut call, "add const:125", [])
+    call.push_bytes([0x3a, 0, 0])
+    push_code(mut call, "const:$ANSWER_AT", [])
+    call.push_bytes([0xad, 0x42, 32, 0x86, 0x20, 2, 0xa7, 0xad, 0x42, (opens.len() + 1).to_u8(), 0x7c, 0x84, 0x0b])
+    let code: Vec<u8> = [2]
+    for body in [alloc, call] {
+        push_leb(mut code, body.len())
+        code.push_bytes(body)
+    }
+    push_section(mut out, 10, code)
+
+    let data: Vec<u8> = [2]
+    for (at, text) in [(TEXTS_AT, ask.clone()), (ANSWER_AT, opens)] {
+        data.push(0)
+        push_code(mut data, "const:$at end", [])
+        push_leb(mut data, text.len())
+        data.push_bytes(std.bytes.of_str(text))
+    }
+    push_section(mut out, 11, data)
+    out
+}

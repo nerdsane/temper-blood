@@ -1072,7 +1072,10 @@ priv fn Server.reach_out(mut s: Server, jobs: std.sync.Channel<Order>) needs { O
         let ms = call.deadline_ms
         s.backlog.add(.Call { call }, ms)
     }
-    for run in move s.engine.take_runs() { s.backlog.add(.Run { run }, MODULE_MS) }
+    for run in move s.engine.take_runs() {
+        let ms = MODULE_MS + run.calls_ms()
+        s.backlog.add(.Run { run }, ms)
+    }
     for telling in move s.engine.take_tellings() { s.backlog.add(.Tell { telling }, NOTICE_MS) }
     for order in s.backlog.hand_out(jobs) {
         let busy = "every worker was busy until its time was up"

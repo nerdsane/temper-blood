@@ -27,27 +27,46 @@ pub fn run_pure(
     config: RunnerConfig, decl: temper_ir.ModuleDecl, inputs_json: str,
 ) -> PureOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     if !(decl.form is .Pure | .Calling(_)) { fail wrong_form(decl) }
+    run_on_inputs(config, decl, inputs_json, .None)?
+}
+
+/// Run a module that calls destinations, each time through `egress`, which whoever answers there has to hold to the
+/// destinations the module is declared for. The module is told of neither of the two.
+pub fn run_calling(
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, inputs_json: str, egress: EgressBridge,
+) -> PureOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
+    if !(decl.form is .Calling(_)) { fail wrong_form(decl) }
+    run_on_inputs(config, decl, inputs_json, .Some(egress.clone()))?
+}
+
+priv fn run_on_inputs(
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, inputs_json: str, egress: Option<EgressBridge>,
+) -> PureOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     if config is .Disabled { fail .NotConfigured { module: decl.name.clone(), why: "it has no module runner" } }
     let .Some(input) = object_text(inputs_json) else {
         fail .ExecutionFailed { module: decl.name.clone(), why: "its inputs are not a JSON object" }
     }
-    let answer = ask(config, decl.name, envelope(.Pure, decl, input, .None, Map.new(), Map.new()))?
+    let answer = ask(config, decl.name, envelope(.Pure, decl, input, .None, Map.new(), Map.new()), egress)?
     let .Some(output_json) = object_text(answer) else { fail bad(decl.name, "it is not a JSON object") }
     PureOutcome { output_json }
 }
 
 /// Have a module sign a request. `keys` are those the integration names, in its order. The path that comes
-/// back is the module's, so whoever sends it checks again that the path may be asked for.
+/// back is the module's, so whoever sends it checks again that the path may be asked for. `random` is for a
+/// signature that needs a nonce, and has to be new for each one.
 pub fn run_signing(
-    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>, params: Map<str, str> = Map.new(),
+    config: RunnerConfig, decl: temper_ir.ModuleDecl, req: WireRequest, keys: Map<str, str>, params: Map<str, str> = Map.new(), random: Vec<u8> = [],
 ) -> SignedRequest needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     if !(decl.form is .Signing) { fail wrong_form(decl) }
     if config is .Disabled { return sign_by_params(decl.name, req, keys, params)? }
-    let answer = ask(config, decl.name, envelope(.Sign, decl, "null", .Some(req.clone()), keys, params))?
+    let told = RunnerEnvelope { now_ms: .Some(now_ms()), random: .Some(std.enc.base64_str(random, .Standard)), ..envelope(.Sign, decl, "null", .Some(req.clone()), keys, params) }
+    let answer = ask(config, decl.name, told)?
     let signed = std.json.decode<SignedRequest>(answer) catch { std.json.Bad { .. } =>
         fail bad(decl.name, "it is not a request with a method, a path, headers and a body")
     }
-    if !is_sendable(signed) { fail bad(decl.name, "it is not a request that may be sent") }
+    if !is_sendable(signed) || body_bytes(signed.body, signed.body_base64).is_none() { fail bad(decl.name, "it is not a request that may be sent") }
+    // One that knows only `body` has lost the rest.
+    if req.body_base64.is_some() && signed.body_base64.is_none() && signed.body.is_empty() { fail bad(decl.name, "it left out a body that is not text") }
     signed
 }
 
@@ -62,7 +81,7 @@ pub fn run_verifying(
         if repeats_key(said, keys) { fail bad(decl.name, "it repeats a key") }
         return said
     }
-    let answer = ask(config, decl.name, envelope(.Verify, decl, "null", .Some(req.clone()), keys, params))?
+    let answer = ask(config, decl.name, RunnerEnvelope { now_ms: .Some(now_ms()), ..envelope(.Verify, decl, "null", .Some(req.clone()), keys, params) })?
     let said = std.json.decode<VerifyOutcome>(answer) catch { std.json.Bad { .. } =>
         fail bad(decl.name, "it does not have ok, reason and inputs_json")
     }
@@ -79,6 +98,8 @@ priv fn envelope(
     let (module, source_hash) = if decl.built_name() is .Some(name) { (name, "") } else { (decl.name.clone(), decl.source_hash.clone()) }
     RunnerEnvelope { kind, module, source_hash, input: input.clone(), request, keys: keys.clone(), params: params.clone() }
 }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// A module gets what its form allows, so that no key reaches one that was not declared to have it.
 priv fn wrong_form(decl: temper_ir.ModuleDecl) -> ModuleError {
@@ -109,26 +130,29 @@ priv fn Call.too_large(c: Call) -> ModuleError { .OutputTooLarge { module: c.mod
 
 /// Send `e` to the runner and return what the module answered. Errors call it `name`, as its automaton does.
 priv fn ask(
-    config: RunnerConfig, name: str, e: RunnerEnvelope,
+    config: RunnerConfig, name: str, e: RunnerEnvelope, egress: Option<EgressBridge> = .None,
 ) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { ModuleError } {
     // The name becomes a file's name.
     let plain = std.bytes.of_str(e.module).all { b =>
         (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '-'
     }
     if e.module.is_empty() || !plain { fail .UnknownModule { module: name.clone() } }
+    let sealed = if egress is .Some(by) { std.json.encode(Bridged { egress: by.clone(), envelope: e.encode() }) } else { e.encode() }
     let answer = match config {
         .Disabled => fail .NotConfigured { module: name.clone(), why: "it has no module runner" },
         .Process { cmd, wasm_dir, timeout_ms, max_output_bytes, .. } => {
             let c = Call { module: name.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
             c.check_file(wasm_dir, e.module)?
-            c.ask_process(cmd, wasm_dir, e.encode())?
+            c.ask_process(cmd, wasm_dir, sealed)?
         },
         .Http { host, port, path, timeout_ms, max_output_bytes } => {
             let c = Call { module: name.clone(), declared: e.source_hash.clone(), timeout_ms, max_bytes: max_output_bytes }
-            c.ask_http(host, port, path, e.encode())?
+            c.ask_http(host, port, path, sealed)?
         },
     }
-    answer.to_str() catch { std.Malformed { .. } => fail bad(name, "it is not UTF-8") }
+    let said = answer.to_str() catch { std.Malformed { .. } => fail bad(name, "it is not UTF-8") }
+    if said == "null" { fail .ExecutionFailed { module: name.clone(), why: "it gave no answer" } }
+    said
 }
 
 /// Refuse a module whose file is missing, or is not the one that was declared. The runner reads the file

@@ -477,13 +477,31 @@ priv fn module_digest(m: ModuleDecl) -> str {
     let c = canon("module")
     put_str(mut c, m.name)
     put_str(mut c, m.source_hash)
-    match m.form {
+    put_form(mut c, m.form)
+    finish(c)
+}
+
+/// What a module's source is built against: what it is for, and what goes in and comes out.
+priv fn contract_digest(m: ModuleDecl) -> str {
+    let c = canon("contract")
+    put_form(mut c, m.form)
+    put_opt_type(mut c, m.input_ty)
+    put_opt_type(mut c, m.answer_ty)
+    finish(c)
+}
+
+priv fn put_opt_type(mut c: Canon, ty: Option<FieldType>) {
+    put_bool(mut c, ty.is_some())
+    if ty is .Some(held) { put_type(mut c, held) }
+}
+
+priv fn put_form(mut c: Canon, form: ModuleForm) {
+    match form {
         .Pure => put_str(mut c, "pure"),
         .Calling(destinations) => { put_str(mut c, "calling"); put_set(mut c, destinations) },
         .Signing => put_str(mut c, "signing"),
         .Verifying => put_str(mut c, "verifying"),
     }
-    finish(c)
 }
 
 priv fn door_digest(d: DoorDecl) -> str {

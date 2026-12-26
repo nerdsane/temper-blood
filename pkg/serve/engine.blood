@@ -723,9 +723,11 @@ priv fn Engine.work_of(mut e: Engine, i: u64, mut room: Room) needs { Outside } 
         }
     }
     if agenda.kinds.contains(.RunModule) && room.runs > 0 {
-        for x in e.stores.claim(its, [.RunModule], room.runs, now.to_i64(), MODULE_MS + CLAIM_MARGIN_MS)? {
+        for x in e.stores.claim(its, [.RunModule], room.runs, now.to_i64(), run_hold_ms(its.app))? {
             room.runs -= 1
-            e.run_module(its.app, x)
+            let calls = find_module(its.app, x.target) is .Some(m) && m.form is .Calling(_)
+            let keys = if calls { e.keys_of(its)? } else { Map.new() }
+            e.run_module(its.app, x, keys)
         }
     }
     if agenda.notice_ms is .Some(due) {
@@ -759,9 +761,12 @@ priv fn Engine.call_out(mut e: Engine, app: temper_ir.AppIr, x: temper_sqldb.Eff
     }
 }
 
-priv fn Engine.run_module(mut e: Engine, app: temper_ir.AppIr, x: temper_sqldb.Effect) needs { Outside } {
+fn Engine.run_module(mut e: Engine, app: temper_ir.AppIr, x: temper_sqldb.Effect, keys: Map<str, str>) needs { Outside } {
     if find_module(app, x.target) is .Some(decl) {
-        e.runs.push(ModuleRun { app: app.name.clone(), effect: x.clone(), decl })
+        // Whoever had it before may have made its calls, and one of its doors is not to be called twice.
+        if x.again && decl.form is .Calling(names) && names.any({ n => find_door(app, n) is .Some(d) && d.at_most_once }) { e.settle(app.name, x, .Unknown, "{}"); return }
+        let reach = reach_of(app, e.edges.overrides, keys, x, decl)
+        e.runs.push(ModuleRun { app: app.name.clone(), effect: x.clone(), decl, reach })
         return
     }
     e.troubles.push("${effect_name(app.name, x)}: the automaton has no module `${x.target}`")

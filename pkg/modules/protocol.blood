@@ -5,8 +5,17 @@
 /// | `kind` | The envelope has | The answer is |
 /// | --- | --- | --- |
 /// | `pure` | `input`, an object | an object, which the move that hears it takes its inputs from |
-/// | `sign` | `request`, `keys`, `params` | the whole request to send: `method`, `path`, `headers`, `body` |
-/// | `verify` | `request`, `keys`, `params` | `ok`, `reason`, and `inputs_json`, a text that holds a JSON object |
+/// | `sign` | `request`, `keys`, `params`, `now_ms`, `random` | the whole request to send: `method`, `path`, `headers`, `body` |
+/// | `verify` | `request`, `keys`, `params`, `now_ms` | `ok`, `reason`, and `inputs_json`, a text that holds a JSON object |
+///
+/// A body that is not text is in `body_base64`, and `body` is empty. A module that has no answer says `null`.
+///
+/// A module that calls destinations is `pure` to itself. What it gets the runner is `{"egress": {"url", "nonce"},
+/// "envelope": "<the envelope's own text>"}`, and the runner keeps the first of the two from it. To make a call the
+/// module asks its runner, which POSTs it to `url` with the nonce as its bearer token, so no key is anywhere in that
+/// process. The call is `{"destination", "method", "path", "headers": [["<name>", "<value>"]], "body": "<base64>"}`, and
+/// what comes back is one of `{"Answered": {"status", "headers", "body"}}`, `{"Failed": <n>}`, `"Refused"`, `"Unknown"`
+/// and `{"TooLarge": {"status", "bytes"}}`.
 ///
 /// An envelope holds the values of keys, and so may a signed request. None of the types that can hold one
 /// has a `Show`, so no log line, failed assert or error can print it by accident.
@@ -18,11 +27,48 @@ pub struct Header { pub name: str, pub value: str }
 
 /// A request on its way out, before it is signed, or one that came in and is not yet believed.
 @derive(Eq, std.Json)
-pub struct WireRequest { pub method: str, pub path: str, pub headers: Vec<Header>, pub body: str }
+pub struct WireRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+    @std.Json(omit_empty) pub body_base64: Option<str> = .None,
+}
 
 /// A request that is ready to send.
 @derive(Eq, std.Json)
-pub struct SignedRequest { pub method: str, pub path: str, pub headers: Vec<Header>, pub body: str }
+pub struct SignedRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+    @std.Json(omit_empty) pub body_base64: Option<str> = .None,
+}
+
+/// A body as a request here has it: its text, or nothing and its base64 if it is not text.
+pub fn body_parts(body: Vec<u8>) -> (str, Option<str>) {
+    match (try std.text.from_utf8_slice(body)) {
+        .Ok(text) => (text.clone(), .None),
+        .Err(_) => ("", .Some(std.enc.base64_str(body, .Standard))),
+    }
+}
+
+/// The bytes of a body that `body_parts` or a module took apart, or `.None` if its base64 is none.
+pub fn body_bytes(body: str, base64: Option<str>) -> Option<Vec<u8>> {
+    if base64 is .Some(text) { return (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)).ok() }
+    let held: Vec<u8> = []
+    held.push_bytes(std.bytes.of_str(body))
+    .Some(held)
+}
+
+/// Where a module's runner asks for the calls the module makes: an address on this machine that is there for one run,
+/// and the nonce it knows that run by.
+@derive(std.Json)
+pub struct EgressBridge { pub url: str, pub nonce: str }
+
+/// What a runner is told of a module that calls. The module gets `envelope` and nothing else.
+@derive(std.Json)
+priv struct Bridged { egress: EgressBridge, envelope: str }
 
 /// What a pure module made of its inputs: a JSON object.
 @derive(Eq, Show)
@@ -83,6 +129,10 @@ pub struct RunnerEnvelope {
     pub keys: Map<str, str>,
     /// What the door tells the module in the clear.
     pub params: Map<str, str> = Map.new(),
+    /// The time, in milliseconds since 1970, for a module that has no clock.
+    @std.Json(omit_empty) pub now_ms: Option<i64> = .None,
+    /// Fresh random bytes to sign with, in base64.
+    @std.Json(omit_empty) pub random: Option<str> = .None,
 }
 
 pub fn RunnerEnvelope.encode(e: RunnerEnvelope) -> str { std.json.encode(e) }

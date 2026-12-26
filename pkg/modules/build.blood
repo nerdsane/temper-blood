@@ -7,10 +7,11 @@
 ///
 ///     namespace module
 ///
-///     pub fn call(envelope: str) -> str { ... }
+///     pub fn call(input: temper.Input) -> Option<temper.Answer> { ... }
 ///
-/// `envelope` and what it returns are the JSON of `protocol.blood`. It is built in a package that is allowed
-/// nothing: no files, no network, no clock, and no function of the host's or C's.
+/// `temper` is generated from what the automaton declares of the module, as `contract.blood` says. A module that
+/// never names it is given the JSON of `protocol.blood` as it is, `pub fn call(envelope: str) -> str`. Either is built
+/// in a package that is allowed nothing: no files, no network, no clock, and no function of the host's or C's.
 namespace temper_modules
 
 /// What builds modules: the `blood` command, and the environment it gets, as `NAME=value`. It gets nothing
@@ -38,10 +39,11 @@ pub fn build_module(compiler: Compiler, wasm_dir: str, decl: temper_ir.ModuleDec
     if std.sys.Fs.exists(built) ?? false { return }
     let source = std.sys.Fs.read_text(source_path(wasm_dir, decl)) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail .UnknownModule { module: decl.name.clone() } }
     if temper_ir.module_hash(source) != decl.source_hash { fail .HashMismatch { module: decl.name.clone(), declared: decl.source_hash.clone() } }
+    let files = workspace_of(decl, source) catch { Unfit { why } => fail .NotBuilt { module: decl.name.clone(), said: why } }
     // Two builds of one module may run at once, and the last to end replaces the same bytes by themselves.
     let work = "$wasm_dir/$name.${std.sys.Clock.now()}.build"
     defer { std.sys.Fs.remove_tree(work) ?? () }
-    try { write_workspace(work, source)? } catch { std.sys.IoError { .. } => fail .ExecutionFailed { module: decl.name.clone(), why: "it can't be built, because the directory of modules can't be written" } }
+    try { write_workspace(work, files)? } catch { std.sys.IoError { .. } => fail .ExecutionFailed { module: decl.name.clone(), why: "it can't be built, because the directory of modules can't be written" } }
     let done = std.sys.Process.run_status(std.sys.Command {
         program: compiler.bin.clone(),
         args: ["build", "glue", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--db", "db", "--no-color", "-o", "out.wasm"],
@@ -63,15 +65,21 @@ priv fn first_lines(said: str) -> str {
     std.text.join(lines.slice(0, std.num.min(lines.len(), 20)), "\n")
 }
 
-priv fn write_workspace(work: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for part in ["module", "glue"] { std.sys.Fs.make_dir_all("$work/$part")? }
-    for (path, text) in [
-        ("workspace.blood", WORKSPACE)
-        ("module/package.blood", MODULE_PACKAGE)
-        ("module/module.blood", source.clone())
-        ("glue/package.blood", GLUE_PACKAGE)
-        ("glue/glue.blood", GLUE)
-    ] { std.sys.Fs.write("$work/$path", std.bytes.of_str(text))? }
+/// The files a module is built from, by where they go.
+priv fn workspace_of(decl: temper_ir.ModuleDecl, source: str) -> Vec<(str, str)> fails { Unfit } {
+    if is_typed(source)? { return typed_workspace(decl, source)? }
+    [
+        ("workspace.blood", WORKSPACE.clone()),
+        ("module/package.blood", MODULE_PACKAGE.clone()),
+        ("module/module.blood", source.clone()),
+        ("glue/package.blood", GLUE_PACKAGE.clone()),
+        ("glue/glue.blood", GLUE.clone()),
+    ]
+}
+
+priv fn write_workspace(work: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for part in ["temper", "module", "glue"] { std.sys.Fs.make_dir_all("$work/$part")? }
+    for (path, text) in files { std.sys.Fs.write("$work/$path", std.bytes.of_str(text))? }
 }
 
 priv const WORKSPACE: str = "Workspace { members: [\"module\", \"glue\"] }\n"

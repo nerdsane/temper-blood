@@ -1,0 +1,250 @@
+/// Modules that are written against the types of their contract, and the calls of one that has destinations.
+///
+/// The compiler is stood in for as in `build_tests.blood`, except by the last test, which builds what is generated
+/// here with the `blood` that `BLOOD_BIN` names, and does nothing without one.
+namespace temper_modules
+
+// ---- What a source may hold
+
+/// Why this source has no build, or nothing if it has one.
+priv fn turned_down(body: str) -> str {
+    match (try audit("namespace module\n$body")) { .Ok(_) => "", .Err(Unfit { why }) => why.clone() }
+}
+
+test "a module reaches for nothing of its host's" {
+    for body in [
+        "fn a() { std.sys.Env.var(\"HOME\") }", "fn a() { std . os.exit() }", "use std.tasks", "fn a() { std.r#ffi.c() }",
+        "fn a() -> str { \"$${std.rt.x()}\" }", "fn a() -> str { \"\"\"$${ { std.hot.x() } }\"\"\" }", "extern \"C\" { fn getenv() }",
+        "@export(\"run\")\nfn a() {}", "@ c_fn fn a() {}", "fn a() {}\nnamespace glue", "fn a() { \"", "fn a() { } }",
+    ] { assert !turned_down(body).is_empty() }
+    assert (try audit("fn call() {}")).is_err() && (try audit("namespace module.more\n")).is_err() && (try audit("// namespace module\n")).is_err()
+    // To speak of them is no reach.
+    for body in [
+        "// std.sys and extern, in @c_fn\nfn a() {}", "fn a() -> str { \"std.sys.Env, extern, @export, namespace\" }", "fn a() -> str { r#\"\"$${std.sys.x()}\"# }",
+        "fn a() -> str { \"$$$${std.sys.x()}\" }", "@derive(Eq)\nstruct system { std: u64 }", "fn a() -> Vec<u8> { b\"std.sys\" }", "fn a() -> u8 { '\"' }\nfn b() { std.text.join([], \"\") }",
+    ] { assert turned_down(body).is_empty() }
+}
+
+test "a source is typed if it names a part of temper, and gives its input away if it says so" {
+    assert is_typed("pub fn call(input: temper.Input)")? && is_typed("temper . Debug")?
+    assert !is_typed(SOURCE)? && !is_typed("// temper.Input\nfn a() { \"temper.Input\" }")? && !is_typed("let temper = 1")? && !is_typed("\"")?
+    assert keeps_its_input("pub fn call(move input: temper.Input)")? && !keeps_its_input("pub fn call(input: temper.Input)\nfn b(move a: u8)")?
+}
+
+// ---- What is generated
+
+priv fn field(name: str, ty: temper_ir.FieldType) -> temper_ir.FieldDecl { temper_ir.FieldDecl { name: name.clone(), ty: ty.clone() } }
+
+/// A module that asks for a town's weather, whose contract has a type of every kind.
+priv fn forecast(source: str, form: temper_ir.ModuleForm = .Calling(["mint", "press"])) -> temper_ir.ModuleDecl {
+    let day: temper_ir.FieldType = .TRecord([field("name", .TStr), field("degrees", .TInt)])
+    let sky: temper_ir.FieldType = .TSum { name: "Sky", cases: [temper_ir.SumCase { tag: "Clear", payload: .None }, temper_ir.SumCase { tag: "Rain", payload: .Some(.TInt) }] }
+    let input: temper_ir.FieldType = .TRecord([field("town", .TStr), field("days", .TList(day.clone())), field("limit", .TMillis), field("sky", sky), field("near", .TOpt(.TStr)), field("seen", .TMap(.TStr, .TBool)), field("best", day)])
+    let answer: temper_ir.FieldType = .TRecord([field("text", .TStr), field("kept", .TList(.TRecord([field("n", .TInt)])))])
+    temper_ir.ModuleDecl { name: "forecast", source_hash: temper_ir.module_hash(source), form: form.clone(), input_ty: .Some(input), answer_ty: .Some(answer) }
+}
+
+/// Text with its spaces and lines made one space each.
+priv fn flat(text: str) -> str { std.text.join([w.clone() for w in text.replace("\n", " ").split(" ") if !w.is_empty()], " ") }
+
+/// Each of `files` by its path, flat.
+priv fn file_at(files: Vec<(str, str)>, path: str) -> str {
+    for (at, text) in files { if at == path { return flat(text) } }
+    ""
+}
+
+test "a module's types are those of its contract, named by where they stand" {
+    let source = "namespace module\npub fn call(move input: temper.Input) -> Option<temper.Answer> { .None }\n"
+    let files = workspace_of(forecast(source), source)?
+    let types = file_at(files, "temper/temper.blood")
+    for want in [
+        "pub struct Input { r#town: str, r#days: Vec<Input_days_item>, r#limit: u64, r#sky: Input_sky, r#near: Input_near, r#seen: Vec<(str, bool)>, r#best: Input_best, }",
+        "pub struct Input_days_item { r#name: str, r#degrees: i64, }", "pub struct Input_best { r#name: str, r#degrees: i64, }",
+        "pub enum Input_sky { r#Clear, r#Rain(i64), }", "pub enum Input_near { r#None, r#Some(str), }",
+        "pub struct Answer { r#text: str, r#kept: Vec<Answer_kept_item>, }", "pub struct Answer_kept_item { r#n: i64, }",
+        "pub enum EgressDestination { r#mint, r#press, }", "pub service Egress { fn call(request: EgressRequest) -> EgressReply }", "pub service Debug { fn message(text: [u8]) -> bool }",
+    ] { assert types.contains(want) }
+    // The module's own package is allowed nothing, and its text is as it came.
+    assert file_at(files, "module/package.blood").contains("name: \"module\", caps: []") && file_at(files, "module/module.blood") == flat(source)
+    assert file_at(files, "glue/glue.blood").contains("module.call(move input)") && file_at(files, "glue/shim.c").contains("temper_egress")
+
+    // One that calls nobody has no way to say that it would.
+    let pure = workspace_of(forecast(source, .Pure), source)?
+    for (_, text) in pure { assert !text.contains("Egress") && !text.contains("egress") }
+    // A signer has the contract of all signers, whatever its declaration says, and is given keys. It has no way out.
+    let signer = workspace_of(module_of("s", "", .Signing), source)?
+    assert file_at(signer, "temper/temper.blood").contains("r#secrets: Vec<(str, Vec<u8>)>") && !file_at(signer, "glue/shim.c").contains("egress")
+    // And one that is written for the envelope is built as it always was.
+    assert file_at(workspace_of(from_source(SOURCE), SOURCE)?, "temper/temper.blood").is_empty()
+}
+
+/// Whether a module of this form, with this input, has files to be built from.
+priv fn is_spelled(ty: temper_ir.FieldType, form: temper_ir.ModuleForm) -> bool {
+    let source = "namespace module\npub fn call(input: temper.Input) -> Option<temper.Answer> { .None }\n"
+    (try workspace_of(temper_ir.ModuleDecl { input_ty: .Some(ty.clone()), answer_ty: .Some(.TRecord([])), ..module_of("m", "", form) }, source)).is_ok()
+}
+
+test "a contract that can't be spelled in Blood builds nothing" {
+    let record: temper_ir.FieldType = .TRecord([field("n", .TInt)])
+    assert is_spelled(record, .Pure) && is_spelled(record, .Calling(["mint"]))
+    // A name is one word, whatever text it would close, and each type needs a name of its own.
+    assert !is_spelled(.TRecord([field("n: u64 } extern {", .TInt)]), .Pure) && !is_spelled(record, .Calling(["mint\", x"])) && !is_spelled(record, .Calling([]))
+    assert !is_spelled(.TRecord([field("a_b", record), field("a", .TRecord([field("b", record)]))]), .Pure)
+    assert !is_spelled(.TInt, .Pure) && (try workspace_of(module_of("m", "", .Pure), "namespace module\npub fn call(input: temper.Input)")).is_err()
+}
+
+test "one source under two contracts is two builds" {
+    let source = "namespace module\npub fn call(input: temper.Input) -> Option<temper.Answer> { .None }\n"
+    let one = forecast(source)
+    assert one.built_name() == forecast(source).built_name() && one.built_name() != forecast(source, .Calling(["mint"])).built_name()
+    assert one.built_name() != temper_ir.ModuleDecl { answer_ty: .Some(.TRecord([])), ..forecast(source) }.built_name()
+}
+
+// ---- Its calls
+
+/// A module that asks its host for `ask`, once, and answers `{"came":<what came of it>}`.
+priv fn calling_guest(ask: str) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    // The types: (i32) -> i32 and (i32, i32) -> i64. The import is the first function.
+    push_section(mut out, 1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7e])
+    let import: Vec<u8> = [1, 3, 'e', 'n', 'v', 13]
+    import.push_bytes(std.bytes.of_str("temper_egress"))
+    import.push_bytes([0, 1])
+    push_section(mut out, 2, import)
+    push_section(mut out, 3, [2, 0, 1])
+    push_section(mut out, 5, [1, 0, 4])
+    let next: Vec<u8> = [1, 0x7f, 1]
+    push_code(mut next, "const:$ENVELOPE_AT end", [])
+    push_section(mut out, 6, next)
+    push_section(mut out, 7, [3, 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 5, 'a', 'l', 'l', 'o', 'c', 0, 1, 4, 'c', 'a', 'l', 'l', 0, 2])
+
+    let opens = "{\"came\":"
+    let to = ANSWER_AT + opens.len()
+    let alloc: Vec<u8> = [0]
+    push_code(mut alloc, "next next get:0 add set_next end", [])
+    // One more local, an i64: what came, as its place << 32 | its length.
+    let call: Vec<u8> = [1, 1, 0x7e]
+    push_code(mut call, "const:$TEXTS_AT const:${ask.len()}", [])
+    call.push_bytes([0x10, 0, 0x21, 2])
+    push_code(mut call, "const:$to", [])
+    call.push_bytes([0x20, 2, 0x42, 32, 0x88, 0xa7, 0x20, 2, 0xa7])
+    push_code(mut call, "copy const:$to", [])
+    call.push_bytes([0x20, 2, 0xa7])
+    push_code(mut call, "add const:125", [])
+    call.push_bytes([0x3a, 0, 0])
+    push_code(mut call, "const:$ANSWER_AT extend", [])
+    call.push_bytes([0x42, 32, 0x86, 0x20, 2, 0xa7, 0xad, 0x42, (opens.len() + 1).to_u8(), 0x7c, 0x84, 0x0b])
+    let code: Vec<u8> = [2]
+    for body in [alloc, call] {
+        push_leb(mut code, body.len())
+        code.push_bytes(body)
+    }
+    push_section(mut out, 10, code)
+
+    let data: Vec<u8> = [2]
+    for (at, text) in [(TEXTS_AT, ask.clone()), (ANSWER_AT, opens)] {
+        data.push(0)
+        push_code(mut data, "const:$at end", [])
+        push_leb(mut data, text.len())
+        data.push_bytes(std.bytes.of_str(text))
+    }
+    push_section(mut out, 11, data)
+    out
+}
+
+/// Whoever makes a module's calls: it tells what it heard at `/heard`, and otherwise turns it away or hangs up.
+priv const BRIDGE: str = "require('http').createServer((q, a) => { let body = ''; q.on('data', (d) => { body += d }).on('end', () => {
+    if (q.url === '/hangs') return q.socket.destroy()
+    if (q.url !== '/heard') return a.writeHead(Number(q.url.slice(1))).end('no')
+    a.end(JSON.stringify({ by: q.headers.authorization, method: q.method, body })) }) })
+  .listen(0, '127.0.0.1', function () { console.log('listening on 127.0.0.1:' + this.address().port) })"
+
+priv fn bridge_at(port: u16, path: str) -> EgressBridge { EgressBridge { url: "http://127.0.0.1:$port/$path", nonce: "n-17" } }
+
+test "a module's call goes to its bridge with the run's nonce, and what came of it goes back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("calls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put_module(at, "asks", calling_guest("{\"for\":\"rain\"}"))?
+        let (bridge, port) = start(["-e", BRIDGE])?
+        defer std.sys.PipeChild.abort(move bridge)
+        let (server, served) = start([RUNNER, "--serve", "127.0.0.1:0", at.clone()])?
+        defer std.sys.PipeChild.abort(move server)
+        let decl = module_of("asks", "", .Calling(["mint"]))
+        for config in [processes(at), server_at(served, 20_000)] {
+            assert run_calling(config, decl, "{}", bridge_at(port, "heard"))?.output_json == "{\"came\":{\"by\":\"Bearer n-17\",\"method\":\"POST\",\"body\":\"{\\\"for\\\":\\\"rain\\\"}\"}}"
+            // One that was turned away was not made, and of any other nobody knows.
+            for (path, came) in [("403", "Refused"), ("400", "Refused"), ("500", "Unknown"), ("hangs", "Unknown")] {
+                assert run_calling(config, decl, "{}", bridge_at(port, path))?.output_json == "{\"came\":\"$came\"}"
+            }
+            assert run_calling(config, decl, "{}", EgressBridge { url: "http://127.0.0.1:9/", nonce: "n-17" })?.output_json == "{\"came\":\"Unknown\"}"
+
+            // Without a bridge there is no such function for it, and a bridge is only on this machine.
+            assert error_in(try run_pure(config, decl, "{}")) is .ExecutionFailed { .. }
+            for url in ["http://10.0.0.1/", "https://127.0.0.1/", "nowhere"] { assert error_in(try run_calling(config, decl, "{}", EgressBridge { url: url.clone(), nonce: "n-17" })) is .ExecutionFailed { .. } }
+            // A module that is given keys has none either.
+            assert error_in(try run_signing(config, module_of("asks", "", .Signing), order(), keys_of([("hook_key", SECRET)]))) is .ExecutionFailed { .. }
+            // The runner refuses that too, whoever asks it.
+            let sealed = envelope(.Sign, decl, "null", .Some(order()), keys_of([("hook_key", SECRET)]), Map.new())
+            assert error_in(try ask(config, "asks", sealed, .Some(bridge_at(port, "heard")))) is .ExecutionFailed { .. }
+        }
+        assert error_in(try run_calling(processes(at), module_of("asks", "", .Pure), "{}", bridge_at(port, "heard"))) is .ExecutionFailed { .. }
+    }
+}
+
+// ---- With the real compiler
+
+/// Puts everything it was given in its text, and what came of each of its calls.
+priv const FORECAST: str = r#"
+namespace module
+
+pub fn call(move input: temper.Input) -> Option<temper.Answer> needs { temper.Debug, temper.Egress } {
+    if input.town == "nowhere" { return .None }
+    let _ = temper.Debug.message(b"asked")
+    let said = "${input.town} ${input.limit} ${input.sky} ${input.near} ${input.seen.len()} ${input.best.name}"
+    let kept: Vec<temper.Answer_kept_item> = []
+    for to in [temper.EgressDestination.mint, .press] {
+        let reply = temper.Egress.call(temper.EgressRequest { destination: to, method: .Put, path: "a\"b", headers: [("x-a", "1")], body: [0, 255] })
+        let n: i64 = match reply { .Answered(a) => a.status.to_i64() + a.body.len().to_i64(), .Refused => -1, .Unknown => -2, .Failed(_) => -3, .TooLarge(t) => t.bytes.to_i64() }
+        kept.push(temper.Answer_kept_item { n })
+    }
+    input.days.push(temper.Input_days_item { name: "last", degrees: -4 })
+    for d in input.days { said.push(" ${d.name}=${d.degrees}") }
+    .Some(temper.Answer { text: said, kept })
+}
+"#
+
+/// Answers the first destination, and says that the other's answer was too long. What it was asked has to be right.
+priv const DOORS: str = "require('http').createServer((q, a) => { let body = ''; q.on('data', (d) => { body += d }).on('end', () => {
+    const { destination, ...rest } = JSON.parse(body)
+    if (JSON.stringify(rest) !== JSON.stringify({ method: 'PUT', path: 'a\"b', headers: [['x-a', '1']], body: 'AP8=' })) return a.writeHead(400).end()
+    a.end(JSON.stringify(destination === 'mint' ? { Answered: { status: 200, headers: [['a', 'b']], body: 'AAEC' } } : { TooLarge: { status: 200, bytes: 99 } })) }) })
+  .listen(0, '127.0.0.1', function () { console.log('listening on 127.0.0.1:' + this.address().port) })"
+
+priv fn weather_of(town: str) -> str { "{\"town\":\"$town\",\"days\":[{\"name\":\"mon\",\"degrees\":-3}],\"limit\":5,\"sky\":{\"Rain\":7},\"near\":\"sea\",\"seen\":{\"a\":true},\"best\":{\"name\":\"tue\",\"degrees\":1}}" }
+
+test "what is generated around a typed module compiles, and it runs" {
+    provide { std.sys.Host } {
+        let .Some(bin) = std.sys.Env.var_non_empty("BLOOD_BIN") else { assert std.sys.Env.var_non_empty("BLOOD_BIN").is_none(); return }
+        let compiler = Compiler { bin, env: ["$name=${std.sys.Env.var(name) ?? ""}" for name in ["PATH", "HOME", "BLOOD_CC", "BLOOD_WASM_LD"] if std.sys.Env.var_non_empty(name).is_some()] }
+        let dir = std.test.TempDir.with_prefix("typed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let decl = forecast(FORECAST)
+        keep_source(at, decl, FORECAST)?
+        build_module(compiler, at, decl)?
+        let (doors, port) = start(["-e", DOORS])?
+        defer std.sys.PipeChild.abort(move doors)
+        let bridge = EgressBridge { url: "http://127.0.0.1:$port/", nonce: "n" }
+        let said = run_calling(processes(at), decl, weather_of("Oslo"), bridge)?.output_json
+        assert said == "{\"text\":\"Oslo 5 Input_sky.Rain { 0: 7 } Input_near.Some { 0: sea } 1 tue mon=-3 last=-4\",\"kept\":[{\"n\":203},{\"n\":99}]}"
+        assert error_in(try run_calling(processes(at), decl, weather_of("nowhere"), bridge)) == .ExecutionFailed { module: "forecast", why: "it gave no answer" }
+        // One that gets what its contract does not say stops there.
+        assert error_in(try run_calling(processes(at), decl, "{\"town\":\"Oslo\"}", bridge)) is .ExecutionFailed { .. }
+        // A destination that the contract does not name has no word in it.
+        let less = forecast(FORECAST, .Calling(["mint"]))
+        keep_source(at, less, FORECAST)?
+        assert error_in(try build_module(compiler, at, less)) is .NotBuilt { .. }
+    }
+}

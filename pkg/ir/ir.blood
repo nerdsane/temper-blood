@@ -349,10 +349,13 @@ priv const FROM_SOURCE: str = "blood:"
 pub fn module_hash(source: str) -> str { "$FROM_SOURCE${std.enc.hex_str(std.hash.blake3(std.bytes.of_str(source)))}" }
 
 /// The name of what is built from a module's source, or `.None` for a module that does not come as source.
-/// It is the hash of the source, so two apps never mix up modules of one name.
+/// It is the hash of the source and of its contract, which it is built against, so two apps never mix up modules of
+/// one name.
 pub fn ModuleDecl.built_name(m: ModuleDecl) -> Option<str> {
     if !m.source_hash.starts_with(FROM_SOURCE) || m.source_hash.len() < FROM_SOURCE.len() + 32 { return .None }
-    .Some("built-${m.source_hash[FROM_SOURCE.len()..FROM_SOURCE.len() + 32]}")
+    let source = m.source_hash[FROM_SOURCE.len()..FROM_SOURCE.len() + 32]
+    if m.form is .Pure && m.input_ty.is_none() && m.answer_ty.is_none() { return .Some("built-$source") }
+    .Some("built-$source-${contract_digest(m)[0..16]}")
 }
 
 @derive(Eq, Hash, Show)

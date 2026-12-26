@@ -107,16 +107,27 @@ export TEMPER_PG_URL='postgres://temper:<password>@db.example.com/temper'
 - A `RunModule` hands the module its input, and the module's output is what the `applied` move takes its inputs from. A module that fails goes to `failed`.
 - A door's `middleware` signs its requests, with the keys that door names and no others. The path it gives back has to stay under the door's `path_prefix`.
 - Without a runner a `RunModule` fails. Signing and checking are then done by the node itself, whatever the module would have done: each key in `X-Key-<name>`, and an HMAC-SHA256 of the method, the path and the body in `X-Temper-Signature`.
-- 16 calls, 4 modules, 4 webhook notices and 1 build are under way at once, and the rest wait their turn. They never hold up another request.
+- 16 calls, 4 modules, 16 modules that make calls themselves, 4 webhook notices and 1 build are under way at once, and the rest wait their turn. They never hold up another request.
 - A door may have `params`, a list of `{ name, value }` that its middleware is told in the clear. A node that checks by itself knows `header`, `prefix` and `digest`.
+- A module declared as `CallingModule(["<door>", ..])` may call those doors while it runs, one after another, and no other. The node makes each call as it makes an effect's: it takes that door's keys, has its `middleware` sign, and sends it. The module hears the status, the headers and the body, with a key's name wherever the answer repeats the key, or a word of 8 characters or more that the signer took out of it. The runner asks for the calls at an address on this machine that is there for one run, with a nonce of that run.
+- If a node dies while such a module runs and one of its doors is `at_most_once`, the module is not run again: the outcome is `unknown`.
 - A module may come as Blood source. Its declaration then says `source_hash: "@<name>.blood"`, and the source comes with the automaton: as `modules` in the body of `POST /automatons`, or in `<name>.blood` beside the automaton for `temper-blood admit`. The automaton is bound to the hash of that source. The source is one file:
 
   ```
   namespace module
 
-  /// `envelope` and the answer are the JSON that `pkg/modules/protocol.blood` describes.
-  pub fn call(envelope: str) -> str { .. }
+  pub fn call(input: temper.Input) -> Option<temper.Answer> { .. }
   ```
+
+  The node writes the package `temper` from the declaration, so the source is checked against it:
+
+  | In `temper` | What it is |
+  | --- | --- |
+  | `Input`, `Answer` | The declared types. A type inside them is named by its place: the items of the answer's list `kept` are `Answer_kept_item`. An `int` is an `i64`, a set is a `Vec`, a map a `Vec` of pairs. A `SigningModule` and a `VerifyingModule` have the same types in every automaton, with the request, `params` and the door's keys as `secrets` |
+  | `Egress.call(EgressRequest)` | One call, for a `CallingModule` that says `needs { temper.Egress }`. `destination` is a case of `EgressDestination`, which has the declared doors. The reply is `.Answered`, `.Refused` (not sent), `.Failed` (nobody heard it), `.Unknown` or `.TooLarge` |
+  | `Debug.message([u8])` | A message for the runner's stderr. A module that is given keys has nobody to hear it |
+
+  `.None` is no answer, and the run has failed. A source that never names `temper` is `pub fn call(envelope: str) -> str` instead, both the JSON that `pkg/modules/protocol.blood` describes. Such a module makes no calls.
 
   `--blood-bin <path>` or `BLOOD_BIN` names the `blood` that builds it into `--wasm-dir`, before the automaton is deployed. A source that does not compile, or that asks for files, the network or a clock, is a 422 with the compiler's words. Another node builds it when it first runs it. Building needs a `clang` and a `wasm-ld` that know wasm32, which `BLOOD_CC` and `BLOOD_WASM_LD` can name. A node without `--blood-bin` keeps the source and does not build it.
 
@@ -472,7 +483,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - TLS is 1.3 only, and the server's certificate has to lead to one of the system's roots. A target that speaks only 1.2 can't be called.
 - A door goes wherever its automaton says, private addresses included. Whoever may deploy can reach what the node can reach.
 - Looking up a name can't be cut short. It holds one of the 16 workers for as long as the system takes, and nothing else.
-- Modules run outside the node. `tools/wasm_runner.mjs` gives them no clock, files or network, and needs `node`. A module gets 10 seconds, with the time it waits for its turn.
+- Modules run outside the node. `tools/wasm_runner.mjs` gives them no clock, files or network, and needs `node`. A module gets 10 seconds, with the time it waits for its turn, and one that makes calls gets as much more as its slowest door's `deadline`.
 - If a module's `source_hash` is not the start of its file's BLAKE3, it does not run.
 - A key given with `--vault-key` can be read in the process list, and one in a vault file can't. Neither is in a log, a record or an answer. If a door's answer or a hook's inputs repeat a key they were given, nothing of them is kept. That finds the key as it is, and not one that a door or a module has changed first.
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
@@ -490,6 +501,6 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - Changing `TEMPER_VAULT_MASTER_KEY` leaves the keys that were sealed before unusable. They have to be written again.
 - An automaton's own keys are sealed for its name and their version. Someone who can write to the database can put an older row back whole, version and all.
 - A webhook goes on with the roles its owner's token had when they named it, and with their grants as they are. Delete it when they lose them. It may name a private address, as a door may.
-- A module that comes as source gets and gives JSON as text. What it gives is checked when it runs, and not when it is deployed. Tests in its source are not run.
+- What a module gives is checked when it runs. One that is written for the envelope is not checked against its contract when it is deployed. Tests in a module's source are not run.
 - `--module-runner-url` does not build modules: its runner has a directory of its own.
 - Anyone may `GET` a surface. A page that is not for everyone should not hold what is private, and read it from the records instead.

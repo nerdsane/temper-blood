@@ -20,8 +20,20 @@
 //   answer(ptr: i32, len: i32, room: i32, size: i32) -> i64
 //                                   the answer's length. It is in the room if it fits there
 //
-// and imports nothing: it has no clock, network, files or log. Every call gets a new instance, so a module
-// keeps nothing from one call to the next.
+// or, for one from Blood that is written against the types of its contract, `memory`, `alloc` as above, and
+//
+//   call(ptr: i32, len: i32) -> i64  as `run`, and it is asked once
+//
+// It has no clock, network or files, and may import two functions of `env` and nothing else:
+//
+//   temper_debug(ptr: i32, len: i32) -> i32   a text for stderr, unless keys are in the envelope. 1 if it was taken
+//   temper_egress(ptr: i32, len: i32) -> i64  one call to a destination, and the place of what came of it
+//
+// The second is there only for a module that came as `{"egress": {"url", "nonce"}, "envelope": "<text>"}`. The module
+// gets the envelope alone. What it asks is POSTed to `url`, on this machine, with the nonce as the bearer token, and
+// whoever listens there decides whether the call is made, and makes it. No key of a door is ever in this process then.
+//
+// Every call gets a new instance, so a module keeps nothing from one call to the next.
 //
 // An envelope holds keys. A failure is therefore told by a number alone, an exit code or an HTTP status.
 // Not even an exception's message is printed, because JSON.parse quotes what it could not read.
@@ -32,10 +44,10 @@
 //   64  400  the command line or the envelope is no good
 
 import { readFile, stat } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, request as ask } from 'node:http'
 import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
-import { isMainThread, parentPort, Worker } from 'node:worker_threads'
+import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, Worker } from 'node:worker_threads'
 
 class Fault extends Error {
   constructor(exit, status) {
@@ -52,11 +64,23 @@ const asFault = (e) => (e instanceof Fault ? e : failed())
 
 // ---- Modules
 
-/// What an envelope says about which module to run.
+const isLocal = (host) => host === 'localhost' || host === '[::1]' || (isIPv4(host ?? '') && host.startsWith('127.'))
+
+/// What an envelope says about which module to run, and what the module gets.
 function readEnvelope(bytes) {
   try {
-    const { module, source_hash = '' } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-    if (typeof module === 'string' && typeof source_hash === 'string') return { name: module, declared: source_hash }
+    const told = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+    if (told.egress) {
+      const { url, nonce } = told.egress
+      const { protocol, hostname } = new URL(url)
+      if (protocol !== 'http:' || !isLocal(hostname) || typeof nonce !== 'string') throw unusable()
+      const inner = readEnvelope(Buffer.from(told.envelope))
+      // The keys of a door never go to a module that can send them somewhere.
+      if (inner.egress || !inner.canSpeak) throw unusable()
+      return { ...inner, egress: { url, nonce } }
+    }
+    const { kind, module, source_hash = '' } = told
+    if (typeof module === 'string' && typeof source_hash === 'string') return { name: module, declared: source_hash, envelope: bytes, canSpeak: kind === 'pure' }
   } catch {
     // The reason may quote a key.
   }
@@ -93,15 +117,39 @@ class Modules {
   }
 }
 
-/// One call of a module that has been compiled.
-async function call(module, envelope) {
-  const { memory, alloc, run, blood_alloc: room, answer: say } = (await WebAssembly.instantiate(module)).exports
-  if (!run && say) return callBuilt(memory, room, say, envelope)
-  const at = alloc(envelope.length) >>> 0
-  new Uint8Array(memory.buffer, at, envelope.length).set(envelope)
-  const answer = BigInt.asUintN(64, run(at, envelope.length))
-  // `memory.buffer` is another one if the module has grown its memory.
-  return new Uint8Array(memory.buffer, Number(answer >> 32n), Number(answer & 0xffff_ffffn)).slice()
+/// How much one call may put on stderr. It is there to be read by a person.
+const DEBUG_BYTES = 65536
+
+/// One call of a module that has been compiled. `reach` makes the calls it asks for, if it may ask for any.
+async function call(module, { envelope, canSpeak }, reach) {
+  let inside
+  // `memory.buffer` is another one whenever the module has grown its memory.
+  const taken = (at, length) => new Uint8Array(inside.memory.buffer, at >>> 0, length >>> 0).slice()
+  const put = (bytes) => {
+    const at = inside.alloc(bytes.length) >>> 0
+    new Uint8Array(inside.memory.buffer, at, bytes.length).set(bytes)
+    return at
+  }
+  let left = DEBUG_BYTES
+  const env = {
+    temper_debug: (at, length) => {
+      if (!canSpeak || length >>> 0 > left) return 0
+      left -= length >>> 0
+      process.stderr.write(Buffer.concat([taken(at, length), Buffer.from('\n')]))
+      return 1
+    },
+  }
+  if (reach) {
+    env.temper_egress = (at, length) => {
+      const reply = reach(taken(at, length))
+      return (BigInt(put(reply)) << 32n) | BigInt(reply.length)
+    }
+  }
+  const { exports } = await WebAssembly.instantiate(module, { env })
+  inside = exports
+  if (!exports.run && exports.answer) return callBuilt(exports.memory, exports.blood_alloc, exports.answer, envelope)
+  const answer = BigInt.asUintN(64, (exports.run ?? exports.call)(put(envelope), envelope.length))
+  return taken(Number(answer >> 32n), Number(answer & 0xffff_ffffn))
 }
 
 /// One call of a module built from Blood. It says how long its answer is, and says it again to a larger room.
@@ -130,12 +178,50 @@ async function readAll(stream) {
 }
 
 async function runOnce(dir) {
-  const envelope = await readAll(process.stdin)
-  const module = await new Modules(dir).get(readEnvelope(envelope))
-  process.stdout.write(await call(module, envelope))
+  const told = readEnvelope(await readAll(process.stdin))
+  const module = await new Modules(dir).get(told)
+  if (!told.egress) return process.stdout.write(await call(module, told))
+  const threads = new Threads()
+  try {
+    process.stdout.write(await threads.run(module, told, new AbortController().signal))
+  } finally {
+    threads.end()
+  }
 }
 
-// ---- A server that stays up
+// ---- Calls to destinations
+
+/// Have whoever listens at the bridge make this call, and give back what it says came of it.
+function makeCall({ url, nonce }, body, signal) {
+  return new Promise((resolve) => {
+    const headers = { Authorization: `Bearer ${nonce}`, 'Content-Type': 'application/json', 'Content-Length': body.length }
+    // Nobody can say whether the call was made.
+    const lost = () => resolve(Buffer.from('"Unknown"'))
+    const request = ask(url, { method: 'POST', headers, signal, agent: false }, (response) => {
+      readAll(response).then((reply) => {
+        const turnedAway = response.statusCode >= 400 && response.statusCode < 500
+        if (response.statusCode === 200) resolve(reply)
+        else resolve(Buffer.from(turnedAway ? '"Refused"' : '"Unknown"'))
+      }, lost)
+    })
+    request.on('error', lost)
+    request.end(body)
+  })
+}
+
+/// On a module's thread: have the main thread make a call, and wait. A module's function has to return its answer, so
+/// its thread stands still until then, and every other goes on.
+function reachThroughMain(asked) {
+  const gate = new Int32Array(new SharedArrayBuffer(4))
+  const { port1, port2 } = new MessageChannel()
+  parentPort.postMessage({ asked, gate, port: port2 }, [port2])
+  Atomics.wait(gate, 0, 0)
+  const { message } = receiveMessageOnPort(port1)
+  port1.close()
+  return message
+}
+
+// ---- Threads
 
 /// Threads for modules to run on. A module that never ends holds up only its own caller, and is stopped
 /// when that caller hangs up.
@@ -152,14 +238,24 @@ class Threads {
     return thread
   }
 
-  run(module, envelope, hungUp) {
+  end() {
+    for (const thread of this.#idle) thread.terminate()
+  }
+
+  run(module, { envelope, canSpeak, egress }, hungUp) {
     const thread = this.#idle.pop() ?? this.#start()
     return new Promise((resolve, reject) => {
       const settle = () => {
         thread.off('message', hear).off('error', stop).off('exit', stop)
         hungUp.removeEventListener('abort', stop)
       }
-      const hear = (answer) => {
+      const hear = async ({ answer, asked, gate, port }) => {
+        if (asked) {
+          port.postMessage(await makeCall(egress, asked, hungUp))
+          Atomics.store(gate, 0, 1)
+          Atomics.notify(gate, 0)
+          return
+        }
         settle()
         this.#idle.push(thread)
         if (answer) resolve(answer)
@@ -173,16 +269,17 @@ class Threads {
       thread.on('message', hear).on('error', stop).on('exit', stop)
       hungUp.addEventListener('abort', stop)
       if (hungUp.aborted) stop()
-      else thread.postMessage({ module, envelope })
+      else thread.postMessage({ module, envelope, canSpeak, calls: Boolean(egress) })
     })
   }
 }
 
+// ---- A server that stays up
+
 function serve(address, dir) {
   const [, host, port] = /^(.+):(\d{1,5})$/.exec(address) ?? []
   // Envelopes come in the clear, so on a network anyone on the way could read the keys.
-  const local = host === 'localhost' || host === '[::1]' || (isIPv4(host ?? '') && host.startsWith('127.'))
-  if (!local || Number(port) > 65535) throw unusable()
+  if (!isLocal(host) || Number(port) > 65535) throw unusable()
 
   const modules = new Modules(dir)
   const threads = new Threads()
@@ -191,9 +288,9 @@ function serve(address, dir) {
     response.on('close', () => hungUp.abort())
     try {
       if (request.method !== 'POST' || request.url !== '/run') throw unusable()
-      const envelope = await readAll(request)
-      const module = await modules.get(readEnvelope(envelope))
-      const answer = await threads.run(module, envelope, hungUp.signal)
+      const told = readEnvelope(await readAll(request))
+      const module = await modules.get(told)
+      const answer = await threads.run(module, told, hungUp.signal)
       response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': answer.length })
       response.end(answer)
     } catch (e) {
@@ -288,8 +385,9 @@ function blake3(bytes) {
 // ---- Start
 
 if (!isMainThread) {
-  parentPort.on('message', async ({ module, envelope }) => {
-    parentPort.postMessage(await call(module, envelope).catch(() => null))
+  parentPort.on('message', async ({ module, envelope, canSpeak, calls }) => {
+    const answer = await call(module, { envelope, canSpeak }, calls ? reachThroughMain : undefined).catch(() => null)
+    parentPort.postMessage({ answer })
   })
 } else {
   const args = process.argv.slice(2)
