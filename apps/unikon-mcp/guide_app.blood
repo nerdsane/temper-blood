@@ -1,0 +1,82 @@
+/// How to write an app: what construction_manual answers with no topic. The check builds the app in it.
+namespace unikon_mcp
+
+const GUIDE_APP: str = r##"# How to write an app in Blood
+
+An app is one text: its things (`record`), the places each can be in (`status`), the moves between them, the rules that must always hold, and who may do what (`policy`). `construct_app` checks it before it runs. Either it is live, with a sheet of what was proved, or you get the run that breaks a rule and nothing is deployed.
+
+## A whole app
+
+```blood loans
+app loans {
+    summary: "Things people lend each other, and when they are due back."
+    roles: ["owner"]
+
+    record Loan {
+        status LoanStatus { Offered, Lent, Late, Returned }
+        title: str
+        lender: User
+        borrower: Option<User>
+        times_late: int
+        mark indexed(lender)
+
+        predicate is_lender(self, ctx) -> bool { Some(self.lender) == ctx.acting_for() }
+        predicate is_borrower(self, ctx) -> bool { self.borrower.is_some() && self.borrower == ctx.acting_for() }
+
+        move offer(title: str) from FirstMove -> Offered {
+            guard title != "" else "Say what you lend."
+            set title = title
+            set lender = ctx.user()
+            set borrower = None
+            set times_late = 0
+        }
+        move take() from [Offered] -> Lent {
+            guard Some(self.lender) != ctx.acting_for() else "You can't borrow from yourself."
+            set borrower = Some(ctx.user())
+            arm_timer due after 336h
+        }
+        move fall_due() from [Lent] -> Late {
+            guard ctx.by_timer() else "Only the clock makes a loan late."
+            set times_late = self.times_late + 1
+        }
+        move give_back() from [Lent, Late] -> Returned { cancel_timer due }
+
+        timer due fires fall_due after 336h
+
+        invariant lent_to_someone "A thing that is out is with somebody." {
+            (self.status != Lent && self.status != Late) || self.borrower.is_some()
+        }
+        step_rule lender_stays "A loan never changes hands of its lender." { new.lender == old.lender }
+    }
+
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit person on Loan read *
+        permit person on Loan move [offer, take]
+        permit person on Loan move [give_back] when is_borrower
+        permit person on Loan move [give_back] when is_lender
+        permit app on Loan move [fall_due]
+    }
+}
+```
+
+## The parts
+
+- **Types:** `int`, `i64`, `bool`, `str`, `User`, `Time`, `Millis`, `Id<Loan>`, `Blob` (a file), `Option<T>`, `List<T>`, `Set<T>`, `Map<K, V>`.
+- **Moves:** `from FirstMove -> A` makes a record, sets every field and names its place. `from [A, B] -> C` moves it, and with no `-> C` it stays where it is. In the body: `guard <test> else "<why>"`, `set field = value`, `arm_timer`, `cancel_timer`, `call <door>`, `run <module>`. A guard's words are what the person reads when it refuses, so say what would pass.
+- **Rules:** an `invariant` holds in every state, a `step_rule` between `old` and `new`. Only rules that are written down are checked. Write each one the person would be upset to see broken.
+- **Who is asking:** `ctx.user()`, `ctx.acting_for()`, `ctx.now()`, `ctx.by_timer()`, `ctx.by_effect_answer()`.
+- **Policy:** whatever is not permitted is refused, and a `forbid` beats every `permit`. Name who with `role("x")`, `person`, `agent`, `app` (its own timers and modules) or `hook`, and add `when <predicate>`. Without `app deploy` nobody can change the app again, and without `app delete` nobody can retire it.
+- **Timers:** `timer t fires m after 30s`, armed by a move, or `timer t fires m cron "0 4 * * *"` in UTC.
+- **Keys and doors:** `door key k` is a key kept sealed, and `door route` lets another service in. `set_app_hook` sets the key of a route.
+
+## The order of work
+
+1. Write down the things, their places and their rules before the source.
+2. `construct_app`. If a rule breaks, read the run in `refusal.counterexample` and mend the rule or the move. Don't delete a rule to get past it.
+3. `inspect_app` with part `sheet`. A rule that says NOT CHECKED or UNREACHED was not proved: tell the person.
+4. Add the first records with `use_app`, then the page with `set_app_interface`: one HTML file of at most 1 MiB, with its styles and scripts in it.
+5. To change the app, take its source and `base` from `inspect_app` part `temper`, make the smallest edit and send it to `evolve_app`. Every record stays, so a thing, a place or a field's type can't be taken away while the app lives, and a new field needs a value for the records that are there: `initial { note: "" }` in its record.
+"##

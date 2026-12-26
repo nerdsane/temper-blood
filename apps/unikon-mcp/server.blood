@@ -1,0 +1,411 @@
+/// The connector's own loop: it owns every client's connection and never waits for Temper. A worker makes each call,
+/// and a bell wakes the loop when the answer is there, so an app that is slow to deploy keeps nobody else waiting. It
+/// is the gateway's loop with less in it, because a request here stands alone.
+///
+/// A `GET /mcp` is a stream of server-sent events. With `?app=<app>&thing=<thing>` it says `record.changed` for each
+/// record of that thing as it changes, as long as this client may read it. Temper judges each of them, because the
+/// stream is Temper's own `$events`, asked for with the client's token.
+namespace unikon_mcp
+
+/// How many requests are under way at most, and how many clients may follow records. Each takes a thread, of which the
+/// task pool has 256 on a small machine, and a request may take some more for what it asks at once.
+priv const CALLS_MAX: u64 = 96
+priv const FOLLOWS_MAX: u64 = 96
+
+/// How long Temper may hold a request for changes. The thread of a stream that its client left is free after that.
+priv const HOLD_MS: u64 = 25_000
+
+/// How often a stream says that it is there. Proxies close one that is silent for a minute.
+priv const BEAT_MS: u64 = 25_000
+
+/// How long a connection may stay open with no request.
+priv const QUIET_MS: u64 = 75_000
+
+/// How much may wait for a client that does not read its stream.
+priv const UNSENT_MAX: u64 = 1_048_576
+
+/// The longest the loop waits when nothing is due.
+priv const TICK_MS: u64 = 1_000
+
+/// The tokens of the listener and of the workers' bell. Connections count up from the next one.
+priv const LISTENER: u64 = 0
+priv const BELL: u64 = 1
+
+/// What a client follows. It holds a token, so it has no `Show`.
+pub struct Follow { app: str, thing: Thing, token: str, after: u64 }
+
+/// Something for a worker to do for the connection `conn`.
+pub struct Order { conn: u64, errand: Errand }
+
+pub enum Errand {
+    Answer { request: temper_gateway.Request, token: str },
+    /// Look at what a client wants to follow before its stream starts.
+    Open { app: str, thing: str, token: str, after: Option<u64> },
+    /// Wait for what changes next.
+    Watch { follow: Follow },
+}
+
+pub struct Finished { conn: u64, outcome: Outcome }
+
+pub enum Outcome {
+    Answered { answer: temper_gateway.Answer, keep_alive: bool },
+    Opened { follow: Option<Follow> },
+    /// `events` is what to send, and `follow` where to go on from.
+    Changed { events: str, follow: Follow },
+    /// The stream can't go on. The client may open another.
+    Ended,
+}
+
+/// Be one worker until `orders` is closed.
+pub fn take_orders(orders: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, bell: std.sys.Waker, t: Temper, links: Links) needs { Reach, std.tasks.Tasks } {
+    loop {
+        let order = orders.recv() catch { std.sync.ChannelClosed => return }
+        // It has room for any number, and it is open until every worker has gone.
+        let _ = done.send(Finished { conn: order.conn, outcome: run_errand(t, links, order.errand) }).is_ok()
+        bell.wake()
+    }
+}
+
+priv fn run_errand(t: Temper, links: Links, errand: Errand) -> Outcome needs { Reach, std.tasks.Tasks } {
+    match errand {
+        .Answer { request, token } => .Answered { answer: answer_post(t, links, token, request), keep_alive: request.keep_alive },
+        .Open { app, thing, token, after } => match (try open_follow(t, app, thing, token, after)) {
+            .Ok(follow) => .Opened { follow: follow.clone() },
+            .Err(.SignIn { why }) => .Answered { answer: sign_in(links, "null", why, true), keep_alive: false },
+            .Err(.Refused { body }) | .Err(.Lost { body }) => .Answered { answer: temper_gateway.Answer.json(400, body), keep_alive: false },
+        },
+        .Watch { follow } => match (try next_changes(t, follow)) {
+            .Ok(outcome) => outcome.clone(),
+            // Whatever it is, the client hears it word for word when it opens another.
+            .Err(_) => .Ended,
+        },
+    }
+}
+
+/// Where a stream starts: after the change the client saw last, or with the next one.
+priv fn open_follow(t: Temper, app: str, thing: str, token: str, after: Option<u64>) -> Option<Follow> needs { Reach } fails { Stop } {
+    if app.is_empty() {
+        // It has nothing to say, but it is only for whoever Temper knows.
+        let _ = t.ask(Call { path: "/status", token: token.clone() })?
+        return .None
+    }
+    if !is_name(app) || thing.is_empty() { fail stop("bad_input", "A stream follows one thing of one app.", "Ask for /mcp?app=<app>&thing=<thing>.") }
+    let .Some(shape) = Shape.read(t.ask(Call { path: "/automatons/$app/openapi.json", token: token.clone() })?.body) else { fail stop("unavailable", "Temper does not say what $app is made of.", "Try again in a moment.") }
+    let .Some(kind) = shape.thing(thing) else { fail stop("not_found", "$app has no thing $thing.", "Read the app with inspect_app for its things.") }
+    let now = t.ask(Call { path: "/automatons/$app/tdata/$$events?set=${kind.name}&$$top=1", token: token.clone() })?
+    let doc = std.json.Doc.parse(now.body) catch { std.json.Bad { .. } => fail stop("unavailable", "Temper's answer is not JSON.", "Try again in a moment.") }
+    .Some(Follow { app: app.clone(), thing: kind, token: token.clone(), after: after ?? count_in(doc.root(), "after") })
+}
+
+/// Wait for the next changes, and write each as an event. Its id is where to go on from, which a client that comes back
+/// sends as `Last-Event-ID`. Those of one answer all have the last one's, but for the last: until that one is there,
+/// going on from any of them would be to miss the rest.
+priv fn next_changes(t: Temper, follow: Follow) -> Outcome needs { Reach } fails { Stop } {
+    let reply = t.ask(Call {
+        path: "/automatons/${follow.app}/tdata/$$events?set=${follow.thing.name}&after=${follow.after}&timeout_ms=$HOLD_MS", token: follow.token.clone(), ms: HOLD_MS + 15_000,
+    })?
+    let doc = std.json.Doc.parse(reply.body) catch { std.json.Bad { .. } => fail stop("unavailable", "Temper's answer is not JSON.", "Try again in a moment.") }
+    let after = count_in(doc.root(), "after")
+    let events: str = ""
+    if doc.root().get("rows") is .Some(rows) {
+        let each = rows.elems()
+        let left = rows.len()
+        while each.next(rows) is .Some(row) {
+            left -= 1
+            if left == 0 { events.push("id: $after\n") }
+            events.push("data: ${changed_event(follow, row)}\n\n")
+        }
+    }
+    .Changed { events, follow: Follow { after, ..follow.clone() } }
+}
+
+/// `record.changed` as UniKon's connector says it. It says where the record is, and its values are read with
+/// inspect_app.
+priv fn changed_event(follow: Follow, row: std.json.DocNode) -> str {
+    let at: str = "null"
+    let place: str = "null"
+    if row.get("fields") is .Some(fields) {
+        at = member_of(fields, "updated")
+        place = member_of(fields, follow.thing.place_field)
+    }
+    let id = text_in(row, "id") ?? ""
+    let data = object([("app", quoted(follow.app)), ("thing", quoted(follow.thing.name)), ("id", quoted(id)), ("place", place), ("at", at.clone())])
+    let params = object([("eventId", quoted("${follow.thing.name}/$id@${count_in(row, "position")}")), ("name", "\"record.changed\""), ("timestamp", at), ("data", data)])
+    object([("jsonrpc", "\"2.0\""), ("method", "\"notifications/events/event\""), ("params", params)])
+}
+
+// ---- What the loop holds
+
+priv linear struct Conn {
+    fd: std.os.Fd,
+    token: u64,
+    received: std.bytes.Bytes,
+    sending: std.bytes.Bytes,
+    /// Bytes of `sending` that have left.
+    sent: u64,
+    /// When it last did something.
+    active_ms: u64,
+    /// Its request is with a worker.
+    waiting: bool,
+    /// It is a stream now, and hears nothing more from its client.
+    streams: bool,
+    /// Whether it counts as one that follows records.
+    follows: bool,
+    /// Close it once everything is sent.
+    last: bool,
+    /// Whether the poller also watches for room to write.
+    watches_room: bool,
+    broken: bool,
+}
+
+/// What the command line says of this server.
+@derive(Eq, Show)
+pub struct Config {
+    pub listen: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 8791 },
+    pub temper: Temper = Temper { base: "" },
+    pub links: Links = Links {},
+    /// The web pages that may call this server. A browser names the page's site in `Origin`, and other clients don't.
+    pub origins: Vec<str> = [],
+}
+
+pub linear struct Server {
+    priv config: Config,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv conns: Vec<Conn>,
+    priv waiting: Vec<Order>,
+    /// How many orders the workers have, for requests and for streams.
+    priv calls: u64,
+    priv holds: u64,
+    priv last_token: u64,
+}
+
+/// What the loop itself needs from the system.
+pub bundle Loop = { std.sys.Clock, std.sys.Net, std.sys.Poll }
+
+pub fn Server.open(config: Config) -> Server needs { Loop } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(config.listen, .{})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Server { config: config.clone(), listener, poller, conns: Vec.new_linear<Conn>(), waiting: [], calls: 0, holds: 0, last_token: BELL }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller, conns, .. } = move s
+    Vec.drain_with(move conns) { move c => Conn.close(move c) }
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // The process is done with it either way.
+    let _ = (try std.sys.Poll.close(mut p)).is_ok()
+}
+
+priv fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(s.listener)? }
+
+/// What wakes this server's `turn`, for its workers. There is one for each server.
+pub fn Server.bell(mut s: Server) -> std.sys.Waker fails { std.sys.IoError } { s.poller.waker(std.sys.Token { raw: BELL })? }
+
+/// How many workers there is work for.
+pub fn Server.workers(s: Server) -> u64 { s.calls + s.holds }
+
+priv fn elapsed_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Wait for something to do, then do all there is.
+pub fn Server.turn(mut s: Server, orders: std.sync.Channel<Order>, done: std.sync.Channel<Finished>) needs { Loop } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(TICK_MS * 1_000_000))?
+    for event in events {
+        if event.token.raw == LISTENER { s.accept(); continue }
+        if s.conn_at(event.token.raw) is .Some(i) { s.conns[i].receive() }
+    }
+    while done.try_recv() is .Ok(one) { s.finish(one.conn, one.outcome) }
+    s.sweep()
+    for i in 0..s.conns.len_linear() { s.hear(i) }
+    s.hand_out(orders)
+    for i in 0..s.conns.len_linear() {
+        s.conns[i].send()
+        s.watch_room(i)
+    }
+}
+
+priv fn Server.conn_at(s: Server, token: u64) -> Option<u64> { s.conns.find_index { c => c.token == token } }
+
+/// Take every connection that is waiting to be let in.
+priv fn Server.accept(mut s: Server) needs { Loop } {
+    loop {
+        // Whatever goes wrong with one connection, the next turn asks again.
+        let fd = std.sys.Net.accept_nonblocking(s.listener) catch { std.sys.IoError { .. } => return }
+        s.last_token += 1
+        let watched = (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: s.last_token }, std.sys.Interest.of(.Readable))).is_ok()
+        s.conns.push_linear(Conn {
+            fd,
+            token: s.last_token,
+            received: std.bytes.Bytes.new(),
+            sending: std.bytes.Bytes.new(),
+            sent: 0,
+            active_ms: elapsed_ms(),
+            waiting: false,
+            streams: false,
+            follows: false,
+            last: false,
+            watches_room: false,
+            broken: !watched,
+        })
+    }
+}
+
+/// Read what has come.
+priv fn Conn.receive(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
+    let n = std.sys.Net.recv_upto(c.fd, mut c.received, 65_536) catch { e => {
+        if !would_block(e) { c.broken = true }
+        return
+    } }
+    // One whole request may wait behind the one being answered. More than that is no client's.
+    if n == 0 || c.received.len() > temper_gateway.HEAD_MAX + temper_gateway.BODY_MAX + 131_072 { c.broken = true }
+    if c.streams { c.received.clear() }
+    c.active_ms = elapsed_ms()
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || (e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR)) }
+
+/// Send what the connection takes now.
+priv fn Conn.send(mut c: Conn) needs { std.sys.Clock, std.sys.Net } {
+    while !c.broken && c.sent < c.sending.len() {
+        let n = std.sys.Net.send_from(c.fd, c.sending, c.sent) catch { e => {
+            if !would_block(e) || (c.streams && c.sending.len() - c.sent > UNSENT_MAX) { c.broken = true }
+            return
+        } }
+        c.sent += n
+        c.active_ms = elapsed_ms()
+    }
+    c.sending.clear()
+    c.sent = 0
+}
+
+/// Have the poller say when there is room to send the rest, and only while there is a rest.
+priv fn Server.watch_room(mut s: Server, i: u64) needs { std.sys.Poll } {
+    let wants = !s.conns[i].sending.is_empty()
+    if s.conns[i].broken || wants == s.conns[i].watches_room { return }
+    let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: s.conns[i].token }
+    if (try std.sys.Poll.modify_fd(mut s.poller, s.conns[i].fd.borrow(), token, interest)).is_err() { s.conns[i].broken = true }
+    s.conns[i].watches_room = wants
+}
+
+/// Say that the streams are there, and close what is finished, broken or silent.
+priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
+    let now = elapsed_ms()
+    let i: u64 = 0
+    while i < s.conns.len_linear() {
+        let c = s.conns[i]
+        let is_done = c.last && c.sending.is_empty()
+        let is_quiet = !c.streams && !c.waiting && now >= c.active_ms + QUIET_MS
+        if c.broken || is_done || is_quiet {
+            // Closing the socket takes it out of the poller too.
+            if s.conns.try_remove(i) is .Some(gone) { Conn.close(move gone) }
+            continue
+        }
+        if c.streams && now >= c.active_ms + BEAT_MS {
+            s.conns[i].sending.push_str(": here\n\n")
+            s.conns[i].active_ms = now
+        }
+        i += 1
+    }
+}
+
+// ---- Requests
+
+/// Do what connection `i` has sent.
+priv fn Server.hear(mut s: Server, i: u64) needs { std.sys.Clock } {
+    // One answer at a time, in the order of the requests.
+    while !s.conns[i].streams && !s.conns[i].waiting && !s.conns[i].last && !s.conns[i].broken && s.conns[i].sending.is_empty() {
+        match temper_gateway.parse_request(s.conns[i].received.view_of()) {
+            .Partial => return,
+            .Bad { answer } => s.conns[i].answer(answer, false),
+            .Whole { request, used } => {
+                s.conns[i].received.consume(used)
+                s.route(i, request)
+            },
+        }
+    }
+}
+
+priv fn Conn.answer(mut c: Conn, a: temper_gateway.Answer, keep_alive: bool) needs { std.sys.Clock } {
+    temper_gateway.write_answer(mut c.sending, a, keep_alive)
+    c.waiting = false
+    c.active_ms = elapsed_ms()
+    if !keep_alive { c.last = true }
+}
+
+/// Answer a request, or have a worker do it.
+priv fn Server.route(mut s: Server, i: u64, r: temper_gateway.Request) needs { std.sys.Clock } {
+    if r.path == "/healthz" && r.method == "GET" { s.conns[i].answer(temper_gateway.Answer.text(200, "ok"), r.keep_alive); return }
+    if r.path == METADATA || r.path == "$METADATA/mcp" {
+        let answer = if s.config.links.metadata() is .Some(text) { temper_gateway.Answer.json(200, text) } else { temper_gateway.Answer.refuse(404, "this server does not say who signs people in") }
+        s.conns[i].answer(answer, r.keep_alive)
+        return
+    }
+    if r.path != "/mcp" { s.conns[i].answer(temper_gateway.Answer.refuse(404, "the MCP server is at /mcp"), r.keep_alive); return }
+    // A page of another site must not act through a browser that can reach this server.
+    if r.header("Origin") is .Some(origin) && !s.config.origins.contains(origin) { s.conns[i].answer(temper_gateway.Answer.refuse(403, "this server takes no calls from pages of that site"), r.keep_alive); return }
+    if !(r.method is "GET" | "POST") {
+        s.conns[i].answer(with_header(temper_gateway.Answer.refuse(405, "this path takes POST and GET"), "Allow", "GET, POST"), r.keep_alive)
+        return
+    }
+    let .Some(token) = bearer_of(r) else { s.conns[i].answer(sign_in(s.config.links, "null", "This needs an Authorization Bearer token.", false), r.keep_alive); return }
+    let errand: Errand = if r.method == "POST" { .Answer { request: r.clone(), token } } else {
+        let after = r.header("Last-Event-ID").and_then({ move text => (try std.num.parse_u64(text)).ok() })
+        .Open { app: r.asked("app") ?? "", thing: r.asked("thing") ?? "", token, after }
+    }
+    s.conns[i].waiting = true
+    s.waiting.push(Order { conn: s.conns[i].token, errand })
+}
+
+/// Give the workers what they have room for. Requests and streams have their own, so neither keeps the other out.
+priv fn Server.hand_out(mut s: Server, orders: std.sync.Channel<Order>) {
+    let i: u64 = 0
+    while i < s.waiting.len() {
+        let is_hold = s.waiting[i].errand is .Watch { .. }
+        if (if is_hold { s.holds >= FOLLOWS_MAX } else { s.calls >= CALLS_MAX }) { i += 1; continue }
+        let .Some(order) = s.waiting.try_remove(i) else { return }
+        if is_hold { s.holds += 1 } else { s.calls += 1 }
+        let _ = orders.send(move order).is_ok()
+    }
+}
+
+/// Do what an outcome says, if its connection is still there.
+priv fn Server.finish(mut s: Server, conn: u64, outcome: Outcome) needs { std.sys.Clock } {
+    if outcome is .Changed { .. } | .Ended { s.holds -= 1 } else { s.calls -= 1 }
+    let .Some(i) = s.conn_at(conn) else { return }
+    match outcome {
+        .Answered { answer, keep_alive } => s.conns[i].answer(answer, keep_alive),
+        .Opened { follow } => {
+            if follow.is_some() && s.conns.count({ c => c.follows }) >= FOLLOWS_MAX {
+                s.conns[i].answer(temper_gateway.Answer.refuse(503, "too many clients follow records here. Try again in a moment"), false)
+                return
+            }
+            s.conns[i].sending.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n: here\n\n")
+            s.conns[i].waiting = false
+            s.conns[i].streams = true
+            if follow is .Some(what) {
+                s.conns[i].follows = true
+                s.waiting.push(Order { conn, errand: .Watch { follow: what.clone() } })
+            }
+        },
+        .Changed { events, follow } => {
+            s.conns[i].sending.push_str(events)
+            s.waiting.push(Order { conn, errand: .Watch { follow: follow.clone() } })
+        },
+        .Ended => { s.conns[i].last = true },
+    }
+}

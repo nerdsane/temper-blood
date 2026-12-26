@@ -1,0 +1,12 @@
+/// `unikon_mcp`: UniKon's MCP connector, a program of its own in front of any Temper node.
+/// It uses the gateway's HTTP reading and writing and Temper's HTTP client, and nothing of the kernel.
+Package {
+    name: "unikon_mcp"
+    src: "."
+    entry: "unikon_mcp.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "temper_gateway", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio] }
+        Dep { name: "temper_remote", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

@@ -1,0 +1,33 @@
+/// Guides that an agent reads only when it needs one. `resources/list` tells one line of each, `resources/read` gives
+/// the one that is asked for, and construction_manual gives the same text to clients that have tools and no resources.
+namespace unikon_mcp
+
+/// One guide. `topic` is the end of its address and what construction_manual calls it.
+@derive(Eq, Show)
+pub struct Skill { pub topic: str, pub about: str, pub text: str }
+
+pub fn Skill.uri(s: Skill) -> str { "unikon://skills/${s.topic}" }
+
+/// Every guide, in the order they are listed.
+pub fn skills() -> Vec<Skill> {
+    [
+        Skill { topic: "games", about: "Build a 2D, 3D or multiplayer game: stage, models, light, testing.", text: GUIDE_GAMES },
+        Skill { topic: "blood-wasm", about: "Write a fast Blood WASM module for server and browser.", text: GUIDE_BLOOD_WASM },
+        Skill { topic: "multiplayer", about: "Live sockets, hot-swapped versions, sharing and time rules.", text: GUIDE_MULTIPLAYER },
+        Skill { topic: "katagami-look", about: "Style an app with a Katagami language and --k-* tokens.", text: GUIDE_KATAGAMI_LOOK },
+    ]
+}
+
+/// The result of `resources/list`.
+pub fn skills_listed() -> str {
+    object([("resources", array([
+        object([("uri", quoted(s.uri())), ("name", quoted(s.topic)), ("description", quoted(s.about)), ("mimeType", "\"text/markdown\"")])
+        for s in skills()
+    ]))])
+}
+
+/// The result of `resources/read`, or none if there is no such guide.
+pub fn skill_read(uri: str) -> Option<str> {
+    let s = skills().find({ s => s.uri() == uri })?
+    .Some(object([("contents", array([object([("uri", quoted(uri)), ("mimeType", "\"text/markdown\""), ("text", quoted(s.text))])]))]))
+}

@@ -1,0 +1,110 @@
+/// `unikon://skills/multiplayer`. The check builds the app in it and tries both of its temporal rules.
+namespace unikon_mcp
+
+const GUIDE_MULTIPLAYER: str = r##"# Many people in one app, live
+
+Everyone who has a record open sees each move as it happens, because the record is the shared state. There is no room server to write. A page makes moves and draws what it is told.
+
+## How a change travels
+
+A move is one transaction. With Postgres each node hears of it through `LISTEN/NOTIFY` and passes it to the pages that follow that record, and pages at any node see it. With SQLite one machine looks for changes itself, a little later. Order comes from the record, never from who was fastest: each change has a `position` that only goes up.
+
+## The socket
+
+`temper-blood-gateway` serves the page at `/apps/<app>/ui/` and the socket beside it. Someone who is not signed in gets a guest's token. That is a person without roles, so `permit person` is what guests may do. Keep the token in `localStorage` and pass it as `token`, or a guest who reloads is someone new.
+
+```js live.mjs
+export async function follow(app, record, id, { origin = location.origin, token, onRecord, onSignal, onVersion, onRefusal }) {
+  if (!token) token = (await (await fetch(`${origin}/apps/${app}/auth/guest`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json()).token;
+  let socket, position = 0, closed = false, wait = 250;
+  const waiting = new Map();
+  const send = (message) => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
+  const open = () => {
+    socket = new WebSocket(`${origin.replace(/^http/, "ws")}/apps/${app}/ws/${record}/${encodeURIComponent(id)}?token=${token}`);
+    socket.onopen = () => { wait = 250; for (const message of waiting.values()) send(message); };
+    socket.onmessage = ({ data }) => {
+      const m = JSON.parse(data);
+      if (m.type === "SNAPSHOT" && m.position >= position) { position = m.position; onRecord?.(m.data.fields, m); }
+      if (m.type === "ACK" || m.type === "ERROR") waiting.delete(m.commandId);
+      if (m.type === "ERROR") onRefusal?.(m);
+      if (m.type === "EPHEMERAL") onSignal?.(m);
+      if (m.type === "EVOLVED") onVersion?.(m);
+    };
+    socket.onclose = () => { if (!closed) setTimeout(open, wait = Math.min(wait * 2, 8000)); };
+  };
+  open();
+  return {
+    /** The same commandId goes again after a lost line, so a move is made once. */
+    move(name, input = {}) {
+      const message = { type: "MOVE", commandId: crypto.randomUUID(), move: name, input };
+      waiting.set(message.commandId, message);
+      send(message);
+    },
+    /** For what nobody needs a second later: a cursor, an aim, who is typing. */
+    signal(channel, data) { send({ type: "EPHEMERAL", channel, data }); },
+    close() { closed = true; socket.close(); },
+  };
+}
+```
+
+- **What counts is a move. What passes is a signal.** A move is kept, checked and in the history. A signal (`EPHEMERAL`) is at most 2 KB, is never kept and may be lost. Don't send 60 moves a second: signal where a hand is, and move when it lets go.
+- A message is at most 16 KB, and one socket follows up to 8 records with `SUBSCRIBE {record, id}`.
+- Show the player's own move at once, marked as not yet kept, then draw what the next `SNAPSHOT` says. On `ERROR` put it back and show its words.
+- For something that moves fast, draw others about 100 ms late, between the last two places you heard. For a contest, send inputs and let a module decide: `unikon://skills/blood-wasm`.
+
+## A new version while people are in it
+
+`evolve_app` changes the rules under open pages, and every record stays. With the gateway's `--dynamic` the socket stays open and gets `EVOLVED {version, surface_version}`, then a `SNAPSHOT` under the new rules. If `surface_version` changed, there is a new page: load it at the next quiet moment, such as the end of a round, and never in the middle of someone's turn. A new field needs a value for the records that are there, `initial { round: 1 }` in its record, and a place can't be taken away.
+
+## Who may do what
+
+The policy decides, on the server, for every move and every read. Hiding a button is only a kindness.
+
+```blood polls
+app polls {
+    summary: "One question that everybody answers at once."
+    roles: ["owner", "host"]
+
+    record Poll {
+        status PollStatus { Open, Closed }
+        question: str
+        yes: Set<User>
+        no: Set<User>
+
+        move ask(question: str) from FirstMove -> Open {
+            guard question != "" else "Ask something."
+            set question = question
+            set yes = Set()
+            set no = Set()
+        }
+        move say_yes() from [Open] { set yes = self.yes.add(ctx.user())  set no = self.no.exclude(Set(ctx.user())) }
+        move say_no() from [Open] { set no = self.no.add(ctx.user())  set yes = self.yes.exclude(Set(ctx.user())) }
+        move wind_up() from [Open] {}
+        move close() from [Open] -> Closed {}
+    }
+
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit person on Poll read *
+        permit agent on Poll read *
+        permit role("host") on Poll move [ask, wind_up, close]
+        permit person on Poll move [say_yes, say_no]
+        // An agent closes a poll only if a host asked for it in the last ten minutes.
+        permit agent on Poll move [close] when temporal once(wind_up, same_record, within 10m)
+        // Nobody answers more than five times in a minute, whatever else permits it.
+        forbid person on Poll move [say_yes, say_no] when temporal count(Poll.*, same_caller, within 1m) >= 5
+    }
+}
+```
+
+- **Sharing (Cedar style):** whatever is not permitted is refused, and a `forbid` wins. An agent is not a `person`, so permit it by itself, and to read what it moves. Share with everyone (`permit person`), with a role (`permit role("host")`) or with those a record names (`when <predicate>`). Give someone a role while the app runs with `POST /automatons/<app>/grants {"subject", "role", "expiry"}`, if the policy has `on app give_grant` for you.
+- **Secrets:** what a player must not see must not be sent. Permit reading by field, `read [question]`, or keep a hand of cards in a record of its own that only its owner reads.
+- **What happened before (Dogwood style):** `once(m, same_record, within 10m)`, `since(m, until, same_record)`, `previous(m, same_record)`, and `count(Poll.*, same_caller, within 1m) >= 5`. Use them for speed limits, for a yes from a second person and for a pause after a mistake.
+- **While it runs:** `POST /automatons/<app>/policies/temporal` adds one more `forbid` of that kind with no new version, to stop trouble now.
+
+## Try it as many
+
+Open it as two people with two tokens, and as a guest. Check that both see one move, that a guest can't do what a host can, that a page which lost its line for ten seconds catches up, that the same `commandId` sent twice moves once, and that `evolve_app` in the middle of it loses nobody's place.
+"##

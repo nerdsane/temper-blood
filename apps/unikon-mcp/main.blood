@@ -1,0 +1,110 @@
+/// The `unikon-mcp-blood` command.
+namespace unikon_mcp
+
+priv const HELP: str = """
+unikon-mcp-blood: UniKon for AI agents, as an MCP server in front of any Temper node
+
+  unikon-mcp-blood serve --temper <url> [--listen 127.0.0.1:8791] [--app-url <url with {app} in it>]
+                         [--resource <this server's public url, ending in /mcp> --auth-server <url>]
+                         [--allow-origin <https://site>]
+      Take MCP requests at POST /mcp, and stream records as they change at GET /mcp?app=<app>&thing=<thing>.
+
+      Every request needs an Authorization Bearer token. It goes to Temper as it came, and Temper says who that is and
+      what they may do. This server holds no key and keeps nothing.
+
+      --app-url is where an app's page is, such as https://{app}.unikon.app/, and answers then have its link.
+      --resource and --auth-server have a client find out where to sign in.
+      --allow-origin lets the pages of a site call this server from a browser. It may be given more than once.
+
+  unikon-mcp-blood --help
+"""
+
+@derive(Eq, Show)
+pub struct BadArgs { why: str }
+
+/// Read `serve`'s flags. Each is `--name value`.
+pub fn Config.parse(args: Vec<str>) -> Config fails { BadArgs } {
+    let c = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 == args.len() { fail BadArgs { why: "$flag needs a value" } }
+        let value: str = args[i + 1].clone()
+        i += 2
+        match flag {
+            "--listen" => { c.listen = address_in(value)? },
+            "--temper" => {
+                if !value.starts_with("http://") && !value.starts_with("https://") { fail BadArgs { why: "--temper should be like http://127.0.0.1:8080" } }
+                c.temper = Temper { base: std.text.trim_matches(value, "/") }
+            },
+            "--app-url" => {
+                if !value.contains("{app}") { fail BadArgs { why: "--app-url should have {app} where the app's name goes" } }
+                c.links.app = value
+            },
+            "--resource" => {
+                if !value.ends_with("/mcp") { fail BadArgs { why: "--resource should end in /mcp" } }
+                c.links.resource = value
+            },
+            "--auth-server" => { c.links.auth_server = value },
+            "--allow-origin" => c.origins.push(value),
+            _ => fail BadArgs { why: "serve has no flag $flag" },
+        }
+    }
+    if c.temper.base.is_empty() { fail BadArgs { why: "serve needs --temper" } }
+    if c.links.resource.is_empty() != c.links.auth_server.is_empty() { fail BadArgs { why: "--resource and --auth-server go together" } }
+    c
+}
+
+/// `<ip>:<port>`, with an IPv6 address in brackets.
+priv fn address_in(value: str) -> std.sys.SocketAddr fails { BadArgs } {
+    let bad = BadArgs { why: "--listen should be like 127.0.0.1:8791 or [::]:8791" }
+    let at = std.text.rfind(value, ":") catch { std.NotFound => fail bad }
+    let port = std.num.parse_u16(value[at + 1..value.len()]) catch { _ => fail bad }
+    let ip = std.sys.IpAddr.parse(std.text.trim_matches(value[0..at].clone(), "[]")) catch { std.Malformed { .. } => fail bad }
+    std.sys.SocketAddr.from_ip(ip, port)
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("unikon-mcp: $why")
+    2
+}
+
+/// Run until the process is killed. There is nothing to do on the way out: Temper keeps everything.
+priv fn serve(config: Config) -> u8 needs { Loop, Reach, std.tasks.Tasks } {
+    let server = Server.open(config) catch { std.sys.IoError { .. } => return complain("cannot listen on the address in --listen") }
+    defer Server.close(move server)
+    let port = server.port() ?? 0
+    let bell = server.bell() catch { std.sys.IoError { .. } => return complain("cannot wait for the workers") }
+    defer std.sys.Waker.release(move bell)
+    let orders = std.sync.Channel.unbounded<Order>()
+    defer std.sync.Channel.release(move orders)
+    let done = std.sync.Channel.unbounded<Finished>()
+    defer std.sync.Channel.release(move done)
+    std.sys.Stdio.eprintln("unikon-mcp: listening on port $port, in front of ${config.temper.base}")
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let end = loop {
+            server.turn(orders, done) catch { std.sys.IoError { .. } => break complain("cannot wait for the network") }
+            while workers.len_linear() < server.workers() { workers.push_linear(fork { take_orders(orders, done, bell, config.temper, config.links) }) }
+        }
+        orders.close()
+        Vec.drain_with(move workers) { move w => std.tasks.Task.join_ok(move w) }
+        end
+    }
+}
+
+pub fn main() -> u8 needs { Loop, Reach, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
+    match args[0] {
+        "serve" => {
+            let c = Config.parse(args.slice(1, args.len())) catch { BadArgs { why } => return complain(why) }
+            provide { std.tasks.PoolTasks } { serve(c) }
+        },
+        "--help" | "-h" | "help" => {
+            std.sys.Stdio.write_out("$HELP\n") ?? ()
+            0
+        },
+        _ => complain("there is no command ${args[0]}. Try --help"),
+    }
+}

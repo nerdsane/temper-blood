@@ -1,0 +1,38 @@
+/// Writing JSON from parts that are JSON already, and reading single members.
+namespace unikon_mcp
+
+/// A JSON object of members that are JSON already.
+fn object(members: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..members.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, members[i].0)
+        out.push_str(":")
+        out.push_str(members[i].1)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+/// A JSON array of items that are JSON already.
+fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// The text that a member holds, or none if it is not there, `null` or something else.
+fn text_in(n: std.json.DocNode, name: str) -> Option<str> { n.get(name)?.as_str() }
+
+/// The number that a member holds, or 0.
+fn count_in(n: std.json.DocNode, name: str) -> u64 { if n.get(name) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+/// A member as JSON, or `null`.
+fn member_of(n: std.json.DocNode, name: str) -> str { if n.get(name) is .Some(v) { v.encode() } else { "null" } }
+
+/// Every member of an object, with its value as JSON.
+fn members_of(n: std.json.DocNode) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    let each = n.fields()
+    while each.next(n) is .Some(member) { all.push((member.key_str(), member.value.encode())) }
+    all
+}

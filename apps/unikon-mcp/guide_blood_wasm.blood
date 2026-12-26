@@ -1,0 +1,151 @@
+/// `unikon://skills/blood-wasm`. The check builds the app and its module, builds the same module for a browser, and
+/// asks both.
+namespace unikon_mcp
+
+const GUIDE_BLOOD_WASM: str = r##"# Blood modules: fast WebAssembly beside your rules
+
+A module is a function that an app runs when its own moves can't say something: a parser, a score, a solver, a simulation. You send its Blood source with the app. Temper builds it to WebAssembly while it deploys, which takes a second or two for a small one, and a mistake comes back as the compiler's own words. Nothing is installed and nothing is uploaded built.
+
+## An app with a module
+
+```blood quotes
+app quotes {
+    summary: "A price for printing, worked out by a module."
+    roles: ["owner"]
+    module price { source_hash: "@price.blood", form: Pure }
+
+    record Quote {
+        status QuoteStatus { Asked, Priced, Failed }
+        pages: int
+        cents: int
+        move ask(pages: int) from FirstMove -> Asked {
+            guard pages >= 1 && pages <= 1000 else "From 1 to 1,000 pages."
+            set pages = pages
+            set cents = 0
+            run price { pages: pages } on { applied: priced, failed: failed }
+        }
+        move priced(cents: int) from [Asked] -> Priced {
+            guard cents > 0 else "A price is above zero."
+            set cents = cents
+        }
+        move failed() from [Asked] -> Failed {}
+        invariant priced_above_zero "A quote that is priced costs something." { self.status != Priced || self.cents > 0 }
+    }
+
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit person on Quote read *
+        permit person on Quote move [ask]
+        permit app on Quote move [priced, failed]
+    }
+}
+```
+
+```blood price.blood
+namespace module
+
+/// What Temper calls. The answer's members are the inputs of the move under `applied`.
+pub fn call(envelope: str) -> str {
+    let doc = std.json.Doc.parse(envelope) catch { std.json.Bad { .. } => return "{}" }
+    let pages: i64 = if doc.root().get("input") is .Some(input) && input.get("pages") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+    "{\"cents\":${price_of(pages)}}"
+}
+
+/// 12 cents a page, and 9 from the hundredth on.
+pub fn price_of(pages: i64) -> i64 {
+    let dear = std.num.min(pages, 99)
+    dear * 12 + (pages - dear) * 9
+}
+```
+
+Send both in one call: `construct_app` with `temper: {"spec": "<the app>", "modules": {"price.blood": "<the module>"}}`. `source_hash: "@price.blood"` stands for the hash of that text, so you never work one out. With `evolve_app`, a module that you don't send again stays as it is.
+
+## The contract
+
+- One file: `namespace module` and `pub fn call(envelope: str) -> str`, both sides JSON. What `run` sends is under `input`. Answer one JSON object.
+- It is pure. It has no files, no network, no clock and no random source, and it keeps nothing between calls. Send what it needs, a time or a seed too.
+- One run has 10 seconds. A crash, a run that takes too long or an answer that is not JSON makes the move under `failed`, so give that move something true to say.
+- **Never trust the answer more than an input.** It arrives as a move, so guards and rules judge it as they judge a person. In the app above a price of 0 is refused by `priced`, whatever the module says.
+- `form: Pure` works things out. `Verifying` checks a request that comes in by a `door route`, and `Signing` signs one that goes out.
+
+## The same module in the browser
+
+A page can run the very file that the server runs, so what it shows at once and what the server decides can't differ. Lay out five files:
+
+```blood workspace.blood
+Workspace { members: ["module", "glue"] }
+```
+
+```blood module/package.blood
+Package { name: "module", caps: [] }
+```
+
+`module/module.blood` is `price.blood` as it is.
+
+```blood glue/package.blood
+Package {
+    name: "glue"
+    entry: "glue.answer"
+    caps: []
+    deps: [Dep { name: "module", caps: [] }]
+    ffi: Ffi { symbols: ["answer"] }
+}
+```
+
+```blood glue/glue.blood
+namespace glue
+
+@export("answer")
+pub fn answer(envelope: [u8], mut room: [u8]) -> u64 {
+    let said = std.bytes.of_str(module.call(std.text.from_utf8_lossy(envelope)))
+    if said.len() <= room.len() { for i in 0..said.len() { room[i] = said[i] } }
+    said.len()
+}
+```
+
+Build it with Blood 0.0.20. `BLOOD_CC` names a clang that can build wasm32, and `BLOOD_WASM_LD` a wasm-ld:
+
+```sh
+blood build glue --target wasm32-unknown-unknown --emit cdylib --release -o price.wasm
+```
+
+Then in the page, with the `.wasm` in it as base64:
+
+```js ask.mjs
+export async function load(bytes) {
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const { memory, blood_alloc, answer } = instance.exports;
+  let size = 65536, room = blood_alloc(size, 16) >>> 0;
+  return (input) => {
+    const sent = new TextEncoder().encode(JSON.stringify({ input }));
+    const at = blood_alloc(sent.length, 16) >>> 0;
+    new Uint8Array(memory.buffer, at, sent.length).set(sent);
+    let said = Number(answer(at, sent.length, room, size));
+    if (said > size) {
+      size = said;
+      room = blood_alloc(size, 16) >>> 0;
+      said = Number(answer(at, sent.length, room, size));
+    }
+    // The memory may have grown, so a view from before the call is gone.
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, room, said)));
+  };
+}
+```
+
+Each call asks for new memory. For something that runs 60 times a second, keep one buffer for the input, or send many steps in one call, and start a new instance now and then.
+
+Run the same inputs through both sides and compare the answers before you rely on it.
+
+## What is proved, and what isn't
+
+Temper proves the app's rules around a module, and nothing about what is inside it. The module's answer counts as any value at all, and the rules must hold for all of them. That is often enough: put what must hold in a guard or an invariant.
+
+**Lean 4 is an extra, only where being wrong costs a lot** (money, safety, a ranking people care about). Neither Blood 0.0.20 nor Temper runs Lean, so it is a step you do yourself:
+
+1. Keep the core a small pure function, such as `price_of`.
+2. Write the same function in Lean 4 and prove what matters there: that it never falls below zero, that more pages never cost less, that a replay ends the same.
+3. Run the Lean function and the Blood one on the same few thousand inputs, with the edges in them, and compare. The proof is of the Lean text. Only this comparison ties it to the module.
+4. Say exactly that: "proved in Lean, and compared with the module on N inputs". Don't call the module itself proved.
+"##
