@@ -1,0 +1,9 @@
+Package {
+    name: "blood_to_lean"
+    version: "0.1.0"
+    src: "."
+    entry: "blood_to_lean.main"
+    deps: []
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: []
+}

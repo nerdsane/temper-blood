@@ -1,0 +1,11 @@
+namespace compare
+
+/// A number under `n`, which is always the same for one `turn` and one `place`.
+pub fn roll(turn: i64, place: i64, n: i64) -> i64 {
+    let a = (turn * 48_271 + place * 1_103_515 + 12_345) % 2_147_483_647
+    let b = (a * a + turn) % 2_147_483_647
+    let c = (b * b + place) % 2_147_483_647
+    c / 7 % n
+}
+
+pub fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }

@@ -1,0 +1,674 @@
+/// Writes the bodies of functions as Lean's `do`.
+namespace blood_to_lean
+
+/// What a body is in the middle of.
+pub struct Scope {
+    pub space: str,
+    pub vars: Vec<str>,
+    /// The locals that something assigns to. Lean wants to know it where they are declared.
+    pub assigned: Vec<str>,
+    /// The parameter that the caller gets back changed.
+    pub gives_back: Option<str>,
+    pub gives_unit: bool,
+    pub can_fail: bool,
+    /// Whether a `return` here leaves the function itself, and not only a part of an expression.
+    pub may_return: bool,
+    /// Whether a `continue` or `break` here has its loop around it in the same `do`.
+    pub in_loop: bool,
+}
+
+pub fn Scope.of(space: str) -> Scope {
+    Scope { space: space.clone(), vars: [], assigned: [], gives_back: .None, gives_unit: false, can_fail: false, may_return: false, in_loop: false }
+}
+
+/// A Lean term. One that `acts` is of type `M T` and has to be run. One that `lifts` has a `(← ..)` in it, and may
+/// only stand where that is run in any case.
+pub struct Code { text: str, acts: bool, lifts: bool }
+
+priv fn plain(text: str) -> Code { Code { text: text.clone(), acts: false, lifts: false } }
+
+/// A term made of the values of others.
+priv fn made(text: str, acts: bool, parts: Vec<Code>) -> Code { Code { text: text.clone(), acts, lifts: parts.any { c => c.acts || c.lifts } } }
+
+/// The term for its value.
+priv fn Code.value(c: Code) -> str { if c.acts { "(← ${c.text})" } else { c.text.clone() } }
+
+/// The term as a step of a `do`.
+priv fn Code.step(c: Code) -> str { if c.acts { c.text.clone() } else { "pure ${c.text}" } }
+
+pub fn Code.is_plain(c: Code) -> bool { !c.acts && !c.lifts }
+
+pub fn Code.said(c: Code) -> str { c.text.clone() }
+
+/// What the end of a block is for: nothing, the value of the block, or the result of the function.
+@derive(Copy, Eq)
+priv enum End { Nothing, Value, Result }
+
+/// A new line, so many steps in.
+priv fn line(depth: u64) -> str { "\n${pad(depth)}" }
+
+// ---- Blocks and statements
+
+/// A function's body, each line with the line break before it.
+pub fn Gen.body(mut g: Gen, mut s: Scope, body: Block) -> str fails { Refused } {
+    let text: str = ""
+    if s.gives_back is .Some(name) {
+        note(mut s.assigned, name)
+        text.push("${line(1)}let mut ${lean_word(name)} := ${lean_word(name)}")
+    }
+    if !s.gives_unit { return "$text${g.block(mut s, body, 1, .Result)?}" }
+    "$text${g.block(mut s, body, 1, .Nothing)?}${line(1)}${s.result("()")}"
+}
+
+/// The step that gives `value` as the function's result.
+priv fn Scope.result(s: Scope, value: str) -> str {
+    let given: str = if s.gives_back is .Some(name) { lean_word(name) } else { value.clone() }
+    if s.can_fail { "pure (.ok $given)" } else { "pure $given" }
+}
+
+priv fn note(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+priv fn Gen.block(mut g: Gen, mut s: Scope, b: Block, depth: u64, end: End) -> str fails { Refused } {
+    let outer = s.vars.len()
+    let text: str = ""
+    for k in 0..b.stmts.len() {
+        let is_last = k + 1 == b.stmts.len()
+        if is_last && end != .Nothing && b.stmts[k] is .Do { of, .. } { text.push(g.tail(mut s, of, depth, end)?) } else { text.push(g.stmt(mut s, b.stmts[k], depth)?) }
+    }
+    let needs_end = if b.stmts.is_empty() { true } else { b.stmts[b.stmts.len() - 1] is .Let { .. } }
+    let leaves = !b.stmts.is_empty() && b.stmts[b.stmts.len() - 1] is .Return { .. } | .Fail { .. } | .Continue(_) | .Break(_) | .Do { .. }
+    if end == .Nothing && needs_end { text.push("${line(depth)}pure ()") }
+    if end != .Nothing && !leaves { fail refuse(b.at, "this block gives no value where one is wanted") }
+    s.vars.truncate(outer)
+    text
+}
+
+priv fn Gen.stmt(mut g: Gen, mut s: Scope, st: Stmt, depth: u64) -> str fails { Refused } {
+    let new = line(depth)
+    match st {
+        .Do { of, at } => g.act(mut s, of, depth, at)?,
+        .Let { pat, ty, value, no, at } => {
+            let of_type: str = if ty is .Some(t) { " : ${g.ty(s.space, t, at)?}" } else { "" }
+            if no is .Some(otherwise) {
+                let c = g.expr(mut s, value, depth + 1)?
+                let no_text = g.block(mut s, otherwise, depth + 2, .Value)?
+                let p = g.pat(mut s, pat, at)?
+                return "${new}let $p := ${c.value()}\n${pad(depth + 1)}|$no_text"
+            }
+            let is_steps = value is .If { .. } | .Match { .. } | .Catch { .. } | .Try { .. } | .Nested { .. }
+            let short = g.short(mut s, value, depth + 1)?
+            let (arrow, said): (str, str) = if short is .Some(c) { (":=", " ${c.text}") } else if is_steps { ("←", g.tail(mut s, value, depth + 2, .Value)?) } else {
+                let c = g.expr(mut s, value, depth + 1)?
+                if c.acts { ("←", " ${c.text}") } else { (":=", " ${c.text}") }
+            }
+            let is_changed = if pat is .Bind(name) { s.assigned.contains(name) } else { false }
+            let p = g.pat(mut s, pat, at)?
+            "${new}let ${if is_changed { "mut " } else { "" }}$p$of_type $arrow$said"
+        },
+        .Assign { to, op, value, at } => {
+            let c = g.expr(mut s, value, depth + 1)?
+            if op == "=" { return g.assign(mut s, to, c.value(), depth, at)? }
+            let old = g.expr(mut s, to, depth + 1)?
+            let changed = arithmetic(op[0..1], at)?
+            g.assign(mut s, to, "(← ($changed ${old.value()} ${c.value()}))", depth, at)?
+        },
+        .Return { value, at } => {
+            if !s.may_return { fail refuse(at, "a `return` from inside an expression is not translated") }
+            let given: str = if value is .Some(e) { g.expr(mut s, e, depth + 1)?.value() } else { "()" }
+            if s.gives_back is .Some(name) { given = lean_word(name) }
+            if s.can_fail { "${new}return .ok $given" } else { "${new}return $given" }
+        },
+        .Fail { value, at } => {
+            if !s.may_return || !s.can_fail { fail refuse(at, "a `fail` from inside an expression is not translated") }
+            "${new}return .error ${g.expr(mut s, value, depth + 1)?.value()}"
+        },
+        .Continue(at) => { if !s.in_loop { fail refuse(at, "a `continue` from inside an expression is not translated") }; "${new}continue" },
+        .Break(at) => { if !s.in_loop { fail refuse(at, "a `break` from inside an expression is not translated") }; "${new}break" },
+        .For { pat, of, body, at } => {
+            let over: str = match of {
+                .Range { from, to, .. } => "(Blood.range ${g.expr(mut s, from, depth + 1)?.value()} ${g.expr(mut s, to, depth + 1)?.value()})",
+                _ => g.expr(mut s, of, depth + 1)?.value(),
+            }
+            let outer = s.vars.len()
+            let was_in_loop = s.in_loop
+            s.in_loop = true
+            let p = g.pat(mut s, pat, at)?
+            let text = g.block(mut s, body, depth + 1, .Nothing)?
+            s.in_loop = was_in_loop
+            s.vars.truncate(outer)
+            "${new}for $p in $over do$text"
+        },
+    }
+}
+
+/// An expression whose value nobody takes.
+priv fn Gen.act(mut g: Gen, mut s: Scope, e: Expr, depth: u64, at: Pos) -> str fails { Refused } {
+    match e {
+        .If { .. } | .Match { .. } | .Nested { .. } => return g.tail(mut s, e, depth, .Nothing)?,
+        .Unit => return "${line(depth)}pure ()",
+        .Call { of, name, args, .. } => {
+            if of is .Some(target) && g.methods(name).is_empty() && args.len() == 1 && s.has_root(target) {
+                // The two ways to make a list longer. Nothing else in `std` that changes its receiver is translated.
+                let joined: Option<str> = match name {
+                    "push" => .Some("[${g.expr(mut s, args[0].value, depth + 1)?.value()}]"),
+                    "append_move" | "append_cloned" => .Some(g.expr(mut s, args[0].value, depth + 1)?.value()),
+                    _ => .None,
+                }
+                if joined is .Some(more) {
+                    let old = g.expr(mut s, target, depth + 1)?
+                    return g.assign(mut s, target, "(${old.value()} ++ $more)", depth, at)?
+                }
+            }
+            let c = g.call(mut s, e, depth)?
+            if c.fails { fail refuse(at, "this call can fail, and nothing here says what then") }
+            if c.changes is .Some(k) {
+                let target: Expr = if of is .Some(first) && c.is_method { if k == 0 { first.clone() } else { args[k - 1].value.clone() } } else { args[k].value.clone() }
+                return g.assign(mut s, target, c.code.value(), depth, at)?
+            }
+            if c.code.acts { return "${line(depth)}let _ ← ${c.code.text}" }
+        },
+        _ => {},
+    }
+    fail refuse(at, "a statement that does nothing is not translated")
+}
+
+/// Set a local, or a field in one.
+priv fn Gen.assign(mut g: Gen, mut s: Scope, to: Expr, value: str, depth: u64, at: Pos) -> str fails { Refused } {
+    let .Some(path) = path_of(to) else { fail refuse(at, "an assignment to anything but a local or a field is not translated") }
+    let parts = path.split(".")
+    if !s.vars.contains(parts[0]) { fail refuse(at, "`${parts[0]}` is no local") }
+    note(mut s.assigned, parts[0])
+    let name = lean_word(parts[0])
+    if parts.len() == 1 { return "${line(depth)}$name := $value" }
+    let field = std.text.join([lean_word(part) for part in parts.slice(1, parts.len())], ".")
+    "${line(depth)}$name := { $name with $field := $value }"
+}
+
+/// Whether `e` starts at a local, and not at a namespace.
+priv fn Scope.has_root(s: Scope, e: Expr) -> bool {
+    match e {
+        .Name { name, .. } => s.vars.contains(name),
+        .Field { of, .. } => s.has_root(of),
+        _ => true,
+    }
+}
+
+/// The last expression of a block, as steps.
+priv fn Gen.tail(mut g: Gen, mut s: Scope, e: Expr, depth: u64, end: End) -> str fails { Refused } {
+    match e {
+        .If { cond, yes, no, .. } => return g.chain(mut s, conditions(cond), 0, yes, no, depth, end)?,
+        .Nested { body, .. } => return g.block(mut s, body, depth, end)?,
+        .Match { of, arms, at } => {
+            let c = g.expr(mut s, of, depth + 1)?
+            return "${line(depth)}match ${c.value()} with${g.arms(mut s, arms, "", depth, end, at)?}"
+        },
+        .Catch { of, arms, at } => {
+            let c = g.call(mut s, of, depth + 1)?
+            if !c.fails { fail refuse(at, "a `catch` is translated only on a call that fails") }
+            let ok = "${line(depth)}| .ok it => ${if end == .Result { s.result("it") } else { "pure it" }}"
+            return "${line(depth)}match ${c.code.value()} with$ok${g.arms(mut s, arms, ".error ", depth, end, at)?}"
+        },
+        .Try { of, at } => {
+            let c = g.call(mut s, of, depth + 1)?
+            if !c.fails || !s.can_fail || !s.may_return { fail refuse(at, "`?` is translated only on a call that fails, as a statement of a function that fails the same way") }
+            let ok = if end == .Result { s.result("it") } else { "pure it" }
+            return "${line(depth)}match ${c.code.value()} with${line(depth)}| .ok it => $ok${line(depth)}| .error it => return .error it"
+        },
+        _ => {},
+    }
+    let c = g.expr(mut s, e, depth + 1)?
+    if end == .Result && (s.can_fail || s.gives_back is .Some(_)) { return "${line(depth)}${s.result(c.value())}" }
+    "${line(depth)}${c.step()}"
+}
+
+priv fn Gen.arms(mut g: Gen, mut s: Scope, arms: Vec<Arm>, before: str, depth: u64, end: End, at: Pos) -> str fails { Refused } {
+    let text: str = ""
+    for arm in arms {
+        let outer = s.vars.len()
+        let p = g.pat(mut s, arm.pat, at)?
+        text.push("${line(depth)}| $before$p =>${g.block(mut s, arm.body, depth + 2, end)?}")
+        s.vars.truncate(outer)
+    }
+    text
+}
+
+// ---- Conditions that bind
+
+/// What has to hold, in order: `a && b && c` as three.
+priv fn conditions(e: Expr) -> Vec<Expr> {
+    if e is .Infix { op, left, right, .. } && op == "&&" {
+        let all = conditions(left)
+        all.append_move(conditions(right))
+        return all
+    }
+    [e.clone()]
+}
+
+priv fn binds(p: Pat) -> bool {
+    match p {
+        .Bind(_) => true,
+        .Variant { args, fields, .. } => args.any({ a => binds(a) }) || fields.any({ f => binds(f.pat) }),
+        .Record { fields, .. } => fields.any({ f => binds(f.pat) }),
+        .Tuple(items) | .OneOf(items) => items.any({ i => binds(i) }),
+        _ => false,
+    }
+}
+
+/// `if` with the conditions from `at` on. One that binds a name becomes a `match`, whose other arm is the `else` once more.
+priv fn Gen.chain(mut g: Gen, mut s: Scope, conds: Vec<Expr>, at: u64, yes: Block, no: Option<Block>, depth: u64, end: End) -> str fails { Refused } {
+    if at == conds.len() { return g.block(mut s, yes, depth, end)? }
+    if conds[at] is .Is { of, pat, at: pos } && binds(pat) {
+        let c = g.expr(mut s, of, depth + 1)?
+        let outer = s.vars.len()
+        let p = g.pat(mut s, pat, pos)?
+        let then = g.chain(mut s, conds, at + 1, yes, no, depth + 2, end)?
+        s.vars.truncate(outer)
+        return "${line(depth)}match ${c.value()} with${line(depth)}| $p =>$then${line(depth)}| _ =>${g.otherwise(mut s, no, depth + 2, end, yes.at)?}"
+    }
+    let c = g.expr(mut s, conds[at], depth + 1)?
+    let next = at + 1
+    while next < conds.len() && !(conds[next] is .Is { pat, .. } && binds(pat)) {
+        let more = g.expr(mut s, conds[next], depth + 1)?
+        c = both(c, more)
+        next += 1
+    }
+    let then = g.chain(mut s, conds, next, yes, no, depth + 1, end)?
+    if no is .None && end == .Nothing { return "${line(depth)}if ${c.value()} then$then" }
+    "${line(depth)}if ${c.value()} then$then${line(depth)}else${g.otherwise(mut s, no, depth + 1, end, yes.at)?}"
+}
+
+priv fn Gen.otherwise(mut g: Gen, mut s: Scope, no: Option<Block>, depth: u64, end: End, at: Pos) -> str fails { Refused } {
+    if no is .Some(b) { return g.block(mut s, b, depth, end)? }
+    if end != .Nothing { fail refuse(at, "an `if` without an `else` gives no value") }
+    "${line(depth)}pure ()"
+}
+
+/// `a && b`, where `b` is worked out only if `a` holds.
+priv fn both(a: Code, b: Code) -> Code {
+    if b.is_plain() { return made("(${a.value()} && ${b.text})", false, [a.clone()]) }
+    Code { text: "(do if ${a.value()} then ${b.step()} else pure false)", acts: true, lifts: false }
+}
+
+// ---- Patterns
+
+/// A pattern, whose names are in scope from here on.
+priv fn Gen.pat(mut g: Gen, mut s: Scope, p: Pat, at: Pos) -> str fails { Refused } {
+    match p {
+        .Any => "_",
+        .Bind(name) => { s.vars.push(name.clone()); lean_word(name) },
+        .Int(n) => n.clone(),
+        .Text(said) => quoted(said),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Variant { name, args, fields, rest } => {
+            let head: str = match name { "Some" => "some", "None" => "none", "Ok" => ".ok", "Err" => ".error", _ => ".${lean_word(name)}" }
+            if args.is_empty() && fields.is_empty() && !rest { return head }
+            let text = "($head"
+            for a in args { text.push(" ${g.pat(mut s, a, at)?}") }
+            for f in fields { text.push(" (${lean_word(f.name)} := ${g.pat(mut s, f.pat, at)?})") }
+            if rest { text.push(" ..") }
+            "$text)"
+        },
+        .Record { path, fields, rest } => {
+            let .Some(i) = g.find(s.space, path, at)? else { fail refuse(at, "no file declares `$path`") }
+            let _ = g.need(i, at)?
+            let parts: Vec<str> = []
+            for f in fields { parts.push("${lean_word(f.name)} := ${g.pat(mut s, f.pat, at)?}") }
+            if rest { parts.push("..") }
+            "{ ${std.text.join(parts, ", ")} }"
+        },
+        .Tuple(items) => {
+            if items.len() != 2 { fail refuse(at, "a tuple of ${items.len()} is not translated, only a pair") }
+            "(${g.pat(mut s, items[0], at)?}, ${g.pat(mut s, items[1], at)?})"
+        },
+        .OneOf(items) => {
+            // Lean takes these side by side, and the arms before them don't matter.
+            let parts: Vec<str> = []
+            for k in 0..items.len() {
+                let outer = s.vars.len()
+                parts.push(g.pat(mut s, items[k], at)?)
+                if k > 0 { s.vars.truncate(outer) }
+            }
+            std.text.join(parts, " | ")
+        },
+    }
+}
+
+// ---- Expressions
+
+/// A text as Lean writes it.
+priv fn quoted(said: str) -> str { "\"${said.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")}\"" }
+
+priv fn arithmetic(op: str, at: Pos) -> str fails { Refused } {
+    match op {
+        "+" => "Blood.add",
+        "-" => "Blood.sub",
+        "*" => "Blood.mul",
+        "/" => "Blood.div",
+        "%" => "Blood.rem",
+        _ => fail refuse(at, "`$op` is not translated"),
+    }
+}
+
+/// An `if` or `match` of nothing but values, as one term.
+priv fn Gen.short(mut g: Gen, mut s: Scope, e: Expr, depth: u64) -> Option<Code> fails { Refused } {
+    match e {
+        .If { cond, yes, no, .. } => {
+            for c in conditions(cond) { if c is .Is { pat, .. } && binds(pat) { return .None } }
+            let .Some(otherwise) = no else { return .None }
+            let c = g.expr(mut s, cond, depth)?
+            let .Some(a) = g.only(mut s, yes, depth)? else { return .None }
+            let .Some(b) = g.only(mut s, otherwise, depth)? else { return .None }
+            if !c.is_plain() { return .None }
+            .Some(plain("(if ${c.text} then ${a.text} else ${b.text})"))
+        },
+        .Match { of, arms, at } => {
+            let c = g.expr(mut s, of, depth)?
+            if !c.is_plain() { return .None }
+            let text = "(match ${c.text} with"
+            for arm in arms {
+                let outer = s.vars.len()
+                let p = g.pat(mut s, arm.pat, at)?
+                let a = g.only(mut s, arm.body, depth + 1)?
+                s.vars.truncate(outer)
+                let .Some(value) = a else { return .None }
+                text.push("${line(depth + 1)}| $p => ${value.text}")
+            }
+            .Some(plain("$text)"))
+        },
+        _ => .None,
+    }
+}
+
+/// The one value that a block is, if it is no more than that.
+priv fn Gen.only(mut g: Gen, mut s: Scope, b: Block, depth: u64) -> Option<Code> fails { Refused } {
+    if b.stmts.len() != 1 { return .None }
+    let .Do { of, .. } = b.stmts[0] else { return .None }
+    if of is .If { .. } | .Match { .. } { return g.short(mut s, of, depth)? }
+    if of is .Catch { .. } | .Try { .. } | .Nested { .. } { return .None }
+    let c = g.expr(mut s, of, depth)?
+    if c.is_plain() { .Some(c) } else { .None }
+}
+
+/// Steps inside an expression, which nothing may leave early.
+priv fn Gen.inside(mut g: Gen, mut s: Scope, e: Expr, depth: u64) -> Code fails { Refused } {
+    let (could_return, was_in_loop) = (s.may_return, s.in_loop)
+    s.may_return = false
+    s.in_loop = false
+    let text = g.tail(mut s, e, depth + 1, .Value)?
+    s.may_return = could_return
+    s.in_loop = was_in_loop
+    Code { text: "(do$text)", acts: true, lifts: false }
+}
+
+pub fn Gen.expr(mut g: Gen, mut s: Scope, e: Expr, depth: u64) -> Code fails { Refused } {
+    match e {
+        .Unit => plain("()"),
+        .Int { digits, .. } => plain("(Blood.lit $digits)"),
+        .Bool(b) => plain(if b { "true" } else { "false" }),
+        .Text { pieces, .. } => {
+            let parts: Vec<Code> = []
+            for p in pieces {
+                match p {
+                    .Said(said) => parts.push(plain(quoted(said))),
+                    .Shown(shown) => { let c = g.expr(mut s, shown, depth)?; parts.push(made("(Blood.text ${c.value()})", false, [c.clone()])) },
+                }
+            }
+            if parts.is_empty() { return plain("\"\"") }
+            if parts.len() == 1 { return parts[0].clone() }
+            made("(${std.text.join([c.text.clone() for c in parts], " ++ ")})", false, parts)
+        },
+        .Name { name, at } => {
+            if s.vars.contains(name) { return plain(lean_word(name)) }
+            g.constant(s, name, at)?
+        },
+        .Field { of, name, at } => {
+            if !s.has_root(e) && path_of(e) is .Some(path) { return g.constant(s, path, at)? }
+            let c = g.expr(mut s, of, depth)?
+            let field: str = match name {
+                "0" => "1",
+                "1" => "2",
+                _ => { if is_digit(name.byte(0)) { fail refuse(at, "`.$name` is not translated: only a pair is") }; lean_word(name) },
+            }
+            made("${c.value()}.$field", false, [c])
+        },
+        .Index { of, index, at } => {
+            if index is .Range { .. } { fail refuse(at, "a slice is not translated") }
+            let c = g.expr(mut s, of, depth)?
+            let i = g.expr(mut s, index, depth)?
+            made("(Blood.at ${c.value()} ${i.value()})", true, [c, i])
+        },
+        .Call { of, name, at, .. } => {
+            let c = g.call(mut s, e, depth)?
+            if c.fails { fail refuse(at, "`$name` can fail, and is neither under a `catch` nor a `?` that is a statement") }
+            if c.changes.is_some() { fail refuse(at, "`$name` changes what it is given, which is translated only as a statement") }
+            c.code
+        },
+        .Variant { name, args, .. } => {
+            let head: str = match name { "Some" => "some", "None" => "none", "Ok" => ".ok", "Err" => ".error", _ => ".${lean_word(name)}" }
+            if args.is_empty() { return plain(head) }
+            let (said, parts) = g.arguments(mut s, args, depth)?
+            made("($head$said)", false, parts)
+        },
+        .Build { path, fields, base, at } => {
+            let .Some(i) = g.find(s.space, path, at)? else { fail refuse(at, "no file declares `$path`") }
+            let name = g.need(i, at)?
+            let parts: Vec<Code> = []
+            let said: Vec<str> = []
+            for f in fields {
+                let c = g.expr(mut s, f.value, depth)?
+                said.push("${lean_word(f.name ?? "")} := ${c.value()}")
+                parts.push(c)
+            }
+            let from: str = ""
+            if base is .Some(b) {
+                let c = g.expr(mut s, b, depth)?
+                from = "${c.value()} with "
+                parts.push(c)
+            }
+            made("({ $from${std.text.join(said, ", ")} } : $name)", false, parts)
+        },
+        .Not { of, .. } => { let c = g.expr(mut s, of, depth)?; made("(!${c.value()})", false, [c]) },
+        .Neg { of, .. } => {
+            if of is .Int { digits, .. } { return plain("(Blood.lit (-$digits))") }
+            let c = g.expr(mut s, of, depth)?
+            made("(Blood.neg ${c.value()})", true, [c])
+        },
+        .Infix { op, left, right, at } => {
+            // `a is .Some(x) && f(x)` is an `if` that gives whether it holds.
+            if conditions(e).any({ c => c is .Is { pat, .. } && binds(pat) }) && op == "&&" {
+                let yes = Block { stmts: [.Do { of: .Bool(true), at: at.clone() }], at: at.clone() }
+                let no = Block { stmts: [.Do { of: .Bool(false), at: at.clone() }], at: at.clone() }
+                return g.inside(mut s, .If { cond: e.clone(), yes, no: .Some(no), at: at.clone() }, depth)?
+            }
+            g.infix(mut s, op, left, right, at, depth)?
+        },
+        .Is { of, pat, at } => {
+            if binds(pat) { fail refuse(at, "a name bound here would be bound for nothing that can use it") }
+            let c = g.expr(mut s, of, depth)?
+            made("(${c.value()} matches ${g.pat(mut s, pat, at)?})", false, [c])
+        },
+        .If { .. } | .Match { .. } => match g.short(mut s, e, depth)? { .Some(c) => c, .None => g.inside(mut s, e, depth)? },
+        .Catch { .. } | .Try { .. } | .Nested { .. } => g.inside(mut s, e, depth)?,
+        .Closure { params, body, at } => {
+            let inner = Scope.of(s.space)
+            inner.vars = s.vars.clone()
+            inner.may_return = true
+            let names: str = ""
+            for p in params { names.push(" ${g.pat(mut inner, p, at)?}") }
+            let text = g.block(mut inner, body, depth + 1, .Result)?
+            plain("(fun${if names.is_empty() { " _" } else { names }} => do$text)")
+        },
+        .Items { items, .. } => {
+            let parts: Vec<Code> = []
+            for i in items { parts.push(g.expr(mut s, i, depth)?) }
+            made("[${std.text.join([c.value() for c in parts], ", ")}]", false, parts)
+        },
+        .Each { item, pat, of, cond, at } => {
+            let c = g.expr(mut s, of, depth)?
+            let outer = s.vars.len()
+            let p = g.pat(mut s, pat, at)?
+            let given = g.expr(mut s, item, depth + 1)?
+            let step = "pure (some ${given.value()})"
+            if cond is .Some(wanted) { step = "if ${g.expr(mut s, wanted, depth + 1)?.value()} then $step else pure none" }
+            s.vars.truncate(outer)
+            made("(Blood.each ${c.value()} (fun $p => do $step))", true, [c])
+        },
+        .Pair { items, at } => {
+            if items.len() != 2 { fail refuse(at, "a tuple of ${items.len()} is not translated, only a pair") }
+            let a = g.expr(mut s, items[0], depth)?
+            let b = g.expr(mut s, items[1], depth)?
+            made("(${a.value()}, ${b.value()})", false, [a, b])
+        },
+        .Range { at, .. } => fail refuse(at, "a range is translated only in the header of a loop"),
+    }
+}
+
+priv fn Gen.infix(mut g: Gen, mut s: Scope, op: str, left: Expr, right: Expr, at: Pos, depth: u64) -> Code fails { Refused } {
+    let a = g.expr(mut s, left, depth)?
+    let b = g.expr(mut s, right, depth)?
+    match op {
+        "&&" => both(a, b),
+        "||" => {
+            if b.is_plain() { return made("(${a.value()} || ${b.text})", false, [a]) }
+            Code { text: "(do if ${a.value()} then pure true else ${b.step()})", acts: true, lifts: false }
+        },
+        "??" => {
+            if b.is_plain() { return made("(${a.value()}.getD ${b.text})", false, [a]) }
+            Code { text: "(do match ${a.value()} with | some it => pure it | none => ${b.step()})", acts: true, lifts: false }
+        },
+        "==" | "!=" => made("(${a.value()} $op ${b.value()})", false, [a, b]),
+        "<" => made("(Blood.lt ${a.value()} ${b.value()})", false, [a, b]),
+        "<=" => made("(Blood.le ${a.value()} ${b.value()})", false, [a, b]),
+        ">" => made("(Blood.gt ${a.value()} ${b.value()})", false, [a, b]),
+        ">=" => made("(Blood.ge ${a.value()} ${b.value()})", false, [a, b]),
+        _ => made("(${arithmetic(op, at)?} ${a.value()} ${b.value()})", true, [a, b]),
+    }
+}
+
+priv fn Gen.constant(mut g: Gen, s: Scope, path: str, at: Pos) -> Code fails { Refused } {
+    let .Some(i) = g.find(s.space, path, at)? else { fail refuse(at, "no file declares `$path`") }
+    if !(g.decls[i].shape is .Const { .. } | .Unread(_)) { fail refuse(at, "`$path` is used as a value, which is translated only for a constant") }
+    plain(g.need(i, at)?)
+}
+
+// ---- Calls
+
+priv struct Called {
+    code: Code,
+    fails: bool = false,
+    /// Which argument comes back changed, the receiver being the first.
+    changes: Option<u64> = .None,
+    is_method: bool = false,
+}
+
+/// What `std` has that `proofs/Blood.lean` has too: the Lean name, and whether it can trap.
+priv fn std_method(name: str) -> Option<(str, bool)> {
+    match name {
+        "len" => .Some(("Blood.len", false)),
+        "is_empty" => .Some(("Blood.isEmpty", false)),
+        "contains" => .Some(("Blood.contains", false)),
+        "is_some" => .Some(("Option.isSome", false)),
+        "is_none" => .Some(("Option.isNone", false)),
+        "any" => .Some(("Blood.any", true)),
+        "abs" => .Some(("Blood.abs", true)),
+        "unsigned_abs" => .Some(("Blood.unsignedAbs", false)),
+        "saturating_sub" => .Some(("Blood.saturatingSub", false)),
+        "to_u64" => .Some(("Blood.toU64", false)),
+        "to_i64" => .Some(("Blood.toI64", false)),
+        "isqrt" => .Some(("Blood.isqrt", false)),
+        _ => .None,
+    }
+}
+
+priv fn std_function(path: str) -> Option<str> {
+    match path {
+        "std.num.min" => .Some("Blood.min"),
+        "std.num.max" => .Some("Blood.max"),
+        "std.json.encode" => .Some("Blood.jsonEncode"),
+        _ => .None,
+    }
+}
+
+priv fn Gen.arguments(mut g: Gen, mut s: Scope, args: Vec<Arg>, depth: u64) -> (str, Vec<Code>) fails { Refused } {
+    let said: str = ""
+    let parts: Vec<Code> = []
+    for a in args {
+        let c = g.expr(mut s, a.value, depth)?
+        if a.name is .Some(name) { said.push(" (${lean_word(name)} := ${c.value()})") } else { said.push(" ${c.value()}") }
+        parts.push(c)
+    }
+    (said, parts)
+}
+
+priv fn Gen.call(mut g: Gen, mut s: Scope, e: Expr, depth: u64) -> Called fails { Refused } {
+    let .Call { of, name, args, at } = e else { fail refuse(Pos { file: "", line: 0, col: 0 }, "this is translated only on a call") }
+    let .Some(first) = of else {
+        // A closure that was passed in, or a function.
+        if s.vars.contains(name) {
+            let (said, parts) = g.arguments(mut s, args, depth)?
+            return Called { code: made("(${lean_word(name)}$said)", true, parts) }
+        }
+        return g.call_named(mut s, name, .None, args, at, depth)?
+    }
+    if !s.has_root(first) && path_of(first) is .Some(path) {
+        let is_known = g.find(s.space, path, at)?
+        let is_const = if is_known is .Some(i) { g.decls[i].shape is .Const { .. } } else { false }
+        if !is_const {
+            if g.is_variant(s.space, path, name, at)? {
+                let _ = g.need(is_known ?? 0, at)?
+                let (said, parts) = g.arguments(mut s, args, depth)?
+                return Called { code: made("(${lean_path(g.decls[is_known ?? 0].path())}.${lean_word(name)}$said)", false, parts) }
+            }
+            if std_function("$path.$name") is .Some(lean) {
+                let (said, parts) = g.arguments(mut s, args, depth)?
+                return Called { code: made("($lean$said)", false, parts) }
+            }
+            return g.call_named(mut s, "$path.$name", .None, args, at, depth)?
+        }
+    }
+    // An owner's copy and a view are the value itself: nothing changes a value that two names share.
+    if args.is_empty() && (name == "clone" || name == "to_owned" || name == "view_of") { return Called { code: g.expr(mut s, first, depth)? } }
+    let ours = g.methods(name)
+    let known = std_method(name)
+    if known.is_some() && !ours.is_empty() { fail refuse(at, "`.$name` may be `std`'s or `${g.decls[ours[0]].path()}`, and this tool can't tell which") }
+    if known is .Some((lean, can_trap)) {
+        let c = g.expr(mut s, first, depth)?
+        let (said, parts) = g.arguments(mut s, args, depth)?
+        parts.push(c.clone())
+        return Called { code: made("($lean ${c.value()}$said)", can_trap, parts) }
+    }
+    if ours.is_empty() { fail refuse(at, "`.$name` is not translated") }
+    if ours.len() == 1 { return g.call_named(mut s, g.decls[ours[0]].path(), .Some(first.clone()), args, at, depth)? }
+    // Lean picks among these by the type of the receiver. All of them have to be alike in what this tool sees.
+    for i in ours {
+        let _ = g.need(i, at)?
+        if g.decls[i].shape is .Function(f) && (!f.fails.is_empty() || f.params.any({ p => p.is_mut })) { fail refuse(at, "`.$name` is a method of several types, and one of them fails or changes what it is given") }
+    }
+    let c = g.expr(mut s, first, depth)?
+    let (said, parts) = g.arguments(mut s, args, depth)?
+    parts.push(c.clone())
+    Called { code: made("(${c.value()}.${lean_word(name)}$said)", true, parts), is_method: true }
+}
+
+/// A call of the function at `path`, with its receiver first if it has one.
+priv fn Gen.call_named(mut g: Gen, mut s: Scope, path: str, receiver: Option<Expr>, args: Vec<Arg>, at: Pos, depth: u64) -> Called fails { Refused } {
+    let .Some(i) = g.find(s.space, path, at)? else { fail refuse(at, "no file declares `$path`") }
+    let name = g.need(i, at)?
+    let d = g.decls[i].clone()
+    let .Function(f) = d.shape else { fail refuse(at, "`$path` is no function") }
+    let all: Vec<Arg> = []
+    if receiver is .Some(first) { all.push(Arg { name: .None, is_mut: f.params[0].is_mut, value: first.clone() }) }
+    for a in args { all.push(a.clone()) }
+    let closures = [p.name.clone() for p in f.params if p.ty is .Arrow { .. }]
+    let changes: Option<u64> = .None
+    for k in 0..all.len() {
+        // A closure after the brackets is the one parameter that takes a closure, wherever that is.
+        if all[k].value is .Closure { .. } && all[k].name.is_none() {
+            if closures.len() != 1 { fail refuse(at, "`$path` takes several closures, which is not translated") }
+            all[k].name = .Some(closures[0].clone())
+        }
+        if all[k].is_mut { changes = .Some(k) }
+    }
+    let (said, parts) = g.arguments(mut s, all, depth)?
+    Called { code: made("($name$said)", true, parts), fails: !f.fails.is_empty(), changes, is_method: receiver.is_some() }
+}

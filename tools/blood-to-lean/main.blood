@@ -1,0 +1,69 @@
+/// The `blood-to-lean` command.
+namespace blood_to_lean
+
+priv const HELP: str = """
+blood-to-lean: writes pure Blood functions as Lean 4, to prove things about them
+
+  blood-to-lean --root <namespace.function>.. [--opaque <namespace.Type>..] [--out <file.lean>] <file.blood>..
+
+      --root    a function to write, with all that it reaches. It may be given more than once.
+      --opaque  a type whose insides are left out. No function that is written may look into one.
+      --out     where the Lean goes, or else to standard output
+
+  Exits 1, and writes nothing, if something that is reached can't be translated. It then says what and where.
+"""
+
+priv struct Asked { roots: Vec<str> = [], opaque: Vec<str> = [], out: Option<str> = .None, files: Vec<str> = [] }
+
+priv fn read_args(args: Vec<str>) -> Option<Asked> {
+    let asked = Asked {}
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("--") { asked.files.push(args[i].clone()); i += 1; continue }
+        if i + 1 >= args.len() { return .None }
+        let value = args[i + 1].clone()
+        match args[i] {
+            "--root" => asked.roots.push(value),
+            "--opaque" => asked.opaque.push(value),
+            "--out" => { asked.out = .Some(value) },
+            _ => return .None,
+        }
+        i += 2
+    }
+    if asked.files.is_empty() || asked.roots.is_empty() { .None } else { .Some(asked) }
+}
+
+/// The Lean for what was asked, from each file's name and text.
+pub fn translate(files: Vec<(str, str)>, roots: Vec<str>, opaque: Vec<str>) -> str fails { Refused } {
+    let decls: Vec<Decl> = []
+    let toks: Vec<Vec<Tok>> = []
+    for i in 0..files.len() {
+        let mine = lex(files[i].0, files[i].1)?
+        decls.append_move(read_file(mine, i)?)
+        toks.push(mine)
+    }
+    let g = Gen.new(decls, toks, opaque)
+    for root in roots { g.reach(root)? }
+    let head = "-- Written by tools/blood-to-lean from the Blood source. Change that, not this.\nimport Blood\n\nset_option linter.unusedVariables false\nset_option autoImplicit false\n"
+    "$head\n${std.text.join(g.out, "\n")}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(asked) = read_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        try {
+            let files: Vec<(str, str)> = []
+            for name in asked.files { files.push((name.clone(), std.sys.Fs.read_text(name)?)) }
+            let lean = translate(files, asked.roots, asked.opaque)?
+            if asked.out is .Some(path) { std.sys.write_text(path, lean)? } else { std.sys.Stdio.write_out(std.bytes.of_str(lean))? }
+            0
+        } catch {
+            Refused { at, why } => { std.sys.Stdio.eprintln("${at.file}:${at.line}:${at.col}: refused: $why"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a file is not UTF-8"); 1 },
+        }
+    }
+}

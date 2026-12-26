@@ -1,0 +1,761 @@
+/// Reads the tokens of a Blood file into declarations, and a function's tokens into its body.
+namespace blood_to_lean
+
+pub struct Parser {
+    pub toks: Vec<Tok>,
+    pub at: u64,
+    /// Inside the header of an `if`, `match` or `for`, where a `{` opens the block and nothing else.
+    pub in_header: bool,
+}
+
+pub fn Parser.new(toks: Vec<Tok>) -> Parser { Parser { toks: toks.clone(), at: 0, in_header: false } }
+
+/// One that reads only the tokens from `from` to `to`.
+pub fn Parser.of_body(toks: Vec<Tok>, from: u64, to: u64) -> Parser {
+    let mine = toks.slice(from, to)
+    mine.push(Tok { kind: .End, text: "", at: toks[to].at.clone(), opens_line: true, spaced: true })
+    Parser { toks: mine, at: 0, in_header: false }
+}
+
+priv fn Parser.peek(p: Parser) -> view Tok { p.toks[p.at] }
+
+priv fn Parser.ahead(p: Parser, by: u64) -> view Tok { p.toks[std.num.min(p.at + by, p.toks.len() - 1)] }
+
+priv fn Parser.pos(p: Parser) -> Pos { p.peek().at.clone() }
+
+priv fn Tok.is_sign(t: Tok, text: str) -> bool { t.kind == .Sign && t.text == text }
+
+priv fn Tok.is_word(t: Tok, text: str) -> bool { t.kind == .Word && t.text == text }
+
+priv fn Parser.sees(p: Parser, sign: str) -> bool { p.peek().is_sign(sign) }
+
+priv fn Parser.sees_word(p: Parser, word: str) -> bool { p.peek().is_word(word) }
+
+priv fn Parser.eat(mut p: Parser, sign: str) -> bool {
+    if !p.sees(sign) { return false }
+    p.at += 1
+    true
+}
+
+priv fn Parser.eat_word(mut p: Parser, word: str) -> bool {
+    if !p.sees_word(word) { return false }
+    p.at += 1
+    true
+}
+
+priv fn Parser.want(mut p: Parser, sign: str) fails { Refused } {
+    if !p.eat(sign) { fail p.wrong("`$sign`") }
+}
+
+priv fn Parser.wrong(p: Parser, wanted: str) -> Refused {
+    let t = p.peek()
+    let found: str = if t.kind == .End { "the end" } else { "`${t.text}`" }
+    Refused { at: t.at.clone(), why: "expected $wanted and found $found" }
+}
+
+priv fn Parser.word(mut p: Parser, what: str) -> str fails { Refused } {
+    if p.peek().kind != .Word { fail p.wrong(what) }
+    p.at += 1
+    p.toks[p.at - 1].text.clone()
+}
+
+/// `a.b.c`
+priv fn Parser.path(mut p: Parser) -> str fails { Refused } {
+    let path = p.word("a name")?
+    while p.sees(".") && p.ahead(1).kind == .Word {
+        p.at += 1
+        path = "$path.${p.word("a name")?}"
+    }
+    path
+}
+
+/// Go from an opening bracket to the token after the one that closes it.
+priv fn Parser.skip_brackets(mut p: Parser) fails { Refused } {
+    let at = p.pos()
+    let depth: u64 = 0
+    loop {
+        let t = p.peek()
+        if t.kind == .End { fail Refused { at, why: "this bracket is never closed" } }
+        if t.is_sign("{") || t.is_sign("(") || t.is_sign("[") { depth += 1 }
+        if t.is_sign("}") || t.is_sign(")") || t.is_sign("]") { depth -= 1 }
+        p.at += 1
+        if depth == 0 { return }
+    }
+}
+
+// ---- Declarations
+
+/// Every declaration of a file. Those of a kind this tool doesn't translate are kept as `Unread`.
+pub fn read_file(toks: Vec<Tok>, file: u64) -> Vec<Decl> fails { Refused } {
+    let p = Parser.new(toks)
+    let decls: Vec<Decl> = []
+    let space: str = ""
+    while p.peek().kind != .End {
+        if p.eat_word("namespace") { space = p.path()?; continue }
+        let derives: Vec<str> = []
+        let odd: Option<str> = .None
+        while p.eat("@") {
+            let name = p.path()?
+            // `@export` names a function for the outside and changes nothing in it.
+            if name != "derive" && name != "export" { odd = .Some("`@$name`") }
+            if p.sees("(") {
+                let from = p.at + 1
+                p.skip_brackets()?
+                if name == "derive" { for i in from..p.at - 1 { if p.toks[i].kind == .Word { derives.push(p.toks[i].text.clone()) } } }
+            }
+        }
+        if !p.eat_word("pub") { let _ = p.eat_word("priv") }
+        let at = p.pos()
+        if p.sees_word("test") {
+            while !p.sees("{") { if p.peek().kind == .End { fail p.wrong("`{`") }; p.at += 1 }
+            p.skip_brackets()?
+            continue
+        }
+        let kind = p.word("a declaration")?
+        let known = kind == "fn" || kind == "struct" || kind == "enum" || kind == "const"
+        if !known {
+            while !p.sees("{") && p.peek().kind != .End && !p.toks[p.at].opens_line { p.at += 1 }
+            let name: str = if p.toks[p.at - 1].kind == .Word { p.toks[p.at - 1].text.clone() } else { kind.clone() }
+            if p.sees("{") { p.skip_brackets()? }
+            decls.push(Decl { name, space: space.clone(), derives, shape: .Unread("a `$kind`"), at, file })
+            continue
+        }
+        let name = p.path()?
+        let (shape, unread) = match kind {
+            "fn" => p.function()?,
+            "const" => (p.constant()?, Option<str>.None),
+            _ => p.data(kind == "enum")?,
+        }
+        let why = odd ?? unread ?? ""
+        decls.push(Decl { name, space: space.clone(), derives, shape: if why.is_empty() { shape } else { .Unread(why) }, at, file })
+    }
+    decls
+}
+
+priv fn Parser.constant(mut p: Parser) -> Shape fails { Refused } {
+    p.want(":")?
+    let ty = p.ty()?
+    p.want("=")?
+    .Const { ty, value: p.expr()? }
+}
+
+/// A `struct` or an `enum` after its name, and why it can't be translated if it can't.
+priv fn Parser.data(mut p: Parser, is_enum: bool) -> (Shape, Option<str>) fails { Refused } {
+    let unread: Option<str> = .None
+    if p.sees("<") {
+        while !p.sees("{") && p.peek().kind != .End { p.at += 1 }
+        unread = .Some("a generic type")
+    }
+    if !p.sees("{") { fail p.wrong("`{`") }
+    if unread.is_some() { p.skip_brackets()?; return (.Struct([]), unread) }
+    if !is_enum { return (.Struct(p.fields()?), .None) }
+    p.want("{")?
+    let variants: Vec<VariantDef> = []
+    while !p.eat("}") {
+        let name = p.word("a variant")?
+        let fields: Vec<FieldDef> = []
+        if p.sees("{") {
+            fields = p.fields()?
+        } else if p.eat("(") {
+            while !p.eat(")") {
+                fields.push(FieldDef { name: .None, ty: p.ty()?, default: .None })
+                let _ = p.eat(",")
+            }
+        }
+        variants.push(VariantDef { name, fields })
+        let _ = p.eat(",")
+    }
+    (.Enum(variants), .None)
+}
+
+priv fn Parser.fields(mut p: Parser) -> Vec<FieldDef> fails { Refused } {
+    p.want("{")?
+    let fields: Vec<FieldDef> = []
+    while !p.eat("}") {
+        if !p.eat_word("pub") { let _ = p.eat_word("priv") }
+        let name = p.word("a field")?
+        p.want(":")?
+        let ty = p.ty()?
+        let default: Option<Expr> = if p.eat("=") { .Some(p.expr()?) } else { .None }
+        fields.push(FieldDef { name: .Some(name), ty, default })
+        let _ = p.eat(",")
+    }
+    fields
+}
+
+priv fn Parser.function(mut p: Parser) -> (Shape, Option<str>) fails { Refused } {
+    let unread: Option<str> = .None
+    if p.sees("<") {
+        while !p.sees("(") && p.peek().kind != .End { p.at += 1 }
+        unread = .Some("a generic function")
+    }
+    let params: Vec<Param> = []
+    if unread.is_some() {
+        p.skip_brackets()?
+    } else {
+        p.want("(")?
+        while !p.eat(")") {
+            let is_mut = p.eat_word("mut")
+            let _ = p.eat_word("move")
+            let name = p.word("a parameter")?
+            p.want(":")?
+            let ty = p.ty()?
+            let default: Option<Expr> = if p.eat("=") { .Some(p.expr()?) } else { .None }
+            params.push(Param { name, ty, is_mut, default })
+            let _ = p.eat(",")
+        }
+    }
+    let gives: Option<Ty> = if p.eat("->") { .Some(p.ty()?) } else { .None }
+    let fails_with: Vec<Ty> = []
+    while !p.sees("{") {
+        if p.eat_word("fails") {
+            p.want("{")?
+            while !p.eat("}") { fails_with.push(p.ty()?); let _ = p.eat(",") }
+        } else if p.eat_word("needs") {
+            unread = .Some("a function that `needs` a service")
+            p.skip_brackets()?
+        } else if p.sees("=") || p.sees_word("requires") || p.sees_word("ensures") || p.sees_word("from") {
+            fail p.wrong("a function this tool reads")
+        } else {
+            fail p.wrong("`{`")
+        }
+    }
+    let from = p.at + 1
+    p.skip_brackets()?
+    (.Function(Fn { params, gives, fails: fails_with, from, to: p.at - 1 }), unread)
+}
+
+// ---- Types
+
+priv fn Parser.ty(mut p: Parser) -> Ty fails { Refused } {
+    let first = p.ty_atom()?
+    if p.eat("->") { return .Arrow { takes: first, gives: p.ty()? } }
+    first
+}
+
+priv fn Parser.ty_atom(mut p: Parser) -> Ty fails { Refused } {
+    // A view reads as what it shows: nothing here can tell them apart, as nothing writes through one.
+    let _ = p.eat_word("view")
+    if p.eat("[") {
+        let of = p.ty()?
+        if p.eat(";") { while !p.sees("]") { p.at += 1 } }
+        p.want("]")?
+        return .Slice(of)
+    }
+    if p.eat("(") {
+        let items: Vec<Ty> = []
+        while !p.eat(")") { items.push(p.ty()?); let _ = p.eat(",") }
+        return .Tuple(items)
+    }
+    let path = p.path()?
+    let args: Vec<Ty> = []
+    if p.eat("<") {
+        while !p.eat(">") { args.push(p.ty()?); let _ = p.eat(",") }
+    }
+    .Named { path, args }
+}
+
+// ---- Patterns
+
+priv fn Parser.pat(mut p: Parser) -> Pat fails { Refused } {
+    let first = p.pat_atom()?
+    if !p.sees("|") { return first }
+    let all: Vec<Pat> = [first]
+    while p.eat("|") { all.push(p.pat_atom()?) }
+    .OneOf(all)
+}
+
+priv fn Parser.pat_atom(mut p: Parser) -> Pat fails { Refused } {
+    let t = p.peek()
+    if t.kind == .Text {
+        let said = unescaped(t.text, t.at)?
+        p.at += 1
+        return .Text(said)
+    }
+    if t.kind == .Int { p.at += 1; return .Int(plain_digits(p.toks[p.at - 1])?) }
+    if p.eat("(") {
+        let items: Vec<Pat> = []
+        while !p.eat(")") { items.push(p.pat()?); let _ = p.eat(",") }
+        return .Tuple(items)
+    }
+    if p.eat(".") { return p.variant_pat()? }
+    if p.eat_word("_") { return .Any }
+    if p.eat_word("true") { return .Bool(true) }
+    if p.eat_word("false") { return .Bool(false) }
+    let path = p.path()?
+    if p.sees("{") {
+        let (fields, rest) = p.pat_fields()?
+        return .Record { path, fields, rest }
+    }
+    if path.contains(".") || is_upper(path) || p.sees("(") { fail p.wrong("a pattern that starts with a dot, before `$path`") }
+    .Bind(path)
+}
+
+priv fn Parser.variant_pat(mut p: Parser) -> Pat fails { Refused } {
+    let name = p.word("a variant")?
+    if p.sees("{") && !(p.in_header && !p.has_pat_fields()) {
+        let (fields, rest) = p.pat_fields()?
+        return .Variant { name, args: [], fields, rest }
+    }
+    let args: Vec<Pat> = []
+    if p.eat("(") { while !p.eat(")") { args.push(p.pat()?); let _ = p.eat(",") } }
+    .Variant { name, args, fields: [], rest: false }
+}
+
+/// Whether the `{` after a variant in a header opens its fields, and not the block. A block never starts with
+/// `..`, nor with a name and then a comma, a colon or `..`.
+priv fn Parser.has_pat_fields(p: Parser) -> bool {
+    p.ahead(1).is_sign("..") || p.ahead(1).kind == .Word && (p.ahead(2).is_sign(",") || p.ahead(2).is_sign(":"))
+}
+
+priv fn Parser.pat_fields(mut p: Parser) -> (Vec<PatField>, bool) fails { Refused } {
+    p.want("{")?
+    let fields: Vec<PatField> = []
+    let rest = false
+    while !p.eat("}") {
+        if p.eat("..") { rest = true; continue }
+        let name = p.word("a field")?
+        let pat: Pat = if p.eat(":") { p.pat()? } else { .Bind(name.clone()) }
+        fields.push(PatField { name, pat })
+        let _ = p.eat(",")
+    }
+    (fields, rest)
+}
+
+// ---- Expressions
+
+/// How tightly each operator binds, or 0 for a sign that is none. Blood's own table, without shifts and bits.
+priv fn tightness(t: Tok) -> u64 {
+    if t.is_word("is") { return 4 }
+    if t.kind != .Sign { return 0 }
+    match t.text {
+        "??" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==" | "!=" => 5,
+        "<" | "<=" | ">" | ">=" => 6,
+        "+" | "-" => 7,
+        "*" | "/" | "%" => 8,
+        _ => 0,
+    }
+}
+
+pub fn Parser.expr(mut p: Parser) -> Expr fails { Refused } {
+    let e = p.infix(1)?
+    if p.sees("..") && !p.peek().opens_line && !p.ahead(1).is_sign("]") {
+        let at = p.pos()
+        p.at += 1
+        return .Range { from: e, to: p.infix(1)?, at }
+    }
+    if p.sees_word("catch") {
+        let at = p.pos()
+        p.at += 1
+        let header = p.in_header
+        p.in_header = false
+        let arms = p.arms()?
+        p.in_header = header
+        return .Catch { of: e, arms, at }
+    }
+    e
+}
+
+priv fn Parser.infix(mut p: Parser, least: u64) -> Expr fails { Refused } {
+    let left = p.prefix()?
+    loop {
+        let t = p.peek()
+        let tight = tightness(t)
+        if tight < least || tight == 0 { return left }
+        // `-x` written against its operand on a new line starts a new statement.
+        if t.opens_line && t.is_sign("-") && !t.spaced { return left }
+        let at = t.at.clone()
+        let op = t.text.clone()
+        p.at += 1
+        if op == "is" { left = .Is { of: left, pat: p.pat()?, at }; continue }
+        // Every operator groups to the left but `??`.
+        let right = p.infix(if op == "??" { tight } else { tight + 1 })?
+        left = .Infix { op, left, right, at }
+    }
+}
+
+priv fn Parser.prefix(mut p: Parser) -> Expr fails { Refused } {
+    let at = p.pos()
+    if p.eat("!") { return .Not { of: p.prefix()?, at } }
+    if p.eat("-") { return .Neg { of: p.prefix()?, at } }
+    p.postfix()?
+}
+
+priv fn Parser.postfix(mut p: Parser) -> Expr fails { Refused } {
+    let e = p.atom()?
+    loop {
+        let at = p.pos()
+        let opens = p.peek().opens_line
+        if p.sees("?") { p.at += 1; e = .Try { of: e, at }; continue }
+        if p.sees("[") && !opens {
+            p.at += 1
+            let header = p.in_header
+            p.in_header = false
+            let index = p.expr()?
+            p.in_header = header
+            p.want("]")?
+            e = .Index { of: e, index, at }
+            continue
+        }
+        let next = p.ahead(1)
+        // A `.Name` on a new line is a variant, and the start of a new statement.
+        if !p.sees(".") || opens && is_upper(next.text) { return e }
+        if next.kind != .Word && next.kind != .Int { return e }
+        let name = next.text.clone()
+        p.at += 2
+        if p.sees("(") && !p.peek().opens_line || p.opens_closure() {
+            let args = p.args()?
+            e = .Call { of: .Some(e), name, args, at }
+        } else if p.sees("{") && !p.in_header && is_upper(name) && !p.peek().opens_line {
+            e = p.build("${path_of(e) ?? ""}.$name", at)?
+        } else {
+            e = .Field { of: e, name, at }
+        }
+    }
+}
+
+/// `a.b.c` if that is all `e` is.
+pub fn path_of(e: Expr) -> Option<str> {
+    match e {
+        .Name { name, .. } => .Some(name.clone()),
+        .Field { of, name, .. } => match path_of(of) { .Some(first) => .Some("$first.$name"), .None => .None },
+        _ => .None,
+    }
+}
+
+/// Whether a `{` here is a closure after a call: `{ x => ..`, on the same line and not in a header.
+priv fn Parser.opens_closure(p: Parser) -> bool { !p.in_header && !p.peek().opens_line && p.sees_closure() }
+
+priv fn Parser.sees_closure(p: Parser) -> bool {
+    if !p.sees("{") { return false }
+    if p.ahead(1).is_sign("=>") || p.ahead(1).kind == .Word && p.ahead(2).is_sign("=>") { return true }
+    if !p.ahead(1).is_sign("(") { return false }
+    let at: u64 = 2
+    while !p.ahead(at).is_sign(")") {
+        if p.ahead(at).kind != .Word && !p.ahead(at).is_sign(",") { return false }
+        at += 1
+    }
+    p.ahead(at + 1).is_sign("=>")
+}
+
+/// The arguments of a call, and the closure after them.
+priv fn Parser.args(mut p: Parser) -> Vec<Arg> fails { Refused } {
+    let args: Vec<Arg> = []
+    let header = p.in_header
+    if p.sees("(") {
+        p.in_header = false
+        p.at += 1
+        while !p.eat(")") {
+            let name: Option<str> = if p.peek().kind == .Word && p.ahead(1).is_sign(":") { .Some(p.peek().text.clone()) } else { .None }
+            if name.is_some() { p.at += 2 }
+            let is_mut = p.eat_word("mut")
+            if p.sees_word("move") && p.ahead(1).kind == .Word { p.at += 1 }
+            args.push(Arg { name, is_mut, value: p.expr()? })
+            if !p.eat(",") && !p.sees(")") { fail p.wrong("`,` or `)`") }
+        }
+        p.in_header = header
+    }
+    if p.opens_closure() { args.push(Arg { name: .None, is_mut: false, value: p.closure()? }) }
+    args
+}
+
+priv fn Parser.closure(mut p: Parser) -> Expr fails { Refused } {
+    let at = p.pos()
+    let header = p.in_header
+    p.in_header = false
+    p.want("{")?
+    let params: Vec<Pat> = []
+    if p.eat("(") {
+        while !p.eat(")") { params.push(p.pat()?); let _ = p.eat(",") }
+    } else if !p.sees("=>") {
+        params.push(p.pat()?)
+    }
+    p.want("=>")?
+    let body = p.stmts(at)?
+    p.in_header = header
+    .Closure { params, body, at }
+}
+
+/// `{ f: x, g, ..base }`, for a struct or a variant.
+priv fn Parser.built(mut p: Parser) -> (Vec<Arg>, Option<Expr>) fails { Refused } {
+    p.want("{")?
+    let fields: Vec<Arg> = []
+    let base: Option<Expr> = .None
+    while !p.eat("}") {
+        if p.eat("..") { base = .Some(p.expr()?); continue }
+        let at = p.pos()
+        let name = p.word("a field")?
+        let value: Expr = if p.eat(":") { p.expr()? } else { .Name { name: name.clone(), at } }
+        fields.push(Arg { name: .Some(name), is_mut: false, value })
+        let _ = p.eat(",")
+    }
+    (fields, base)
+}
+
+priv fn Parser.build(mut p: Parser, path: str, at: Pos) -> Expr fails { Refused } {
+    let (fields, base) = p.built()?
+    .Build { path: path.clone(), fields, base, at: at.clone() }
+}
+
+priv fn Parser.atom(mut p: Parser) -> Expr fails { Refused } {
+    let at = p.pos()
+    let kind = p.peek().kind
+    if kind == .Int { p.at += 1; return .Int { digits: plain_digits(p.toks[p.at - 1])?, at } }
+    if kind == .Text {
+        let pieces = pieces_of(p.peek().text, at)?
+        p.at += 1
+        return .Text { pieces, at }
+    }
+    if p.eat("(") {
+        let header = p.in_header
+        p.in_header = false
+        let items: Vec<Expr> = []
+        while !p.eat(")") { items.push(p.expr()?); if !p.eat(",") && !p.sees(")") { fail p.wrong("`)`") } }
+        p.in_header = header
+        if items.is_empty() { return .Unit }
+        if items.len() == 1 { return items.pop() catch { std.NotFound => .Unit } }
+        return .Pair { items, at }
+    }
+    if p.sees("[") { return p.list()? }
+    if p.eat(".") {
+        let name = p.word("a variant")?
+        if p.sees("(") && !p.peek().opens_line { return .Variant { name, args: p.args()?, at } }
+        if p.sees("{") && !p.in_header && !p.peek().opens_line {
+            let (args, base) = p.built()?
+            if base.is_some() { fail Refused { at, why: "a variant built from another with `..` is not translated" } }
+            return .Variant { name, args, at }
+        }
+        return .Variant { name, args: [], at }
+    }
+    if p.sees("{") {
+        if p.sees_closure() { return p.closure()? }
+        return .Nested { body: p.block()?, at }
+    }
+    if p.eat_word("true") { return .Bool(true) }
+    if p.eat_word("false") { return .Bool(false) }
+    if p.eat_word("if") { return p.conditional(at)? }
+    if p.eat_word("match") {
+        let of = p.header()?
+        return .Match { of, arms: p.arms()?, at }
+    }
+    if kind != .Word { fail p.wrong("an expression") }
+    for word in ["while", "loop", "provide", "try", "fork", "defer", "errdefer", "dbg"] {
+        if p.sees_word(word) { fail Refused { at, why: "`$word` is not translated" } }
+    }
+    let name = p.word("a name")?
+    if p.sees("(") && !p.peek().opens_line || p.opens_closure() { return .Call { of: .None, name, args: p.args()?, at } }
+    if p.sees("{") && !p.in_header && is_upper(name) && !p.peek().opens_line { return p.build(name, at)? }
+    .Name { name, at }
+}
+
+priv fn Parser.header(mut p: Parser) -> Expr fails { Refused } {
+    let header = p.in_header
+    p.in_header = true
+    let e = p.expr()?
+    p.in_header = header
+    e
+}
+
+priv fn Parser.conditional(mut p: Parser, at: Pos) -> Expr fails { Refused } {
+    let cond = p.header()?
+    let yes = p.block()?
+    let no: Option<Block> = .None
+    if p.eat_word("else") {
+        let from = p.pos()
+        no = if p.eat_word("if") { .Some(Block { stmts: [.Do { of: p.conditional(from)?, at: from.clone() }], at: from }) } else { .Some(p.block()?) }
+    }
+    .If { cond, yes, no, at: at.clone() }
+}
+
+priv fn Parser.arms(mut p: Parser) -> Vec<Arm> fails { Refused } {
+    let header = p.in_header
+    p.in_header = false
+    p.want("{")?
+    let arms: Vec<Arm> = []
+    while !p.eat("}") {
+        let pat = p.pat()?
+        if p.sees_word("if") { fail Refused { at: p.pos(), why: "a guard on an arm is not translated" } }
+        p.want("=>")?
+        let at = p.pos()
+        let body = if p.sees("{") && !p.sees_closure() { p.block()? } else { Block { stmts: [p.stmt()?], at } }
+        arms.push(Arm { pat, body })
+        let _ = p.eat(",")
+    }
+    p.in_header = header
+    arms
+}
+
+/// `[a, b]`, whose commas may be ends of lines, or `[e for p in xs if c]`.
+priv fn Parser.list(mut p: Parser) -> Expr fails { Refused } {
+    let at = p.pos()
+    let header = p.in_header
+    p.in_header = false
+    p.want("[")?
+    let items: Vec<Expr> = []
+    while !p.eat("]") {
+        items.push(p.expr()?)
+        if items.len() == 1 && p.eat_word("for") {
+            let pat = p.pat()?
+            if !p.eat_word("in") { fail p.wrong("`in`") }
+            let of = p.expr()?
+            let cond: Option<Expr> = if p.eat_word("if") { .Some(p.expr()?) } else { .None }
+            p.want("]")?
+            p.in_header = header
+            return .Each { item: items.pop() catch { std.NotFound => .Unit }, pat, of, cond, at }
+        }
+        if !p.eat(",") && !p.sees("]") && !p.peek().opens_line { fail p.wrong("`,` or `]`") }
+    }
+    p.in_header = header
+    .Items { items, at }
+}
+
+// ---- Statements
+
+/// A function's body, whose tokens are all this parser has.
+pub fn Parser.body(mut p: Parser) -> Block fails { Refused } {
+    let at = p.pos()
+    let stmts: Vec<Stmt> = []
+    while p.peek().kind != .End { stmts.push(p.stmt()?); p.end_stmt()? }
+    Block { stmts, at }
+}
+
+priv fn Parser.block(mut p: Parser) -> Block fails { Refused } {
+    let at = p.pos()
+    let header = p.in_header
+    p.in_header = false
+    p.want("{")?
+    let b = p.stmts(at)?
+    p.in_header = header
+    b
+}
+
+/// The statements up to a `}`, and that.
+priv fn Parser.stmts(mut p: Parser, at: Pos) -> Block fails { Refused } {
+    let stmts: Vec<Stmt> = []
+    while !p.eat("}") { stmts.push(p.stmt()?); if !p.sees("}") { p.end_stmt()? } }
+    Block { stmts, at: at.clone() }
+}
+
+priv fn Parser.end_stmt(mut p: Parser) fails { Refused } {
+    if p.eat(";") || p.peek().opens_line || p.peek().kind == .End { return }
+    fail p.wrong("the end of the statement")
+}
+
+priv fn Parser.stmt(mut p: Parser) -> Stmt fails { Refused } {
+    let at = p.pos()
+    if p.eat_word("let") {
+        let pat = p.pat()?
+        let ty: Option<Ty> = if p.eat(":") { .Some(p.ty()?) } else { .None }
+        p.want("=")?
+        let value = p.expr()?
+        let no: Option<Block> = if p.eat_word("else") { .Some(p.block()?) } else { .None }
+        return .Let { pat, ty, value, no, at }
+    }
+    if p.eat_word("return") {
+        let is_bare = p.peek().opens_line || p.peek().kind == .End || p.sees("}") || p.sees(";") || p.sees(",")
+        let value: Option<Expr> = if is_bare { .None } else { .Some(p.expr()?) }
+        return .Return { value, at }
+    }
+    if p.eat_word("fail") { return .Fail { value: p.expr()?, at } }
+    if p.eat_word("continue") {
+        if p.sees("(") { fail p.wrong("`continue` without a next state") }
+        return .Continue(at)
+    }
+    if p.eat_word("break") {
+        if !(p.peek().opens_line || p.sees("}") || p.sees(";") || p.sees(",")) { fail p.wrong("`break` without a value") }
+        return .Break(at)
+    }
+    if p.eat_word("for") {
+        let pat = p.pat()?
+        if !p.eat_word("in") { fail p.wrong("`in`") }
+        if p.sees_word("mut") || p.sees_word("move") && p.ahead(1).kind == .Word { fail p.wrong("a loop that only reads what it goes over") }
+        let of = p.header()?
+        let body = p.block()?
+        if p.sees_word("else") { fail p.wrong("a loop without an `else`") }
+        return .For { pat, of, body, at }
+    }
+    let e = p.expr()?
+    for op in ["=", "+=", "-=", "*=", "/=", "%="] {
+        if p.eat(op) { return .Assign { to: e, op: op.clone(), value: p.expr()?, at } }
+    }
+    .Do { of: e, at }
+}
+
+// ---- Texts and numbers
+
+/// Digits and nothing else: no suffix, no other base.
+priv fn plain_digits(t: Tok) -> str fails { Refused } {
+    for i in 0..t.text.len() {
+        if !is_digit(t.text.byte(i)) { fail Refused { at: t.at.clone(), why: "the number `${t.text}` has a suffix, a base or an exponent, which is not translated" } }
+    }
+    t.text.clone()
+}
+
+priv fn unescaped(said: str, at: Pos) -> str fails { Refused } {
+    match pieces_of(said, at)? {
+        pieces if pieces.is_empty() => "",
+        pieces if pieces.len() == 1 => match pieces[0] { .Said(s) => s.clone(), .Shown(_) => fail Refused { at: at.clone(), why: "a pattern can't have `$` in it" } },
+        _ => fail Refused { at: at.clone(), why: "a pattern can't have `$` in it" },
+    }
+}
+
+/// `"a $b ${c}"` as its pieces, with escapes read.
+priv fn pieces_of(raw: str, at: Pos) -> Vec<Piece> fails { Refused } {
+    let pieces: Vec<Piece> = []
+    let said = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let next: u8 = if i + 1 < raw.len() { raw.byte(i + 1) } else { 0 }
+        if b == '\\' {
+            match next {
+                'n' => said.push_byte('\n'),
+                't' => said.push_byte('\t'),
+                'r' => said.push_byte('\r'),
+                '"' | '\\' | '\'' => said.push_byte(next),
+                _ => fail Refused { at: at.clone(), why: "an escape in this text is not translated" },
+            }
+            i += 2
+            continue
+        }
+        if b != '$' { said.push_byte(b); i += 1; continue }
+        if next == '$' { said.push_byte(b); i += 2; continue }
+        if next != '{' && !is_letter(next) { fail Refused { at: at.clone(), why: "a `$$` in this text is followed by neither a name, a brace nor another" } }
+        if said.len() > 0 { pieces.push(.Said(text_of(said, at)?)); said.clear() }
+        let from = i + 1
+        i = from
+        if next == '{' {
+            let depth: u64 = 0
+            let in_text = false
+            loop {
+                if i >= raw.len() { fail Refused { at: at.clone(), why: "`$${` in this text is never closed" } }
+                let c = raw.byte(i)
+                if c == '"' { in_text = !in_text }
+                if !in_text && c == '{' { depth += 1 }
+                if !in_text && c == '}' { depth -= 1 }
+                i += 1
+                if depth == 0 { break }
+            }
+            from += 1
+        } else {
+            while i < raw.len() && (is_letter(raw.byte(i)) || is_digit(raw.byte(i))) { i += 1 }
+        }
+        let code: str = raw[from..if next == '{' { i - 1 } else { i }].clone()
+        let toks = lex(at.file, code)?
+        // What is in a text is placed where the text is.
+        for k in 0..toks.len() { toks[k].at = at.clone() }
+        let inner = Parser.new(toks)
+        let shown = inner.expr()?
+        if inner.peek().kind != .End { fail inner.wrong("the end of `$${ .. }`") }
+        pieces.push(.Shown(shown))
+    }
+    if said.len() > 0 { pieces.push(.Said(text_of(said, at)?)) }
+    pieces
+}
+
+priv fn text_of(b: std.bytes.Bytes, at: Pos) -> str fails { Refused } {
+    b.to_str() catch { std.Malformed { .. } => fail Refused { at: at.clone(), why: "this text is not UTF-8" } }
+}

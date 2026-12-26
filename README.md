@@ -16,6 +16,7 @@ What Temper deploys is an **automaton**: record types, their moves, the policy t
 - `pkg/sqldb` — Keeps automatons and their records in Postgres or SQLite: the tables of a version and the `ALTER TABLE`s to the next, moves as transactions, lists as SQL, the registry of automatons, and the timers and effects that nodes share out.
 - `pkg/serve` — The `temper-blood` command: checks an automaton, and serves automatons over HTTP from any number of nodes that share one database.
 - `pkg/gateway` — The `temper-blood-gateway` command: serves automatons' UIs to browsers, signs guests in and passes records on over WebSockets.
+- `tools/blood-to-lean` — Writes pure Blood as Lean 4, with machine-checked proofs about the policy and about the separation check of `apps/sydney-atc`.
 
 ## Quickstart
 
