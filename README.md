@@ -16,6 +16,7 @@ What Temper deploys is an **automaton**: record types, their moves, the policy t
 - `pkg/sqldb` — Keeps automatons and their records in Postgres or SQLite: the tables of a version and the `ALTER TABLE`s to the next, moves as transactions, lists as SQL, the registry of automatons, and the timers and effects that nodes share out.
 - `pkg/serve` — The `temper-blood` command: checks an automaton, and serves automatons over HTTP from any number of nodes that share one database.
 - `pkg/gateway` — The `temper-blood-gateway` command: serves automatons' UIs to browsers, signs guests in and passes records on over WebSockets.
+- `apps/unikon-mcp` — The `unikon-mcp-blood` command: UniKon's connector, which gives agents a node's automatons as MCP tools. It is a client of the HTTP API below and nothing in `pkg` knows of it. It holds no key and keeps nothing: each call goes on with the caller's own token, and what Temper refuses is told in Temper's words.
 
 ## Quickstart
 
@@ -37,6 +38,11 @@ bash scripts/demo_watchloop.sh /tmp/temper-blood
 # Run two nodes and a gateway, and try what an automaton is given while it runs at both
 blood build pkg/gateway --release -o /tmp/temper-blood-gateway
 node scripts/verify_live_capabilities.mjs /tmp/temper-blood /tmp/temper-blood-gateway
+
+# Give agents a node over MCP, at http://127.0.0.1:8791/mcp, and try every tool of it end to end
+blood build apps/unikon-mcp --release -o /tmp/unikon-mcp-blood
+/tmp/unikon-mcp-blood serve --temper http://127.0.0.1:18001 --listen 127.0.0.1:8791
+node scripts/verify_unikon_mcp.mjs /tmp/temper-blood /tmp/unikon-mcp-blood
 ```
 
 By hand:

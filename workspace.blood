@@ -15,5 +15,6 @@ Workspace {
         "pkg/sqldb"
         "pkg/serve"
         "pkg/gateway"
+        "apps/unikon-mcp"
     ]
 }

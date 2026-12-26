@@ -1,0 +1,135 @@
+/// What an app is made of, read from what Temper says of it: its OpenAPI document for the fields and what each move
+/// takes, and its admission sheet for where each move starts and ends. Nothing here knows any one app.
+namespace unikon_mcp
+
+/// One line of a state diagram. `from` is empty if the move makes the record.
+@derive(Eq, Show)
+pub struct Step { pub name: str, pub from: str, pub to: str }
+
+/// A move and its input's JSON Schema.
+@derive(Eq, Show)
+pub struct MoveShape { pub name: str, pub input: str }
+
+/// A record type.
+@derive(Eq, Show)
+pub struct Thing {
+    pub name: str,
+    /// The field that holds a record's place, and the places there are.
+    pub place_field: str,
+    pub places: Vec<str>,
+    /// Fields and their JSON Schemas, as one object.
+    pub fields: str,
+    /// The fields that `find` looks in.
+    pub texts: Vec<str>,
+    pub moves: Vec<MoveShape>,
+    pub steps: Vec<Step> = [],
+}
+
+@derive(Eq, Show)
+pub struct Shape { pub app: str, pub version: str, pub summary: str, pub things: Vec<Thing> }
+
+/// The shape that an OpenAPI document describes, without its steps.
+pub fn Shape.read(openapi: str) -> Option<Shape> {
+    let doc = std.json.Doc.parse(openapi) catch { std.json.Bad { .. } => return .None }
+    let info = doc.root().get("info")?
+    let schemas = doc.root().get("components")?.get("schemas")?
+    let paths = doc.root().get("paths")?
+    let things: Vec<Thing> = []
+    let each = schemas.fields()
+    while each.next(schemas) is .Some(member) {
+        // Only a record type says which of its fields is its place.
+        let .Some(place_field) = text_in(member.value, "x-temper-status") else { continue }
+        let .Some(properties) = member.value.get("properties") else { continue }
+        let name = member.key_str()
+        let places: Vec<str> = []
+        if properties.get(place_field) is .Some(field) && field.get("enum") is .Some(all) {
+            let each = all.elems()
+            while each.next(all) is .Some(one) { if one.as_str() is .Some(place) { places.push(place) } }
+        }
+        let texts: Vec<str> = []
+        let each = properties.fields()
+        while each.next(properties) is .Some(field) { if field.key_str() != "id" && holds_text(field.value) { texts.push(field.key_str()) } }
+        things.push(Thing { name, place_field, places, fields: properties.encode(), texts, moves: moves_in(paths, name) })
+    }
+    .Some(Shape { app: text_in(info, "title") ?? "", version: text_in(info, "version") ?? "", summary: text_in(info, "description") ?? "", things })
+}
+
+/// The moves of a record type: each path `/tdata/<Record>('{id}')/App.<move>` is one.
+priv fn moves_in(paths: std.json.DocNode, thing: str) -> Vec<MoveShape> {
+    let before = "/tdata/$thing('{id}')/App."
+    let all: Vec<MoveShape> = []
+    let each = paths.fields()
+    while each.next(paths) is .Some(member) {
+        let path = member.key_str()
+        if !path.starts_with(before) { continue }
+        all.push(MoveShape { name: path[before.len()..path.len()].clone(), input: input_of(member.value) ?? "{}" })
+    }
+    all
+}
+
+priv fn input_of(path: std.json.DocNode) -> Option<str> { .Some(path.get("post")?.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?.encode()) }
+
+/// Whether `find` looks in a field: a text or a user, and not one of a few words, a record's id or a file's hash. One
+/// that may be left out is `anyOf` its value and `null`.
+priv fn holds_text(schema: std.json.DocNode) -> bool {
+    if schema.get("anyOf") is .Some(ways) { return ways.at(0) is .Some(first) && holds_text(first) }
+    text_in(schema, "type") == .Some("string") && schema.get("enum").is_none() && (text_in(schema, "description") ?? "a user") == "a user"
+}
+
+/// The steps of one record type, from the state diagrams at the end of a sheet:
+///
+///     ## State diagram of Order, by status
+///       [*] --> Draft: create
+///       Draft --> Submitted: submit
+pub fn steps_in(sheet: str, thing: str) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let inside = false
+    for line in sheet.lines() {
+        if !line.starts_with(" ") { inside = line.starts_with("## State diagram of $thing, by "); continue }
+        if !inside { continue }
+        let sides = line.trim().split(" --> ")
+        if sides.len() != 2 { continue }
+        let ends = sides[1].split(": ")
+        if ends.len() != 2 { continue }
+        steps.push(Step { name: ends[1].clone(), from: if sides[0] == "[*]" { "" } else { sides[0].clone() }, to: ends[0].clone() })
+    }
+    steps
+}
+
+/// The record type that `said` names. Agents write a thing's name in snake case, and Temper as its type.
+pub fn Shape.thing(s: Shape, said: str) -> Option<Thing> { s.things.find { t => is_same_name(t.name, said) } }
+
+fn is_same_name(name: str, said: str) -> bool { name == said || std.text.ascii_lower_str(name.replace("_", "")) == std.text.ascii_lower_str(said.replace("_", "")) }
+
+/// The moves that make a record of this type.
+pub fn Thing.makers(t: Thing) -> Vec<str> { [s.name.clone() for s in t.steps if s.from.is_empty()] }
+
+/// A thing as inspect_app tells it. `counts` is how many records there are in each place, or none where Temper did not
+/// say, which is not the same as zero.
+pub fn Thing.told(t: Thing, total: Option<u64>, counts: Vec<Option<u64>>) -> str {
+    let places: Vec<str> = []
+    for i in 0..t.places.len() {
+        let members: Vec<(str, str)> = [("name", quoted(t.places[i]))]
+        if i < counts.len() && counts[i] is .Some(n) { members.push(("count", "$n")) }
+        places.push(object(members))
+    }
+    let members: Vec<(str, str)> = [("name", quoted(t.name)), ("place_field", quoted(t.place_field))]
+    if total is .Some(n) { members.push(("records", "$n")) } else { members.push(("hidden", "true")) }
+    members.push(("places", array(places)))
+    members.push(("fields", t.fields.clone()))
+    members.push(("moves", array([t.move_told(m) for m in t.moves])))
+    object(members)
+}
+
+priv fn Thing.move_told(t: Thing, m: MoveShape) -> str {
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    for s in t.steps {
+        if s.name != m.name { continue }
+        let start = if s.from.is_empty() { "null" } else { quoted(s.from) }
+        let end = quoted(s.to)
+        if !from.contains(start) { from.push(start) }
+        if !to.contains(end) { to.push(end) }
+    }
+    object([("move", quoted(m.name)), ("from", array(from)), ("to", array(to)), ("input", m.input.clone())])
+}

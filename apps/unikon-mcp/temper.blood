@@ -1,0 +1,128 @@
+/// Calls to Temper as whoever is asking.
+///
+/// Every call carries the caller's own token, and Temper alone says who that is and what they may do. This side holds
+/// no key, checks no signature and decides nothing, so there is nothing here to get past.
+namespace unikon_mcp
+
+/// What a call to Temper needs from the system.
+pub bundle Reach = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+
+/// How long a read may take, and a move or a deploy. A node may ask a solver about an automaton before it deploys it.
+priv const READ_MS: u64 = 10_000
+const CHANGE_MS: u64 = 60_000
+
+/// The longest answer read into memory, as the gateway has it.
+priv const ANSWER_MAX: u64 = 16_777_216
+
+/// A Temper node or gateway. `base` has no slash at the end.
+@derive(Eq, Show)
+pub struct Temper { pub base: str }
+
+/// One request. It holds a token, so it has no `Show`.
+pub struct Call {
+    pub method: str = "GET",
+    pub path: str,
+    pub token: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    pub ms: u64 = READ_MS,
+}
+
+/// What Temper answered with a 2xx.
+@derive(Eq, Show)
+pub struct Reply { pub body: str, pub surface_version: str }
+
+/// Why a tool stops before it has done what was asked.
+@derive(Eq, Show)
+pub enum Stop {
+    /// Temper does not take the caller's token. The client has to sign in again.
+    SignIn { why: str },
+    /// `body` is a JSON object that says what is wrong and what would work.
+    Refused { body: str },
+    /// There is no answer, and what was asked may have been done all the same. `body` is as in `Refused`.
+    Lost { body: str },
+}
+
+/// Ask Temper. Anything but a 2xx is a `Stop` that says what Temper said, word for word.
+pub fn Temper.ask(t: Temper, call: Call) -> Reply needs { Reach } fails { Stop } {
+    let headers: Vec<temper_remote.Header> = [temper_remote.Header { name: "Authorization", value: "Bearer ${call.token}" }]
+    for (name, value) in call.headers { headers.push(temper_remote.Header { name: name.clone(), value: value.clone() }) }
+    let answer = temper_remote.send_http(temper_remote.HttpRequest {
+        method: call.method.clone(),
+        url: "${t.base}${call.path}",
+        headers,
+        body: std.bytes.of_str(call.body),
+        timeout_ms: call.ms,
+        max_response_bytes: ANSWER_MAX,
+    }) catch { e => {
+        // The error names Temper's own address, which is for whoever runs this and not for the caller.
+        std.sys.Stdio.eprintln("unikon-mcp: ${call.method} got no answer: $e")
+        if e.may_have_happened() && call.method != "GET" { fail .Lost { body: said_no("unavailable", "Temper gave no answer, and this may have been done all the same.", "Read the app to see whether it was done before you send it again.") } }
+        fail stop("unavailable", "Temper can't be reached right now.", "Try again in a moment.")
+    } }
+    let body = std.Vec.to_str(answer.body) catch { std.Malformed { .. } => fail stop("unavailable", "Temper's answer is not text.", "Try again in a moment.") }
+    if answer.status >= 200 && answer.status < 300 { return Reply { body, surface_version: answer.header("X-Temper-Surface-Version") ?? "" } }
+    fail refused(answer.status, body)
+}
+
+/// Ask several things at once. The answers are in the order of the calls.
+pub fn Temper.ask_all(t: Temper, calls: Vec<Call>) -> Vec<std.Result<Reply, Stop>> needs { Reach, std.tasks.Tasks } {
+    scope(max_concurrency = 8) {
+        let tasks = Vec.new_linear<std.tasks.Task<Reply, Stop>>()
+        for i in 0..calls.len() { tasks.push_linear(fork { t.ask(calls[i])? }) }
+        let out: Vec<std.Result<Reply, Stop>> = []
+        Vec.drain_with(move tasks) { move one => out.push(std.tasks.Task.join(move one)) }
+        out
+    }
+}
+
+/// A refusal of this connector's own. `would_pass` is a sentence.
+fn stop(code: str, why: str, would_pass: str) -> Stop { .Refused { body: said_no(code, why, would_pass) } }
+
+priv fn said_no(code: str, why: str, would_pass: str) -> str {
+    object([
+        ("error", quoted(code)),
+        ("message", quoted("$why $would_pass")),
+        ("reason", quoted(why)),
+        ("would_pass", quoted(would_pass)),
+        ("next", quoted(would_pass)),
+    ])
+}
+
+/// Temper's refusal. `refusal` is its answer as it came, so no word of a counterexample or a rule is lost.
+priv fn refused(status: u64, body: str) -> Stop {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return stop("unavailable", "Temper answered $status.", "Try again in a moment.") }
+    let root = doc.root()
+    let why = text_in(root, "why") ?? text_in(root, "error") ?? text_in(root, "reason") ?? "Temper answered $status."
+    if status == 401 { return .SignIn { why } }
+    let code = text_in(root, "code") ?? "refused"
+    .Refused { body: object([
+        ("error", quoted(code)),
+        ("message", quoted(why)),
+        ("reason", quoted(why)),
+        ("would_pass", member_of(root, "would_pass")),
+        ("status", "$status"),
+        ("refusal", root.encode()),
+        ("next", quoted(next_after(status, code))),
+    ]) }
+}
+
+/// What to do after a refusal. It turns on what kind it is and never on whose app it is.
+priv fn next_after(status: u64, code: str) -> str {
+    match code {
+        "PolicyDenied" | "not_allowed" => return "The app's rules don't let this caller do that. Tell the person, or ask the app's owner. No other tool gets around it.",
+        "GuardRefused" => return "Nothing changed. Send the move again with values that meet the reason.",
+        "PlaceRefused" => return "Nothing changed. Read the record with inspect_app (thing and id) for the moves it can make now.",
+        "InputRefused" | "TypeErrors" if status == 400 => return "Nothing changed. inspect_app with the app alone says what each move takes.",
+        "RuleRefused" => return "Nothing changed. The move would break one of the app's rules.",
+        _ => {},
+    }
+    match status {
+        404 => "Read the app again with inspect_app for its things and its records, or find_app for the apps.",
+        409 => "Read the app again with inspect_app and send its version as base.",
+        410 => "This app was retired and does not come back.",
+        422 => "Nothing was deployed. Mend the source where the refusal points, then send it again.",
+        503 => "Try again in a moment.",
+        _ => "Read the reason, then read the app again with inspect_app.",
+    }
+}
