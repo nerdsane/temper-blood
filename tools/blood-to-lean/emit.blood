@@ -1,0 +1,257 @@
+/// Writes declarations as Lean 4, each after what it uses.
+///
+/// Every Blood function becomes a Lean one that gives `Blood.M T`: the value, or the trap that would have stopped the
+/// program. Blood's assignments, loops and early returns become those of Lean's `do`. `proofs/Blood.lean` says
+/// what each operation means. What has no exact counterpart is refused where it is reached.
+///
+/// This tool doesn't check types. Lean does, against the types that the Blood source declares.
+namespace blood_to_lean
+
+/// Where the translation of a declaration has got to.
+@derive(Copy, Eq)
+priv enum Stage { Untouched, Begun, Done }
+
+pub struct Gen {
+    decls: Vec<Decl>,
+    /// The tokens of each file, for the bodies.
+    files: Vec<Vec<Tok>>,
+    stages: Vec<Stage>,
+    /// Those that are begun, the one being written last.
+    begun: Vec<u64>,
+    /// The types whose insides no proof may look at.
+    opaque: Vec<str>,
+    /// The types with one of those in them.
+    blind: Vec<str>,
+    pub out: Vec<str>,
+    pub functions: Vec<str>,
+}
+
+pub fn Gen.new(decls: Vec<Decl>, files: Vec<Vec<Tok>>, opaque: Vec<str>) -> Gen {
+    Gen { decls: decls.clone(), files: files.clone(), stages: [Stage.Untouched for _ in decls], begun: [], opaque: opaque.clone(), blind: [], out: [], functions: [] }
+}
+
+pub fn refuse(at: Pos, why: str) -> Refused { Refused { at: at.clone(), why: why.clone() } }
+
+pub fn pad(depth: u64) -> str {
+    let s: str = ""
+    for _ in 0..depth { s.push("  ") }
+    s
+}
+
+// ---- Names
+
+/// A name that is one of these is written in quotes. One left out of here is an error in Lean, never another meaning.
+priv const RESERVED: [str; 73] = [
+    "at", "from", "end", "with", "by", "have", "show", "open", "then", "do", "fun", "let", "in", "where", "if",
+    "else", "match", "for", "return", "def", "theorem", "instance", "class", "structure", "inductive", "namespace",
+    "section", "variable", "example", "import", "export", "private", "protected", "mutual", "opaque", "axiom", "Type",
+    "Prop", "until", "while", "repeat", "try", "catch", "finally", "unless", "deriving", "extends", "mut", "notation",
+    "macro", "syntax", "attribute", "universe", "abbrev", "calc", "using", "exists", "forall", "suffices", "nomatch",
+    "assume", "obtain", "partial", "unsafe", "noncomputable", "local", "scoped", "set_option", "infix", "prefix",
+    "postfix", "initialize", "elab",
+]
+
+pub fn lean_word(name: str) -> str {
+    for word in RESERVED { if word == name { return "«$name»" } }
+    name.clone()
+}
+
+pub fn lean_path(path: str) -> str { std.text.join([lean_word(part) for part in path.split(".")], ".") }
+
+/// The declaration that `path` names from inside `space`.
+pub fn Gen.find(g: Gen, space: str, path: str, at: Pos) -> Option<u64> fails { Refused } {
+    for full in ["$space.$path", path.clone()] {
+        let found: Option<u64> = .None
+        for i in 0..g.decls.len() {
+            if g.decls[i].path() != full { continue }
+            if found.is_some() { fail refuse(at, "`$full` is declared more than once, and this tool can't tell which is meant") }
+            found = .Some(i)
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+pub fn Gen.is_opaque(g: Gen, path: str) -> bool { g.opaque.contains(path) }
+
+/// The companions called `name` that take their type first: what `x.name(..)` may mean.
+pub fn Gen.methods(g: Gen, name: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..g.decls.len() {
+        let d = g.decls[i]
+        if !d.name.ends_with(".$name") { continue }
+        let owner = d.name[0..d.name.len() - name.len() - 1].clone()
+        if owner.contains(".") || g.is_opaque("${d.space}.$owner") { continue }
+        match d.shape {
+            .Function(f) => {
+                if f.params.is_empty() { continue }
+                if f.params[0].ty is .Named { path, .. } && (path == owner || path == "${d.space}.$owner") { found.push(i) }
+            },
+            .Unread(_) => found.push(i),
+            _ => {},
+        }
+    }
+    found
+}
+
+/// Whether `name` is one of the variants of the enum at `path`.
+pub fn Gen.is_variant(g: Gen, space: str, path: str, name: str, at: Pos) -> bool fails { Refused } {
+    let .Some(i) = g.find(space, path, at)? else { return false }
+    match g.decls[i].shape {
+        .Enum(variants) => variants.any { v => v.name == name },
+        _ => false,
+    }
+}
+
+// ---- Declarations
+
+/// Write what `root` names, and all that it reaches.
+pub fn Gen.reach(mut g: Gen, root: str) fails { Refused } {
+    let at = Pos { file: "--root", line: 0, col: 0 }
+    let .Some(i) = g.find("", root, at)? else { fail refuse(at, "no file declares `$root`") }
+    let _ = g.need(i, at)?
+}
+
+/// Write the declaration unless it is there, and give its name in Lean.
+pub fn Gen.need(mut g: Gen, i: u64, at: Pos) -> str fails { Refused } {
+    let path = g.decls[i].path()
+    let name = lean_path(path)
+    if g.stages[i] == .Done { return name }
+    if g.stages[i] == .Begun {
+        // A declaration may use itself. If it is not the last one begun, it uses another that uses it.
+        let last = g.begun[g.begun.len() - 1]
+        if last != i { fail refuse(at, "`$path` and `${g.decls[last].path()}` use each other, which is not translated") }
+        return name
+    }
+    g.stages[i] = .Begun
+    g.begun.push(i)
+    let d = g.decls[i].clone()
+    let text: str = if g.is_opaque(path) { "opaque $name : Type" } else {
+        match d.shape {
+            .Function(f) => { g.functions.push(path.clone()); g.function(d, f, name)? },
+            .Struct(fields) => g.structure(d, fields, name)?,
+            .Enum(variants) => g.inductive(d, variants, name)?,
+            .Const { ty, value } => {
+                let s = Scope.of(d.space)
+                let c = g.expr(mut s, value, 1)?
+                if !c.is_plain() { fail refuse(d.at, "a constant that has to be worked out is not translated") }
+                "def $name : ${g.ty(d.space, ty, d.at)?} := ${c.text}"
+            },
+            .Unread(what) => fail refuse(at, "`$path` is $what, which is not translated"),
+        }
+    }
+    g.out.push("-- ${d.at.file}:${d.at.line}\n$text\n")
+    g.stages[i] = .Done
+    let _ = g.begun.pop() catch { std.NotFound => 0 }
+    name
+}
+
+/// `derive(Eq)` in Blood compares by value, which is what Lean's `DecidableEq` decides. Nothing can compare what
+/// has an opaque type in it, so a function that does is an error in Lean.
+priv fn Gen.deriving(mut g: Gen, d: Decl, fields: Vec<FieldDef>) -> str fails { Refused } {
+    let is_blind = false
+    for f in fields { if g.is_blind(d.space, f.ty, d.at)? { is_blind = true } }
+    if is_blind { g.blind.push(d.path()); return "" }
+    if d.derives.contains("Eq") { "\nderiving DecidableEq" } else { "" }
+}
+
+/// Whether the type is opaque, or has one that is in it.
+priv fn Gen.is_blind(g: Gen, space: str, ty: Ty, at: Pos) -> bool fails { Refused } {
+    match ty {
+        .Slice(of) => g.is_blind(space, of, at)?,
+        .Arrow { .. } => true,
+        .Tuple(items) => { for i in items { if g.is_blind(space, i, at)? { return true } }; false },
+        .Named { path, args } => {
+            for a in args { if g.is_blind(space, a, at)? { return true } }
+            let .Some(i) = g.find(space, path, at)? else { return false }
+            g.is_opaque(g.decls[i].path()) || g.blind.contains(g.decls[i].path())
+        },
+    }
+}
+
+/// `name : T := default`
+priv fn Gen.slot(mut g: Gen, d: Decl, name: str, ty: Ty, default: Option<Expr>) -> str fails { Refused } {
+    let said = "${lean_word(name)} : ${g.ty(d.space, ty, d.at)?}"
+    let .Some(value) = default else { return said }
+    let s = Scope.of(d.space)
+    let c = g.expr(mut s, value, 1)?
+    if !c.is_plain() { fail refuse(d.at, "a default that has to be worked out is not translated") }
+    "$said := ${c.text}"
+}
+
+priv fn Gen.structure(mut g: Gen, d: Decl, fields: Vec<FieldDef>, name: str) -> str fails { Refused } {
+    let text = "structure $name where"
+    for f in fields { text.push("\n  ${g.slot(d, f.name ?? "", f.ty, f.default)?}") }
+    "$text${g.deriving(d, fields)?}"
+}
+
+priv fn Gen.inductive(mut g: Gen, d: Decl, variants: Vec<VariantDef>, name: str) -> str fails { Refused } {
+    let text = "inductive $name where"
+    let all: Vec<FieldDef> = []
+    for v in variants {
+        text.push("\n  | ${lean_word(v.name)}")
+        for f in v.fields { all.push(f.clone()) }
+        for k in 0..v.fields.len() { text.push(" (${g.slot(d, v.fields[k].name ?? "a$k", v.fields[k].ty, v.fields[k].default)?})") }
+    }
+    "$text${g.deriving(d, all)?}"
+}
+
+pub fn Gen.ty(mut g: Gen, space: str, ty: Ty, at: Pos) -> str fails { Refused } {
+    match ty {
+        .Slice(of) => "(List ${g.ty(space, of, at)?})",
+        .Arrow { takes, gives } => "(${g.ty(space, takes, at)?} → Blood.M ${g.ty(space, gives, at)?})",
+        .Tuple(items) => {
+            if items.is_empty() { return "Unit" }
+            if items.len() != 2 { fail refuse(at, "a tuple of ${items.len()} is not translated, only a pair") }
+            "(${g.ty(space, items[0], at)?} × ${g.ty(space, items[1], at)?})"
+        },
+        .Named { path, args } => {
+            if args.len() == 1 && path == "Vec" { return "(List ${g.ty(space, args[0], at)?})" }
+            if args.len() == 1 && path == "Option" { return "(Option ${g.ty(space, args[0], at)?})" }
+            if args.len() == 2 && path == "Result" { return "(Except ${g.ty(space, args[1], at)?} ${g.ty(space, args[0], at)?})" }
+            if args.is_empty() {
+                match path {
+                    "i64" => return "Blood.I64",
+                    "u64" => return "Blood.U64",
+                    "bool" => return "Bool",
+                    "str" => return "String",
+                    _ => {},
+                }
+                if g.find(space, path, at)? is .Some(i) { return g.need(i, at)? }
+            }
+            fail refuse(at, "the type `$path` is not translated")
+        },
+    }
+}
+
+priv fn Gen.function(mut g: Gen, d: Decl, f: Fn, name: str) -> str fails { Refused } {
+    let changed = [p.name.clone() for p in f.params if p.is_mut]
+    let gives_unit = f.gives is .None || f.gives is .Some(.Tuple(items)) && items.is_empty()
+    if changed.len() > 1 || !changed.is_empty() && (!gives_unit || !f.fails.is_empty()) {
+        fail refuse(d.at, "a function that changes a parameter is translated only if that is all it gives back")
+    }
+    if f.fails.len() > 1 { fail refuse(d.at, "a function that fails in more than one way is not translated") }
+
+    let head = "def $name"
+    let gives: str = if f.gives is .Some(ty) { g.ty(d.space, ty, d.at)? } else { "Unit" }
+    for p in f.params {
+        head.push(" (${g.slot(d, p.name, p.ty, p.default)?})")
+        if p.is_mut { gives = g.ty(d.space, p.ty, d.at)? }
+    }
+    if f.fails.len() == 1 { gives = "(Except ${g.ty(d.space, f.fails[0], d.at)?} $gives)" }
+
+    let p = Parser.of_body(g.files[d.file], f.from, f.to)
+    let body = p.body()?
+    let s = Scope.of(d.space)
+    s.gives_back = if changed.is_empty() { .None } else { .Some(changed[0].clone()) }
+    s.gives_unit = gives_unit
+    s.can_fail = !f.fails.is_empty()
+    s.may_return = true
+    let lines: str = ""
+    // The first reading finds which locals are assigned to, the second knows it.
+    for _ in 0..2 {
+        s.vars = [q.name.clone() for q in f.params]
+        lines = g.body(mut s, body)?
+    }
+    "$head : Blood.M $gives := do$lines"
+}

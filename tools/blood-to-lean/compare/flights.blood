@@ -1,0 +1,76 @@
+/// Made-up traffic for the separation check. Most of it is close enough to matter, some of it is out of range, and
+/// a few turns ask for the gap between numbers so large that Blood traps.
+namespace compare
+
+priv const NM: i64 = 3_600_000
+
+priv fn plane(turn: i64, place: i64) -> sepcheck.Plane {
+    sepcheck.Plane {
+        x: roll(turn, place, 24 * NM) - 12 * NM,
+        y: roll(turn, place + 1, 24 * NM) - 12 * NM,
+        alt: 3_000 + roll(turn, place + 2, 60) * 100,
+        vx: roll(turn, place + 3, 600_000) - 300_000,
+        vy: roll(turn, place + 4, 600_000) - 300_000,
+        rate: roll(turn, place + 5, 5) * 500 - 1_000,
+        squawk: 0,
+        gs: 100_000 + roll(turn, place + 6, 400_000),
+        trk: roll(turn, place + 7, if roll(turn, place + 8, 40) == 0 { 400 } else { 360 }),
+    }
+}
+
+priv fn cleared(turn: i64, place: i64, picture_s: i64) -> sepcheck.Cleared {
+    let p = plane(turn, place)
+    let t0 = picture_s - roll(turn, place + 10, 620)
+    sepcheck.Cleared {
+        callsign: "C$place", role: "APP", x: p.x, y: p.y, alt60: p.alt * 60, vx: p.vx, vy: p.vy, rate: p.rate,
+        target60: (3_000 + roll(turn, place + 11, 60) * 100) * 60, has_target: roll(turn, place + 12, 2) == 0,
+        t0: t0, until: t0 + 300,
+    }
+}
+
+priv fn input(turn: i64) -> sepcheck.Input {
+    let picture_s = 1_000 + roll(turn, 1, 100_000)
+    let others: Vec<(str, sepcheck.Plane)> = []
+    for k in 0..roll(turn, 2, 4) { others.push(("T$k", plane(turn, 100 + 20 * k))) }
+    let active: Vec<(str, sepcheck.Cleared)> = []
+    for k in 0..roll(turn, 3, 3) { active.push(("C$k", cleared(turn, 200 + 20 * k, picture_s))) }
+    sepcheck.Input {
+        age_ms: roll(turn, 4, 95_000),
+        picture_s: picture_s,
+        callsign: "QF1",
+        role: if roll(turn, 5, 30) == 0 { "PILOT" } else { "APP" },
+        source: "agent",
+        alt: if roll(turn, 6, 3) == 0 { -1 } else { 2_800 + roll(turn, 7, 100) * 100 },
+        hdg: if roll(turn, 8, 3) == 0 { -1 } else { roll(turn, 9, 363) },
+        spd: if roll(turn, 10, 3) == 0 { -1 } else { 95 + roll(turn, 11, 400) },
+        own: if roll(turn, 12, 30) == 0 { .None } else { .Some(plane(turn, 20)) },
+        others: others,
+        active: active,
+        emergency: roll(turn, 13, 12) == 0,
+        emergency_cs: if roll(turn, 14, 2) == 0 { "QF1" } else { "QF2" },
+        clr_version: roll(turn, 15, 9),
+    }
+}
+
+/// A number of any size up to `i64`'s.
+priv fn any_size(turn: i64, place: i64) -> i64 {
+    let n = roll(turn, place, 2_000_000_000) - 1_000_000_000
+    match roll(turn, place + 1, 12) { 0 => n * 1_000, 1 => n * 9_000_000_000, _ => n }
+}
+
+priv fn far_path(turn: i64, place: i64) -> sepcheck.Path {
+    sepcheck.Path {
+        x: any_size(turn, place), y: any_size(turn, place + 2), vx: 0, vy: 0, alt60: any_size(turn, place + 4), rate: 0,
+        target60: 0, has_target: false,
+    }
+}
+
+/// What the check says of the made-up input `turn`.
+pub fn flight(turn: i64) -> str {
+    if roll(turn, 0, 5) == 0 {
+        let g = sepcheck.gap_between(far_path(turn, 30), 0, far_path(turn, 40), 0)
+        return "gap ${g.ground_sq} ${g.height60} ${yes_no(g.is_safe())}"
+    }
+    let a = sepcheck.check(input(turn))
+    "${yes_no(a.approved)} ${a.conflict_source} ${a.conflict_with} ${a.why} ${a.priority} ${a.violations} ${a.min_alt_ft} ${a.age_s} ${a.x} ${a.y} ${a.vx} ${a.vy} ${a.alt60} ${a.rate} ${a.target60} ${yes_no(a.has_target)} ${a.conflict_step} ${a.min_sep_nm_x100} ${a.min_sep_ft} ${a.closest_with} ${a.closest_source} ${a.closest_at_s}"
+}

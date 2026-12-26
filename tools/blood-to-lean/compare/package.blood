@@ -1,0 +1,13 @@
+Package {
+    name: "compare"
+    version: "0.1.0"
+    src: "."
+    entry: "compare.main"
+    deps: [
+        Dep { name: "temper_ir" }
+        Dep { name: "temper_policy" }
+        Dep { name: "sepcheck", allow_ffi: true }
+    ]
+    caps: [.Env, .Stdio]
+    test_caps: []
+}

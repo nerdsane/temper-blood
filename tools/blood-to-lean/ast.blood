@@ -1,0 +1,130 @@
+/// The part of Blood's syntax that this tool reads. What is not here is refused, never guessed at.
+namespace blood_to_lean
+
+/// Where something is in a source file.
+@derive(Eq)
+pub struct Pos { pub file: str, pub line: u64, pub col: u64 }
+
+/// Why the tool gives no Lean: the source uses something it can't translate faithfully.
+@derive(Eq)
+pub struct Refused { pub at: Pos, pub why: str }
+
+@derive(Eq)
+pub enum Ty {
+    /// A type by its path, with what is between its angle brackets.
+    Named { path: str, args: Vec<Ty> },
+    /// `[T]` and `[T; N]`.
+    Slice(Ty),
+    Tuple(Vec<Ty>),
+    /// `A -> B`, for a closure that is passed in.
+    Arrow { takes: Ty, gives: Ty },
+}
+
+pub enum Pat {
+    Any,
+    Bind(str),
+    Int(str),
+    Text(str),
+    Bool(bool),
+    /// `.Name`, `.Name(p, ..)` and `.Name { f: p, .. }`. `rest` is the two dots.
+    Variant { name: str, args: Vec<Pat>, fields: Vec<PatField>, rest: bool },
+    /// `Name { f, .. }`, for a struct.
+    Record { path: str, fields: Vec<PatField>, rest: bool },
+    Tuple(Vec<Pat>),
+    OneOf(Vec<Pat>),
+}
+
+pub struct PatField { pub name: str, pub pat: Pat }
+
+/// An argument, or a field of what is built.
+pub struct Arg { pub name: Option<str>, pub is_mut: bool, pub value: Expr }
+
+/// A piece of a text: the text itself, or an expression in it.
+pub enum Piece { Said(str), Shown(Expr) }
+
+pub enum Expr {
+    Int { digits: str, at: Pos },
+    Bool(bool),
+    Text { pieces: Vec<Piece>, at: Pos },
+    Unit,
+    Name { name: str, at: Pos },
+    Field { of: Expr, name: str, at: Pos },
+    Index { of: Expr, index: Expr, at: Pos },
+    /// `f(..)` where `f` is a name, or `x.f(..)` where `of` may turn out to be a namespace.
+    Call { of: Option<Expr>, name: str, args: Vec<Arg>, at: Pos },
+    /// `.Name`, `.Name(..)` and `.Name { .. }`.
+    Variant { name: str, args: Vec<Arg>, at: Pos },
+    Build { path: str, fields: Vec<Arg>, base: Option<Expr>, at: Pos },
+    Not { of: Expr, at: Pos },
+    Neg { of: Expr, at: Pos },
+    Infix { op: str, left: Expr, right: Expr, at: Pos },
+    Is { of: Expr, pat: Pat, at: Pos },
+    If { cond: Expr, yes: Block, no: Option<Block>, at: Pos },
+    Match { of: Expr, arms: Vec<Arm>, at: Pos },
+    Catch { of: Expr, arms: Vec<Arm>, at: Pos },
+    /// `x?`.
+    Try { of: Expr, at: Pos },
+    Closure { params: Vec<Pat>, body: Block, at: Pos },
+    Items { items: Vec<Expr>, at: Pos },
+    /// `[item for pat in of if cond]`.
+    Each { item: Expr, pat: Pat, of: Expr, cond: Option<Expr>, at: Pos },
+    Pair { items: Vec<Expr>, at: Pos },
+    Range { from: Expr, to: Expr, at: Pos },
+    Nested { body: Block, at: Pos },
+}
+
+pub struct Arm { pub pat: Pat, pub body: Block }
+
+pub struct Block { pub stmts: Vec<Stmt>, pub at: Pos }
+
+pub enum Stmt {
+    Let { pat: Pat, ty: Option<Ty>, value: Expr, no: Option<Block>, at: Pos },
+    /// `op` is `=`, or the operator of `+=` and its like.
+    Assign { to: Expr, op: str, value: Expr, at: Pos },
+    Do { of: Expr, at: Pos },
+    Return { value: Option<Expr>, at: Pos },
+    Fail { value: Expr, at: Pos },
+    Continue(Pos),
+    Break(Pos),
+    For { pat: Pat, of: Expr, body: Block, at: Pos },
+}
+
+// ---- Declarations
+
+pub struct Param { pub name: str, pub ty: Ty, pub is_mut: bool, pub default: Option<Expr> }
+
+/// The body is kept as where its tokens are, and read only if something reaches the function: a file may
+/// hold functions this tool can't read.
+pub struct Fn {
+    pub params: Vec<Param>,
+    pub gives: Option<Ty>,
+    pub fails: Vec<Ty>,
+    pub from: u64,
+    pub to: u64,
+}
+
+pub struct FieldDef { pub name: Option<str>, pub ty: Ty, pub default: Option<Expr> }
+
+pub struct VariantDef { pub name: str, pub fields: Vec<FieldDef> }
+
+pub enum Shape {
+    Function(Fn),
+    Struct(Vec<FieldDef>),
+    Enum(Vec<VariantDef>),
+    Const { ty: Ty, value: Expr },
+    /// Something this tool doesn't translate, and what it is. It is refused where it is reached.
+    Unread(str),
+}
+
+pub struct Decl {
+    /// Without its namespace: `Gap.is_safe`.
+    pub name: str,
+    pub space: str,
+    pub derives: Vec<str>,
+    pub shape: Shape,
+    pub at: Pos,
+    /// Which of the files read this is from.
+    pub file: u64,
+}
+
+pub fn Decl.path(d: Decl) -> str { "${d.space}.${d.name}" }
