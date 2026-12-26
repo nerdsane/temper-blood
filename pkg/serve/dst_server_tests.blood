@@ -184,6 +184,10 @@ priv fn key_columns(table: str) -> Vec<str> {
     if table.ends_with("__blobs") { return ["record", "record_id", "digest"] }
     if table.ends_with("__notices") { return ["hook", "record", "record_id", "seq"] }
     if table.ends_with("__temper_automatons") || table == "sim_schemas" { return ["name"] }
+    if table.ends_with("__versions") { return ["name", "version"] }
+    if table.ends_with("__sets") { return ["record"] }
+    if table.ends_with("__changes") { return ["record", "record_id"] }
+    if table.ends_with("__vault") { return ["handle"] }
     ["id"]
 }
 
@@ -362,10 +366,22 @@ fn SimServer.write(mut s: SimServer, i: u64, sql: str, params: Vec<Option<str>>)
         "INSERT" => {
             let table = named_after(sql, "INSERT INTO ")
             if s.take_table(table, pid, false) is .Some(on) { fail SimWait { on } }
-            let columns = text[(std.text.find(text, "(") ?? 0) + 1..std.text.find(text, ")") ?? 0].clone().replace("\"", "").split(", ")
-            let what = "$table ${std.text.join([params[columns.find_index({ c => c == k }) ?? 0].clone() ?? "" for k in key_columns(table)], "\n")}"
-            if s.holder(what, pid) is .Some(on) { fail SimWait { on } }
-            s.hold(what, pid)
+            let listed = text[(std.text.find(text, "(") ?? 0) + 1..std.text.find(text, ")") ?? 0].clone()
+            let columns = listed.replace("\"", "").split(", ")
+            // `"__sets"."position"` is of the table that is written, whose name has its schema in it here.
+            text = text.replace("\"${table.split(".")[1]}.", "\"$table\".\"")
+            if text.contains(") SELECT ") {
+                // Rows that are copied from another table: only those that aren't there yet can be in another's way.
+                let keys = std.text.join(["\"$k\"" for k in key_columns(table)], ", ")
+                let from = (std.text.find(text, ") SELECT ") ?? 0) + 2
+                let to = std.text.find(text, " ON CONFLICT ") catch { std.NotFound => text.len() }
+                s.look_as(i, false)
+                s.take_rows(i, table, " FROM (WITH \"new\" ($listed) AS (${text[from..to]}) SELECT * FROM \"new\") WHERE ($keys) NOT IN (SELECT $keys FROM \"$table\")", params)?
+            } else {
+                let what = "$table ${std.text.join([params[columns.find_index({ c => c == k }) ?? 0].clone() ?? "" for k in key_columns(table)], "\n")}"
+                if s.holder(what, pid) is .Some(on) { fail SimWait { on } }
+                s.hold(what, pid)
+            }
             if table.ends_with("__events") {
                 // Its place comes from a sequence, which goes on whatever becomes of the transaction.
                 s.next_place += 1
