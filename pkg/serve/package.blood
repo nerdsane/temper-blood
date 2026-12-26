@@ -8,7 +8,7 @@ Package {
         Dep { name: "temper_parse", caps: [] }
         Dep { name: "temper_policy", caps: [] }
         Dep { name: "temper_step", caps: [] }
-        Dep { name: "temper_admit", caps: [.Process] }
+        Dep { name: "temper_admit", caps: [.Fs, .Process, .Random] }
         Dep { name: "temper_sqldb", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "pg", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "temper_remote", caps: [.Clock, .Fs, .Net, .Random] }

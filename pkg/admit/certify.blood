@@ -1,0 +1,172 @@
+/// Has a proof checked by a program that isn't the one that made it.
+///
+/// A solver is a large program, and `unsat` is only its word. So cvc5 writes down why, in the Alethe format, and
+/// Carcara, which shares no code with it, goes through that step by step against the question that was asked. What is
+/// left to trust is Carcara, the question (`smt_encode.blood`) and the rewrites of `proof_rules.blood`, which Lean proves.
+namespace temper_admit
+
+/// Who answers the questions about an automaton, and who checks the answers.
+@derive(Eq, Show)
+pub struct Prover {
+    /// The path of a cvc5 or a z3. A z3 finds what breaks a rule, and gives no proof that can be checked.
+    pub solver: str,
+    /// The path of a Carcara. Without one nothing is proved.
+    pub checker: Option<str> = .None,
+    /// A directory for the files that the checker reads, which are gone when it is done.
+    pub scratch: str = "/tmp",
+    /// A directory to make and to leave those files in, for somebody else to check.
+    pub keep: Option<str> = .None,
+}
+
+/// That every proof of a rule was checked.
+///
+/// `sha256` is the digest of the `SHA256SUMS` that goes with them. It lists the rewrites, and for each move the
+/// question and its proof.
+@derive(Eq, Hash, Show)
+pub struct Certificate { pub sha256: str, pub checker: str, pub check_ms: u64 }
+
+/// How the proofs of one automaton are checked.
+priv enum Checking {
+    /// They aren't, and why.
+    Without { why: str },
+    With { carcara: Solver, name: str, dir: str, keep: bool },
+}
+
+priv enum Checked {
+    Valid,
+    /// The checker can't tell.
+    Unsure { why: str },
+    Invalid { checker: str, why: str },
+}
+
+/// The proofs of one rule so far.
+priv struct Binder { priv checking: Checking, priv dir: str, priv sums: str, priv count: u64, priv check_ms: u64 }
+
+/// What cvc5 needs to be told to write its proof down in steps so small that each can be checked.
+priv const PROOF_ARGS: [str; 3] = ["--dump-proofs", "--proof-format-mode=alethe", "--proof-granularity=dsl-rewrite"]
+
+/// Only this user may write there, or somebody else could put another proof in the place of one.
+priv const PRIVATE: u32 = 0o700
+
+priv const RULES_FILE: str = "rules.eo"
+
+priv fn open_checking(prover: Prover, solver: Solver) -> Checking needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { SmtError } {
+    if !solver.name.starts_with("cvc5") { return .Without { why: "${solver.name} gives no proof that can be checked" } }
+    let .Some(path) = prover.checker else { return .Without { why: "there is no carcara to check the proof of ${solver.name}" } }
+    let carcara = Solver { name: "carcara", path: path.clone(), args: ["--version"] }
+    let .Some(out) = run_solver(carcara, "")? else { fail unwell("it doesn't say its version") }
+    let words = out.stdout.trim().split(" ")
+    if !(out.status is .Code { code: 0 }) || words.len() < 2 || words[0] != "carcara" { fail unwell("$path is no carcara") }
+    let dir: str = match prover.keep {
+        .Some(named) => named.clone(),
+        .None => {
+            let id = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail unwell("no random name for its files, error $code") }
+            "${prover.scratch}/temper-proofs-${std.enc.hex_str(id)}"
+        },
+    }
+    make_dir(dir)?
+    put_file("$dir/$RULES_FILE", PROOF_RULES)?
+    .With { carcara, name: "${words[0]} ${words[1]}", dir, keep: prover.keep.is_some() }
+}
+
+priv fn close_checking(c: Checking) needs { std.sys.Fs } {
+    if c is .With { dir, keep: false, .. } { std.sys.Fs.remove_tree(dir) ?? () }
+}
+
+/// `solver`, asked for its proofs too if somebody checks them.
+priv fn proving(c: Checking, solver: Solver) -> Solver {
+    let args = solver.args.clone()
+    if c is .With { .. } { for a in PROOF_ARGS { args.push(a.clone()) } }
+    Solver { name: solver.name.clone(), path: solver.path.clone(), args }
+}
+
+/// Starts on a rule, whose files go in the directory `place`. Those of an earlier try are gone then.
+priv fn start_binder(c: Checking, place: str) -> Binder needs { std.sys.Fs } fails { SmtError } {
+    let at = ""
+    let sums = ""
+    if c is .With { dir, .. } {
+        at = "$dir/$place"
+        std.sys.Fs.remove_tree(at) catch { std.sys.IoError { kind, .. } => fail unwell("can't remove $at: ${io_word(kind)}") }
+        make_dir(at)?
+        sums = sum_line("../$RULES_FILE", PROOF_RULES)
+    }
+    Binder { checking: c.clone(), dir: at, sums, count: 0, check_ms: 0 }
+}
+
+/// Whether `proof` proves that `q` has no answer.
+priv fn check_proof(mut b: Binder, q: SmtObligation, proof: str) -> Checked needs { std.sys.Fs, std.sys.Process } fails { SmtError } {
+    let (carcara, name) = match b.checking {
+        .Without { why } => return .Unsure { why: why.clone() },
+        .With { carcara, name, .. } => (carcara.clone(), name.clone()),
+    }
+    // cvc5 says so where the format has no way to put a step.
+    if proof.trim().starts_with("(\n(error ") { return .Unsure { why: "the solver can't write its proof down" } }
+    let file = "${b.count}.${file_word(q.move_name)}"
+    b.count = b.count + 1
+    for (ending, text) in [("smt2", q.script.clone()), ("alethe", proof.clone())] {
+        put_file("${b.dir}/$file.$ending", text)?
+        b.sums.push(sum_line("$file.$ending", text))
+    }
+    carcara.args = ["check", "--rare-file", "${b.dir}/../$RULES_FILE", "${b.dir}/$file.alethe", "${b.dir}/$file.smt2"]
+    let .Some(out) = run_solver(carcara, "")? else { return .Unsure { why: "$name didn't get through the proof in time" } }
+    b.check_ms = b.check_ms + out.elapsed_ms
+    read_check(name, out)?
+}
+
+/// What Carcara made of a proof. It ends well for a `holey` one too, in which it had to pass over a step, so only the
+/// word `valid` counts.
+priv fn read_check(name: str, out: std.sys.Output) -> Checked fails { SmtError } {
+    let said = out.stdout.trim()
+    if out.status is .Code { code: 0 } {
+        if said == "valid" { return .Valid }
+        if said == "holey" { return .Unsure { why: "$name can't check a step of the proof" } }
+    }
+    if out.status is .Code { code: 1 } && said == "invalid" {
+        let lines = out.stderr.trim().lines()
+        let why: str = if lines.is_empty() { "it doesn't say why" } else { lines[0].replace("error: ", "") }
+        // The proof may well be right, but it uses a rewrite that nobody proved.
+        if why.starts_with("the rule ") && why.ends_with(" was not found") { return .Unsure { why: "$name can't check the proof, since $why," } }
+        return .Invalid { checker: name.clone(), why }
+    }
+    fail unwell("no verdict: $said ${out.stderr.trim()}")
+}
+
+/// What binds the proofs of a rule together, now that all are checked.
+priv fn finish_binder(b: Binder) -> Result<Certificate, str> needs { std.sys.Fs } fails { SmtError } {
+    match b.checking {
+        .Without { why } => .Err(why.clone()),
+        .With { name, .. } => {
+            put_file("${b.dir}/SHA256SUMS", b.sums)?
+            .Ok(Certificate { sha256: sha256_hex(b.sums), checker: name.clone(), check_ms: b.check_ms })
+        },
+    }
+}
+
+priv fn sha256_hex(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// A line that `shasum -c` reads.
+priv fn sum_line(file: str, text: str) -> str { "${sha256_hex(text)}  $file\n" }
+
+/// `name` as part of a file's name. Another name may come to the same, so a number goes before it.
+priv fn file_word(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(name.len(), 60) {
+        let b = name.byte(i)
+        out.push_byte(if std.text.is_ascii_alnum(b) { b } else { '_' })
+    }
+    out.into_str_lossy()
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { SmtError } {
+    std.sys.Fs.create_dir_mode(path, PRIVATE) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail unwell("$path is there already")
+        std.sys.IoError { kind, .. } => fail unwell("can't make $path: ${io_word(kind)}")
+    }
+}
+
+/// Not flushed to the disk, which would take longer than the solver does. Nobody needs these after a power cut.
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { SmtError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => fail unwell("can't write $path: ${io_word(kind)}") }
+}
+
+priv fn unwell(detail: str) -> SmtError { .SolverFailed { solver: "carcara", detail: detail.clone() } }

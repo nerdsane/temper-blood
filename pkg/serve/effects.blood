@@ -60,8 +60,8 @@ pub struct Edges {
     pub wasm_dir: str = "",
     /// What builds the modules that come as source.
     pub compiler: Option<temper_modules.Compiler> = .None,
-    /// The cvc5 or z3 that has to look at a version before it is deployed, if one has to.
-    pub solver: Option<str> = .None,
+    /// The cvc5 that has to prove a version before it is deployed, and what checks its proofs, if one has to.
+    pub prover: Option<temper_admit.Prover> = .None,
     /// The commit that this node was built from, as whoever built it says.
     pub commit: str = "",
 }

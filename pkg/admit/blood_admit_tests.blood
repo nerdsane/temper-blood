@@ -11,7 +11,7 @@ test "pure-Blood counter.blood passes BFS admission and unbounded SMT proof" {
         assert admitted.proofs.len() == 1
         assert admitted.proofs[0].unreachable_moves.is_empty()
         for solver in solvers() {
-            assert verdicts(rule_proofs(src, solver)) == "within_bounds:4"
+            assert verdicts(rule_proofs(src, solver)) == by(solver, "within_bounds:4")
         }
     }
 }
@@ -27,7 +27,7 @@ test "pure-Blood order.blood passes BFS admission and unbounded SMT proof" {
         assert admitted.proofs.len() == 1
         assert admitted.proofs[0].unreachable_moves.is_empty()
         for solver in solvers() {
-            assert verdicts(rule_proofs(src, solver)) == "paid_positive:5 non_negative_total:5"
+            assert verdicts(rule_proofs(src, solver)) == by(solver, "paid_positive:5 non_negative_total:5")
         }
     }
 }

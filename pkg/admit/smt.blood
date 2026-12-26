@@ -8,8 +8,9 @@ namespace temper_admit
 // - Inductive step: from any row that keeps every invariant, reached or not, a move that its guards
 //   let through leaves a row that keeps the rule.
 //
-// Each question asks the solver for a way to break the rule, so `unsat` is the proof. Numbers have
-// no size limit here. The server refuses a move whose sum doesn't fit in 64 bits, so it makes fewer
+// Each question asks the solver for a way to break the rule, so `unsat` says that it holds. That is a claim: the
+// solver has to give a proof of it too, which `certify.blood` has another program check, and only then is the rule
+// proved. Numbers have no size limit here. The server refuses a move whose sum doesn't fit in 64 bits, so it makes fewer
 // moves than are proved safe and never others.
 
 // ---- Solving
@@ -18,15 +19,21 @@ namespace temper_admit
 @derive(Eq, Hash, Show)
 pub enum SmtVerdict {
     /// No move breaks it, whatever the values. `obligations_proved` is one for each move that could
-    /// have, and `elapsed_ms` is the solver's time for all of them.
-    ProvedUnbounded { solver: str, obligations_proved: u64, elapsed_ms: u64 },
+    /// have, and `elapsed_ms` is the solver's time for all of them. `certificate` says who checked the proofs.
+    ProvedUnbounded { solver: str, obligations_proved: u64, elapsed_ms: u64, certificate: Certificate },
     /// `move_name` breaks it with the values in `model`. A first move's is a real run. Any other starts
     /// from a row that keeps every invariant but that no run may lead to: the rule then needs a guard,
     /// or another invariant that rules the row out. Its numbers may be too big for a stored one.
     Counterexample { record_name: str, move_name: str, rule_name: str, sentence: str, model: str },
     /// Neither. The rule isn't proved.
     Unknown { reason: str },
+    /// The solver says that `move_name` can't break it, and `checker` found the proof of that wrong. Either of them is
+    /// at fault, so nothing that they say of the automaton counts.
+    Rejected { move_name: str, checker: str, detail: str },
 }
+
+/// Whether an automaton with this rule is refused.
+pub fn SmtVerdict.refuses(v: SmtVerdict) -> bool { v is .Counterexample { .. } | .Rejected { .. } }
 
 @derive(Eq, Hash, Show)
 pub struct SmtRuleProof {
@@ -44,7 +51,7 @@ pub struct SmtRecordProof { pub record_name: str, pub rules: Vec<SmtRuleProof> }
 pub enum SmtError {
     /// The program is neither a cvc5 nor a z3, by its name.
     UnknownSolver(str),
-    /// The solver didn't run, or gave something that is no answer. Never read as a proof.
+    /// The solver or the checker didn't run, or gave something that is no answer. Never read as a proof.
     SolverFailed { solver: str, detail: str },
 }
 
@@ -58,16 +65,23 @@ priv struct Solver { priv name: str, priv path: str, priv args: Vec<str> }
 /// can't be decided in general, so without an end one question could hold an admission for ever.
 priv const QUESTION_NS: u64 = 10_000_000_000
 
-/// Proves every rule of every record of `app` with the cvc5 or z3 at `solver_path`.
+/// Proves every rule of every record of `app`.
 ///
 /// A proof may lean on the other invariants, so one that fails can't be leaned on: the rest are then
 /// proved again without it, until all that are left hold each other up.
 pub fn verify_smt(
-    app: temper_ir.AppIr, solver_path: str,
-) -> Result<Vec<SmtRecordProof>, SmtError> needs { std.sys.Process } {
+    app: temper_ir.AppIr, prover: Prover,
+) -> Result<Vec<SmtRecordProof>, SmtError> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     try {
-        let solver = solver_at(solver_path)?
-        [SmtRecordProof { record_name: rec.name.clone(), rules: prove_rules(app, rec, solver)? } for rec in app.records]
+        let solver = solver_at(prover.solver)?
+        let checking = open_checking(prover, solver)?
+        defer close_checking(checking)
+        let out: Vec<SmtRecordProof> = []
+        for i in 0..app.records.len() {
+            let rec = app.records[i]
+            out.push(SmtRecordProof { record_name: rec.name.clone(), rules: prove_rules(app, rec, "$i", solver, checking)? })
+        }
+        out
     }
 }
 
@@ -83,17 +97,23 @@ priv fn solver_at(path: str) -> Solver fails { SmtError } {
     Solver { name, path: path.clone(), args }
 }
 
+/// What came of asking about a rule. `holds` is what the solver says, whether or not there is a proof of it.
+priv struct Tried { priv verdict: SmtVerdict, priv holds: bool }
+
+priv const LEANS: str = "it only holds together with a rule that isn't proved"
+
 priv fn prove_rules(
-    app: temper_ir.AppIr, rec: temper_ir.RecordIr, solver: Solver,
-) -> Vec<SmtRuleProof> needs { std.sys.Process } fails { SmtError } {
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, place: str, solver: Solver, checking: Checking,
+) -> Vec<SmtRuleProof> needs { std.sys.Fs, std.sys.Process } fails { SmtError } {
     let rules = rules_of(app, rec)
-    let verdicts: Vec<SmtVerdict> = [.Unknown { reason: "not tried" } for _ in rules]
+    let places = ["$place-$i.${file_word(rec.name)}.${file_word(rules[i].name)}" for i in 0..rules.len()]
+    let tried: Vec<Tried> = [Tried { verdict: .Unknown { reason: "not tried" }, holds: false } for _ in rules]
     // An invariant that can't be translated can't be assumed either.
     let standing: Vec<u64> = []
     for i in 0..rules.len() {
         if rules[i].kind is .StepRule { continue }
         match move cannot_say(app, rec, rules[i]) {
-            .Some(reason) => verdicts[i] = .Unknown { reason },
+            .Some(reason) => tried[i].verdict = .Unknown { reason },
             .None => standing.push(i),
         }
     }
@@ -101,23 +121,41 @@ priv fn prove_rules(
         let assumed = [rules[i].clone() for i in standing]
         let kept: Vec<u64> = []
         for i in standing {
-            verdicts[i] = prove_rule(app, rec, rules[i], assumed, solver)?
-            if verdicts[i] is .ProvedUnbounded { .. } { kept.push(i) }
+            tried[i] = prove_rule(app, rec, rules[i], assumed, places[i], solver, checking)?
+            if tried[i].holds { kept.push(i) }
         }
         let settled = kept.len() == standing.len()
         standing = kept
         if settled { break }
     }
+    // These hold each other up by the solver's word. A proof is worth no more than those of the rules that it leans
+    // on, so they have to do it again without the ones that have none.
+    let said = [rules[i].clone() for i in standing]
+    loop {
+        let kept = [i for i in standing if tried[i].verdict is .ProvedUnbounded { .. }]
+        if kept.len() == standing.len() { break }
+        standing = kept
+        let assumed = [rules[i].clone() for i in standing]
+        for i in standing {
+            tried[i] = prove_rule(app, rec, rules[i], assumed, places[i], solver, checking)?
+            if !tried[i].holds { tried[i].verdict = .Unknown { reason: LEANS.clone() } }
+        }
+    }
     let assumed = [rules[i].clone() for i in standing]
     for i in 0..rules.len() {
-        if rules[i].kind is .StepRule { verdicts[i] = prove_rule(app, rec, rules[i], assumed, solver)? }
+        if !(rules[i].kind is .StepRule) { continue }
+        tried[i] = prove_rule(app, rec, rules[i], assumed, places[i], solver, checking)?
+        if tried[i].holds || assumed.len() == said.len() { continue }
+        // It may break only from a row that the solver has ruled out without a proof.
+        tried[i] = prove_rule(app, rec, rules[i], said, places[i], solver, checking)?
+        if tried[i].verdict is .ProvedUnbounded { .. } { tried[i].verdict = .Unknown { reason: LEANS.clone() } }
     }
     [
         SmtRuleProof {
             name: rules[i].name.clone(),
             kind: rules[i].kind,
             sentence: rules[i].sentence.clone(),
-            verdict: verdicts[i].clone(),
+            verdict: tried[i].verdict.clone(),
         }
         for i in 0..rules.len()
     ]
@@ -137,42 +175,70 @@ priv fn encode_reason(e: SmtEncodeError) -> str {
     }
 }
 
-/// Asks about `rule` move by move, up to the first that breaks it.
+/// Asks about `rule` move by move, up to the first that breaks it, and has each proof checked.
 priv fn prove_rule(
     app: temper_ir.AppIr,
     rec: temper_ir.RecordIr,
     rule: temper_ir.RuleIr,
     assumed: Vec<temper_ir.RuleIr>,
+    place: str,
     solver: Solver,
-) -> SmtVerdict needs { std.sys.Process } fails { SmtError } {
+    checking: Checking,
+) -> Tried needs { std.sys.Fs, std.sys.Process } fails { SmtError } {
     let asked = try obligations(app, rec, rule, assumed)
     let questions = match move asked {
         .Ok(all) => all,
-        .Err(e) => return .Unknown { reason: encode_reason(e) },
+        .Err(e) => return unsure(encode_reason(e)),
     }
+    let binder = start_binder(checking, place)?
     let elapsed_ms: u64 = 0
+    // Why there is no checked proof for one of the moves. The others are still asked about, since one may break it.
+    let unchecked: Option<str> = .None
     for q in questions {
-        let .Some(out) = run_solver(solver, q.script)? else {
-            return .Unknown { reason: "no answer about ${q.move_name} in ${QUESTION_NS / 1_000_000_000} seconds" }
+        let .Some(out) = run_solver(proving(checking, solver), q.script)? else {
+            return unsure("no answer about ${q.move_name} in ${QUESTION_NS / 1_000_000_000} seconds")
         }
         elapsed_ms = elapsed_ms + out.elapsed_ms
-        match read_answer(solver.name, out)? {
-            .Unsat => {},
-            .Unknown => return .Unknown { reason: "${solver.name} can't tell about ${q.move_name}" },
-            // The solver may have used just what it wasn't told of, so this is no counterexample.
-            .Sat if !q.untold.is_empty() => return .Unknown {
-                reason: "${q.move_name} could break it for all the solver knows, which isn't told of ${std.text.join(q.untold, " or ")}",
+        let (answer, proof) = read_proved_answer(solver.name, out)?
+        match answer {
+            .Unsat => match check_proof(mut binder, q, proof)? {
+                .Valid => {},
+                .Unsure { why } => if unchecked.is_none() { unchecked = .Some("$why about ${q.move_name}") },
+                .Invalid { checker, why } => return Tried {
+                    verdict: .Rejected { move_name: q.move_name.clone(), checker: checker.clone(), detail: why.clone() },
+                    holds: true,
+                },
             },
-            .Sat => return .Counterexample {
-                record_name: q.record_name.clone(),
-                move_name: q.move_name.clone(),
-                rule_name: q.rule_name.clone(),
-                sentence: q.sentence.clone(),
-                model: ask_model(solver, q)?,
+            .Unknown => return unsure("${solver.name} can't tell about ${q.move_name}"),
+            // The solver may have used just what it wasn't told of, so this is no counterexample.
+            .Sat if !q.untold.is_empty() => return unsure("${q.move_name} could break it for all the solver knows, which isn't told of ${std.text.join(q.untold, " or ")}"),
+            .Sat => return Tried {
+                verdict: .Counterexample {
+                    record_name: q.record_name.clone(),
+                    move_name: q.move_name.clone(),
+                    rule_name: q.rule_name.clone(),
+                    sentence: q.sentence.clone(),
+                    model: ask_model(solver, q)?,
+                },
+                holds: false,
             },
         }
     }
-    .ProvedUnbounded { solver: solver.name.clone(), obligations_proved: questions.len(), elapsed_ms }
+    if unchecked is .Some(reason) { return Tried { verdict: .Unknown { reason: reason.clone() }, holds: true } }
+    let verdict: SmtVerdict = match finish_binder(binder)? {
+        .Ok(certificate) => .ProvedUnbounded { solver: solver.name.clone(), obligations_proved: questions.len(), elapsed_ms, certificate },
+        .Err(reason) => .Unknown { reason },
+    }
+    Tried { verdict, holds: true }
+}
+
+priv fn unsure(reason: str) -> Tried { Tried { verdict: .Unknown { reason: reason.clone() }, holds: false } }
+
+/// The answer in `out`, and after an `unsat` the proof of it, if the solver was to give one.
+priv fn read_proved_answer(solver: str, out: std.sys.Output) -> (Answer, str) fails { SmtError } {
+    let said = out.stdout.trim()
+    if out.status is .Code { code: 0 } && said.starts_with("unsat\n(") && said.ends_with(")") { return (.Unsat, said[6..said.len()].clone()) }
+    (read_answer(solver, out)?, "")
 }
 
 /// The answer in `out`. z3 passes over a line it can't read and answers without it, so the word has to
@@ -260,22 +326,26 @@ priv fn named_value(names: Vec<str>, value: str) -> str {
 pub fn format_smt_section(proofs: [SmtRecordProof]) -> str {
     let out = ""
     put_line(mut out, "Unbounded SMT proofs")
-    put_line(mut out, "A solver looked for any number, text, time or caller that breaks a rule. Sampled BFS only tries samples of them.")
+    put_line(mut out, "A solver looked for any number, text, time or caller that breaks a rule. Sampled BFS only tries samples of them. A rule counts as proved once another program has checked the solver's proof of it.")
     if proofs.is_empty() { put_line(mut out, "  None") }
     for p in proofs {
         put_line(mut out, "  ${p.record_name}")
         if p.rules.is_empty() { put_line(mut out, "    No rules to prove") }
         for r in p.rules {
             match r.verdict {
-                .ProvedUnbounded { solver, obligations_proved, elapsed_ms } => put_line(
-                    mut out,
-                    "    Unbounded SMT Proved for all values on $obligations_proved moves by $solver in $elapsed_ms ms: ${r.name}. ${r.sentence}",
-                ),
+                .ProvedUnbounded { solver, obligations_proved, elapsed_ms, certificate } => {
+                    put_line(mut out, "    Unbounded SMT Proved for all values on $obligations_proved moves by $solver in $elapsed_ms ms: ${r.name}. ${r.sentence}")
+                    put_line(mut out, "      Checked by ${certificate.checker} in ${certificate.check_ms} ms, certificate sha256 ${certificate.sha256}")
+                },
                 .Counterexample { move_name, model, .. } => {
                     put_line(mut out, "    NOT PROVED, $move_name can break it: ${r.name}. ${r.sentence}")
                     put_line(mut out, "      With $model")
                 },
                 .Unknown { reason } => put_line(mut out, "    NOT PROVED, $reason: ${r.name}. ${r.sentence}"),
+                .Rejected { move_name, checker, detail } => {
+                    put_line(mut out, "    PROOF REJECTED by $checker about $move_name: ${r.name}. ${r.sentence}")
+                    put_line(mut out, "      $detail")
+                },
             }
         }
     }

@@ -1,0 +1,77 @@
+namespace temper_admit
+
+priv fn carcara_said(stdout: str, stderr: str, code: u8) -> Result<Checked, SmtError> {
+    try read_check("carcara 1.2.0", std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() })
+}
+
+test "only the word valid is a checked proof" {
+    assert carcara_said("valid\n", "", 0) is .Ok(.Valid)
+    // Carcara ends well for these too, in which it took a step on trust.
+    assert carcara_said("holey\n", "", 0) is .Ok(.Unsure { .. })
+    assert carcara_said("valid\n", "", 1) is .Err(.SolverFailed { .. })
+    assert carcara_said("", "", 0) is .Err(.SolverFailed { .. })
+    assert carcara_said("invalid\n", "error: proof does not conclude empty clause\n  --> in file x\n", 1) is .Ok(.Invalid { why, .. }) && why == "proof does not conclude empty clause"
+    // A rewrite that is not among the proved ones says nothing against the automaton.
+    assert carcara_said("invalid\n", "error: the rule mod-elim was not found\n", 1) is .Ok(.Unsure { why }) && why.contains("mod-elim")
+}
+
+test "a proof goes with unsat and with nothing else" {
+    let read = fn_read("unsat\n(\n(step t1 (cl) :rule hole)\n)\n")
+    assert read is .Ok((.Unsat, proof)) && proof == "(\n(step t1 (cl) :rule hole)\n)"
+    assert fn_read("unsat\n") is .Ok((.Unsat, proof)) && proof.is_empty()
+    assert fn_read("sat\n") is .Ok((.Sat, _))
+    assert fn_read("sat\n(\n)\n") is .Err(.SolverFailed { .. })
+    assert fn_read("(error \"no\")\nunsat\n(\n)\n") is .Err(.SolverFailed { .. })
+}
+
+priv fn fn_read(stdout: str) -> Result<(Answer, str), SmtError> {
+    try read_proved_answer("cvc5", std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "" })
+}
+
+/// What becomes of `shows.qnt` with a program for a cvc5 that says `script` to every question.
+priv fn with_solver(dir: str, script: str) -> Result<Vec<SmtRecordProof>, SmtError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let path = "$dir/cvc5"
+    std.sys.write_text(path, "#!/bin/sh\ncat > /dev/null\n$script\n")?
+    let _ = std.sys.Process.run_status(std.sys.Command { program: "/bin/chmod", args: ["700", path.clone()], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 })?
+    let .Some(app) = parsed(fixture("shows") ?? "") else { return .Ok([]) }
+    verify_smt(app, Prover { solver: path, ..prover_of("") })
+}
+
+test "a solver that says unsat without a proof of it is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-liar")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = dir.path()
+        for script in [
+            "echo unsat"
+            "echo unsat; echo '()'"
+            "echo unsat; echo '((assume a0 false) (step t1 (cl (not false)) :rule false) (step t2 (cl) :rule resolution :premises (a0 t1)))'"
+            "echo unsat; echo '((step t1 (cl) :rule false))'"
+        ] {
+            let .Ok(proofs) = with_solver(at, script)? else { std.test.fail_msg("no verdicts for $script"); return }
+            assert proofs.any { p => p.rules.any { r => r.verdict is .Rejected { .. } } }
+            assert !proofs.any { p => p.rules.any { r => r.verdict is .ProvedUnbounded { .. } } }
+        }
+        // Taken on trust and marked so, which proves nothing.
+        let .Ok(holes) = with_solver(at, "echo unsat; echo '((step t1 (cl) :rule hole))'")? else { std.test.fail_msg("no verdicts"); return }
+        std.test.assert_eq("a hole", verdicts(holes[0].rules), "never_oversold? sold_is_never_negative?")
+    }
+}
+
+test "the certificate is the digest of the files that are kept" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(fixture("watchloop")?) else { return }
+        let dir = std.r#test.TempDir.with_prefix("temper-keep")?
+        defer std.r#test.TempDir.close(move dir)?
+        let kept = dir.join("proofs")?
+        let prover = Prover { keep: .Some(kept.clone()), ..prover_of(cvc5()) }
+        let .Ok(proofs) = verify_smt(app, prover) else { std.test.fail_msg("no verdicts"); return }
+        assert proofs[0].rules[0].verdict is .ProvedUnbounded { certificate, .. } && certificate.checker.starts_with("carcara ")
+        let sums = std.sys.Fs.read_text("$kept/0-0.Probe.within_budget/SHA256SUMS")?
+        assert proofs[0].rules[0].verdict is .ProvedUnbounded { certificate, .. } && certificate.sha256 == sha256_hex(sums)
+        // The rewrites, and a question and a proof for each move.
+        assert sums.trim().lines().len() == 1 + 2 * 9
+        // It never writes over what somebody has kept.
+        assert verify_smt(app, prover) is .Err(.SolverFailed { detail, .. }) && detail.contains("there already")
+    }
+}

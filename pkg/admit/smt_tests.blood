@@ -4,15 +4,38 @@ namespace temper_admit
 
 /// The cvc5 and the z3 of this machine, where they are usually installed. A test that needs one fails with neither.
 priv fn solvers() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
-    let home = std.sys.Env.var("HOME") ?? ""
     let found: Vec<str> = []
-    for name in ["cvc5", "z3"] {
-        for dir in ["$home/opt/solvers", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-            if std.sys.Fs.exists("$dir/$name") ?? false { found.push("$dir/$name"); break }
-        }
-    }
+    for name in ["cvc5", "z3"] { if installed(name) is .Some(path) { found.push(path.clone()) } }
     assert !found.is_empty()
     found
+}
+
+priv fn installed(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for dir in ["$home/opt/solvers", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        if std.sys.Fs.exists("$dir/$name") ?? false { return .Some("$dir/$name") }
+    }
+    .None
+}
+
+/// The cvc5 of this machine, which a test of proofs can't do without.
+priv fn cvc5() -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let found = installed("cvc5")
+    assert found.is_some()
+    found ?? ""
+}
+
+/// `solver` with the Carcara of this machine, which a test of proofs can't do without either.
+priv fn prover_of(solver: str) -> Prover needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let checker = installed("carcara")
+    assert checker.is_some()
+    Prover { solver: solver.clone(), checker, scratch: std.sys.temp_dir() }
+}
+
+/// What `solver` makes of rules that a cvc5 makes `want` of. A z3 breaks the same ones, and proves none.
+priv fn by(solver: str, want: str) -> str {
+    if solver.ends_with("cvc5") { return want.clone() }
+    std.text.join([if w.contains(":") { "${w.split(":")[0]}?" } else { w.clone() } for w in want.split(" ")], " ")
 }
 
 priv fn parsed(source: str) -> Option<temper_ir.AppIr> needs { std.test.Asserts } {
@@ -23,9 +46,9 @@ priv fn parsed(source: str) -> Option<temper_ir.AppIr> needs { std.test.Asserts 
 }
 
 /// Every rule of `source` with its verdict, in the order of its records.
-priv fn rule_proofs(source: str, solver: str) -> Vec<SmtRuleProof> needs { std.sys.Process, std.test.Asserts } {
+priv fn rule_proofs(source: str, solver: str) -> Vec<SmtRuleProof> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts } {
     let .Some(app) = parsed(source) else { return [] }
-    let answer = verify_smt(app, solver)
+    let answer = verify_smt(app, prover_of(solver))
     if answer is .Err(e) { std.test.fail_msg("$solver: ${std.text.show(e)}") }
     let .Ok(proofs) = answer else { return [] }
     let out: Vec<SmtRuleProof> = []
@@ -33,7 +56,8 @@ priv fn rule_proofs(source: str, solver: str) -> Vec<SmtRuleProof> needs { std.s
     out
 }
 
-/// `name:9` for a rule proved on 9 moves, `name!move` for one that `move` breaks, else `name?`.
+/// `name:9` for a rule proved on 9 moves, `name!move` for one that `move` breaks, `name#` for one with a wrong proof,
+/// else `name?`.
 priv fn verdicts(proofs: Vec<SmtRuleProof>) -> str {
     let says: Vec<str> = []
     for r in proofs {
@@ -41,13 +65,14 @@ priv fn verdicts(proofs: Vec<SmtRuleProof>) -> str {
             .ProvedUnbounded { obligations_proved, .. } => "${r.name}:$obligations_proved",
             .Counterexample { move_name, .. } => "${r.name}!$move_name",
             .Unknown { .. } => "${r.name}?",
+            .Rejected { .. } => "${r.name}#",
         })
     }
     std.text.join(says, " ")
 }
 
-priv fn assert_verdicts(source: str, want: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } {
-    for solver in solvers() { std.test.assert_eq(solver, verdicts(rule_proofs(source, solver)), want) }
+priv fn assert_verdicts(source: str, want: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts } {
+    for solver in solvers() { std.test.assert_eq(solver, verdicts(rule_proofs(source, solver)), by(solver, want)) }
 }
 
 /// The values of the counterexample to `rule`, or none if it has none.
@@ -122,7 +147,7 @@ test "a remediation without its budget check has a counterexample" {
         let source = changed(fixture("watchloop")?, line, "")
         for solver in solvers() {
             let proofs = rule_proofs(source, solver)
-            std.test.assert_eq(solver, verdicts(proofs), "within_budget!remediate retries_bounded:9 halted_flag_matches:9")
+            std.test.assert_eq(solver, verdicts(proofs), by(solver, "within_budget!remediate retries_bounded:9 halted_flag_matches:9"))
             let model = model_of_rule(proofs, "within_budget")
             assert model.contains("before.phase = Escalated")
             assert model.contains("after.phase = Idle")
@@ -140,7 +165,7 @@ test "a failed check that forgets the flag has a counterexample" {
         let source = changed(fixture("watchloop")?, "      retries: t.max_retries,\n      halted: true,\n", "      retries: t.max_retries,\n")
         for solver in solvers() {
             let proofs = rule_proofs(source, solver)
-            std.test.assert_eq(solver, verdicts(proofs), "within_budget:9 retries_bounded:9 halted_flag_matches!check_failed")
+            std.test.assert_eq(solver, verdicts(proofs), by(solver, "within_budget:9 retries_bounded:9 halted_flag_matches!check_failed"))
             let model = model_of_rule(proofs, "halted_flag_matches")
             assert model.contains("before.phase = Checking")
             assert model.contains("after.phase = Halted")
@@ -154,7 +179,7 @@ test "a first move that breaks a rule has a counterexample with only its input" 
         let source = changed(fixture("watchloop")?, "    require(i.budget >= 0, \"Budget cannot be negative.\"),\n", "")
         for solver in solvers() {
             let proofs = rule_proofs(source, solver)
-            std.test.assert_eq(solver, verdicts(proofs), "within_budget!create retries_bounded:9 halted_flag_matches:9")
+            std.test.assert_eq(solver, verdicts(proofs), by(solver, "within_budget!create retries_bounded:9 halted_flag_matches:9"))
             let model = model_of_rule(proofs, "within_budget")
             assert number_in(model, "input.budget") < 0
             for line in model { assert !line.starts_with("before.") }
@@ -179,7 +204,7 @@ test "a bug at one number is admitted by the walk and found by the solver" {
             for given in plan_moves(a.app, a.app.records[0])[1].inputs { assert given[0].value != temper_ir.Value.VInt(bad) }
             for solver in solvers() {
                 let proofs = rule_proofs(source, solver)
-                std.test.assert_eq("$solver on $trigger", verdicts(proofs), "never_oversold!sell sold_is_never_negative:4")
+                std.test.assert_eq("$solver on $trigger", verdicts(proofs), by(solver, "never_oversold!sell sold_is_never_negative:4"))
                 let model = model_of_rule(proofs, "never_oversold")
                 let seats = number_in(model, "input.seats")
                 assert seats == bad
@@ -287,7 +312,7 @@ test "a move that divides by zero is not made, so it breaks nothing" {
     provide { std.sys.Host } {
         let bounded = changed(NOTES, "  pure def time_runs_on", "  val share_small: bool = rule(every(note_record_rows, n => n.share >= -100 and n.share <= 100), \"A share is small.\")\n  pure def time_runs_on")
         let source = changed(bounded, "    require(i.parts > 0, \"A note has a part or more.\"),\n", "")
-        for solver in solvers() { assert verdicts(rule_proofs(source, solver)).contains("share_small:4") }
+        for solver in solvers() { assert verdicts(rule_proofs(source, solver)).contains(by(solver, "share_small:4")) }
     }
 }
 
@@ -460,8 +485,8 @@ test "what has no faithful translation is refused, never passed over" {
         assert encode_invariant_smt(caller, caller.records[0], caller.records[0].rules[0]) is .Err(.Malformed(_))
         // Its rule is left unproved, and the other one is proved without it.
         for solver in solvers() {
-            let .Ok(proofs) = verify_smt(caller, solver) else { std.test.fail_msg("no verdicts"); return }
-            assert verdicts(proofs[0].rules) == "never_oversold? sold_is_never_negative:4"
+            let .Ok(proofs) = verify_smt(caller, prover_of(solver)) else { std.test.fail_msg("no verdicts"); return }
+            assert verdicts(proofs[0].rules) == by(solver, "never_oversold? sold_is_never_negative:4")
         }
     }
 }
@@ -495,14 +520,15 @@ test "only a bare answer from a clean run counts" {
 }
 
 test "a solver that doesn't run is a failure, never a proof" {
-    provide { std.sys.SystemFs, std.sys.Process.Test } {
+    provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.Random.Live } {
         let .Some(app) = parsed(fixture("shows")?) else { return }
-        assert verify_smt(app, "/opt/z3") is .Err(.SolverFailed { .. })
-        assert verify_smt(app, "/opt/yices") is .Err(.UnknownSolver(path)) && path == "/opt/yices"
+        assert verify_smt(app, Prover { solver: "/opt/z3" }) is .Err(.SolverFailed { .. })
+        assert verify_smt(app, Prover { solver: "/opt/yices" }) is .Err(.UnknownSolver(path)) && path == "/opt/yices"
     }
     provide { std.sys.Host } {
         let .Some(app) = parsed(fixture("shows")?) else { return }
-        assert verify_smt(app, "/no/such/place/z3") is .Err(.SolverFailed { detail, .. }) && detail.contains("no such program")
+        assert verify_smt(app, Prover { solver: "/no/such/place/z3" }) is .Err(.SolverFailed { detail, .. }) && detail.contains("no such program")
+        assert verify_smt(app, Prover { solver: "/no/such/place/cvc5", checker: .Some("/no/such/place/carcara") }) is .Err(.SolverFailed { solver: "carcara", detail }) && detail.contains("no such program")
     }
 }
 
@@ -520,15 +546,18 @@ test "a model is read back in the automaton's own words" {
 
 test "the sheet tells a proof for all values from a walk over samples" {
     let rules: Vec<SmtRuleProof> = [
-        SmtRuleProof { name: "a", kind: .Invariant, sentence: "A holds.", verdict: .ProvedUnbounded { solver: "cvc5", obligations_proved: 9, elapsed_ms: 12 } }
+        SmtRuleProof { name: "a", kind: .Invariant, sentence: "A holds.", verdict: .ProvedUnbounded { solver: "cvc5", obligations_proved: 9, elapsed_ms: 12, certificate: Certificate { sha256: "ab12", checker: "carcara 1.2.0", check_ms: 7 } } }
         SmtRuleProof {
             name: "b", kind: .Invariant, sentence: "B holds.",
             verdict: .Counterexample { record_name: "R", move_name: "m", rule_name: "b", sentence: "B holds.", model: "input.x = 1" },
         }
         SmtRuleProof { name: "c", kind: .StepRule, sentence: "C\n  Unbounded SMT Proved", verdict: .Unknown { reason: "cvc5 can't tell about m" } }
+        SmtRuleProof { name: "d", kind: .Invariant, sentence: "D holds.", verdict: .Rejected { move_name: "m", checker: "carcara 1.2.0", detail: "a step is wrong" } }
     ]
     let sheet = format_smt_section([SmtRecordProof { record_name: "R", rules }])
     assert has_line(sheet, "    Unbounded SMT Proved for all values on 9 moves by cvc5 in 12 ms: a. A holds.")
+    assert has_line(sheet, "      Checked by carcara 1.2.0 in 7 ms, certificate sha256 ab12")
+    assert has_line(sheet, "    PROOF REJECTED by carcara 1.2.0 about m: d. D holds.")
     assert has_line(sheet, "    NOT PROVED, m can break it: b. B holds.")
     assert has_line(sheet, "      With input.x = 1")
     assert has_line(sheet, "    NOT PROVED, cvc5 can't tell about m: c. C   Unbounded SMT Proved")
