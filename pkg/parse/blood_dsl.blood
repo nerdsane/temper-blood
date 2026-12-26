@@ -607,6 +607,7 @@ priv fn bs_unit(word: str) -> Option<i64> {
         "milliseconds" | "ms" => .Some(1),
         "seconds" | "s" => .Some(1_000),
         "minutes" | "m" => .Some(60_000),
+        "hours" | "h" => .Some(3_600_000),
         _ => .None,
     }
 }
@@ -986,7 +987,7 @@ priv fn bs_parse_policy_stmt(mut p: BsParser) -> temper_ir.PolicyStmt fails { Pa
     let who = bs_parse_who(mut p)?
     p.expect_word("on")?
     let what = bs_parse_what(mut p)?
-    let when = if p.eat_word("when") {
+    let when = if !bs_at_temporal(p, "when") && p.eat_word("when") {
         if p.eat_word("always") || p.eat_word("Always") {
             temper_ir.When.Always
         } else {
@@ -995,7 +996,145 @@ priv fn bs_parse_policy_stmt(mut p: BsParser) -> temper_ir.PolicyStmt fails { Pa
     } else {
         temper_ir.When.Always
     }
-    temper_ir.PolicyStmt { decide, who, what, when }
+    let stmt = temper_ir.PolicyStmt { decide, who, what, when }
+    loop {
+        let pos = p.peek().pos
+        if bs_eat_temporal(mut p, "when") {
+            if stmt.when_temporal.is_some() { fail wrong(pos, "a statement has one `when temporal`. Join two with `and`") }
+            stmt.when_temporal = .Some(bs_parse_temporal(mut p)?)
+        } else if bs_eat_temporal(mut p, "unless") {
+            if stmt.unless_temporal.is_some() { fail wrong(pos, "a statement has one `unless temporal`. Join two with `or`") }
+            stmt.unless_temporal = .Some(bs_parse_temporal(mut p)?)
+        } else {
+            break
+        }
+    }
+    stmt
+}
+
+/// One statement by itself, as the `policy` of a Blood spec has them. The names in it are not checked.
+pub fn parse_statement(source: str) -> Result<temper_ir.PolicyStmt, ParseError> {
+    try {
+        let p = BsParser { toks: bs_lex(source)?, pool: temper_ir.ExprPool.new() }
+        let stmt = bs_parse_policy_stmt(mut p)?
+        p.skip_sep()
+        if p.peek().kind != .End { fail wrong(p.peek().pos, "the statement goes on after its end, at `${p.peek().text}`") }
+        stmt
+    }
+}
+
+// ---- What was done before
+
+/// Whether `when temporal ..` comes next, or `when_temporal ..`. A predicate may be called `temporal`, and then
+/// nothing of a clause follows it.
+priv fn bs_at_temporal(p: BsParser, word: str) -> bool {
+    if p.at_word("${word}_temporal") { return true }
+    if !p.at_word(word) || p.peek_at(1).kind != .Word || p.peek_at(1).text != "temporal" { return false }
+    let next = p.peek_at(2)
+    next.kind == .Sign && next.text == "(" || next.kind == .Word && next.text == "not" || p.peek_at(3).kind == .Sign && p.peek_at(3).text == "("
+}
+
+priv fn bs_eat_temporal(mut p: BsParser, word: str) -> bool {
+    if !bs_at_temporal(p, word) { return false }
+    if p.eat_word(word) { let _ = p.bump() } else { let _ = p.bump() }
+    true
+}
+
+/// `once(approve, same_record, within 5m) and not previous(reopen)`. `and` binds closer than `or`.
+priv fn bs_parse_temporal(mut p: BsParser) -> temper_ir.TemporalClause fails { ParseError } {
+    p.descend()?
+    let left = bs_parse_temporal_and(mut p)?
+    while p.eat_word("or") || p.eat_sign("||") { left = .Or(left, bs_parse_temporal_and(mut p)?) }
+    p.level -= 1
+    left
+}
+
+priv fn bs_parse_temporal_and(mut p: BsParser) -> temper_ir.TemporalClause fails { ParseError } {
+    let left = bs_parse_temporal_part(mut p)?
+    while p.eat_word("and") || p.eat_sign("&&") { left = .And(left, bs_parse_temporal_part(mut p)?) }
+    left
+}
+
+priv fn bs_parse_temporal_part(mut p: BsParser) -> temper_ir.TemporalClause fails { ParseError } {
+    if p.eat_word("not") || p.eat_sign("!") {
+        p.descend()?
+        let part = bs_parse_temporal_part(mut p)?
+        p.level -= 1
+        return .Not(part)
+    }
+    if p.eat_sign("(") {
+        let inner = bs_parse_temporal(mut p)?
+        p.expect_sign(")")?
+        return inner
+    }
+    let pos = p.peek().pos
+    let word = p.expect_ident()?
+    p.expect_sign("(")?
+    match word {
+        "once" | "Once" => {
+            let (record, move_name) = bs_parse_past_move(mut p)?
+            let s = bs_parse_scope(mut p, ["same_record", "same_caller", "within"])?
+            .Once { record, move_name, same_record: s.same_record, same_caller: s.same_caller, within_ms: s.within_ms }
+        },
+        "since" | "Since" => {
+            let trigger_move = p.expect_ident()?
+            p.expect_sign(",")?
+            let reset_move = p.expect_ident()?
+            let s = bs_parse_scope(mut p, ["same_record", "same_caller", "within"])?
+            .Since { trigger_move, reset_move, same_record: s.same_record, same_caller: s.same_caller, within_ms: s.within_ms }
+        },
+        "previous" | "Previous" => {
+            let move_name = p.expect_ident()?
+            .Previous { move_name, same_record: bs_parse_scope(mut p, ["same_record"])?.same_record }
+        },
+        "count" | "Count" => {
+            let record: Option<str> = .None
+            let move_name: Option<str> = .None
+            if !p.eat_sign("*") {
+                let first = p.expect_ident()?
+                if p.eat_sign(".") {
+                    record = .Some(first)
+                    if !p.eat_sign("*") { move_name = .Some(p.expect_ident()?) }
+                } else {
+                    move_name = .Some(first)
+                }
+            }
+            let s = bs_parse_scope(mut p, ["same_caller", "within"])?
+            let .Some(within_ms) = s.within_ms else { fail wrong(pos, "`count` needs the time it counts in, as `within 5m`") }
+            p.expect_sign(">=")?
+            .CountAtLeast { record, move_name, same_caller: s.same_caller, within_ms, limit: p.expect_i64()? }
+        },
+        _ => fail wrong(pos, "expected `once(..)`, `since(..)`, `previous(..)` or `count(..) >= n`"),
+    }
+}
+
+/// `approve`, or `Deal.approve`.
+priv fn bs_parse_past_move(mut p: BsParser) -> (Option<str>, str) fails { ParseError } {
+    let first = p.expect_ident()?
+    if p.eat_sign(".") { (.Some(first), p.expect_ident()?) } else { (.None, first) }
+}
+
+/// What narrows down the moves that a part of a clause is about.
+@derive(Copy)
+priv struct BsScope { priv same_record: bool = false, priv same_caller: bool = false, priv within_ms: Option<i64> = .None }
+
+/// `, same_record, same_caller, within 5m)`, each once, in any order and only those that are `known`.
+priv fn bs_parse_scope(mut p: BsParser, known: Vec<str>) -> BsScope fails { ParseError } {
+    let s = BsScope {}
+    let taken: Vec<str> = []
+    while p.eat_sign(",") {
+        let pos = p.peek().pos
+        let word = p.expect_ident()?
+        if !known.contains(word) { fail wrong(pos, "expected ${std.text.join(known, " or ")}, found `$word`") }
+        claim(mut taken, word, pos, "part")?
+        match word {
+            "same_record" => { s.same_record = true },
+            "same_caller" => { s.same_caller = true },
+            _ => { s.within_ms = .Some(bs_parse_duration_ms(mut p)?.to_i64()) },
+        }
+    }
+    p.expect_sign(")")?
+    s
 }
 
 priv fn bs_parse_who(mut p: BsParser) -> temper_ir.Who fails { ParseError } {

@@ -8,7 +8,7 @@ What Temper deploys is an **automaton**: record types, their moves, the policy t
 
 - `pkg/ir` — Immutable Temper IR, value model, bundle digest, and optimistic evolution compatibility checks.
 - `pkg/parse` — Direct parsers of Blood (`.blood`) and Quint (`.qnt`) automatons and their lowering to IR (no `// temper:generated` text-pasting), and the static type checker.
-- `pkg/policy` — Default-deny Cedar-style policy evaluator (`Permit` / `Forbid`), the same policy for one caller as a SQL `WHERE`, and sealed door non-disclosure boundary.
+- `pkg/policy` — Default-deny Cedar-style policy evaluator (`Permit` / `Forbid`), with Dogwood-style clauses on what was done before, the same policy for one caller as a SQL `WHERE`, and sealed door non-disclosure boundary.
 - `pkg/step` — Deterministic guard/apply evaluator, follow-ons, and hash-chained per-record event log.
 - `pkg/admit` — Millisecond admission using Blood's `pkg/verify` BFS directly over `temper_step` + Policy & Proof Sheet output.
 - `pkg/remote` — An HTTP client over TLS 1.3, for doors.
@@ -136,6 +136,41 @@ app counter {
 
 `order.blood` also has a predicate, a timer, indexed fields and moves for the owner of a record alone. `caller.blood` has the doors, a route and the modules.
 
+## Policies that look back
+
+A statement may also ask what was done before, in the way Dogwood adds the past to Cedar. A statement without such a clause means what it always did, and its automaton keeps its bundle hash.
+
+```
+policy {
+    permit person on Refund move [ask, agree]
+    permit agent on Refund move [pay] when temporal once(agree, same_record, within 10m)
+    forbid agent on Refund move [pay] when temporal count(Refund.pay, same_caller, within 5m) >= 5
+    forbid agent on app deploy when temporal count(evolve, same_caller, within 10m) >= 3
+}
+```
+
+| In Blood | In Quint | Holds if |
+| --- | --- | --- |
+| `once(agree, same_record, within 10m)` | `Once({ move: "agree", same_record: true, within: minutes(10) })` | the move was made |
+| `since(freeze, thaw, same_record)` | `Since({ trigger: "freeze", reset: "thaw", same_record: true })` | `freeze` was made, and no `thaw` after it |
+| `previous(agree, same_record)` | `Previous({ move: "agree", same_record: true })` | it was the very last move |
+| `count(Refund.pay, same_caller, within 5m) >= 5` | `CountAtLeast({ record: "Refund", move: "pay", same_caller: true, within: minutes(5), limit: 5 })` | it was made that often in that time |
+| `not`, `and`, `or`, `( )` | `Not(..)`, `And(.., ..)`, `Or(.., ..)` | |
+
+- `when temporal` has to hold and `unless temporal` must not, or the statement does not count. In Quint they are the members `when_temporal` and `unless_temporal`. With no past, a permit that asks for one permits nothing, and a forbid that asks for one forbids nothing.
+- `evolve` is a new version of the automaton, and `*` is any move. Clauses are only about the past, and only on moves and on changes of the automaton: one on a read is refused.
+- The log is read in the transaction that makes the move, under a lock. In SQLite every move of an automaton waits its turn anyway. In Postgres a move that some rule looks back for waits for the others of that kind, and any other move does not. So calls at the same time can't get past a cap.
+
+**Rules on a running automaton.** Whoever may deploy the automaton or set its standing policy can put a rule on it and take it off, with no new version. Such a rule only forbids and has to have a clause. It holds from the next move on, on every node, and stays through new versions. A caller whom a rule stops can't change it.
+
+```sh
+curl -X POST -H 'X-Caller-Role: owner' -H 'X-Caller-Person: ada' \
+  -d '{"id":"tick-cap","statement":"forbid person on Probe move [tick_check] when temporal count(Probe.tick_check, same_caller, within 5m) >= 5"}' \
+  http://127.0.0.1:18001/automatons/watchloop/policies/temporal
+curl -X DELETE -H 'X-Caller-Role: owner' -H 'X-Caller-Person: ada' \
+  http://127.0.0.1:18001/automatons/watchloop/policies/temporal/tick-cap
+```
+
 ## The language
 
 `pkg/parse/testdata/arena.qnt` uses what this part describes.
@@ -158,6 +193,8 @@ A record's own walk lets a message, a timer or an answer come at any time and sa
 
 Admission stops at 4,096 states, runs of 12 moves, 60,000 tries or 50,000,000 steps of expressions for each record type, whichever comes first, and the sheet says which. If half of a bound is used up and a status or a move hasn't been reached, the walk goes round the statuses until it has been. One guard or rule that takes more than 10,000,000 steps is a fault, and the automaton is refused.
 
+A rule counts as proved only if it was checked on something. If no input that was tried opens a record, the sheet says `UNREACHED` and `NOT CHECKED` for each rule, the answer to a deploy says `"unreached":true`, and an advisory says why. The automaton is still admitted, so look for it. `admit --smt` tells more about its rules, but a guard that nothing can pass keeps every rule.
+
 ## HTTP
 
 | Request | Answer |
@@ -171,6 +208,9 @@ Admission stops at 4,096 states, runs of 12 moves, 60,000 tries or 50,000,000 st
 | `GET /automatons/<name>/stream` | The automaton's moves as server-sent events, for as long as the connection stands |
 | `POST /automatons/<name>/surface` | The automaton's page, as it is. 200 with its `surface_version`, or 403 unless the caller may deploy the automaton |
 | `GET /automatons/<name>/surface` | That page, with its version in `X-Temper-Surface-Version`. 404 if there is none |
+| `GET /automatons/<name>/policies/temporal` | The rules put on the running automaton, each with who asked for it and what it means in words. 403 unless the caller may change them |
+| `POST /automatons/<name>/policies/temporal` | `{"statement","id"}`, where `id` may be left out. 200 with the rule, 400 for one that is not such a rule, or 403 |
+| `DELETE /automatons/<name>/policies/temporal/<id>` | Take the rule off. 200, 403 or 404 |
 | `DELETE /automatons/<name>` or `/tenants/<tenant>/automatons/<name>` | Retire the automaton for good. 403 unless the caller may delete it. After it, every request for the automaton is a 410 |
 | `POST /automatons/<name>/<record>/<id>/<move>` | The move's inputs, with an optional `req_id`. 200, 400 with the automaton's own refusal, 403, 404, or 503 while the database can't be reached |
 | `GET /automatons/<name>/<record>/<id>` | The fields this caller may read |
@@ -268,7 +308,7 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | Admission of `counter.blood` and of `order.blood` | 0.2 ms and 1.9 ms |
 | Admission of an automaton of 18 record types and 4,019 lines | 8.0 to 8.7 s. Bounded for the larger records |
 | Deploying an automaton with one small Blood module | 0.5 to 1.1 s, nearly all of it the compiler. Other requests took 3 to 30 ms meanwhile |
-| All packages | 461 tests pass, 0 lint findings, no `unsafe` |
+| All packages | 502 tests pass, 0 lint findings, no `unsafe` |
 
 How long one request takes over HTTP, for a `GameRoom` of the Castle Siege automaton, in milliseconds as median / 95th percentile. Each row is 100 to 1,000 requests of one run. Other runs of the same rows came out up to three times faster or slower, but for the moves in SQLite.
 
@@ -303,6 +343,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
 - The event hash covers the move, statuses, cause and time. It does not cover the caller or the row, so a change to those alone is not found.
 - The SMT proof is made by `admit --smt`, and by a node with `--smt-on-admit`. The node answers other requests while the solver works. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
+- Numbers are tried as the automaton's conditions name them and next to them, and texts as long as they ask, up to 4,096 characters. A guard that works out a number first, as in `cents / 100 >= 5`, may let none of them through.
 - The walk tries small collections as inputs: none, one item and two. A record type with many inputs or states is walked in part, and the sheet then says `Bounded`: its rules held on what was reached, which is no proof for the rest.
 - A door may be called more than once for one effect, with the same `Idempotency-Key` each time if it `honours_keys`. A door with `at_most_once` is not called again: the outcome is unknown.
 - An answer that comes late can be taken by a later check that waits for the same move. The automaton has to tell them apart if that matters.

@@ -1,0 +1,255 @@
+namespace temper_policy
+
+priv const MINUTE: i64 = 60_000
+
+/// Now, in every test here.
+priv const NOW: i64 = 1_000_000_000
+
+/// A move made `ago` ms before now, as the `seq`th of all.
+priv fn made(seq: u64, record: str, id: str, move_name: str, by: str, ago: i64) -> HistoryFact {
+    HistoryFact { seq, record: record.clone(), record_id: id.clone(), move_name: move_name.clone(), caller_id: "person:$by", at_ms: NOW - ago }
+}
+
+priv fn ana() -> temper_ir.Ctx { temper_ir.Ctx { now_ms: NOW, ..person() } }
+
+/// Whether the clause holds for ana, on Probe p1.
+priv fn holds(clause: temper_ir.TemporalClause, history: Vec<HistoryFact>) -> bool { eval_temporal(clause, history, ana(), "Probe", "p1") }
+
+priv fn when_past(move s: temper_ir.PolicyStmt, move clause: temper_ir.TemporalClause) -> temper_ir.PolicyStmt {
+    s.when_temporal = .Some(clause)
+    s
+}
+
+priv fn unless_past(move s: temper_ir.PolicyStmt, move clause: temper_ir.TemporalClause) -> temper_ir.PolicyStmt {
+    s.unless_temporal = .Some(clause)
+    s
+}
+
+/// At most `limit` halts by one caller in 5 minutes.
+priv fn many_halts(limit: i64) -> temper_ir.TemporalClause {
+    .CountAtLeast { move_name: .Some("halt"), same_caller: true, within_ms: 5 * MINUTE, limit }
+}
+
+test "once holds after such a move, on that record, by that caller and in that time" {
+    let any: temper_ir.TemporalClause = .Once { move_name: "tick" }
+    assert !holds(any, [])
+    assert !holds(any, [made(1, "Probe", "p1", "halt", "ana", 5)])
+    assert holds(any, [made(1, "Log", "l1", "tick", "bo", 5)])
+
+    let own: temper_ir.TemporalClause = .Once { move_name: "tick", same_record: true }
+    assert holds(own, [made(1, "Probe", "p1", "tick", "bo", 5)])
+    assert !holds(own, [made(1, "Probe", "p2", "tick", "bo", 5)]) && !holds(own, [made(1, "Log", "p1", "tick", "bo", 5)])
+
+    let mine: temper_ir.TemporalClause = .Once { move_name: "tick", same_caller: true }
+    assert holds(mine, [made(1, "Probe", "p2", "tick", "ana", 5)]) && !holds(mine, [made(1, "Probe", "p1", "tick", "bo", 5)])
+
+    let of: temper_ir.TemporalClause = .Once { record: .Some("Log"), move_name: "tick" }
+    assert holds(of, [made(1, "Log", "l1", "tick", "bo", 5)]) && !holds(of, [made(1, "Probe", "p1", "tick", "bo", 5)])
+
+    let recent: temper_ir.TemporalClause = .Once { move_name: "tick", within_ms: .Some(MINUTE) }
+    assert holds(recent, [made(1, "Probe", "p1", "tick", "bo", MINUTE)])
+    assert !holds(recent, [made(1, "Probe", "p1", "tick", "bo", MINUTE + 1)])
+    // Made on a node whose clock is ahead.
+    assert holds(recent, [made(1, "Probe", "p1", "tick", "bo", 0 - MINUTE)])
+}
+
+test "since holds until the reset, by place and not by clock" {
+    let open: temper_ir.TemporalClause = .Since { trigger_move: "tick", reset_move: "halt", same_record: true }
+    assert !holds(open, []) && !holds(open, [made(1, "Probe", "p1", "halt", "ana", 5)])
+    assert holds(open, [made(1, "Probe", "p1", "tick", "ana", 5)])
+    assert !holds(open, [made(1, "Probe", "p1", "tick", "ana", 5), made(2, "Probe", "p1", "halt", "ana", 4)])
+    assert holds(open, [made(1, "Probe", "p1", "halt", "ana", 5), made(2, "Probe", "p1", "tick", "ana", 4)])
+    // The two came in the same moment, or the second on a slower clock.
+    assert !holds(open, [made(2, "Probe", "p1", "halt", "ana", 9), made(1, "Probe", "p1", "tick", "ana", 5)])
+    // Another record's reset resets nothing here.
+    assert holds(open, [made(1, "Probe", "p1", "tick", "ana", 5), made(2, "Probe", "p2", "halt", "ana", 4)])
+    // Any of the triggers will do, and the last has no reset after it.
+    assert holds(open, [made(1, "Probe", "p1", "tick", "ana", 9), made(2, "Probe", "p1", "halt", "ana", 8), made(3, "Probe", "p1", "tick", "ana", 7)])
+
+    let recent: temper_ir.TemporalClause = .Since { trigger_move: "tick", reset_move: "halt", within_ms: .Some(MINUTE) }
+    assert !holds(recent, [made(1, "Probe", "p1", "tick", "ana", MINUTE + 1)])
+}
+
+test "previous is the very last move, of the record or of all" {
+    let of_record: temper_ir.TemporalClause = .Previous { move_name: "tick", same_record: true }
+    let of_all: temper_ir.TemporalClause = .Previous { move_name: "tick" }
+    let history: Vec<HistoryFact> = [made(1, "Probe", "p1", "halt", "ana", 9), made(2, "Probe", "p1", "tick", "bo", 8), made(3, "Log", "l1", "add", "bo", 7)]
+    assert holds(of_record, history) && !holds(of_all, history)
+    assert !holds(of_record, []) && !holds(of_all, [])
+    history.push(made(4, "Probe", "p1", "halt", "bo", 6))
+    assert !holds(of_record, history)
+}
+
+test "a count is of the moves in the window, and the oldest leave it" {
+    let three = many_halts(3)
+    let history: Vec<HistoryFact> = [made(1, "Probe", "p1", "halt", "ana", 5 * MINUTE), made(2, "Probe", "p2", "halt", "ana", 2), made(3, "Probe", "p3", "halt", "ana", 1)]
+    assert holds(three, history)
+    assert !holds(many_halts(4), history)
+    history[0].at_ms -= 1
+    assert !holds(three, history)
+    history[0].at_ms += 1
+    history[1].caller_id = "person:bo"
+    assert !holds(three, history)
+
+    let all: temper_ir.TemporalClause = .CountAtLeast { record: .Some("Log"), within_ms: MINUTE, limit: 2 }
+    assert holds(all, [made(1, "Log", "l1", "add", "bo", 3), made(2, "Log", "l2", "drop", "ana", 2)])
+    assert !holds(all, [made(1, "Log", "l1", "add", "bo", 3), made(2, "Probe", "p1", "add", "ana", 2)])
+}
+
+test "not, and and or join clauses, and ask for what each part does" {
+    let ticked: temper_ir.TemporalClause = .Once { move_name: "tick" }
+    let halted: temper_ir.TemporalClause = .Once { move_name: "halt" }
+    let only_tick: Vec<HistoryFact> = [made(1, "Probe", "p1", "tick", "ana", 1)]
+    assert holds(.Not(halted.clone()), only_tick) && !holds(.Not(ticked.clone()), only_tick)
+    assert !holds(.And(ticked.clone(), halted.clone()), only_tick) && holds(.Or(halted.clone(), ticked.clone()), only_tick)
+    assert past_needed(.Not(.And(ticked, .Or(halted, many_halts(2)))), ana(), "Probe", "p1").len() == 3
+}
+
+test "what a clause asks to be looked up is enough to decide it" {
+    let clauses: Vec<temper_ir.TemporalClause> = [
+        .Once { move_name: "tick", same_record: true, within_ms: .Some(3) }
+        .Once { record: .Some("Log"), move_name: "halt", same_caller: true }
+        .Since { trigger_move: "tick", reset_move: "halt", same_record: true, same_caller: true, within_ms: .Some(4) }
+        .Since { trigger_move: "halt", reset_move: "tick" }
+        .Previous { move_name: "tick", same_record: true }
+        .Previous { move_name: "halt" }
+        .CountAtLeast { move_name: .Some("tick"), same_caller: true, within_ms: 4, limit: 2 }
+        .CountAtLeast { record: .Some("Probe"), within_ms: 5, limit: 3 }
+        .And(.Not(.Previous { move_name: "tick" }), .Once { move_name: "tick" })
+    ]
+    // Every log of 4 moves out of these, one a millisecond.
+    let kinds = [("Probe", "p1", "tick", "ana"), ("Probe", "p1", "halt", "ana"), ("Probe", "p2", "tick", "bo"), ("Log", "l1", "halt", "ana")]
+    let yes = 0u64
+    for code in 0..256u64 {
+        let log: Vec<HistoryFact> = []
+        let rest = code
+        for i in 0..4u64 {
+            let (record, id, name, by) = kinds[rest % 4]
+            log.push(made(i + 1, record, id, name, by, 5 - i.to_i64()))
+            rest = rest / 4
+        }
+        for c in clauses {
+            // What a store that does as it is told gives back, and no more.
+            let found: Vec<HistoryFact> = []
+            for q in past_needed(c, ana(), "Probe", "p1") {
+                let hits = [f.clone() for f in log if q.fits(f)]
+                if q.newest { hits.reverse() }
+                hits.truncate(q.top)
+                for h in hits { if !found.contains(h) { found.push(h.clone()) } }
+            }
+            assert holds(c, found) == holds(c, log)
+            if holds(c, log) { yes += 1 }
+        }
+    }
+    assert yes > 200 && yes < 2_000
+}
+
+test "a forbid with a clause caps what a permit lets through" {
+    let app = with_statements([permit(.CallerPerson, moves_of("Probe", ["halt"])), when_past(forbid(.CallerPerson, moves_of("Probe", ["halt"])), many_halts(2))])
+    let one: Vec<HistoryFact> = [made(1, "Probe", "p1", "halt", "ana", 2)]
+    let two: Vec<HistoryFact> = [made(1, "Probe", "p1", "halt", "ana", 2), made(2, "Probe", "p2", "halt", "ana", 1)]
+    assert decide_move_with_history(app, [], "Probe", "halt", ana(), [], one).is_allowed()
+    assert is_forbidden(decide_move_with_history(app, [], "Probe", "halt", ana(), [], two))
+    // Another caller has a count of their own.
+    let bo = temper_ir.Ctx { principal: .Person("bo"), ..ana() }
+    assert decide_move_with_history(app, [], "Probe", "halt", bo, [], two).is_allowed()
+    assert move_needs(app, [], "Probe", "halt", ana()).len() == 1
+    assert move_needs(app, [], "Probe", "tick", ana()).is_empty() && move_needs(app, [], "Probe", "halt", agent("judge")).is_empty()
+}
+
+test "a permit waits for a person's word, and unless lifts a forbid" {
+    let told: temper_ir.TemporalClause = .Once { move_name: "tick", same_record: true }
+    let waits = with_statements([when_past(permit(.CallerAgent, moves_of("Probe", ["halt"])), told.clone())])
+    let lifted = with_statements([permit(.CallerAgent, moves_of("Probe", ["halt"])), unless_past(forbid(.CallerAgent, moves_of("Probe", ["halt"])), told)])
+    let ctx = temper_ir.Ctx { now_ms: NOW, ..agent("judge") }
+    let word: Vec<HistoryFact> = [made(1, "Probe", "p1", "tick", "ana", 1)]
+    assert is_no_permit(decide_move_with_history(waits, [], "Probe", "halt", ctx, [], [])) && decide_move_with_history(waits, [], "Probe", "halt", ctx, [], word).is_allowed()
+    assert is_forbidden(decide_move_with_history(lifted, [], "Probe", "halt", ctx, [], [])) && decide_move_with_history(lifted, [], "Probe", "halt", ctx, [], word).is_allowed()
+    // Where nobody looked at the past, neither lets anything through.
+    assert is_no_permit(decide_move(waits, "Probe", "halt", ctx, [])) && is_forbidden(decide_move(lifted, "Probe", "halt", ctx, []))
+}
+
+test "a live rule counts as the automaton's own do" {
+    let app = with_statements([permit(.CallerPerson, moves_of("Probe", ["halt"])), permit(.HasRole("owner"), .ChangesOfApp(.AppDeploy))])
+    let rule = when_past(forbid(.CallerPerson, moves_of("Probe", ["halt"])), many_halts(1))
+    let one: Vec<HistoryFact> = [made(1, "Probe", "p1", "halt", "ana", 2)]
+    assert decide_move_with_history(app, [], "Probe", "halt", ana(), [], one).is_allowed()
+    assert is_forbidden(decide_move_with_history(app, [rule.clone()], "Probe", "halt", ana(), [], one))
+
+    let deploys = when_past(forbid(.CallerPerson, .ChangesOfApp(.AppDeploy)), .CountAtLeast { move_name: .Some(temper_ir.EVOLVE), same_caller: true, within_ms: 10 * MINUTE, limit: 3 })
+    let boss = temper_ir.Ctx { now_ms: NOW, ..owner() }
+    let log = [made(i, "__app", "watchloop", temper_ir.EVOLVE, "ana", 4 - i.to_i64()) for i in 1..3u64]
+    assert decide_app_change_with_history(app, [deploys.clone()], .AppDeploy, boss, log).is_allowed()
+    log.push(made(3, "__app", "watchloop", temper_ir.EVOLVE, "ana", 1))
+    assert is_forbidden(decide_app_change_with_history(app, [deploys.clone()], .AppDeploy, boss, log))
+    assert change_needs(app, [deploys.clone()], .AppDeploy, boss).len() == 1 && change_needs(app, [deploys], .AppDelete, boss).is_empty()
+}
+
+test "a cap on evolving is no lockout, and a forbid without a clause still is" {
+    let app = probe_app()
+    let cap = when_past(forbid(.HasRole("owner"), .ChangesOfApp(.AppDeploy)), .CountAtLeast { move_name: .Some(temper_ir.EVOLVE), within_ms: MINUTE, limit: 3 })
+    app.statements.push(cap)
+    assert codes(app).is_empty()
+    app.statements.push(forbid(.HasRole("owner"), .ChangesOfApp(.AppDeploy)))
+    assert codes(app) == ["OwnerLockout"]
+}
+
+test "a clause names what exists, and asks for a time and a number that say something" {
+    let halt = moves_of("Probe", ["halt"])
+    let bad: Vec<(temper_ir.TemporalClause, str)> = [
+        (.Once { move_name: "ghost" }, "UnknownMove"), (.Once { record: .Some("Ghost"), move_name: "tick" }, "UnknownRecord"),
+        (.Once { record: .Some("Log"), move_name: "tick" }, "UnknownMove"), (.Once { move_name: "add", same_record: true }, "UnknownMove"),
+        (.Once { record: .Some("Log"), move_name: "add", same_record: true }, "TemporalScope"), (.Once { move_name: "tick", within_ms: .Some(0) }, "TemporalWindow"),
+        (.Since { trigger_move: "tick", reset_move: "ghost" }, "UnknownMove"), (.Since { trigger_move: "ghost", reset_move: "tick" }, "UnknownMove"),
+        (.Previous { move_name: "ghost" }, "UnknownMove"), (.CountAtLeast { move_name: .Some("tick"), within_ms: -5, limit: 1 }, "TemporalWindow"),
+        (.CountAtLeast { move_name: .Some("tick"), within_ms: 5, limit: 0 }, "TemporalLimit"), (.CountAtLeast { record: .Some("Ghost"), within_ms: 5, limit: 1 }, "UnknownRecord"),
+        (.Not(.And(.Once { move_name: "tick" }, .Or(.Once { move_name: "halt" }, .Once { move_name: "ghost" }))), "UnknownMove"),
+    ]
+    for (clause, code) in bad {
+        let app = probe_app()
+        app.statements.push(when_past(forbid(.CallerPerson, halt.clone()), clause.clone()))
+        assert codes(app) == [code.clone()]
+        app.statements.truncate(app.statements.len() - 1)
+        app.statements.push(unless_past(forbid(.CallerPerson, halt.clone()), clause.clone()))
+        assert codes(app) == [code.clone()]
+    }
+    let app = probe_app()
+    app.statements.push(when_past(forbid(.CallerPerson, all_of("Probe")), .Once { move_name: "tick" }))
+    app.statements.push(when_past(forbid(.CallerPerson, .ChangesOfApp(.AppRename)), .Previous { move_name: "tick", same_record: true }))
+    app.statements.push(when_past(forbid(.CallerPerson, halt), .Once { move_name: temper_ir.EVOLVE }))
+    assert codes(app) == ["TemporalRead", "TemporalScope"]
+}
+
+priv fn live_codes(app: temper_ir.AppIr, s: temper_ir.PolicyStmt) -> Vec<str> { [i.code.clone() for i in check_guardrail(app, s)] }
+
+test "a live rule only forbids, and says when" {
+    let app = probe_app()
+    let halt = forbid(.CallerPerson, moves_of("Probe", ["halt"]))
+    assert live_codes(app, when_past(halt.clone(), many_halts(5))).is_empty()
+    assert live_codes(app, halt) == ["GuardrailTimeless"]
+    assert live_codes(app, when_past(permit(.CallerPerson, moves_of("Probe", ["halt"])), many_halts(5))) == ["GuardrailPermits"]
+    assert live_codes(app, when_past(only_while(halt.clone(), "is_mine"), many_halts(5))) == ["GuardrailPredicate"]
+    assert live_codes(app, when_past(forbid(.CallerPerson, moves_of("Ghost", ["halt"])), many_halts(5))) == ["UnknownRecord"]
+}
+
+test "what no past could let through is told from what some could" {
+    let app = with_statements([when_past(permit(.CallerPerson, moves_of("Probe", ["halt"])), .Once { move_name: "tick" })])
+    assert !assert_never_move(app, "Probe", "halt", person()).proved
+    app.statements.push(when_past(forbid(.CallerPerson, moves_of("Probe", ["halt"])), many_halts(1)))
+    assert assert_never_move(app, "Probe", "tick", person()).proved
+    assert !assert_never_move(app, "Probe", "halt", person()).proved
+}
+
+test "the sheet says what a statement asks about the past" {
+    let halt = moves_of("Probe", ["halt"])
+    let app = with_statements([
+        when_past(forbid(.CallerAgent, halt.clone()), .CountAtLeast { record: .Some("Probe"), move_name: .Some("halt"), same_caller: true, within_ms: 5 * MINUTE, limit: 5 })
+        unless_past(only_while(permit(.CallerPerson, halt.clone()), "is_mine"), .Since { trigger_move: "tick", reset_move: "halt", same_record: true, within_ms: .Some(90_000) })
+        when_past(permit(.CallerHook, halt), .Not(.Or(.Previous { move_name: "tick" }, .Once { move_name: "tick", within_ms: .Some(1_500) })))
+    ])
+    let sheet = format_policy_sheet(app)
+    assert sheet.contains("make moves of Probe: halt (only when Probe.halt was made at least 5 times by this caller in the last 5 minutes)")
+    assert sheet.contains("make moves of Probe: halt (only while is_mine holds, and unless tick was made on this record in the last 90 seconds, with no halt after it)")
+    assert sheet.contains("make moves of Probe: halt (only when not ((the last move of all was tick) or (tick was made in the last 1500 ms)))")
+    assert statement_words(app.statements[0]).starts_with("Any agent cannot make moves of Probe: halt (only when")
+}

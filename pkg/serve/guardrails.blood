@@ -1,0 +1,61 @@
+/// Rules that an operator puts on an automaton while it runs: a cap on how often its agents may do something, or
+/// that a person has to agree first. The automaton's source stays as it is.
+///
+/// `temper_sqldb` keeps them with the automaton's records, decides who may change them, and judges every move by
+/// them in the move's own transaction.
+namespace temper_serve
+
+/// What an operator sends to put a rule on. With the `id` of one that is there, it takes that one's place.
+@derive(Eq, Show, std.Json)
+pub struct RuleAsk { pub statement: str, pub id: Option<str> = .None }
+
+/// What is asked of an automaton's live rules.
+@derive(Eq, Show)
+pub enum RuleWork { List, Put { ask: RuleAsk }, Drop { id: str } }
+
+/// A rule as it is written, and `means` as the automaton's sheet would say it.
+@derive(std.Json)
+priv struct ShownGuardrail { id: str, statement: str, means: str, asked_by: str, since_ms: i64 }
+
+@derive(std.Json)
+priv struct RuleNow { ok: bool = true, rule: ShownGuardrail }
+
+@derive(std.Json)
+priv struct RulesNow { ok: bool = true, rules: Vec<ShownGuardrail> }
+
+priv fn shown_rule(g: temper_sqldb.Guardrail) -> ShownGuardrail {
+    let means: str = match temper_parse.parse_statement(g.statement) { .Ok(s) => temper_policy.statement_words(s), .Err(_) => "" }
+    ShownGuardrail { id: g.id.clone(), statement: g.statement.clone(), means, asked_by: g.asked_by.clone(), since_ms: g.since_ms }
+}
+
+/// List an automaton's live rules, put one on or take one off. Who may deploy the automaton may, and who may set its
+/// standing policy.
+pub fn Engine.guardrails(mut e: Engine, app: str, caller: Caller, work: RuleWork) -> Answer needs { Outside } {
+    for _ in 0..TURNS {
+        return e.guardrails_once(app, caller, work) catch {
+            Turned { answer } => answer,
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(app); continue },
+            why => e.answer_for(app, why),
+        }
+    }
+    Answer.retry("the automaton $app is being changed")
+}
+
+priv fn Engine.guardrails_once(mut e: Engine, app: str, caller: Caller, work: RuleWork) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(app)?
+    let its = e.loaded[i].admitted
+    let ctx = caller.ctx(e.now(), "")
+    let rule = match work {
+        .List => return Answer { status: 200, body: std.json.encode(RulesNow { rules: [shown_rule(g) for g in e.stores.guardrails(its, ctx)?] }) },
+        .Put { ask } => e.stores.put_guardrail(its, ask.id, ask.statement, ctx)?,
+        .Drop { id } => e.stores.drop_guardrail(its, id, ctx)? ?? fail Turned { answer: Answer.refuse(404, "$app has no live rule `$id`") },
+    }
+    Answer { status: 200, body: std.json.encode(RuleNow { rule: shown_rule(rule) }) }
+}
+
+/// Why this caller may not make all of these changes of the automaton now, if they may not. With `evolves` a new
+/// version is about to be deployed, and counts from now on.
+fn Engine.kept_from(mut e: Engine, i: u64, changes: Vec<temper_ir.AppChangeKind>, caller: Caller, evolves: bool = false) -> Option<Answer> needs { Outside } fails { temper_sqldb.StoreError } {
+    let ctx = caller.ctx(e.now(), "")
+    if e.stores.may_change(e.loaded[i].admitted, changes, ctx, evolves)? is .Deny { reason } { .Some(Answer.refuse(403, reason)) } else { .None }
+}

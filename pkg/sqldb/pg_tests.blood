@@ -49,7 +49,7 @@ priv fn as_sqlite(sql: str) -> str {
         out = out.replace(sql[start..std.num.min(end + 2, sql.len())], "")
     }
     if out.contains(" DEFAULT E'") { out = out.replace(" DEFAULT E'", " DEFAULT '").replace("\\\\", "\\") }
-    for (theirs, ours) in [("\"public\".", ""), (" FOR UPDATE SKIP LOCKED", ""), (" FOR UPDATE", ""), (" COLLATE \"C\"", ""), (" USING hash", ""), (" IS DISTINCT FROM ", " IS NOT "), ("$$", "?"), (" ISOLATION LEVEL REPEATABLE READ, READ ONLY", "")] {
+    for (theirs, ours) in [("\"public\".", ""), (" FOR UPDATE SKIP LOCKED", ""), (" FOR UPDATE", ""), (" COLLATE \"C\"", ""), (" USING hash", ""), (" IS DISTINCT FROM ", " IS NOT "), ("\"place\"", "rowid"), ("$$", "?"), (" ISOLATION LEVEL REPEATABLE READ, READ ONLY", "")] {
         out = out.replace(theirs, ours)
     }
     out
@@ -75,6 +75,8 @@ priv fn Fake.run(mut f: Fake, sql: str, params: Vec<Option<str>>) -> Answer need
     if f.failed { return Answer { tag: "", code: "25P02" } }
     let two = first_words(sql, 2)
     if two == "CREATE SCHEMA" { return Answer { tag: two } }
+    // SQLite numbers the rows of every table by itself.
+    if sql.contains(" ADD COLUMN IF NOT EXISTS \"place\"") || sql.ends_with("(\"place\")") { return Answer { tag: two } }
     let values = [if p is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null } for p in params]
     if sql.contains(" ADD COLUMN IF NOT EXISTS ") {
         // SQLite can't say it, so the column is looked for here.
@@ -117,7 +119,7 @@ priv fn Fake.refuse(mut f: Fake, why: bsqlite.Error) -> Answer {
 
 /// The type a column was declared with. What is worked out has none, and is a count here.
 priv fn oid_of(decl: str, name: str) -> u32 {
-    if decl.starts_with("BIGINT") || name.starts_with("COUNT") || name.starts_with("MIN") { return pg.INT8 }
+    if decl.starts_with("BIGINT") || name.starts_with("COUNT") || name.starts_with("MIN") || name == "rowid" { return pg.INT8 }
     if decl.starts_with("BOOLEAN") { return pg.BOOL }
     if decl.starts_with("JSONB") { pg.JSONB } else { pg.TEXT }
 }
@@ -317,7 +319,7 @@ test "a move locks its record, and keeps the row, the event and the answer in on
         assert only_sql(said) == [
             "BEGIN",
             "SELECT $WAVE FROM \"app_blood_temper\".\"Wave\" WHERE \"id\" = $$1 FOR UPDATE",
-            "SELECT m.\"key\", m.\"value\", i.\"asked\", i.\"receipt\" FROM \"app_blood_temper\".\"__meta\" m LEFT JOIN \"app_blood_temper\".\"__idempotency\" i ON i.\"record\" = $$1 AND i.\"record_id\" = $$2 AND i.\"key\" = $$3 WHERE m.\"key\" IN ('bundle', 'version')",
+            "SELECT m.\"key\", m.\"value\", i.\"asked\", i.\"receipt\" FROM \"app_blood_temper\".\"__meta\" m LEFT JOIN \"app_blood_temper\".\"__idempotency\" i ON i.\"record\" = $$1 AND i.\"record_id\" = $$2 AND i.\"key\" = $$3 WHERE m.\"key\" IN ('bundle', 'rules', 'version')",
             "INSERT INTO \"app_blood_temper\".\"Wave\" ($WAVE) VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12, $$13, $$14, $$15)",
             "INSERT INTO \"app_blood_temper\".\"__events\" (\"record\", \"record_id\", \"seq\", \"prev_hash\", \"event_hash\", \"move_name\", \"from_status\", \"to_status\", \"principal\", \"cause\", \"now_ms\", \"row\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12)",
             "SELECT \"id\", \"records\" FROM \"app_blood_temper\".\"__webhooks\" ORDER BY \"id\" ASC",
@@ -618,6 +620,7 @@ test "a store in Postgres lists, replays, upgrades and proves its history as one
         assert std.text.join(got, "\n") == std.text.join(story_told(), "\n")
         let altered = [line.clone() for line in log if line.starts_with("ALTER TABLE")]
         assert altered == [
+            "ALTER TABLE \"app_blood_temper\".\"__events\" ADD COLUMN IF NOT EXISTS \"place\" BIGINT GENERATED ALWAYS AS IDENTITY",
             "ALTER TABLE \"app_blood_temper\".\"Wave\" ADD COLUMN \"risk\" TEXT COLLATE \"C\" DEFAULT E'it''s \\\\unknown'",
             "ALTER TABLE \"app_blood_temper\".\"Wave\" ADD COLUMN \"checked\" JSONB",
         ]

@@ -231,6 +231,51 @@ test "what no run reaches is advised, never refused" {
     for r in p.rules { assert (if r.kind is .Invariant { r.checked_states } else { r.checked_transitions }) > 0 }
 }
 
+test "an opening move no input gets through leaves every rule unchecked, and nothing says proved" {
+    provide { std.sys.Host } {
+        let source = changed(fixture("shows")?, "require(i.capacity > 0,", "require(i.capacity > 5 and i.capacity < 3,")
+        let .Some(a) = admitted(source) else { return }
+        let p = a.proofs[0]
+        assert p.states_explored == 0
+        assert p.unreached()
+        assert !p.exhaustive
+        assert p.rules.len() == 2
+        assert p.rules.all { r => !r.is_checked() && !r.exhaustive }
+        assert a.advisories.contains("Show: no run that was tried opened a record, so nothing about it was checked. A guard may refuse every input.")
+        let sheet = format_admit_sheet(a)
+        assert !sheet.contains("Proved on")
+        assert !sheet.contains("Held on")
+        assert !sheet.contains("Exhaustive: ")
+        assert has_line(sheet, "    UNREACHED: no run that was tried opened a record, so nothing here was checked")
+        assert has_line(sheet, "    NOT CHECKED, no run got to it: never_oversold. A show never sells more seats than it has.")
+    }
+}
+
+test "a step rule is not proved where no record was moved on" {
+    let stuck = changed(NOTES, "require(i.parts > 0,", "require(i.parts > 5 and i.parts < 3,")
+    let .Some(a) = admitted(changed(stuck, "require(t.kind == \"list\",", "require(t.kind == \"none\",")) else { return }
+    let p = a.proofs[0]
+    assert p.states_explored > 0
+    assert !p.unreached()
+    let sheet = format_admit_sheet(a)
+    assert !sheet.contains("on 0 ")
+    for r in p.rules {
+        assert r.exhaustive == (r.kind is .Invariant)
+        if r.kind is .StepRule {
+            assert has_line(sheet, "    NOT CHECKED, no run got to it: ${r.name}. ${r.sentence}")
+            assert a.advisories.contains("Note: no run moved a record on, so the rule ${r.name} was not checked.")
+        }
+    }
+}
+
+test "an opening move gets through a guard on the length of a text" {
+    for guard in ["length(i.kind) >= 12", "length(i.kind) > 11", "12 <= length(i.kind)", "length(i.kind) == 12", "not(length(i.kind) < 12)"] {
+        let source = changed(NOTES, "require(i.kind == \"memo\" or i.kind == \"list\",", "require($guard,")
+        let .Some(a) = admitted(source) else { return }
+        assert a.proofs[0].reachable_moves.contains("write")
+    }
+}
+
 test "somebody else's edit is tried" {
     let source = changed(NOTES, "    require(t.owner == acting_for(c), \"Only its owner edits a note.\"),\n", "")
     let refused = admit_quint(source, 1, AdmitConfig.default())

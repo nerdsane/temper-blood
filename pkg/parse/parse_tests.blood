@@ -246,6 +246,44 @@ test "every form the fixtures leave out reads in full" {
     }
 }
 
+// ---- What was done before
+
+/// The one statement of `LAMP`, with `more` settings.
+priv fn lamp_with(more: str) -> str { LAMP.replace("moves: [\"make\"] }), when: Always }", "moves: [\"make\"] }), when: Always, $more }") }
+
+test "each temporal clause of a Quint statement reads, as the Blood one does" {
+    let cases = [
+        ("Once({ move: \"set\" })", "once(set)")
+        ("Once({ record: \"Lamp\", move: \"set\", same_record: true, same_caller: true, within: minutes(5) })", "once(Lamp.set, same_record, same_caller, within 5m)")
+        ("Since({ trigger: \"make\", reset: \"set\", same_record: true, within: seconds(90) })", "since(make, set, same_record, within 90s)")
+        ("Previous({ move: \"set\", same_record: true })", "previous(set, same_record)")
+        ("CountAtLeast({ move: \"set\", same_caller: true, within: 250, limit: 5 })", "count(set, same_caller, within 250) >= 5")
+        ("CountAtLeast({ record: \"Lamp\", within: hours(1), limit: 2 })", "count(Lamp.*, within 1h) >= 2")
+        ("Or(And(Once({ move: \"a\" }), Once({ move: \"b\" })), Not(Once({ move: \"c\" })))", "once(a) and once(b) or not once(c)")
+        ("And(Once({ move: \"a\" }), Once({ move: \"b\" }), Once({ move: \"c\" }))", "once(a) and once(b) and once(c)")
+    ]
+    for (quint, blood) in cases {
+        let want = clauses_of("when temporal $blood").when_temporal
+        assert want.is_some()
+        let one = parsed(lamp_with("when_temporal: $quint")).statements[0].clone()
+        assert one.when_temporal == want && one.unless_temporal.is_none()
+        assert parsed(lamp_with("unless_temporal: $quint")).statements[0].unless_temporal == want
+    }
+    assert !parsed(LAMP).statements[0].looks_back()
+}
+
+test "a Quint temporal clause that isn't one is refused" {
+    let cases = [
+        ("Often({ move: \"set\" })", "expected `Once`"), ("Once({ same_record: true })", "move"), ("Once({ move: \"set\", limit: 5 })", "limit")
+        ("CountAtLeast({ move: \"set\", limit: 5 })", "within"), ("CountAtLeast({ move: \"set\", within: 5, limit: \"5\" })", "whole number")
+        ("And(Once({ move: \"set\" }))", "two or more"), ("Not()", "one argument"), ("\"set\"", "what was done before")
+    ]
+    for (text, want) in cases {
+        let said = match parse_quint(lamp_with("when_temporal: $text"), 1) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        std.test.assert_eq("`$text`: said `$said`, not `$want`", said.contains(want), true)
+    }
+}
+
 // ---- Refusals
 
 /// A small whole automaton to break in one place at a time.

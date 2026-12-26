@@ -1,0 +1,409 @@
+/// Policies that ask about the past, and rules put on an automaton while it runs. The story runs on SQLite files, on
+/// the server of `pg_tests.blood`, and on a real Postgres if there is one, and there several race for one cap.
+namespace temper_sqldb
+
+priv const MINUTES: i64 = 60_000
+
+/// Agents approve deals: at most 5 in 5 minutes each, never one that a person has frozen since, and to close one
+/// they need a person's word on it, that nothing came after.
+priv const DEALS: str = """
+app deals {
+    roles: ["owner"]
+    record Deal {
+        status { Open, Approved, Closed }
+        size: i64
+        move open() from FirstMove -> Open { set size = 1 }
+        move approve() from [Open] -> Approved { }
+        move reopen() from [Approved] -> Open { }
+        move freeze() from [Open, Approved] { }
+        move thaw() from [Open, Approved] { }
+        move agree() from [Open, Approved] { }
+        move close() from [Open, Approved] -> Closed { }
+    }
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("owner") on Deal read *
+        permit person on Deal move [open, reopen, freeze, thaw, agree]
+        permit agent on Deal move [open, approve]
+        permit agent on Deal move [close] when temporal once(agree, same_record, within 10m) and previous(agree, same_record)
+        forbid agent on Deal move [approve] when temporal count(Deal.approve, same_caller, within 5m) >= 5
+        forbid agent on Deal move [approve] when temporal since(freeze, thaw, same_record)
+        forbid agent on app deploy when temporal count(evolve, same_caller, within 10m) >= 3
+    }
+}
+"""
+
+priv fn deals(name: str = "deals", version: u64 = 1) -> temper_ir.AppIr needs { std.test.Asserts } {
+    match move temper_parse.parse_spec(DEALS.replace("app deals", "app $name"), version) {
+        .Ok(app) => app,
+        .Err(why) => { std.test.fail_msg("${why.line}:${why.col}: ${why.message}"); temper_ir.AppIr.new("none", "", 0) },
+    }
+}
+
+/// An agent of its owner's, with all of the owner's roles.
+priv fn bot(name: str, now_ms: i64) -> temper_ir.Ctx { temper_ir.Ctx { principal: .Agent { actor: name.clone(), acting_for: "mira", kind: "bot" }, ..owner(now_ms) } }
+
+/// The same calls on either store. Blood has no trait for the two.
+@derive(Show)
+priv enum Step { Do(str, str, temper_ir.Ctx), Put(Option<str>, str, temper_ir.Ctx), Drop(str, temper_ir.Ctx), Evolve(temper_ir.Ctx), May(temper_ir.AppChangeKind, temper_ir.Ctx) }
+
+/// What is done, and what comes of each step.
+priv fn past_steps() -> Vec<(Step, str)> {
+    let steps: Vec<(Step, str)> = []
+    for i in 0..7 { steps.push((.Do("d$i", "open", owner(1_000)), "ok")) }
+    // Five in the window, and not one more until the first has left it.
+    for i in 0..5i64 { steps.push((.Do("d$i", "approve", bot("a", 10_000 + i)), "ok")) }
+    steps.push((.Do("d5", "approve", bot("a", 11_000)), "PolicyDenied approve"))
+    steps.push((.Do("d5", "approve", bot("a", 10_000 + 5 * MINUTES)), "PolicyDenied approve"))
+    // Another agent has a count of its own.
+    steps.push((.Do("d6", "approve", bot("b", 11_000)), "ok"))
+    steps.push((.Do("d5", "approve", bot("a", 10_001 + 5 * MINUTES)), "ok"))
+
+    let later = 100 * MINUTES
+    steps.push((.Do("d0", "reopen", owner(later)), "ok"))
+    steps.push((.Do("d0", "freeze", owner(later)), "ok"))
+    steps.push((.Do("d0", "approve", bot("a", later)), "PolicyDenied approve"))
+    // Another deal is not frozen by it, and one is thawed in the very same moment.
+    steps.push((.Do("d1", "reopen", owner(later)), "ok"))
+    steps.push((.Do("d1", "approve", bot("a", later)), "ok"))
+    steps.push((.Do("d0", "thaw", owner(later)), "ok"))
+    steps.push((.Do("d0", "approve", bot("a", later)), "ok"))
+
+    // A person's word on this record, not long ago, and the last thing that was done to it.
+    steps.push((.Do("d2", "close", bot("a", later)), "PolicyDenied close"))
+    steps.push((.Do("d3", "agree", owner(later)), "ok"))
+    steps.push((.Do("d2", "close", bot("a", later)), "PolicyDenied close"))
+    steps.push((.Do("d3", "close", bot("a", later + 10 * MINUTES + 1)), "PolicyDenied close"))
+    steps.push((.Do("d3", "freeze", owner(later + 1)), "ok"))
+    steps.push((.Do("d3", "close", bot("a", later + 2)), "PolicyDenied close"))
+    steps.push((.Do("d3", "agree", owner(later + 3)), "ok"))
+    steps.push((.Do("d3", "close", bot("a", later + 4)), "ok"))
+
+    // A rule on the running automaton: an agent asks a person before each approval.
+    let rule = "forbid agent on Deal move [approve] unless temporal once(agree, same_record)"
+    steps.push((.Do("d2", "reopen", owner(later + 5)), "ok"))
+    steps.push((.Put(.Some("ask-first"), rule.clone(), person("joel", later + 5, [])), "PolicyDenied "))
+    steps.push((.Put(.Some("ask-first"), rule, owner(later + 5)), "ask-first by person:mira"))
+    steps.push((.Do("d2", "approve", bot("b", later + 6)), "PolicyDenied approve"))
+    steps.push((.Do("d2", "agree", owner(later + 7)), "ok"))
+    steps.push((.Do("d2", "approve", bot("b", later + 8)), "ok"))
+    // The agents it is about can't lift it, whatever else they may do, and its owner can.
+    steps.push((.Drop("ask-first", bot("b", later + 9)), "PolicyDenied ask-first"))
+    steps.push((.Put(.Some("ask-first"), "forbid agent on Deal move [approve] when temporal count(approve, within 1s) >= 9", bot("b", later + 9)), "PolicyDenied ask-first"))
+    steps.push((.Drop("ask-first", person("joel", later + 9, [])), "PolicyDenied "))
+    steps.push((.Do("d1", "reopen", owner(later + 9)), "ok"))
+    steps.push((.Do("d1", "approve", bot("b", later + 9)), "PolicyDenied approve"))
+    steps.push((.Drop("ask-first", owner(later + 10)), "ask-first by person:mira"))
+    steps.push((.Drop("ask-first", owner(later + 10)), "nothing"))
+    steps.push((.Do("d1", "approve", bot("b", later + 11)), "ok"))
+    // Only what a live rule can be.
+    steps.push((.Put(.None, "permit agent on Deal move [close] when temporal once(open)", owner(later)), "InputRefused statement"))
+    steps.push((.Put(.None, "forbid agent on Deal move [close]", owner(later)), "InputRefused statement"))
+    steps.push((.Put(.None, "forbid agent on Deal move [close] when temporal once(fly)", owner(later)), "InputRefused statement"))
+    steps.push((.Put(.None, "forbid agent on Deal move [", owner(later)), "InputRefused statement"))
+
+    // An agent's own new versions: three in ten minutes. Looking whether it may counts for nothing.
+    for i in 0..3i64 {
+        steps.push((.May(.AppDeploy, bot("a", later + i)), "ok"))
+        steps.push((.Evolve(bot("a", later + i)), "ok"))
+    }
+    steps.push((.May(.AppDeploy, bot("a", later + 5)), "denied"))
+    steps.push((.Evolve(bot("a", later + 5)), "denied"))
+    steps.push((.Evolve(owner(later + 5)), "ok"))
+    steps.push((.May(.AppDelete, bot("a", later + 5)), "ok"))
+    steps.push((.Evolve(bot("a", later + 10 * MINUTES + 1)), "ok"))
+    steps
+}
+
+priv fn trouble_word(why: StoreError) -> str { if why is .Refused(r) { "${std.text.show(r.code).replace("RefusalCode.", "")} ${r.names}" } else { std.text.show(why) } }
+
+priv fn rule_word(got: Result<Guardrail, StoreError>) -> str { match got { .Ok(g) => "${g.id} by ${g.asked_by}", .Err(why) => trouble_word(why) } }
+
+priv fn gone_word(got: Result<Option<Guardrail>, StoreError>) -> str {
+    match got { .Ok(.Some(g)) => "${g.id} by ${g.asked_by}", .Ok(.None) => "nothing", .Err(why) => trouble_word(why) }
+}
+
+priv fn may_word(got: Result<temper_policy.Decision, StoreError>) -> str { match got { .Ok(d) => if d.is_allowed() { "ok" } else { "denied" }, .Err(why) => std.text.show(why) } }
+
+priv fn in_file(mut s: SqliteAppStore, step: Step) -> str needs { std.sys.Fs } {
+    match step {
+        .Do(id, called, ctx) => outcome(try s.apply_move("Deal", id, called, [], ctx, .None)),
+        .Put(id, statement, ctx) => rule_word(try s.put_guardrail(id, statement, ctx)),
+        .Drop(id, ctx) => gone_word(try s.drop_guardrail(id, ctx)),
+        .Evolve(ctx) => may_word(try s.may_change([.AppPropose, .AppDeploy], ctx, true)),
+        .May(change, ctx) => may_word(try s.may_change([change], ctx)),
+    }
+}
+
+priv fn on_server(mut s: PgAppStore, step: Step) -> str needs { std.sys.Net, std.sys.Poll } {
+    match step {
+        .Do(id, called, ctx) => outcome(try s.apply_move("Deal", id, called, [], ctx, .None)),
+        .Put(id, statement, ctx) => rule_word(try s.put_guardrail(id, statement, ctx)),
+        .Drop(id, ctx) => gone_word(try s.drop_guardrail(id, ctx)),
+        .Evolve(ctx) => may_word(try s.may_change([.AppPropose, .AppDeploy], ctx, true)),
+        .May(change, ctx) => may_word(try s.may_change([change], ctx)),
+    }
+}
+
+/// How each step went, with its number.
+priv fn told_steps(said: Vec<str>) -> str { std.text.join(["$i ${said[i]}" for i in 0..said.len()], "\n") }
+
+test "a policy that looks back decides each move by the log, and a live rule from the next move on" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), deals())?
+        defer s.close()
+        let steps = past_steps()
+        for i in 0..steps.len() {
+            let before = contents(mut s)?
+            std.test.assert_eq("step $i, ${steps[i].0}", in_file(mut s, steps[i].0), steps[i].1)
+            // What is refused leaves nothing, its place in no count included.
+            if steps[i].1.starts_with("PolicyDenied") || steps[i].1 == "denied" { assert contents(mut s)? == before }
+        }
+        // A new version is in the log, in a chain of its own, and is no move of a record.
+        assert look(mut s, "SELECT seq, from_status, to_status, principal FROM __events WHERE record = '__app' ORDER BY seq")?[3] == "4|v1|v2|person:mira"
+        assert !s.moves_since(0)?.any({ h => h.move_name == temper_ir.EVOLVE })
+        let past = s.read_history("Deal", "d3", 9, owner(1))?
+        assert past.chain_valid
+    }
+}
+
+test "live rules stay through a new version and a new start, and one that can't be read stops everything" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let s = SqliteAppStore.open(dir.path(), deals())?
+            defer s.close()
+            let first = s.put_guardrail(.None, " forbid agent on Deal move [open] when temporal count(*, within 1h) >= 1 ", owner(5))?
+            assert first.id.len() == 32 && first.since_ms == 5 && first.statement.starts_with("forbid")
+            // The same rule sent again is there once, as it was.
+            assert s.put_guardrail(.None, "forbid agent on Deal move [open] when temporal count(*, within 1h) >= 1", owner(9))? == first
+            assert s.guardrails(owner(9))? == [first.clone()]
+            assert outcome(try s.guardrails(person("joel", 9, []))) == "PolicyDenied "
+            let next = deals("deals", 2)
+            next.summary = "The next one."
+            s.evolve(next)?
+            assert s.guardrails(owner(9))? == [first]
+        }
+        let next = deals("deals", 2)
+        next.summary = "The next one."
+        let s = SqliteAppStore.open(dir.path(), next)?
+        defer s.close()
+        assert outcome(try s.apply_move("Deal", "d1", "open", [], bot("a", 10), .None)) == "ok"
+        assert outcome(try s.apply_move("Deal", "d2", "open", [], bot("a", 11), .None)) == "PolicyDenied open"
+        let _ = s.db.exec("UPDATE __meta SET value = replace(value, 'forbid', 'forgive') WHERE key = 'rules'")?
+        assert outcome(try s.apply_move("Deal", "d3", "open", [], owner(12), .None)).starts_with("StoreError.Corrupt")
+    }
+}
+
+test "a database from before events had a place gets one, and its old events count" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let s = SqliteAppStore.open(dir.path(), deals())?
+            defer s.close()
+            for i in 0..6 { let _ = s.apply_move("Deal", "d$i", "open", [], owner(1), .None)? }
+            for i in 0..5 { let _ = s.apply_move("Deal", "d$i", "approve", [], bot("a", 2), .None)? }
+            let _ = s.db.exec("DROP INDEX \"__events.move_name\"")?
+            let _ = s.db.exec("UPDATE __meta SET value = '2' WHERE key = 'own'")?
+        }
+        let s = SqliteAppStore.open(dir.path(), deals())?
+        defer s.close()
+        assert look(mut s, "SELECT COUNT(*) FROM sqlite_master WHERE name = '__events.move_name'")? == ["1"]
+        assert outcome(try s.apply_move("Deal", "d5", "approve", [], bot("a", 3), .None)) == "PolicyDenied approve"
+    }
+}
+
+priv fn arena(name: str) -> temper_ir.AppIr needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    parsed(source("pkg/parse/testdata/arena.qnt")?.replace("module arena", "module $name"))
+}
+
+test "a rule counts for what a move sets off, and for the timers of an automaton" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = arena("arena")?
+        let s = SqliteAppStore.open(dir.path(), app)?
+        defer s.close()
+        let me = person("mira", 1_000, [])
+        let _ = s.apply_move("Match", "m1", "open", [words_in("name", "m"), input("hall", .VId("h"))], me, .None)?
+        let heard = look(mut s, "SELECT move_name FROM __events WHERE record = 'Hall'")?[0].clone()
+        // The hall may hear of 2 in an hour. Nothing in the automaton says who may put rules on it, so this one is put there by hand.
+        let rule = Guardrail { id: "r", statement: "forbid person on Hall move [$heard] when temporal count(Hall.$heard, same_caller, within 1h) >= 2", asked_by: "", since_ms: 0 }
+        let _ = s.db.exec("INSERT INTO __meta VALUES ('rules', '${std.json.encode([rule].to_vec()).replace("'", "''")}')")?
+        let second = s.apply_move("Match", "m2", "open", [words_in("name", "m"), input("hall", .VId("h"))], me, .None)?
+        assert second.notes.is_empty()
+        let third = s.apply_move("Match", "m3", "open", [words_in("name", "m"), input("hall", .VId("h"))], me, .None)?
+        assert third.notes.len() == 1 && third.notes[0].contains("ExplicitForbid")
+        assert look(mut s, "SELECT COUNT(*) FROM __events WHERE record = 'Hall'")? == ["2"]
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(source("fixtures/watchloop.qnt")?))?
+        defer s.close()
+        let _ = s.apply_move("Probe", "p1", "create", create_probe(), owner(1_000), .None)?
+        let _ = s.put_guardrail(.None, "forbid role(\"owner\") on Probe move [tick_check] when temporal once(create, same_record)", owner(1_000))?
+        assert came(s.fire_timer(s.agenda(1)?.timers[0], 6_000)?).contains("ExplicitForbid")
+    }
+}
+
+test "in Postgres a move that looks back takes its turn before anything else, and any other waits for none" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let config = config_of(door)?
+        let steps = past_steps()
+        let file = "${dir.path()}/server.db"
+        let (said, log) = scope {
+            let server = fork { be_postgres(door, file, [], 1) }
+            let got = try {
+                let s = dial(config, deals())?
+                defer s.close()
+                [on_server(mut s, step) for (step, _) in steps]
+            }
+            (got, std.tasks.Task.join_ok(move server))
+        }
+        assert std.text.join([line.clone() for line in log if line.starts_with("refused")], "\n") == ""
+        std.test.assert_eq("the story", told_steps(said?), told_steps([want.clone() for (_, want) in steps]))
+
+        let sql = only_sql(log)
+        let turn = "SELECT \"value\" FROM \"app_deals\".\"__meta\" WHERE \"key\" = 'app' FOR UPDATE"
+        for i in 0..sql.len() {
+            if sql[i] == turn { assert sql[i - 1] == "BEGIN" || sql[i - 1].contains("'rules'") || sql[i - 1].contains("\"Deal\"") }
+            // Whatever is read from the log for a policy is read in turn.
+            if sql[i].starts_with("SELECT \"place\"") {
+                let start = i
+                while sql[start] != "BEGIN" { start -= 1 }
+                assert sql.slice(start, i).contains(turn)
+            }
+        }
+        // The first is an owner opening a deal, which no clause is about.
+        let opened = sql.find_index({ q => q.starts_with("INSERT INTO \"app_deals\".\"Deal\"") }) ?? 0
+        assert !sql.slice(0, opened).contains(turn)
+    }
+}
+
+test "a real Postgres decides by the past as SQLite does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        clear(config, "deals_story")?
+        let steps = past_steps()
+        {
+            let s = dial(config, deals("deals_story"))?
+            defer s.close()
+            std.test.assert_eq("the story", told_steps([on_server(mut s, step) for (step, _) in steps]), told_steps([want.clone() for (_, want) in steps]))
+        }
+        clear(config, "deals_story")?
+        {
+            // A log from before there was a place in it gets one for each event that is there.
+            let s = dial(config, deals("deals_story"))?
+            defer s.close()
+            for i in 0..6 { let _ = s.apply_move("Deal", "d$i", "open", [], owner(1), .None)? }
+            for i in 0..5 { let _ = s.apply_move("Deal", "d$i", "approve", [], bot("a", 2), .None)? }
+            let _ = ask_server(mut s.conn, bare("ALTER TABLE \"app_deals_story\".\"__events\" DROP COLUMN \"place\""))?
+            let _ = ask_server(mut s.conn, bare("UPDATE \"app_deals_story\".\"__meta\" SET \"value\" = '2' WHERE \"key\" = 'own'"))?
+        }
+        let s = dial(config, deals("deals_story"))?
+        defer s.close()
+        assert outcome(try s.apply_move("Deal", "d5", "approve", [], bot("a", 3), .None)) == "PolicyDenied approve"
+        clear(config, "deals_story")?
+    }
+}
+
+/// From one connection of its own, try to approve `turns` deals as the same agent, each at once. It gives how
+/// many it could.
+priv fn approve_many_there(config: pg.Config, app: temper_ir.AppIr, from: u64, turns: u64) -> u64 needs { Dial } {
+    let done: u64 = 0
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        for i in from..from + turns { if (try s.apply_move("Deal", "d$i", "approve", [], bot("a", 1_000), .None)) is .Ok(_) { done += 1 } }
+    }
+    done
+}
+
+/// The same with new versions.
+priv fn evolve_many_there(config: pg.Config, app: temper_ir.AppIr, turns: u64) -> u64 needs { Dial } {
+    let done: u64 = 0
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        for _ in 0..turns { if (try s.may_change([.AppDeploy], bot("a", 1_000), true)) is .Ok(d) && d.is_allowed() { done += 1 } }
+    }
+    done
+}
+
+test "agents that race on a real Postgres never get past a cap" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        let app = deals("deals_race")
+        for _ in 0..5 {
+            clear(config, "deals_race")?
+            let s = dial(config, app)?
+            defer s.close()
+            for i in 0..40 { let _ = s.apply_move("Deal", "d$i", "open", [], owner(1), .None)? }
+            // Every one of them is on another deal, so no record's lock keeps them apart.
+            let done = scope {
+                let a = fork { approve_many_there(config, app, 0, 10) }
+                let b = fork { approve_many_there(config, app, 10, 10) }
+                let c = fork { approve_many_there(config, app, 20, 10) }
+                let d = fork { approve_many_there(config, app, 30, 10) }
+                [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)]
+            }
+            assert done[0] + done[1] + done[2] + done[3] == 5
+            let counted = ask_server(mut s.conn, bare("SELECT COUNT(*) FROM \"app_deals_race\".\"__events\" WHERE \"move_name\" = 'approve'"))?
+            assert cell_int(counted[0], 0)? == 5
+            let versions = scope {
+                let a = fork { evolve_many_there(config, app, 5) }
+                let b = fork { evolve_many_there(config, app, 5) }
+                let c = fork { evolve_many_there(config, app, 5) }
+                std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c)
+            }
+            assert versions == 3
+        }
+        clear(config, "deals_race")?
+    }
+}
+
+/// Open `turns` matches of one's own, whose hall hears of each.
+priv fn open_mine_there(config: pg.Config, app: temper_ir.AppIr, who: str, turns: u64) -> u64 needs { Dial } {
+    let done: u64 = 0
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        for i in 0..turns { if (try s.apply_move("Match", "$who-$i", "open", [words_in("name", "m"), input("hall", .VId("h$i"))], person(who, 1_000, []), .None)) is .Ok(_) { done += 1 } }
+    }
+    done
+}
+
+test "a live rule on a real Postgres holds for the messages of moves that race, and loses none of the moves" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        let app = arena("arena_rule")?
+        clear(config, "arena_rule")?
+        let s = dial(config, app)?
+        defer s.close()
+        let _ = s.apply_move("Match", "m", "open", [words_in("name", "m"), input("hall", .VId("first"))], person("mira", 1, []), .None)?
+        let heard = cell_text(ask_server(mut s.conn, bare("SELECT \"move_name\" FROM \"app_arena_rule\".\"__events\" WHERE \"record\" = 'Hall'"))?[0], 0)?
+        let rule = Guardrail { id: "r", statement: "forbid person on Hall move [$heard] when temporal count(Hall.$heard, within 1h) >= 7", asked_by: "", since_ms: 0 }
+        let _ = ask_server(mut s.conn, bare("INSERT INTO \"app_arena_rule\".\"__meta\" VALUES ('rules', '${std.json.encode([rule].to_vec()).replace("'", "''")}')"))?
+        let done = scope {
+            let a = fork { open_mine_there(config, app, "mira", 12) }
+            let b = fork { open_mine_there(config, app, "joel", 12) }
+            let c = fork { open_mine_there(config, app, "ines", 12) }
+            [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]
+        }
+        assert done == [12, 12, 12]
+        let counted = ask_server(mut s.conn, bare("SELECT COUNT(*) FROM \"app_arena_rule\".\"__events\" WHERE \"record\" = 'Hall'"))?
+        assert cell_int(counted[0], 0)? == 7
+        clear(config, "arena_rule")?
+    }
+}

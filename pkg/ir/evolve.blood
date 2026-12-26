@@ -562,6 +562,44 @@ priv fn statement_digest(s: PolicyStmt) -> str {
         .Always => put_str(mut c, "always"),
         .WhenHolds(name) => { put_str(mut c, "when_holds"); put_str(mut c, name) },
     }
+    // A statement without either has the digest it had before there were any.
+    if s.when_temporal is .Some(t) { put_str(mut c, "when_temporal"); put_str(mut c, temporal_digest(t)) }
+    if s.unless_temporal is .Some(t) { put_str(mut c, "unless_temporal"); put_str(mut c, temporal_digest(t)) }
+    finish(c)
+}
+
+priv fn temporal_digest(t: TemporalClause) -> str {
+    let c = canon("temporal")
+    match t {
+        .Once { record, move_name, same_record, same_caller, within_ms } => {
+            put_str(mut c, "once")
+            put_opt_str(mut c, record)
+            put_str(mut c, move_name)
+            put_bool(mut c, same_record)
+            put_bool(mut c, same_caller)
+            put_opt_str(mut c, if within_ms is .Some(ms) { .Some("$ms") } else { .None })
+        },
+        .Since { trigger_move, reset_move, same_record, same_caller, within_ms } => {
+            put_str(mut c, "since")
+            put_str(mut c, trigger_move)
+            put_str(mut c, reset_move)
+            put_bool(mut c, same_record)
+            put_bool(mut c, same_caller)
+            put_opt_str(mut c, if within_ms is .Some(ms) { .Some("$ms") } else { .None })
+        },
+        .Previous { move_name, same_record } => { put_str(mut c, "previous"); put_str(mut c, move_name); put_bool(mut c, same_record) },
+        .CountAtLeast { record, move_name, same_caller, within_ms, limit } => {
+            put_str(mut c, "count_at_least")
+            put_opt_str(mut c, record)
+            put_opt_str(mut c, move_name)
+            put_bool(mut c, same_caller)
+            put_i64(mut c, within_ms)
+            put_i64(mut c, limit)
+        },
+        .Not(a) => { put_str(mut c, "not"); put_str(mut c, temporal_digest(a)) },
+        .And(a, b) => { put_str(mut c, "and"); put_str(mut c, temporal_digest(a)); put_str(mut c, temporal_digest(b)) },
+        .Or(a, b) => { put_str(mut c, "or"); put_str(mut c, temporal_digest(a)); put_str(mut c, temporal_digest(b)) },
+    }
     finish(c)
 }
 

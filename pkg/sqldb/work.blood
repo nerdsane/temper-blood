@@ -128,7 +128,7 @@ priv fn run_moves<E>(here: Here, since_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlPa
     let w = Writer { dialect: here.dialect }
     w.push("SELECT $HAPPENED_COLUMNS FROM ${here.table("__events")} WHERE \"now_ms\" >= ")
     w.bind(.Int(since_ms))
-    w.push(" ORDER BY \"now_ms\" ASC, \"record\" ASC, \"record_id\" ASC, \"seq\" ASC")
+    w.push(" AND \"record\" <> '$APP_RECORD' ORDER BY \"now_ms\" ASC, \"record\" ASC, \"record_id\" ASC, \"seq\" ASC")
     let out: Vec<Happened> = []
     for c in ask(w.done())? { out.push(read_happened(here, c)?) }
     out
@@ -168,7 +168,8 @@ fn Here.going_on(here: Here, caller: SqlParam, now_ms: i64, cause: temper_ir.Cau
 priv fn run_timer<E>(here: Here, t: Timer, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Worked> fails { StoreError, E } {
     let rec = here.record(t.record)?
     let stored = read_first(rec, ask(here.load(rec, t.id, true))?)?
-    here.check_version(ask(here.version())?)?
+    let standing = ask(here.version())?
+    here.check_version(standing)?
     let w = here.about("SELECT \"fires\", \"inputs\", \"caller\" FROM ${here.table("__timers")}", t.record, t.id)
     w.push(" AND \"name\" = ")
     w.bind(.Text(t.key.clone()))
@@ -191,7 +192,7 @@ priv fn run_timer<E>(here: Here, t: Timer, now_ms: i64, ask: |SqlQuery| -> Vec<V
         record: t.record.clone(), id: t.id.clone(), moves: [(fires, stored_inputs(rec, fires, cell_text(rows[0], 1)?))],
         ctx: here.going_on(rows[0][2], now_ms, .ByTimer, t.id)?, timer_taken: true,
     }
-    let ran = run_all<E>(here, work, move stored, { q => ask(q)? })?
+    let ran = run_all<E>(here, live_statements(standing)?, false, work, move stored, { q => ask(q)? })?
     .Some(work.worked(ran))
 }
 
@@ -258,7 +259,8 @@ priv fn read_paths(text: str) -> Option<temper_ir.EffectPaths> {
 priv fn run_effect<E>(here: Here, e: Effect, moves: Option<Vec<(str, Vec<temper_ir.FieldVal>)>>, now_ms: i64, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Worked> fails { StoreError, E } {
     let rec = here.record(e.record)?
     let stored = read_first(rec, ask(here.load(rec, e.id, true))?)?
-    here.check_version(ask(here.version())?)?
+    let standing = ask(here.version())?
+    here.check_version(standing)?
     let find = Writer { dialect: here.dialect }
     find.push("SELECT \"caller\", \"state\" FROM ${here.table("__outbox")}")
     let rows = ask(here.this_effect(move find, e))?
@@ -287,6 +289,6 @@ priv fn run_effect<E>(here: Here, e: Effect, moves: Option<Vec<(str, Vec<temper_
         })
         stored = read_first(to, ask(here.load(to, e.target_id, true))?)?
     }
-    let ran = run_all<E>(here, work, move stored, { q => ask(q)? })?
+    let ran = run_all<E>(here, live_statements(standing)?, false, work, move stored, { q => ask(q)? })?
     .Some(work.worked(ran))
 }

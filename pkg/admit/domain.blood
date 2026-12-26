@@ -11,6 +11,10 @@ priv const NOW_MS: i64 = 1000
 /// Going over it never refuses an automaton: the proof then says it isn't exhaustive.
 priv const INPUTS_PER_MOVE: u64 = 32
 
+/// The longest text a walk makes up to get past a guard on its length. Every state keeps its texts, so
+/// 4,096 states with one of these are 16 MB.
+priv const LONGEST_TEXT: i64 = 4096
+
 /// What some expressions read, and the values they compare with.
 priv struct Reads {
     priv seen: Set<temper_ir.ExprId>,
@@ -208,8 +212,8 @@ priv fn plan_moves(app: temper_ir.AppIr, rec: temper_ir.RecordIr, real: Option<R
     add_spans(app.exprs, rec, rules, mut spans)
     for r in reads { add_spans(app.exprs, rec, r, mut spans) }
     let literals: Vec<temper_ir.Value> = []
-    add_literals(app.exprs, rules, spans, mut literals)
-    for r in reads { add_literals(app.exprs, r, spans, mut literals) }
+    add_literals(app.exprs, rec, rules, spans, mut literals)
+    for r in reads { add_literals(app.exprs, rec, r, spans, mut literals) }
     let clocks: Vec<i64> = [NOW_MS, 2 * NOW_MS]
     for at in spans.items_view() {
         if app.exprs.node(at) is .Lit(.VInt(n)) && n > 0 && !clocks.contains(NOW_MS.saturating_add(n)) {
@@ -243,9 +247,38 @@ priv fn reads_of_record(app: temper_ir.AppIr, rec: temper_ir.RecordIr, wanted: S
 
 /// Adds the values `reads` names. A length of time only moves the clock on, so it is left out.
 priv fn add_literals(
-    pool: temper_ir.ExprPool, reads: Reads, spans: Set<temper_ir.ExprId>, mut literals: Vec<temper_ir.Value>,
+    pool: temper_ir.ExprPool, rec: temper_ir.RecordIr, reads: Reads, spans: Set<temper_ir.ExprId>, mut literals: Vec<temper_ir.Value>,
 ) {
     for at in reads.literals { if pool.node(at) is .Lit(v) && !spans.contains(at) { add_value(mut literals, v.clone()) } }
+    let parts = [at for at in reads.seen.items_view()]
+    parts.sort_by { a, b => a.index().cmp(b.index()) }
+    for at in parts {
+        if long_enough(pool, rec, at) is .Some(n) && n > 1 && n <= LONGEST_TEXT { add_value(mut literals, .VStr("a".repeat(n.to_u64()))) }
+    }
+}
+
+/// Where `id` compares the length of a text with a number, the least length on the far side of it from an empty
+/// text: 3 for `length(name) >= 3` and for `length(name) < 3`, and 4 for `length(name) <= 3`.
+priv fn long_enough(pool: temper_ir.ExprPool, rec: temper_ir.RecordIr, id: temper_ir.ExprId) -> Option<i64> {
+    let .Binary { op, left, right } = pool.node(id) else { return .None }
+    let of_left = if pool.node(left) is .CollLen(of) { is_text(pool, rec, of) } else { false }
+    let of_right = if pool.node(right) is .CollLen(of) { is_text(pool, rec, of) } else { false }
+    if of_left == of_right { return .None }
+    let .Lit(.VInt(n)) = pool.node(if of_left { right } else { left }) else { return .None }
+    match op {
+        .Eq | .Ne => .Some(n),
+        .Ge | .Lt => if of_left { .Some(n) } else { .Some(n.saturating_add(1)) },
+        .Gt | .Le => if of_left { .Some(n.saturating_add(1)) } else { .Some(n) },
+        _ => .None,
+    }
+}
+
+/// Whether `id` reads a text of the record's or of one of its moves' inputs.
+priv fn is_text(pool: temper_ir.ExprPool, rec: temper_ir.RecordIr, id: temper_ir.ExprId) -> bool {
+    let reads = no_reads()
+    add_reads(pool, id, mut reads)
+    rec.fields.any({ f => reads.fields.contains(f.name) && f.ty is .TStr | .TOpt(.TStr) })
+        || rec.moves.any({ m => m.inputs.any({ d => reads.inputs.contains(d.name) && d.ty is .TStr | .TOpt(.TStr) }) })
 }
 
 /// The rules about `rec`: its own, then the automaton's.

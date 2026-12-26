@@ -38,7 +38,7 @@ pub struct Counterexample {
 }
 
 /// A rule nothing broke. An invariant is checked on states and a step rule on transitions, so the
-/// other count is 0.
+/// other count is 0. With both at 0 the rule was never checked, and `exhaustive` is false.
 @derive(Eq, Hash, Show)
 pub struct RuleVerdict {
     pub name: str,
@@ -49,9 +49,12 @@ pub struct RuleVerdict {
     pub exhaustive: bool,
 }
 
+pub fn RuleVerdict.is_checked(r: RuleVerdict) -> bool { r.checked_states + r.checked_transitions > 0 }
+
 /// What the walk over one record type saw. `exhaustive` means it visited every state that the
 /// callers, times and input values it tried can lead to. They are samples picked from the automaton's
-/// own conditions, so it isn't a claim about every number or text there is.
+/// own conditions, so it isn't a claim about every number or text there is. It is false where no run
+/// opened a record, since nothing was checked then.
 @derive(Eq, Hash, Show)
 pub struct RecordProof {
     pub record_name: str,
@@ -66,6 +69,9 @@ pub struct RecordProof {
     pub unreachable_moves: Vec<str>,
     pub rules: Vec<RuleVerdict>,
 }
+
+/// Whether no run that was tried opened a record of this type.
+pub fn RecordProof.unreached(p: RecordProof) -> bool { p.states_explored == 0 }
 
 /// An automaton that may be deployed, and what was checked. `advisories` refuse nothing: they name what
 /// no run reached and where a walk stopped early.

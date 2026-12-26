@@ -1,0 +1,188 @@
+/// What was done before, for a policy that asks about it, and the rules that are put on an automaton while it runs.
+///
+/// A policy says which moves it has to know of, and they are read from the log in the transaction of the move
+/// it decides. In Postgres two such moves could each miss the other, so the ones that look back wait for each
+/// other: a cap holds however many servers there are. A move that asks nothing about the past waits for none.
+namespace temper_sqldb
+
+/// The log has the automaton's own versions under this name, beside the moves of its records. No record type can
+/// have it.
+priv const APP_RECORD: str = "__app"
+
+/// A rule that somebody put on the automaton while it runs. It stays through new versions, until it is taken off.
+@derive(Eq, Show, std.Json)
+pub struct Guardrail {
+    pub id: str,
+    /// The statement, as a Blood spec writes one.
+    pub statement: str,
+    /// Who put it there, as the log names a caller.
+    pub asked_by: str,
+    pub since_ms: i64,
+}
+
+// ---- Looking back
+
+/// What puts moves of one automaton one after the other in Postgres. SQLite has one writer anyway.
+fn Here.turn(here: Here) -> SqlQuery { bare("SELECT \"value\" FROM ${here.table("__meta")} WHERE \"key\" = 'app' FOR UPDATE") }
+
+/// The moves that `q` asks for. In SQLite a row's own number is its place among all, and nothing leaves the log.
+fn Here.past(here: Here, q: temper_policy.PastQuery) -> SqlQuery {
+    let place = if here.dialect is .Sqlite { "rowid" } else { "\"place\"" }
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT $place, \"record\", \"record_id\", \"move_name\", \"principal\", \"now_ms\" FROM ${here.table("__events")}")
+    let joint: str = " WHERE "
+    for (name, wanted) in [("move_name", q.move_name.clone()), ("record", q.record.clone()), ("record_id", q.record_id.clone()), ("principal", q.caller_id.clone())] {
+        let .Some(text) = wanted else { continue }
+        w.push("$joint\"$name\" = ")
+        w.bind(.Text(text.clone()))
+        joint = " AND "
+    }
+    if q.since_ms is .Some(from) {
+        w.push("$joint\"now_ms\" >= ")
+        w.bind(.Int(from))
+    }
+    if q.newest { w.push(" ORDER BY $place DESC") }
+    w.push(" LIMIT ")
+    w.bind(limit(q.top))
+    w.done()
+}
+
+/// The moves that all of `asked` ask for, each once. `in_turn` is whether this transaction has its turn, and it has
+/// if there was anything to look up.
+priv fn look_back<E>(here: Here, asked: Vec<temper_policy.PastQuery>, mut in_turn: bool, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<temper_policy.HistoryFact> fails { StoreError, E } {
+    let out: Vec<temper_policy.HistoryFact> = []
+    if asked.is_empty() { return out }
+    if here.dialect is .Postgres && !in_turn { let _ = ask(here.turn())? }
+    in_turn = true
+    for i in 0..asked.len() {
+        if asked.slice(0, i).contains(asked[i]) { continue }
+        for c in ask(here.past(asked[i]))? {
+            let fact = temper_policy.HistoryFact {
+                seq: cell_int(c, 0)?.to_u64(), record: cell_text(c, 1)?, record_id: cell_text(c, 2)?, move_name: cell_text(c, 3)?, caller_id: cell_text(c, 4)?, at_ms: cell_int(c, 5)?,
+            }
+            if !out.any({ f => f.seq == fact.seq }) { out.push(fact) }
+        }
+    }
+    out
+}
+
+/// What the policy has to know of the past to decide a move, for its caller and for whoever else it may be made as.
+fn Here.move_needs(here: Here, live: Vec<temper_ir.PolicyStmt>, rec: temper_ir.RecordIr, called: str, ctx: temper_ir.Ctx) -> Vec<temper_policy.PastQuery> {
+    let .Some(mv) = rec.find_wire_move(called) else { return [] }
+    let asked = temper_policy.move_needs(here.app, live, rec.name, mv.name, ctx)
+    if is_on_its_account(ctx) { asked.append_move(temper_policy.move_needs(here.app, live, rec.name, mv.name, app_ctx(here.app, ctx.now_ms, ctx.cause, ctx.own_id))) }
+    asked
+}
+
+// ---- Changes of the automaton itself
+
+/// Whether `ctx` may make all of these changes now, by the automaton's policy and its live rules.
+///
+/// With `evolves` a new version is about to stand in place of this one, and if it may, that goes into the log in
+/// the same transaction. Whoever asks next finds it there, so a cap on new versions holds for them too. It counts
+/// even if the version then loses to another one.
+priv fn run_change<E>(here: Here, changes: Vec<temper_ir.AppChangeKind>, ctx: temper_ir.Ctx, evolves: bool, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> temper_policy.Decision fails { StoreError, E } {
+    let rows = ask(here.version())?
+    here.check_version(rows)?
+    let live = live_statements(rows)?
+    let in_turn = false
+    for change in changes {
+        let past = look_back<E>(here, temper_policy.change_needs(here.app, live, change, ctx), mut in_turn, { q => ask(q)? })?
+        let decided = temper_policy.decide_app_change_with_history(here.app, live, change, ctx, past)
+        if !decided.is_allowed() { return decided }
+    }
+    if evolves {
+        let last = here.about("SELECT \"seq\", \"event_hash\" FROM ${here.table("__events")}", APP_RECORD, here.app.name)
+        last.push(" ORDER BY \"seq\" DESC LIMIT 1")
+        let found = ask(last.done())?
+        let seq: u64 = if found.is_empty() { 1 } else { cell_int(found[0], 0)?.to_u64() + 1 }
+        let head: str = if found.is_empty() { "" } else { cell_text(found[0], 1)? }
+        let next = temper_ir.Row.new("v${here.app.version + 1}")
+        let entry = temper_step.event_entry(here.app.name, seq, head, APP_RECORD, here.app.name, .Some("v${here.app.version}"), temper_ir.EVOLVE, ctx, next)
+        let _ = ask(here.write_event(entry, next, ctx))?
+    }
+    .Allow
+}
+
+// ---- Rules put on while it runs
+
+/// The live rules among the rows that `Here.version` asked for.
+priv fn guardrails_in(rows: Vec<Vec<SqlParam>>) -> Vec<Guardrail> fails { StoreError } {
+    for row in rows {
+        if cell_text(row, 0)? != "rules" { continue }
+        let text = cell_text(row, 1)?
+        return std.json.decode<Vec<Guardrail>>(text) catch { std.json.Bad { .. } => fail StoreError.Corrupt { what: "the live rules" } }
+    }
+    []
+}
+
+/// The live rules as statements. One that can't be read stops everything, or it would stop nothing.
+priv fn live_statements(rows: Vec<Vec<SqlParam>>) -> Vec<temper_ir.PolicyStmt> fails { StoreError } {
+    let out: Vec<temper_ir.PolicyStmt> = []
+    for g in guardrails_in(rows)? { out.push(statement_of(g)?) }
+    out
+}
+
+priv fn statement_of(g: Guardrail) -> temper_ir.PolicyStmt fails { StoreError } {
+    match temper_parse.parse_statement(g.statement) { .Ok(s) => s.clone(), .Err(_) => fail .Corrupt { what: "the live rule ${g.id}" } }
+}
+
+/// Go on only if `ctx` may put rules on the automaton or take them off: who may deploy it may, and who may set its
+/// standing policy. The automaton's own policy says so and no live rule does, so a rule can't keep its operator
+/// from taking it off again. It gives the rules there are, which nobody else then changes meanwhile.
+priv fn run_manage<E>(here: Here, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Guardrail> fails { StoreError, E } {
+    if here.dialect is .Postgres { let _ = ask(here.turn())? }
+    let in_turn = true
+    let rows = ask(here.version())?
+    here.check_version(rows)?
+    let decided: Option<temper_policy.Decision> = .None
+    for change in [temper_ir.AppChangeKind.AppDeploy, temper_ir.AppChangeKind.AppSetStandingPolicy] {
+        let past = look_back<E>(here, temper_policy.change_needs(here.app, [], change, ctx), mut in_turn, { q => ask(q)? })?
+        let one = temper_policy.decide_app_change_with_history(here.app, [], change, ctx, past)
+        decided = .Some(if decided is .Some(before) { before.or(one) } else { one })
+    }
+    if decided is .Some(.Deny { reason }) { fail StoreError.Refused(refusal(.PolicyDenied, reason, "")) }
+    guardrails_in(rows)?
+}
+
+fn Here.write_rules(here: Here, rules: Vec<Guardrail>) -> SqlQuery {
+    let w = here.insert("__meta", "key value", [.Text("rules"), .Text(std.json.encode(rules))])
+    w.push(" ON CONFLICT (\"key\") DO UPDATE SET \"value\" = excluded.\"value\"")
+    w.done()
+}
+
+/// An agent that a rule is about may not lift it, whatever else it may do.
+priv fn check_lift(g: Guardrail, ctx: temper_ir.Ctx) fails { StoreError } {
+    if ctx.principal is .Agent { .. } && temper_policy.who_matches(statement_of(g)?.who, ctx) { fail .Refused(refusal(.PolicyDenied, "an agent can't change or take off a rule that it is under", g.id)) }
+}
+
+/// Put a rule on, or in place of the one with its id. Without an `id` it gets one from its statement, so the same
+/// rule sent twice is there once.
+priv fn run_put_guardrail<E>(here: Here, id: Option<str>, statement: str, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Guardrail fails { StoreError, E } {
+    let rules = run_manage<E>(here, ctx, { q => ask(q)? })?
+    let read = match temper_parse.parse_statement(statement) { .Ok(s) => s.clone(), .Err(why) => fail StoreError.Refused(refusal(.InputRefused, "line ${why.line}, column ${why.col}: ${why.message}", "statement")) }
+    let issues = temper_policy.check_guardrail(here.app, read)
+    if !issues.is_empty() { fail StoreError.Refused(refusal(.InputRefused, std.text.join(["${i.code}: ${i.message}" for i in issues], " "), "statement")) }
+    let name: str = if id is .Some(given) { given.clone() } else { file_digest(std.slice.to_vec(std.bytes.of_str(statement.trim()).view_of()))[0..32].clone() }
+    let made = Guardrail { id: name, statement: statement.trim().clone(), asked_by: temper_policy.caller_id(ctx.principal), since_ms: ctx.now_ms }
+    if rules.find_index({ g => g.id == made.id }) is .Some(i) {
+        if rules[i].statement == made.statement { return rules[i].clone() }
+        check_lift(rules[i], ctx)?
+        rules[i] = made.clone()
+    } else {
+        rules.push(made.clone())
+    }
+    let _ = ask(here.write_rules(rules))?
+    made
+}
+
+/// Take a rule off. `.None` if there is none of this id.
+priv fn run_drop_guardrail<E>(here: Here, id: str, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Option<Guardrail> fails { StoreError, E } {
+    let rules = run_manage<E>(here, ctx, { q => ask(q)? })?
+    let .Some(i) = rules.find_index({ g => g.id == id }) else { return .None }
+    let gone = rules[i].clone()
+    check_lift(gone, ctx)?
+    rules.retain { g => g.id != id }
+    let _ = ask(here.write_rules(rules))?
+    .Some(gone)
+}

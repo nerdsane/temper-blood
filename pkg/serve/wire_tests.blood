@@ -87,6 +87,7 @@ priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std
         .Admit { source, modules, tenant } => e.admit(source, modules, tenant),
         .Evolve { app, base, source, caller, modules } => e.evolve(app, base, source, caller, modules),
         .Webhooks { app, caller, work } => e.webhooks(app, caller, work),
+        .Guardrails { app, caller, work } => e.guardrails(app, caller, work),
         .PutSurface { app, caller, content_type, body } => e.put_surface(app, body, content_type, caller),
         .Status => e.status(),
         .Sheet { app, lines } => e.sheet(app, lines),

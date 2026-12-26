@@ -79,20 +79,32 @@ priv fn has_name(names: [str], name: str) -> bool {
 
 /// The one rule every decision goes by: a `Forbid` that applies wins, then a `Permit` that
 /// applies, and with neither the answer is no. `covers` says whether a statement is about the request.
+///
+/// `live` are statements put on the automaton while it runs, which count as its own do. `past` is what was done
+/// before, or `.None` where nobody looked: a `Permit` that asks about it then permits nothing, and a `Forbid`
+/// that does forbids.
 priv fn decide(
     app: temper_ir.AppIr,
     ctx: temper_ir.Ctx,
     holding: [str],
     covers: temper_ir.What -> bool,
+    record_name: str = "",
+    live: Vec<temper_ir.PolicyStmt> = [],
+    past: Option<Vec<HistoryFact>> = .None,
 ) -> Decision {
     let permitted = false
-    for s in app.statements {
+    for i in 0..app.statements.len() + live.len() {
+        let s = if i < app.statements.len() { app.statements[i] } else { live[i - app.statements.len()] }
         if !covers(s.what) || !who_matches(s.who, ctx) { continue }
         let holds = match s.when {
             .Always => true,
             .WhenHolds(name) => has_name(holding, name),
         }
         if !holds { continue }
+        if s.looks_back() {
+            let counts = if past is .Some(facts) { counts_after(s, facts, ctx, record_name) } else { s.decide is .Forbid }
+            if !counts { continue }
+        }
         match s.decide {
             .Forbid => return forbidden(),
             .Permit => if who_permits(s.who, ctx) { permitted = true },
@@ -109,10 +121,25 @@ pub fn decide_move(
     ctx: temper_ir.Ctx,
     holding_predicates: [str],
 ) -> Decision {
-    decide(app, ctx, holding_predicates) { what => match what {
-        .MovesOf { record, moves } => record == record_name && moves.contains(move_name),
-        _ => false,
-    } }
+    decide(app, ctx, holding_predicates, { what => is_move(what, record_name, move_name) })
+}
+
+/// `decide_move` for a caller whose past was looked up: `past` has what `move_needs` asks for. `live` are the
+/// statements put on the automaton while it runs.
+pub fn decide_move_with_history(
+    app: temper_ir.AppIr,
+    live: Vec<temper_ir.PolicyStmt>,
+    record_name: str,
+    move_name: str,
+    ctx: temper_ir.Ctx,
+    holding_predicates: [str],
+    past: Vec<HistoryFact>,
+) -> Decision {
+    decide(app, ctx, holding_predicates, { what => is_move(what, record_name, move_name) }, record_name, live, .Some(past.clone()))
+}
+
+priv fn is_move(what: temper_ir.What, record_name: str, move_name: str) -> bool {
+    match what { .MovesOf { record, moves } => record == record_name && moves.contains(move_name), _ => false }
 }
 
 /// Whether the caller may read this field, the status field included. A field the record doesn't
@@ -160,11 +187,18 @@ pub fn allowed_read_fields(
 /// only an `Always` statement counts. An agent hired for some roles is hired to use the automaton, not to change it.
 pub fn decide_app_change(app: temper_ir.AppIr, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx) -> Decision {
     if ctx.only_roles.is_some() { return no_permit() }
-    decide(app, ctx, []) { what => match what {
-        .ChangesOfApp(kind) => kind == change,
-        _ => false,
-    } }
+    decide(app, ctx, [], { what => is_change(what, change) })
 }
+
+/// `decide_app_change` for a caller whose past was looked up: `past` has what `change_needs` asks for.
+pub fn decide_app_change_with_history(
+    app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx, past: Vec<HistoryFact>,
+) -> Decision {
+    if ctx.only_roles.is_some() { return no_permit() }
+    decide(app, ctx, [], { what => is_change(what, change) }, "", live, .Some(past.clone()))
+}
+
+priv fn is_change(what: temper_ir.What, change: temper_ir.AppChangeKind) -> bool { match what { .ChangesOfApp(kind) => kind == change, _ => false } }
 
 /// Whether the caller may read this part of the automaton itself.
 pub fn decide_app_read(app: temper_ir.AppIr, part: temper_ir.AppPart, ctx: temper_ir.Ctx) -> Decision {

@@ -27,6 +27,8 @@ priv struct ShownProof {
     record: str,
     states: u64,
     transitions: u64,
+    /// No run opened a record, so none of `rules` was checked.
+    unreached: bool,
     exhaustive: bool,
     reachable_statuses: Vec<str>,
     unreachable_statuses: Vec<str>,
@@ -84,6 +86,7 @@ priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64, smt: Vec<temper_adm
         record: p.record_name.clone(),
         states: p.states_explored,
         transitions: p.transitions_explored,
+        unreached: p.unreached(),
         exhaustive: p.exhaustive,
         reachable_statuses: p.reachable_statuses.clone(),
         unreachable_statuses: p.unreachable_statuses.clone(),
@@ -222,6 +225,8 @@ pub struct Candidate {
     /// What the registry gets if it is deployed, and the version that it replaces there.
     priv row: temper_sqldb.Automaton,
     priv was: Option<u64>,
+    /// Who asks for a new version.
+    priv by: Caller = Caller {},
     /// The modules that this request brought, for whoever builds them.
     priv sent: Vec<temper_admit.ModuleSource>,
     /// What a solver found, or `.None` if nobody has asked one.
@@ -260,9 +265,8 @@ pub fn Engine.consider_next(mut e: Engine, name: str, base: u64, source: str, ca
 priv fn Engine.next_version(mut e: Engine, name: str, base: u64, source: str, caller: Caller, sent: Vec<temper_admit.ModuleSource>) -> Result<Candidate, Answer> needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let i = e.load(name)?
     let old = e.loaded[i].admitted.clone()
-    let ctx = caller.ctx(0, "")
-    if temper_policy.decide_app_change(old.app, .AppPropose, ctx) is .Deny { reason } { return .Err(Answer.refuse(403, reason)) }
-    if temper_policy.decide_app_change(old.app, .AppDeploy, ctx) is .Deny { reason } { return .Err(Answer.refuse(403, reason)) }
+    // Asked again when it is deployed. One who may not is told before anything is proved or built.
+    if e.kept_from(i, [.AppPropose, .AppDeploy], caller)? is .Some(refused) { return .Err(refused) }
     let .Some(row) = e.stores.find(name)? else { return .Err(no_automaton(name)) }
     let modules = sent.clone()
     for m in modules_of(row) { if !sent.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
@@ -274,7 +278,7 @@ priv fn Engine.next_version(mut e: Engine, name: str, base: u64, source: str, ca
     let admit_ms = ms_since(start)
     if admitted.app.name != name { return .Err(Answer.refuse(422, "the source is of the automaton `${admitted.app.name}`, not of `$name`")) }
     if (try temper_sqldb.evolve_ddl(old.app, admitted.app, e.stores.backend.dialect())) is .Err(why) { return .Err(no_tables(why)) }
-    .Ok(e.candidate(admitted, admit_ms, source, row.tenant, .Some(old.app.version), modules, sent))
+    .Ok(Candidate { by: caller.clone(), ..e.candidate(admitted, admit_ms, source, row.tenant, .Some(old.app.version), modules, sent) })
 }
 
 priv fn Engine.candidate(
@@ -320,8 +324,13 @@ priv fn Engine.deploy_now(mut e: Engine, c: Candidate) -> Answer needs { Outside
     if e.edges.solver.is_some() && c.proofs.is_none() { return Answer.retry("no solver has looked at $name yet") }
     let proofs = c.proofs ?? []
     if first_break(proofs) is .Some(refused) { return refused }
-    if c.was is .Some(_) {
-        if !e.stores.put(c.row, c.was)? { return Answer.refuse(409, "StaleBaseVersion: another version of $name was deployed meanwhile") }
+    if c.was is .Some(was) {
+        let stale = "StaleBaseVersion: another version of $name was deployed meanwhile"
+        let i = e.load(name)?
+        if e.loaded[i].admitted.app.version != was { return Answer.refuse(409, stale) }
+        // It is in the log from here on, so of two that come at once, the second finds the first.
+        if e.kept_from(i, [.AppPropose, .AppDeploy], c.by, true)? is .Some(refused) { return refused }
+        if !e.stores.put(c.row, c.was)? { return Answer.refuse(409, stale) }
         e.keep(admitted, modules_of(c.row))
         return deployed(admitted, c.admit_ms, proofs)
     }
@@ -362,7 +371,7 @@ priv struct SurfaceNow { ok: bool = true, automaton: str, surface_version: u64 }
 pub fn Engine.put_surface(mut e: Engine, name: str, body: Vec<u8>, content_type: Option<str>, caller: Caller) -> Answer needs { Outside } {
     try {
         let i = e.load(name)?
-        if temper_policy.decide_app_change(e.loaded[i].admitted.app, .AppDeploy, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
+        if e.kept_from(i, [.AppDeploy], caller)? is .Some(refused) { return refused }
         let page = std.Vec.to_str(body) catch { std.Malformed { .. } => return Answer.refuse(400, "the surface is not UTF-8") }
         // Postgres has no text with a zero byte.
         if page.is_empty() || body.contains(0) { return Answer.refuse(400, "the surface is empty or has a zero byte") }
@@ -397,7 +406,7 @@ pub fn Engine.retire(mut e: Engine, name: str, caller: Caller) -> Answer needs {
 priv fn Engine.retire_now(mut e: Engine, name: str, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let i = e.load(name)?
     let version = e.loaded[i].admitted.app.version
-    if temper_policy.decide_app_change(e.loaded[i].admitted.app, .AppDelete, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
+    if e.kept_from(i, [.AppDelete], caller)? is .Some(refused) { return refused }
     let .Some(row) = e.stores.find(name)? else { return no_automaton(name) }
     row.deleted = true
     // The caller was judged by the policy of the version that is retired.

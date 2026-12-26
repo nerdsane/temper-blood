@@ -103,17 +103,6 @@ priv fn caller_json(ctx: temper_ir.Ctx) -> SqlParam {
     .Json(std.json.encode(c))
 }
 
-priv fn principal_text(p: temper_ir.Principal) -> str {
-    match p {
-        .Person(name) => "person:$name",
-        .Agent { actor, acting_for, kind } => "agent:$actor kind:$kind for:$acting_for",
-        .App(name) => "app:$name",
-        .Platform => "platform",
-        .Hook(name) => "hook:$name",
-        .Anonymous => "anonymous",
-    }
-}
-
 /// The roles an automaton's own work is done with: those that may deploy it.
 priv fn owner_roles(app: temper_ir.AppIr) -> Vec<str> {
     let roles: Vec<str> = []
@@ -145,31 +134,37 @@ priv fn holding(app: temper_ir.AppIr, record: str, row: Option<temper_ir.Row>, c
 }
 
 /// Refuse a move the policy does not let `ctx` make. What an automaton does by itself may also be done on the
-/// automaton's account, and a `Forbid` on either stops it.
-priv fn allow(app: temper_ir.AppIr, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) fails { Refusal } {
-    let decided = decide_as(app, record, move_name, row, ctx)?
-    if !(ctx.cause is .ByRequest) && !(ctx.principal is .App(_)) {
-        decided = decided.or(decide_as(app, record, move_name, row, app_ctx(app, ctx.now_ms, ctx.cause, ctx.own_id))?)
+/// automaton's account, and a `Forbid` on either stops it. `past` has what `Here.move_needs` asks for.
+priv fn allow(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, past: Vec<temper_policy.HistoryFact>, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) fails { Refusal } {
+    let decided = decide_as(app, live, past, record, move_name, row, ctx)?
+    if is_on_its_account(ctx) {
+        decided = decided.or(decide_as(app, live, past, record, move_name, row, app_ctx(app, ctx.now_ms, ctx.cause, ctx.own_id))?)
     }
     if decided is .Deny { reason } { fail refusal(.PolicyDenied, reason, move_name) }
 }
 
-priv fn decide_as(app: temper_ir.AppIr, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) -> temper_policy.Decision fails { Refusal } {
+/// Whether the automaton makes the move by itself, though in someone's name.
+priv fn is_on_its_account(ctx: temper_ir.Ctx) -> bool { !(ctx.cause is .ByRequest) && !(ctx.principal is .App(_)) }
+
+priv fn decide_as(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, past: Vec<temper_policy.HistoryFact>, record: str, move_name: str, row: Option<temper_ir.Row>, ctx: temper_ir.Ctx) -> temper_policy.Decision fails { Refusal } {
     // One that has no value may be the one a `Forbid` rests on.
     let .Some(names) = holding(app, record, row, ctx) else { fail refusal(.PolicyDenied, "a condition of the automaton's policy has no value here", move_name) }
-    temper_policy.decide_move(app, record, move_name, ctx, names)
+    temper_policy.decide_move_with_history(app, live, record, move_name, ctx, names, past)
 }
 
 /// A move that may be made, and has not been.
 priv struct Made { priv move_name: str, priv outcome: temper_step.StepOutcome, priv entry: temper_ir.EventEntry, priv created: i64, priv updated: i64 }
 
-/// Ask the policy, the move's guards and the automaton's rules, and work out what the move leaves.
-priv fn make(app: temper_ir.AppIr, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx) -> Made fails { Refusal } {
+/// Ask the policy, the move's guards and the automaton's rules, and work out what the move leaves. `live` are the
+/// rules put on the automaton while it runs, and `past` is what `Here.move_needs` asks for.
+priv fn make(
+    app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, past: Vec<temper_policy.HistoryFact>, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx,
+) -> Made fails { Refusal } {
     let .Some(mv) = rec.find_wire_move(called) else { fail refusal(.NotFound, "${rec.name} has no move `$called`", called) }
     let row: Option<temper_ir.Row> = if stored is .Some(s) { .Some(s.row.clone()) } else { .None }
     // An `Opening` move finds a record that isn't there as its type's `initial`.
     let before: Option<temper_ir.Row> = if row.is_none() && mv.from is .Opening(_) { rec.initial_row.clone() } else { row.clone() }
-    allow(app, rec.name, mv.name, before, ctx)?
+    allow(app, live, past, rec.name, mv.name, before, ctx)?
     let seq: u64 = if stored is .Some(s) { s.seq + 1 } else { 1 }
     let minting = temper_ir.Ctx { mint: "${rec.name}/$id/$seq", ..ctx.clone() }
     let outcome = match move temper_step.step_move(app, rec.name, row, mv.name, inputs, minting) {
@@ -234,8 +229,8 @@ priv fn step_refusal(rec: temper_ir.RecordIr, move_name: str, why: temper_step.S
 
 // ---- Reading a stored record
 
-/// The automaton that the database is for now.
-fn Here.version(here: Here) -> SqlQuery { bare("SELECT \"key\", \"value\" FROM ${here.table("__meta")} WHERE \"key\" IN ('bundle', 'version')") }
+/// The automaton that the database is for now, and the rules put on it while it runs.
+fn Here.version(here: Here) -> SqlQuery { bare("SELECT \"key\", \"value\" FROM ${here.table("__meta")} WHERE \"key\" IN ('bundle', 'rules', 'version')") }
 
 /// Refuse to go on if another version was deployed since the store was opened: its policy may say
 /// something else, and its columns may have other names.
@@ -243,7 +238,11 @@ fn Here.check_version(here: Here, rows: Vec<Vec<SqlParam>>) fails { StoreError }
     let bundle: str = ""
     let version: u64 = 0
     for row in rows {
-        if cell_text(row, 0)? == "bundle" { bundle = cell_text(row, 1)? } else { version = std.num.parse_u64(cell_text(row, 1)?) ?? 0 }
+        match cell_text(row, 0)? {
+            "bundle" => { bundle = cell_text(row, 1)? },
+            "version" => { version = std.num.parse_u64(cell_text(row, 1)?) ?? 0 },
+            _ => {},
+        }
     }
     if bundle != here.bundle { fail .Stale { opened: here.app.version, stored: version } }
 }
@@ -332,7 +331,7 @@ fn Here.write_event(here: Here, e: temper_ir.EventEntry, row: temper_ir.Row, by:
     let from: SqlParam = if e.from_status is .Some(s) { .Text(s.clone()) } else { .Null }
     here.insert("__events", "record record_id seq prev_hash event_hash move_name from_status to_status principal cause now_ms row", [
         .Text(e.record.clone()), .Text(e.record_id.clone()), .Int(e.seq.to_i64()), .Text(e.prev_hash.clone()), .Text(e.event_hash.clone()),
-        .Text(e.move_name.clone()), from, .Text(e.to_status.clone()), .Text(principal_text(by.principal)), .Text(cause_text(e.cause)),
+        .Text(e.move_name.clone()), from, .Text(e.to_status.clone()), .Text(temper_policy.caller_id(by.principal)), .Text(cause_text(e.cause)),
         .Int(e.now_ms), .Json(fields_json(row.fields_view())),
     ]).done()
 }
@@ -502,7 +501,7 @@ priv fn next_moves(rec: temper_ir.RecordIr, names: Vec<str>) -> Vec<(str, Vec<te
 /// What `apply_move` was asked, so its key can't stand for another request.
 priv fn asked_hash(call: Call) -> str {
     let parts: Vec<str> = [
-        std.json.encode(call.move_name), fields_json(call.inputs), std.json.encode(principal_text(call.ctx.principal)),
+        std.json.encode(call.move_name), fields_json(call.inputs), std.json.encode(temper_policy.caller_id(call.ctx.principal)),
         std.json.encode(call.ctx.roles), std.json.encode(call.ctx.groups),
     ]
     if call.ctx.only_roles is .Some(hired) { parts.push(std.json.encode(hired)) }
@@ -518,7 +517,7 @@ fn Here.standing(here: Here, call: Call) -> SqlQuery {
     w.bind(.Text(call.id.clone()))
     w.push(" AND i.\"key\" = ")
     w.bind(if call.key is .Some(key) { .Text(key.clone()) } else { .Null })
-    w.push(" WHERE m.\"key\" IN ('bundle', 'version')")
+    w.push(" WHERE m.\"key\" IN ('bundle', 'rules', 'version')")
     w.done()
 }
 
@@ -539,12 +538,17 @@ fn Here.check_standing(here: Here, call: Call, rows: Vec<Vec<SqlParam>>) -> Opti
 /// through `ask`. A refusal of the move itself fails, and then none of it may stay.
 priv fn run_move<E>(here: Here, call: Call, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> MoveReceipt fails { StoreError, E } {
     let rec = here.record(call.record)?
-    // The lock comes first, so whoever waited for it sees what the one before it left.
+    let ctx = temper_ir.Ctx { own_id: call.id.clone(), ..call.ctx.clone() }
+    // The locks come first, so whoever waited for them sees what the one before it left. One that looks back takes
+    // its turn before the record, or it and a move that sends this record a message could wait for each other.
+    let in_turn = here.dialect is .Postgres && !here.move_needs([], rec, call.move_name, ctx).is_empty()
+    if in_turn { let _ = ask(here.turn())? }
     let stored = read_first(rec, ask(here.load(rec, call.id, true))?)?
-    if here.check_standing(call, ask(here.standing(call))?)? is .Some(before) { return before }
+    let standing = ask(here.standing(call))?
+    if here.check_standing(call, standing)? is .Some(before) { return before }
     if check_call(rec, call, stored.is_none()) is .Some(why) { fail StoreError.Refused(why.clone()) }
-    let work = Work { record: call.record.clone(), id: call.id.clone(), moves: [(call.move_name.clone(), call.inputs.clone())], ctx: temper_ir.Ctx { own_id: call.id.clone(), ..call.ctx.clone() } }
-    let ran = run_all<E>(here, work, move stored, { q => ask(q)? })?
+    let work = Work { record: call.record.clone(), id: call.id.clone(), moves: [(call.move_name.clone(), call.inputs.clone())], ctx }
+    let ran = run_all<E>(here, live_statements(standing)?, in_turn, work, move stored, { q => ask(q)? })?
     if ran.refused is .Some(why) { fail StoreError.Refused(why.clone()) }
     let .Some(made) = ran.made else { fail StoreError.Corrupt { what: "a move that left nothing" } }
     let done = receipt_of(here.app, rec, call, made)
@@ -597,10 +601,13 @@ priv fn check_call(rec: temper_ir.RecordIr, call: Call, is_new: bool) -> Option<
 /// A record that turns a message away stays as it was, and the message is kept in the outbox with the
 /// reason. As with an effect that fails, the sender then goes on to what it named for that. If it named
 /// nothing, nothing moves.
-priv fn run_all<E>(here: Here, first: Work, move held: Option<Stored>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Ran fails { StoreError, E } {
+///
+/// Each move is decided by what was done up to then, the moves before it in this transaction included.
+priv fn run_all<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, had_turn: bool, first: Work, move held: Option<Stored>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Ran fails { StoreError, E } {
     let queue: Vec<Work> = [first.clone()]
     let ran = Ran {}
     let hooks: Option<Vec<(str, Vec<str>)>> = .None
+    let in_turn = had_turn
     let at: u64 = 0
     while at < queue.len() {
         let work = queue[at].clone()
@@ -612,7 +619,8 @@ priv fn run_all<E>(here: Here, first: Work, move held: Option<Stored>, ask: |Sql
         let is_there = work.letter is .Some(l) && l.if_missing && stored.is_some()
         for (name, inputs) in work.moves {
             if is_there { break }
-            match move (try make(here.app, rec, work.id, stored, name, inputs, work.ctx)) {
+            let past = look_back<E>(here, here.move_needs(live, rec, name, work.ctx), mut in_turn, { q => ask(q)? })?
+            match move (try make(here.app, live, past, rec, work.id, stored, name, inputs, work.ctx)) {
                 .Ok(m) => { made = .Some(m); break },
                 .Err(why) => { refused = .Some(why) },
             }

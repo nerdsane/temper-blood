@@ -250,8 +250,9 @@ pub fn assert_never_move(app: temper_ir.AppIr, record_name: str, move_name: str,
 }
 
 /// One permit is enough, so each is tried with its own predicate holding and no other. More that hold could
-/// only set off more `Forbid`s.
-priv fn never(app: temper_ir.AppIr, ctx: temper_ir.Ctx, covers: temper_ir.What -> bool) -> NeverProof {
+/// only set off more `Forbid`s. What was done before is taken as it helps the caller most.
+priv fn never(whole: temper_ir.AppIr, ctx: temper_ir.Ctx, covers: temper_ir.What -> bool) -> NeverProof {
+    let app = at_best(whole)
     for s in app.statements {
         if !(s.decide is .Permit) || !covers(s.what) { continue }
         let holding: Vec<str> = if s.when is .WhenHolds(name) { [name.clone()] } else { [] }

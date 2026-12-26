@@ -555,6 +555,47 @@ test "any change to what the shows automaton says changes the digest" {
     assert_all_differ(base, edits)
 }
 
+test "what a statement asks about the past, and each thing it says, has a digest of its own" {
+    let base = shows_app()
+    let once: TemporalClause = .Once { move_name: "open" }
+    let sold: TemporalClause = .Once { move_name: "sell" }
+    let clauses: Vec<TemporalClause> = [
+        once.clone(), sold.clone()
+        .Once { move_name: "open", record: .Some("Show") }
+        .Once { move_name: "open", same_record: true }
+        .Once { move_name: "open", same_caller: true }
+        .Once { move_name: "open", within_ms: .Some(5) }
+        .Once { move_name: "open", within_ms: .Some(6) }
+        .Since { trigger_move: "open", reset_move: "sell" }
+        .Since { trigger_move: "sell", reset_move: "open" }
+        .Since { trigger_move: "open", reset_move: "sell", same_record: true }
+        .Since { trigger_move: "open", reset_move: "sell", same_caller: true }
+        .Since { trigger_move: "open", reset_move: "sell", within_ms: .Some(5) }
+        .Previous { move_name: "open" }
+        .Previous { move_name: "sell" }
+        .Previous { move_name: "open", same_record: true }
+        .CountAtLeast { within_ms: 5, limit: 1 }
+        .CountAtLeast { within_ms: 6, limit: 1 }
+        .CountAtLeast { within_ms: 5, limit: 2 }
+        .CountAtLeast { within_ms: 5, limit: 1, same_caller: true }
+        .CountAtLeast { within_ms: 5, limit: 1, move_name: .Some("open") }
+        .CountAtLeast { within_ms: 5, limit: 1, record: .Some("open") }
+        .Not(once.clone()), .Not(.Not(once.clone()))
+        .And(once.clone(), sold.clone()), .And(sold.clone(), once.clone()), .Or(once.clone(), sold.clone())
+        .And(once.clone(), .And(sold.clone(), once.clone())), .And(.And(once.clone(), sold.clone()), once.clone())
+    ]
+    let edits: Vec<Edit> = []
+    for c in clauses {
+        edit(mut edits, "when $c", base) { mut a => a.statements[4].when_temporal = .Some(c.clone()) }
+        edit(mut edits, "unless $c", base) { mut a => a.statements[4].unless_temporal = .Some(c.clone()) }
+    }
+    edit(mut edits, "both", base) { mut a =>
+        a.statements[4].when_temporal = .Some(once.clone())
+        a.statements[4].unless_temporal = .Some(once.clone())
+    }
+    assert_all_differ(base, edits)
+}
+
 test "any change to an automaton's follow-ons, timers, doors, modules and imports changes the digest" {
     let base = automaton_app()
     let edits: Vec<Edit> = []

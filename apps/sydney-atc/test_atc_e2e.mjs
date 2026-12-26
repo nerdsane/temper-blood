@@ -17,7 +17,7 @@ import { CASES } from './sepcheck/cases.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const [binary, gatewayBinary] = process.argv.slice(2)
 if (!gatewayBinary) { console.error('usage: node test_atc_e2e.mjs <temper-blood> <temper-blood-gateway>'); process.exit(2) }
-const RUNNER = process.env.WASM_RUNNER ?? '/Users/openclaw/Development/temper-blood/tools/wasm_runner.mjs'
+const RUNNER = process.env.WASM_RUNNER ?? join(ROOT, '../../tools/wasm_runner.mjs')
 const wasm = JSON.parse(readFileSync(join(here, 'wasm/sepcheck.wasm.json'), 'utf8'))
 const spec = readFileSync(join(here, 'sydney_atc.qnt'), 'utf8')
 

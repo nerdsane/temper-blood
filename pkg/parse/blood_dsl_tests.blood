@@ -134,3 +134,64 @@ test "numbers and nesting past what fits are refused, not wrapped round" {
     let options = "Option<".repeat(5_000)
     assert !trouble_with("$MAKE field x: $options").is_empty()
 }
+
+// ---- What was done before
+
+/// The clauses of a statement that ends in `text`.
+priv fn clauses_of(text: str) -> temper_ir.PolicyStmt needs { std.test.Asserts } {
+    match move parse_statement("forbid agent on Deal move approve $text") {
+        .Ok(s) => s,
+        .Err(e) => { std.test.fail_msg("`$text` was refused: ${e.message}"); temper_ir.PolicyStmt { decide: .Forbid, who: .CallerAgent, what: .ChangesOfApp(.AppDeploy), when: .Always } },
+    }
+}
+
+/// What is said of a statement that isn't read, or nothing of one that is.
+priv fn clause_trouble(text: str) -> str {
+    match move parse_statement("forbid agent on Deal move approve $text") { .Ok(_) => "", .Err(e) => e.message }
+}
+
+test "each temporal clause of a Blood statement reads" {
+    let cases: Vec<(str, temper_ir.TemporalClause)> = [
+        ("once(approve)", .Once { move_name: "approve" })
+        ("once(Deal.approve, same_caller, within 5m)", .Once { record: .Some("Deal"), move_name: "approve", same_caller: true, within_ms: .Some(300_000) })
+        ("once(approve, within 90s, same_record)", .Once { move_name: "approve", same_record: true, within_ms: .Some(90_000) })
+        ("since(open, close, same_record, within hours(2))", .Since { trigger_move: "open", reset_move: "close", same_record: true, within_ms: .Some(7_200_000) })
+        ("previous(open, same_record)", .Previous { move_name: "open", same_record: true })
+        ("previous(open)", .Previous { move_name: "open" })
+        ("count(approve, same_caller, within 5m) >= 5", .CountAtLeast { move_name: .Some("approve"), same_caller: true, within_ms: 300_000, limit: 5 })
+        ("count(Deal.*, within 250) >= 2", .CountAtLeast { record: .Some("Deal"), within_ms: 250, limit: 2 })
+        ("count(*, within 1s) >= 1", .CountAtLeast { within_ms: 1_000, limit: 1 })
+        ("not once(a) and once(b) or once(c)", .Or(.And(.Not(.Once { move_name: "a" }), .Once { move_name: "b" }), .Once { move_name: "c" }))
+        ("not (once(a) or once(b))", .Not(.Or(.Once { move_name: "a" }, .Once { move_name: "b" })))
+        ("(once(a) || once(b)) && !once(c)", .And(.Or(.Once { move_name: "a" }, .Once { move_name: "b" }), .Not(.Once { move_name: "c" })))
+    ]
+    for (text, want) in cases {
+        for word in ["when temporal", "when_temporal"] { assert clauses_of("$word $text").when_temporal == .Some(want.clone()) }
+        for word in ["unless temporal", "unless_temporal"] { assert clauses_of("$word $text").unless_temporal == .Some(want.clone()) }
+    }
+}
+
+test "a temporal clause stands beside a predicate, and a predicate may be called temporal" {
+    let s = clauses_of("when is_open when temporal once(a) unless temporal once(b)")
+    assert s.when == temper_ir.When.WhenHolds("is_open")
+    assert s.when_temporal == .Some(.Once { move_name: "a" }) && s.unless_temporal == .Some(.Once { move_name: "b" })
+    let named = clauses_of("when temporal")
+    assert named.when == temper_ir.When.WhenHolds("temporal") && !named.looks_back()
+    assert clauses_of("when temporal unless temporal once(b)").when == temper_ir.When.WhenHolds("temporal")
+}
+
+test "a temporal clause that says too little or too much is refused" {
+    let cases = [
+        ("when temporal once(a, within 5m", "expected `)`"), ("when temporal count(a) >= 5", "needs the time"), ("when temporal count(a, within 5m)", "expected `>=`")
+        ("when temporal since(a)", "expected `,`"), ("when temporal since(a, b, same_recrod)", "same_record"), ("when temporal previous(a, same_caller)", "same_record")
+        ("when temporal always(a)", "expected `once(..)`"), ("when temporal once(a, same_record, same_record)", "same_record")
+        ("when temporal once(a) when temporal once(b)", "one `when temporal`"), ("unless temporal once(a) unless temporal once(b)", "one `unless temporal`")
+        ("when temporal once(a) permit", "goes on after its end")
+    ]
+    for (text, want) in cases {
+        let said = clause_trouble(text)
+        if !said.contains(want) { std.test.fail_msg("`$text`: said `$said`, not `$want`") }
+    }
+    assert !clause_trouble("when temporal ${"(".repeat(5_000)}once(a)").is_empty()
+    assert !clause_trouble("when temporal ${"not ".repeat(5_000)}once(a)").is_empty()
+}

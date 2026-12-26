@@ -1,0 +1,186 @@
+/// What a statement asks about the past, after Dogwood's temporal clauses: past only, and decided from the
+/// moves that were made.
+///
+/// Each part of a clause comes to one or two `PastQuery`s, and whoever holds the log looks those up. The clause
+/// is then worked out from the moves they found, by the same `fits`, so what is looked up and what is asked
+/// can't differ. Nothing here reads a log or a clock.
+namespace temper_policy
+
+/// A move that was made. `seq` is its place among all moves of the automaton, whichever record they are on.
+@derive(Eq, Hash, Show)
+pub struct HistoryFact { pub seq: u64, pub record: str, pub record_id: str, pub move_name: str, pub caller_id: str, pub at_ms: i64 }
+
+/// The moves that something is asked about. What is `.None` may be anything. Any `top` of them will do, or with
+/// `newest` the last ones.
+@derive(Eq, Hash, Show)
+pub struct PastQuery {
+    pub record: Option<str> = .None,
+    pub record_id: Option<str> = .None,
+    pub move_name: Option<str> = .None,
+    pub caller_id: Option<str> = .None,
+    pub since_ms: Option<i64> = .None,
+    pub newest: bool = false,
+    pub top: u64 = 1,
+}
+
+/// Whether this move is one the query is about. One that a node with a faster clock made later than now was made
+/// all the same, so there is no other end to the time.
+pub fn PastQuery.fits(q: PastQuery, f: HistoryFact) -> bool {
+    (q.record is .None || q.record == .Some(f.record.clone()))
+        && (q.record_id is .None || q.record_id == .Some(f.record_id.clone()))
+        && (q.move_name is .None || q.move_name == .Some(f.move_name.clone()))
+        && (q.caller_id is .None || q.caller_id == .Some(f.caller_id.clone()))
+        && (if q.since_ms is .Some(from) { f.at_ms >= from } else { true })
+}
+
+/// The caller as the log names them. Two callers are the same if this is.
+pub fn caller_id(p: temper_ir.Principal) -> str {
+    match p {
+        .Person(name) => "person:$name",
+        .Agent { actor, acting_for, kind } => "agent:$actor kind:$kind for:$acting_for",
+        .App(name) => "app:$name",
+        .Platform => "platform",
+        .Hook(name) => "hook:$name",
+        .Anonymous => "anonymous",
+    }
+}
+
+/// The moves within what a clause's flags and times say, without a name.
+priv fn narrowed(ctx: temper_ir.Ctx, record_name: str, record_id: str, record: Option<str>, same_record: bool, same_caller: bool, within_ms: Option<i64>) -> PastQuery {
+    PastQuery {
+        record: if same_record { .Some(record_name.clone()) } else { record.clone() },
+        record_id: if same_record { .Some(record_id.clone()) } else { .None },
+        caller_id: if same_caller { .Some(caller_id(ctx.principal)) } else { .None },
+        since_ms: if within_ms is .Some(ms) { .Some(ctx.now_ms.saturating_sub(ms)) } else { .None },
+    }
+}
+
+/// What one part of a clause asks for: nothing for `not`, `and` and `or`, whose parts ask for themselves.
+priv fn asked(clause: temper_ir.TemporalClause, ctx: temper_ir.Ctx, record_name: str, record_id: str) -> Vec<PastQuery> {
+    match clause {
+        .Once { record, move_name, same_record, same_caller, within_ms } =>
+            [PastQuery { move_name: .Some(move_name.clone()), ..narrowed(ctx, record_name, record_id, record, same_record, same_caller, within_ms) }],
+        .Since { trigger_move, reset_move, same_record, same_caller, within_ms } => [
+            PastQuery { move_name: .Some(trigger_move.clone()), newest: true, ..narrowed(ctx, record_name, record_id, .None, same_record, same_caller, within_ms) }
+            PastQuery { move_name: .Some(reset_move.clone()), newest: true, ..narrowed(ctx, record_name, record_id, .None, same_record, same_caller, .None) }
+        ],
+        .Previous { same_record, .. } => [PastQuery { newest: true, ..narrowed(ctx, record_name, record_id, .None, same_record, false, .None) }],
+        .CountAtLeast { record, move_name, same_caller, within_ms, limit } =>
+            [PastQuery { move_name: move_name.clone(), top: std.num.max(limit, 0).to_u64(), ..narrowed(ctx, record_name, record_id, record, false, same_caller, .Some(within_ms)) }],
+        .Not(_) | .And(_, _) | .Or(_, _) => [],
+    }
+}
+
+/// Everything `clause` has to know of the past.
+pub fn past_needed(clause: temper_ir.TemporalClause, ctx: temper_ir.Ctx, record_name: str, record_id: str) -> Vec<PastQuery> {
+    let out = asked(clause, ctx, record_name, record_id)
+    match clause {
+        .Not(a) => out.append_move(past_needed(a, ctx, record_name, record_id)),
+        .And(a, b) | .Or(a, b) => {
+            out.append_move(past_needed(a, ctx, record_name, record_id))
+            out.append_move(past_needed(b, ctx, record_name, record_id))
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The last of the moves that fit.
+priv fn newest(q: PastQuery, history: Vec<HistoryFact>) -> Option<HistoryFact> {
+    let last: Option<HistoryFact> = .None
+    for f in history {
+        if !q.fits(f) { continue }
+        if last is .Some(l) && l.seq >= f.seq { continue }
+        last = .Some(f.clone())
+    }
+    last
+}
+
+/// Whether the clause holds for a move that `ctx` asks for now. `history` has the moves `past_needed` asks for, each
+/// once and in any order, and may have others.
+pub fn eval_temporal(clause: temper_ir.TemporalClause, history: Vec<HistoryFact>, ctx: temper_ir.Ctx, record_name: str, record_id: str) -> bool {
+    let q = asked(clause, ctx, record_name, record_id)
+    match clause {
+        .Once { .. } => history.any { f => q[0].fits(f) },
+        .Since { .. } => {
+            let .Some(trigger) = newest(q[0], history) else { return false }
+            !history.any({ f => q[1].fits(f) && f.seq > trigger.seq })
+        },
+        .Previous { move_name, .. } => newest(q[0], history) is .Some(last) && last.move_name == move_name,
+        .CountAtLeast { limit, .. } => [f.seq for f in history if q[0].fits(f)].len() >= std.num.max(limit, 0).to_u64(),
+        .Not(a) => !eval_temporal(a, history, ctx, record_name, record_id),
+        .And(a, b) => eval_temporal(a, history, ctx, record_name, record_id) && eval_temporal(b, history, ctx, record_name, record_id),
+        .Or(a, b) => eval_temporal(a, history, ctx, record_name, record_id) || eval_temporal(b, history, ctx, record_name, record_id),
+    }
+}
+
+/// Whether what the statement asks about the past lets it count.
+priv fn counts_after(s: temper_ir.PolicyStmt, history: Vec<HistoryFact>, ctx: temper_ir.Ctx, record_name: str) -> bool {
+    if s.when_temporal is .Some(t) && !eval_temporal(t, history, ctx, record_name, ctx.own_id) { return false }
+    if s.unless_temporal is .Some(t) && eval_temporal(t, history, ctx, record_name, ctx.own_id) { return false }
+    true
+}
+
+/// Whether any of these asks about the past.
+pub fn looks_back(statements: Vec<temper_ir.PolicyStmt>) -> bool { statements.any { s => s.looks_back() } }
+
+priv fn needs(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, record_name: str, ctx: temper_ir.Ctx, covers: temper_ir.What -> bool) -> Vec<PastQuery> {
+    let out: Vec<PastQuery> = []
+    for i in 0..app.statements.len() + live.len() {
+        let s = if i < app.statements.len() { app.statements[i] } else { live[i - app.statements.len()] }
+        if !s.looks_back() || !covers(s.what) || !who_matches(s.who, ctx) { continue }
+        if s.when_temporal is .Some(t) { out.append_move(past_needed(t, ctx, record_name, ctx.own_id)) }
+        if s.unless_temporal is .Some(t) { out.append_move(past_needed(t, ctx, record_name, ctx.own_id)) }
+    }
+    out
+}
+
+/// What `decide_move_with_history` has to know of the past for this move.
+pub fn move_needs(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, record_name: str, move_name: str, ctx: temper_ir.Ctx) -> Vec<PastQuery> {
+    needs(app, live, record_name, ctx, { what => is_move(what, record_name, move_name) })
+}
+
+/// What `decide_app_change_with_history` has to know of the past for this change.
+pub fn change_needs(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, change: temper_ir.AppChangeKind, ctx: temper_ir.Ctx) -> Vec<PastQuery> {
+    needs(app, live, "", ctx, { what => is_change(what, change) })
+}
+
+/// The statements if the past went the way that helps the caller most: a `Permit` that asks about it counts, and
+/// a `Forbid` that does counts for nothing. What this policy refuses, no past lets through.
+priv fn at_best(app: temper_ir.AppIr) -> temper_ir.AppIr {
+    let out = app.clone()
+    out.statements = [
+        temper_ir.PolicyStmt { when_temporal: .None, unless_temporal: .None, ..s.clone() }
+        for s in app.statements if s.decide is .Permit || !s.looks_back()
+    ]
+    out
+}
+
+// ---- In words
+
+/// The clause as a sheet says it.
+pub fn temporal_words(t: temper_ir.TemporalClause) -> str {
+    match t {
+        .Once { record, move_name, same_record, same_caller, within_ms } => "${move_words(record, move_name)} was made${scope_words(same_record, same_caller)}${time_words(within_ms)}",
+        .Since { trigger_move, reset_move, same_record, same_caller, within_ms } =>
+            "$trigger_move was made${scope_words(same_record, same_caller)}${time_words(within_ms)}, with no $reset_move after it",
+        .Previous { move_name, same_record } => "the last move ${if same_record { "of this record" } else { "of all" }} was $move_name",
+        .CountAtLeast { record, move_name, same_caller, within_ms, limit } => {
+            let what: str = if move_name is .Some(name) { move_words(record, name) } else if record is .Some(r) { "any move of $r" } else { "any move" }
+            "$what was made at least $limit times${scope_words(false, same_caller)}${time_words(.Some(within_ms))}"
+        },
+        .Not(a) => "not (${temporal_words(a)})",
+        .And(a, b) => "(${temporal_words(a)}) and (${temporal_words(b)})",
+        .Or(a, b) => "(${temporal_words(a)}) or (${temporal_words(b)})",
+    }
+}
+
+priv fn move_words(record: Option<str>, move_name: str) -> str { if record is .Some(r) { "$r.$move_name" } else { move_name.clone() } }
+
+priv fn scope_words(same_record: bool, same_caller: bool) -> str { "${if same_record { " on this record" } else { "" }}${if same_caller { " by this caller" } else { "" }}" }
+
+priv fn time_words(within_ms: Option<i64>) -> str {
+    let .Some(ms) = within_ms else { return "" }
+    for (unit, word) in [(3_600_000i64, "hours"), (60_000, "minutes"), (1_000, "seconds")] { if ms != 0 && ms % unit == 0 { return " in the last ${ms / unit} $word" } }
+    " in the last $ms ms"
+}

@@ -68,8 +68,8 @@ pub fn Engine.webhooks(mut e: Engine, app: str, caller: Caller, work: HookWork) 
 
 priv fn Engine.webhooks_once(mut e: Engine, app: str, caller: Caller, work: HookWork) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let i = e.load(app)?
+    if e.kept_from(i, [.AppDeploy], caller)? is .Some(refused) { return refused }
     let its = e.loaded[i].admitted
-    if temper_policy.decide_app_change(its.app, .AppDeploy, caller.ctx(0, "")) is .Deny { reason } { return Answer.refuse(403, reason) }
     match work {
         .List => Answer { status: 200, body: std.json.encode(HooksNow { webhooks: [shown_hook(h) for h in e.stores.webhooks(its)?] }) },
         .Add { ask } => {

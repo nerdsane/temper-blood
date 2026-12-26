@@ -131,11 +131,15 @@ priv fn right_words(s: temper_ir.PolicyStmt) -> str {
         .ChangesOfApp(kind) => change_words(kind),
         .ReadsOfApp(part) => part_words(part),
     }
-    match s.when {
-        .Always => what,
-        .WhenHolds(name) => "$what (only while $name holds)",
-    }
+    let limits: Vec<str> = []
+    if s.when is .WhenHolds(name) { limits.push("only while $name holds") }
+    if s.when_temporal is .Some(t) { limits.push("only when ${temporal_words(t)}") }
+    if s.unless_temporal is .Some(t) { limits.push("unless ${temporal_words(t)}") }
+    if limits.is_empty() { what } else { "$what (${std.text.join(limits, ", and ")})" }
 }
+
+/// One statement in the words of a sheet.
+pub fn statement_words(s: temper_ir.PolicyStmt) -> str { "${who_words(s.who)} ${if s.decide is .Permit { "can" } else { "cannot" }} ${right_words(s)}" }
 
 priv fn who_words(who: temper_ir.Who) -> str {
     match who {

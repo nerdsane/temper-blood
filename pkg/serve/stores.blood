@@ -274,6 +274,24 @@ pub fn Stores.drop_webhook(mut s: Stores, a: temper_admit.AdmittedApp, id: str) 
     match s.turn(a)? { .Some(i) => s.files[i].store.drop_webhook(id)?, .None => s.lines[0].drop_webhook(id)? }
 }
 
+/// Whether `ctx` may make all of these changes of the automaton now. With `evolves` a new version is about to be
+/// deployed, and the automaton's log says so from now on.
+pub fn Stores.may_change(mut s: Stores, a: temper_admit.AdmittedApp, changes: Vec<temper_ir.AppChangeKind>, ctx: temper_ir.Ctx, evolves: bool) -> temper_policy.Decision needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.may_change(changes, ctx, evolves)?, .None => s.lines[0].may_change(changes, ctx, evolves)? }
+}
+
+pub fn Stores.guardrails(mut s: Stores, a: temper_admit.AdmittedApp, ctx: temper_ir.Ctx) -> Vec<temper_sqldb.Guardrail> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.guardrails(ctx)?, .None => s.lines[0].guardrails(ctx)? }
+}
+
+pub fn Stores.put_guardrail(mut s: Stores, a: temper_admit.AdmittedApp, id: Option<str>, statement: str, ctx: temper_ir.Ctx) -> temper_sqldb.Guardrail needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.put_guardrail(id, statement, ctx)?, .None => s.lines[0].put_guardrail(id, statement, ctx)? }
+}
+
+pub fn Stores.drop_guardrail(mut s: Stores, a: temper_admit.AdmittedApp, id: str, ctx: temper_ir.Ctx) -> Option<temper_sqldb.Guardrail> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.drop_guardrail(id, ctx)?, .None => s.lines[0].drop_guardrail(id, ctx)? }
+}
+
 pub fn Stores.claim_notices(mut s: Stores, a: temper_admit.AdmittedApp, now_ms: i64, hold_ms: u64) -> Vec<temper_sqldb.Notice> needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? {
         .Some(i) => s.files[i].store.claim_notices(now_ms, hold_ms.to_i64())?,

@@ -150,6 +150,31 @@ pub fn PgAppStore.told(mut s: PgAppStore, notice: Notice, again_ms: Option<i64>)
     server_run<()>(mut s.conn, "BEGIN", { mut c => try run_told<StoreError>(here, notice, again_ms, { q => ask_server(mut c, q)? }) })?
 }
 
+/// Whether `ctx` may make all of these changes of the automaton now, by its policy and its live rules. With `evolves`
+/// a new version is about to stand in place of this one, and if it may, the log says so from now on.
+pub fn PgAppStore.may_change(mut s: PgAppStore, changes: Vec<temper_ir.AppChangeKind>, ctx: temper_ir.Ctx, evolves: bool = false) -> temper_policy.Decision needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<temper_policy.Decision>(mut s.conn, "BEGIN", { mut c => try run_change<StoreError>(here, changes, ctx, evolves, { q => ask_server(mut c, q)? }) })?
+}
+
+/// The rules put on the automaton while it runs, for a caller who may change them.
+pub fn PgAppStore.guardrails(mut s: PgAppStore, ctx: temper_ir.Ctx) -> Vec<Guardrail> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Guardrail>>(mut s.conn, "BEGIN", { mut c => try run_manage<StoreError>(here, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Put a rule on the automaton, or in place of the one with its id. The next move that is decided is decided by it.
+pub fn PgAppStore.put_guardrail(mut s: PgAppStore, id: Option<str>, statement: str, ctx: temper_ir.Ctx) -> Guardrail needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Guardrail>(mut s.conn, "BEGIN", { mut c => try run_put_guardrail<StoreError>(here, id, statement, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Take a rule off the automaton.
+pub fn PgAppStore.drop_guardrail(mut s: PgAppStore, id: str, ctx: temper_ir.Ctx) -> Option<Guardrail> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Option<Guardrail>>(mut s.conn, "BEGIN", { mut c => try run_drop_guardrail<StoreError>(here, id, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
 /// Go on with a later version of the automaton. Every record, event and timer stays.
 pub fn PgAppStore.evolve(mut s: PgAppStore, new_app: temper_ir.AppIr) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(new_app)

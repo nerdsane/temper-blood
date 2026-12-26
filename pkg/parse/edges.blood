@@ -261,7 +261,7 @@ priv fn record_at(file: File, app: temper_ir.AppIr, id: NodeId) -> view temper_i
 // ---- Policy
 
 priv fn lower_statement(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.PolicyStmt fails { ParseError } {
-    let entries = settings(file, id, "a statement", ["decide", "who", "what", "when"])?
+    let entries = settings(file, id, "a statement", ["decide", "who", "what", "when", "when_temporal", "unless_temporal"])?
     let decide_node = need(file, id, entries, "decide")?
     let what = lower_what(file, app, need(file, id, entries, "what")?)?
     temper_ir.PolicyStmt {
@@ -273,7 +273,74 @@ priv fn lower_statement(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_
         who: lower_who(file, app, need(file, id, entries, "who")?)?,
         when: lower_when(file, app, what, need(file, id, entries, "when")?)?,
         what,
+        when_temporal: if setting(entries, "when_temporal") is .Some(at) { .Some(lower_temporal(file, at)?) } else { .None },
+        unless_temporal: if setting(entries, "unless_temporal") is .Some(at) { .Some(lower_temporal(file, at)?) } else { .None },
     }
+}
+
+/// What was done before: `Once({ move: "approve", same_record: true, within: minutes(5) })`, `Since({ trigger: .., reset: .. })`,
+/// `Previous({ move: .. })` or `CountAtLeast({ move: .., within: .., limit: .. })`, and `Not(..)`, `And(..)` and `Or(..)` of
+/// those. A flag that is left out is false, and a `record` that is left out is any. The policy's own check
+/// says whether the names exist.
+priv fn lower_temporal(file: File, id: NodeId) -> temper_ir.TemporalClause fails { ParseError } {
+    let .Call { name, args } = shape(file, id) else { fail wrong(pos_of(file, id), "expected what was done before, as `Once({ .. })`") }
+    if name is "And" | "Or" {
+        if args.len() < 2 { fail wrong(pos_of(file, id), "`$name` takes two or more") }
+        let all = lower_temporal(file, args[0])?
+        for i in 1..args.len() {
+            let next = lower_temporal(file, args[i])?
+            all = if name == "And" { .And(all, next) } else { .Or(all, next) }
+        }
+        return all
+    }
+    if args.len() != 1 { fail wrong(pos_of(file, id), "`$name` takes one argument") }
+    let at = args[0]
+    match name {
+        "Not" => .Not(lower_temporal(file, at)?),
+        "Once" => {
+            let entries = settings(file, at, "`Once`", ["record", "move", "same_record", "same_caller", "within"])?
+            .Once {
+                record: text_in(file, entries, "record")?, move_name: text_at(file, need(file, at, entries, "move")?)?,
+                same_record: flag_in(file, entries, "same_record")?, same_caller: flag_in(file, entries, "same_caller")?, within_ms: window_in(file, entries)?,
+            }
+        },
+        "Since" => {
+            let entries = settings(file, at, "`Since`", ["trigger", "reset", "same_record", "same_caller", "within"])?
+            .Since {
+                trigger_move: text_at(file, need(file, at, entries, "trigger")?)?, reset_move: text_at(file, need(file, at, entries, "reset")?)?,
+                same_record: flag_in(file, entries, "same_record")?, same_caller: flag_in(file, entries, "same_caller")?, within_ms: window_in(file, entries)?,
+            }
+        },
+        "Previous" => {
+            let entries = settings(file, at, "`Previous`", ["move", "same_record"])?
+            .Previous { move_name: text_at(file, need(file, at, entries, "move")?)?, same_record: flag_in(file, entries, "same_record")? }
+        },
+        "CountAtLeast" => {
+            let entries = settings(file, at, "`CountAtLeast`", ["record", "move", "same_caller", "within", "limit"])?
+            let _ = need(file, at, entries, "within")?
+            let within_ms = window_in(file, entries)?
+            let limit = need(file, at, entries, "limit")?
+            .CountAtLeast {
+                record: text_in(file, entries, "record")?, move_name: text_in(file, entries, "move")?, same_caller: flag_in(file, entries, "same_caller")?,
+                within_ms: within_ms ?? 0, limit: whole_number(file, limit) ?? fail wrong(pos_of(file, limit), "expected a whole number"),
+            }
+        },
+        _ => fail wrong(pos_of(file, id), "expected `Once`, `Since`, `Previous`, `CountAtLeast`, `Not`, `And` or `Or`"),
+    }
+}
+
+priv fn text_in(file: File, entries: [Entry], name: str) -> Option<str> fails { ParseError } {
+    if setting(entries, name) is .Some(at) { .Some(text_at(file, at)?) } else { .None }
+}
+
+priv fn flag_in(file: File, entries: [Entry], name: str) -> bool fails { ParseError } {
+    if setting(entries, name) is .Some(at) { bool_at(file, at)? } else { false }
+}
+
+/// `within`, as a length of time or as a number of milliseconds.
+priv fn window_in(file: File, entries: [Entry]) -> Option<i64> fails { ParseError } {
+    let .Some(at) = setting(entries, "within") else { return .None }
+    .Some(if shape(file, at) is .Int(ms) { ms } else { duration_at(file, at)? })
 }
 
 priv fn lower_who(file: File, app: temper_ir.AppIr, id: NodeId) -> temper_ir.Who fails { ParseError } {

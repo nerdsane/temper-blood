@@ -352,8 +352,43 @@ pub enum What {
 @derive(Eq, Hash, Show)
 pub enum When { Always, WhenHolds(str) }
 
+/// What was done before, as a statement asks about it. It looks at the moves that were made in this automaton,
+/// and never at one that was refused or at what is still to come.
+///
+/// `same_record` keeps to the record of the move that is asked about, and `same_caller` to its caller. A move
+/// without a `record` is any record type's. `within_ms` counts back from now.
 @derive(Eq, Hash, Show)
-pub struct PolicyStmt { pub decide: Decide, pub who: Who, pub what: What, pub when: When }
+pub enum TemporalClause {
+    /// Such a move was made.
+    Once { record: Option<str> = .None, move_name: str, same_record: bool = false, same_caller: bool = false, within_ms: Option<i64> = .None },
+    /// `trigger_move` was made, and no `reset_move` after it. Both flags are about both moves, and `within_ms`
+    /// is about the first.
+    Since { trigger_move: str, reset_move: str, same_record: bool = false, same_caller: bool = false, within_ms: Option<i64> = .None },
+    /// The last move of all, or of this record, was this one.
+    Previous { move_name: str, same_record: bool = false },
+    /// At least `limit` such moves were made. Without a `move_name` every move counts.
+    CountAtLeast { record: Option<str> = .None, move_name: Option<str> = .None, same_caller: bool = false, within_ms: i64, limit: i64 },
+    Not(TemporalClause),
+    And(TemporalClause, TemporalClause),
+    Or(TemporalClause, TemporalClause),
+}
+
+/// The name that a new version of an automaton has among its moves. A caller's new versions count under it.
+pub const EVOLVE: str = "evolve"
+
+/// A statement counts while `when` holds, `when_temporal` holds and `unless_temporal` does not.
+@derive(Eq, Hash, Show)
+pub struct PolicyStmt {
+    pub decide: Decide,
+    pub who: Who,
+    pub what: What,
+    pub when: When,
+    pub when_temporal: Option<TemporalClause> = .None,
+    pub unless_temporal: Option<TemporalClause> = .None,
+}
+
+/// Whether the statement asks about what was done before.
+pub fn PolicyStmt.looks_back(s: PolicyStmt) -> bool { s.when_temporal.is_some() || s.unless_temporal.is_some() }
 
 // ---- The automaton
 

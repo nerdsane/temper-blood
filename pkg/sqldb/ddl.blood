@@ -214,18 +214,20 @@ priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, 
 }
 
 /// Which tables `create_own` makes. A database that was made with others gets the ones it lacks when it is opened.
-priv const OWN_TABLES: str = "2"
+priv const OWN_TABLES: str = "3"
 
 /// The tables every automaton has.
 priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
     let of_record = "\"record\", \"record_id\""
-    [
+    let events = table_name(app_name, "__events", dialect)
+    let made: Vec<str> = [
         create_meta(app_name, dialect),
         own_table(app_name, "__events", [
             ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("prev_hash", .Text), ("event_hash", .Text), ("move_name", .Text),
             ("from_status", .MaybeText), ("to_status", .Text), ("principal", .Text), ("cause", .Text), ("now_ms", .Whole), ("row", .Json),
         ], "$of_record, \"seq\"", dialect),
-        "CREATE INDEX IF NOT EXISTS \"__events.now_ms\" ON ${table_name(app_name, "__events", dialect)} (\"now_ms\")",
+        "CREATE INDEX IF NOT EXISTS \"__events.now_ms\" ON $events (\"now_ms\")",
+        "CREATE INDEX IF NOT EXISTS \"__events.move_name\" ON $events (\"move_name\", \"record\", \"now_ms\")",
         own_table(app_name, "__timers", [
             ("record", .Text), ("record_id", .Text), ("name", .Text), ("fires", .Text), ("due_ms", .Whole), ("inputs", .Json), ("caller", .Json),
         ], "$of_record, \"name\"", dialect),
@@ -250,6 +252,12 @@ priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
         ], "\"hook\", $of_record, \"seq\"", dialect),
         "CREATE INDEX IF NOT EXISTS \"__notices.due_ms\" ON ${table_name(app_name, "__notices", dialect)} (\"hook\", \"due_ms\")",
     ]
+    if dialect is .Postgres {
+        // Where an event is among all of them, which SQLite numbers its rows by anyway. Two can have one time.
+        made.push("ALTER TABLE $events ADD COLUMN IF NOT EXISTS \"place\" BIGINT GENERATED ALWAYS AS IDENTITY")
+        made.push("CREATE INDEX IF NOT EXISTS \"__events.place\" ON $events (\"place\")")
+    }
+    made
 }
 
 /// Every statement that a new automaton's database needs. All of them can be run again.

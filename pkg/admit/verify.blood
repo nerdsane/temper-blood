@@ -93,7 +93,7 @@ priv fn walk_record(
     }
     let deep = w.nodes.any { n => !n.done && n.depth >= config.max_depth }
     let sampled = [rec.moves[m].name.clone() for m in 0..plans.len() if plans[m].sampled]
-    let exhaustive = real.is_none() && !w.full && !deep && !out_of_tries && sampled.is_empty()
+    let exhaustive = !w.seen.is_empty() && real.is_none() && !w.full && !deep && !out_of_tries && sampled.is_empty()
     let proof = RecordProof {
         record_name: rec.name.clone(),
         states_explored: w.seen.len(),
@@ -111,10 +111,15 @@ priv fn walk_record(
                 sentence: r.sentence.clone(),
                 checked_states: if r.kind is .Invariant { w.seen.len() } else { 0 },
                 checked_transitions: if r.kind is .StepRule { w.from_a_row } else { 0 },
-                exhaustive,
+                exhaustive: exhaustive && (r.kind is .Invariant || w.from_a_row > 0),
             }
             for r in rules_of(app, rec)
         ],
+    }
+    if proof.unreached() {
+        advisories.push("${rec.name}: no run that was tried opened a record, so nothing about it was checked. A guard may refuse every input.")
+    } else {
+        for r in proof.rules { if !r.is_checked() { advisories.push("${rec.name}: no run moved a record on, so the rule ${r.name} was not checked.") } }
     }
     for s in proof.unreachable_statuses { advisories.push("${rec.name}: no run reached the status $s.") }
     for m in proof.unreachable_moves { advisories.push("${rec.name}: no run could make the move $m.") }

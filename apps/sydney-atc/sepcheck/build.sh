@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 BLOOD="${BLOOD:-/tmp/blood-eval/blood-0.0.20/blood}"
-RUNNER="${WASM_RUNNER:-/Users/openclaw/Development/temper-blood/tools/wasm_runner.mjs}"
+RUNNER="${WASM_RUNNER:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/wasm_runner.mjs}"
 export BLOOD_DB="${BLOOD_DB:-/tmp/blood-eval/stores/tb-w8c-atc}"
 export BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm@20/bin/clang}"
 export BLOOD_WASM_LD="${BLOOD_WASM_LD:-/tmp/blood-eval/wasm-ld}"

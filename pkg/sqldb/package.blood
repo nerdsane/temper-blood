@@ -6,12 +6,12 @@ Package {
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "pg", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "temper_ir" }
+        Dep { name: "temper_parse" }
         Dep { name: "temper_policy" }
         Dep { name: "temper_step" }
     ]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     test_deps: [
-        Dep { name: "temper_parse" }
         Dep { name: "temper_admit" }
     ]
 }

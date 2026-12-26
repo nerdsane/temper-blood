@@ -1,0 +1,164 @@
+/// Rules put on an automaton while it runs, and policies that look back, as a client of a node sees them.
+namespace temper_serve
+
+/// Refunds that agents approve. The source caps nothing but how often an agent may deploy.
+priv const REFUNDS: str = """
+app refunds {
+    roles: ["owner", "operator"]
+    record Refund {
+        status { Asked, Paid }
+        cents: i64
+        move ask(cents: i64) from FirstMove -> Asked {
+            guard cents > 0 else "A refund is more than nothing."
+            set cents = cents
+        }
+        move agree() from [Asked] { }
+        move pay() from [Asked] -> Paid { }
+        invariant some "A refund is more than nothing." { self.cents > 0 }
+    }
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("operator") on app set_standing_policy
+        permit role("owner") on Refund read *
+        permit person on Refund move [ask, agree]
+        permit agent on Refund move [ask, pay]
+        forbid agent on app deploy when temporal count(evolve, same_caller, within 10m) >= 3
+    }
+}
+"""
+
+priv const OPERATOR: str = "X-Caller-Person: ana\r\nX-Caller-Role: operator"
+priv const BOT: str = "X-Caller-Person: rita\r\nX-Caller-Role: owner\r\nX-Caller-Agent: bot-1\r\nX-Caller-Agent-Kind: bot"
+priv const RULES: str = "/automatons/refunds/policies/temporal"
+
+priv fn said(mut e: Engine, line: str, headers: str, body: str) -> Answer needs { Outside, std.test.Asserts } { web(mut e, Gate {}, sent(line, headers, body)) }
+
+/// The status of the bot's try to pay refund `id`, which a person asks for first.
+priv fn pays(mut e: Engine, id: str) -> u64 needs { Outside, std.test.Asserts } {
+    let _ = said(mut e, "POST /automatons/refunds/Refund/$id/ask", OWNER, "{\"cents\":5}")
+    said(mut e, "POST /automatons/refunds/Refund/$id/pay", BOT, "{}").status
+}
+
+test "an operator caps a running agent and lifts the cap again, and every node holds to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        let made = a.admit(REFUNDS)
+        std.test.assert_eq(made.body, made.status, 200)
+        for id in ["r1", "r2", "r3"] { assert pays(mut a, id) == 200 }
+        assert said(mut a, "GET $RULES", OPERATOR, "").body == "{\"ok\":true,\"rules\":[]}"
+
+        let cap = "{\"id\":\"pay-cap\",\"statement\":\"forbid agent on Refund move [pay] when temporal count(Refund.pay, same_caller, within 5m) >= 5\"}"
+        let put = said(mut a, "POST $RULES", OPERATOR, cap)
+        assert put.status == 200 && has(put.body, [
+            "\"id\":\"pay-cap\"", "\"asked_by\":\"person:ana\"",
+            "\"means\":\"Any agent cannot make moves of Refund: pay (only when Refund.pay was made at least 5 times by this caller in the last 5 minutes)\"",
+        ])
+        assert said(mut a, "POST $RULES", OPERATOR, cap) == put
+        // What was done before the rule counts, and so does what another node does.
+        assert pays(mut b, "r4") == 200 && pays(mut a, "r5") == 200
+        assert pays(mut a, "r6") == 403 && pays(mut b, "r6") == 403
+        let why = said(mut b, "POST /automatons/refunds/Refund/r6/pay", BOT, "{}")
+        assert has(why.body, ["ExplicitForbid"])
+        // It is the operator's and the owner's to change, and the agent that it is about can't, though it has the owner's role.
+        for (headers, status) in [(STAFF, 403u64), (BOT, 403)] { assert said(mut a, "DELETE $RULES/pay-cap", headers, "").status == status }
+        assert said(mut b, "GET $RULES", OWNER, "").body.contains("pay-cap") && said(mut b, "GET $RULES", STAFF, "").status == 403
+
+        // The window goes on by itself.
+        std.sys.Clock.Test.advance(std.time.millis(300_001))
+        assert pays(mut a, "r6") == 200
+
+        // One more rule at once: a person says yes first.
+        let first = "{\"statement\":\"forbid agent on Refund move [pay] unless temporal once(agree, same_record)\"}"
+        let id = member(under(said(mut a, "POST $RULES", OWNER, first).body, ["rule"]), "id")
+        assert pays(mut b, "r7") == 403
+        assert said(mut b, "POST /automatons/refunds/Refund/r7/agree", OWNER, "{}").status == 200
+        assert pays(mut b, "r7") == 200 && pays(mut b, "r8") == 403
+        assert said(mut b, "DELETE $RULES/$id", OPERATOR, "").status == 200 && said(mut a, "DELETE $RULES/$id", OPERATOR, "").status == 404
+        assert pays(mut a, "r8") == 200
+        // A new version keeps what is left.
+        assert a.evolve("refunds", 1, REFUNDS.replace("more than nothing.\" { self", "above nothing.\" { self"), owner()).status == 200
+        assert has(said(mut b, "GET $RULES", OPERATOR, "").body, ["pay-cap"])
+    }
+}
+
+test "a rule that isn't one is refused, with what is wrong with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        assert a.admit(REFUNDS).status == 200
+        for (body, status, want) in [
+            ("{\"statement\":\"permit agent on Refund move [pay] when temporal once(ask)\"}", 400u64, "GuardrailPermits")
+            ("{\"statement\":\"forbid agent on Refund move [pay]\"}", 400, "GuardrailTimeless")
+            ("{\"statement\":\"forbid agent on Refund read * when temporal once(ask)\"}", 400, "TemporalRead")
+            ("{\"statement\":\"forbid agent on Refund move [pay] when temporal once(fly)\"}", 400, "UnknownMove")
+            ("{\"statement\":\"forbid agent on Refund move [pay] when temporal count(pay, within 0) >= 0\"}", 400, "TemporalLimit")
+            ("{\"statement\":\"forbid agent on Refund move [pay] when temporal soon(pay)\"}", 400, "expected `once(..)`")
+            ("{\"id\":\"\",\"statement\":\"forbid agent on Refund move [pay] when temporal once(ask)\"}", 400, "id")
+            ("{\"rule\":\"x\"}", 400, "a statement")
+        ] {
+            let got = said(mut a, "POST $RULES", OPERATOR, body)
+            std.test.assert_eq("$body: ${got.body}", got.status, status)
+            assert got.body.contains(want)
+        }
+        assert said(mut a, "GET $RULES", OPERATOR, "").body == "{\"ok\":true,\"rules\":[]}"
+        assert said(mut a, "PUT $RULES", OPERATOR, "").status == 405 && said(mut a, "GET $RULES/x", OPERATOR, "").status == 405
+        assert said(mut a, "GET /automatons/nothing/policies/temporal", OPERATOR, "").status == 404
+    }
+}
+
+/// The refunds with a rule that says which try this is.
+priv fn try_of(n: u64) -> str { REFUNDS.replace("more than nothing.\" { self", "more than nothing, says $n.\" { self") }
+
+test "an agent deploys three versions in ten minutes and no more, and a person still may" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        let b = engine("b")?
+        defer Engine.close(move b)
+        assert a.admit(REFUNDS).status == 200
+        let bot = Caller { agent: .Some("bot-1"), agent_kind: .Some("bot"), ..owner() }
+        assert a.evolve("refunds", 1, try_of(1), bot).status == 200
+        // One that is not admitted never counts, and neither does one for a version that is gone.
+        assert a.evolve("refunds", 2, "app refunds {", bot).status == 422 && a.evolve("refunds", 1, try_of(2), bot).status == 409
+        assert b.evolve("refunds", 2, try_of(2), bot).status == 200 && a.evolve("refunds", 3, try_of(3), bot).status == 200
+        let fourth = b.evolve("refunds", 4, try_of(4), bot)
+        assert fourth.status == 403 && has(fourth.body, ["ExplicitForbid"])
+        assert b.put_surface("refunds", bytes("<p>"), .None, bot).status == 403
+        assert a.evolve("refunds", 4, try_of(4), owner()).status == 200
+        std.sys.Clock.Test.advance(std.time.millis(600_001))
+        assert b.evolve("refunds", 5, try_of(5), bot).status == 200
+        // Two that were both admitted for one version: the second finds that the first is there.
+        let .Ok(one) = a.consider_next("refunds", 6, try_of(6), owner(), []) else { std.test.fail_msg("not admitted"); return }
+        let .Ok(two) = b.consider_next("refunds", 6, try_of(7), owner(), []) else { std.test.fail_msg("not admitted"); return }
+        assert a.deploy(one).status == 200 && b.deploy(two).status == 409
+        assert pays(mut b, "r1") == 200
+    }
+}
+
+test "over real sockets, a rule is put on, holds, and is taken off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-guardrail")?
+        defer std.r#test.TempDir.close(move dir)?
+        let refund = "/automatons/refunds/Refund/r"
+        let lines: Vec<Line> = [
+            Line { text: sent("POST /automatons", "", REFUNDS) }
+            Line { text: sent("POST $refund/ask", OWNER, "{\"cents\":5}") }
+            Line { text: sent("POST $RULES", OPERATOR, "{\"id\":\"ask-first\",\"statement\":\"forbid agent on Refund move [pay] unless temporal once(agree, same_record)\"}") }
+            Line { text: sent("POST $refund/pay", BOT, "{}") }
+            Line { text: sent("DELETE $RULES/ask-first", BOT, "") }
+            Line { text: sent("DELETE $RULES/ask-first", OPERATOR, "") }
+            Line { text: sent("POST $refund/pay", BOT, "{}") }
+        ]
+        let said = converse(dir.path(), Edges.none(), temper_modules.RunnerConfig.Disabled, lines)?
+        let want = [200u64, 200, 200, 403, 403, 200, 200]
+        for i in 0..want.len() { std.test.assert_eq("$i: ${said[i]}", said[i].starts_with("HTTP/1.1 ${want[i]} "), true) }
+    }
+}

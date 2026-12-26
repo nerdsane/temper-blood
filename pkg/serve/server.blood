@@ -110,6 +110,8 @@ pub enum Call {
     GetSurface { app: str },
     PutSurface { app: str, caller: Caller, content_type: Option<str>, body: Vec<u8> },
     Webhooks { app: str, caller: Caller, work: HookWork },
+    /// The rules put on the automaton while it runs.
+    Guardrails { app: str, caller: Caller, work: RuleWork },
     /// Send the automaton's moves as they are made.
     Watch { app: str, caller: Caller },
     List { app: str, record: str, ask: ListAsk, caller: Caller },
@@ -183,6 +185,7 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
         return .Ok(.Evolve { app, base: body.base_version, source: body.source, caller: caller.clone(), modules: modules_in(body.modules) })
     }
     if parts[3] == "webhooks" && parts.len() <= 5 { return webhooks_in(r, app, parts, caller) }
+    if parts[3] == "policies" && parts.len() is 5 | 6 && parts[4] == "temporal" { return guardrails_in(r, app, parts, caller) }
     if unikon_in(r, query, caller, app, parts) is .Some(found) { return found }
     if parts.len() != 5 && parts.len() != 6 { return .Err(no_path()) }
     if !is_name(parts[3]) { return .Err(Answer.refuse(404, "$app has no record type `${parts[3]}`")) }
@@ -217,6 +220,18 @@ priv fn webhooks_in(r: Request, app: str, parts: Vec<str>, caller: Caller) -> Re
         return .Err(Answer.refuse(400, "the body should be a JSON object with a url, a secret_key and, for some types of record only, their names as records"))
     }
     .Ok(.Webhooks { app: app.clone(), caller: caller.clone(), work: .Add { ask } })
+}
+
+/// `/automatons/<automaton>/policies/temporal`, and one of the live rules under it by its id.
+priv fn guardrails_in(r: Request, app: str, parts: Vec<str>, caller: Caller) -> Result<Call, Answer> {
+    if parts.len() == 6 { return if r.method == "DELETE" { .Ok(.Guardrails { app: app.clone(), caller: caller.clone(), work: .Drop { id: parts[5].clone() } }) } else { .Err(wrong_method("DELETE")) } }
+    if r.method == "GET" { return .Ok(.Guardrails { app: app.clone(), caller: caller.clone(), work: .List }) }
+    if r.method != "POST" { return .Err(wrong_method("GET or POST")) }
+    let ask: RuleAsk = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } =>
+        return .Err(Answer.refuse(400, "the body should be a JSON object with a statement and, to name the rule or to change one, its id"))
+    }
+    if ask.id is .Some(id) && !is_id(id) { return .Err(bad_option("id", "the rule's id is empty, too long or has a zero byte")) }
+    .Ok(.Guardrails { app: app.clone(), caller: caller.clone(), work: .Put { ask } })
 }
 
 /// `/hooks/<automaton>/<route>`. A route may be named by its path, which can have slashes in it.
@@ -618,6 +633,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         },
         .PutSurface { app, caller, content_type, body } => s.engine.put_surface(app, body, content_type, caller),
         .Webhooks { app, caller, work } => s.engine.webhooks(app, caller, work),
+        .Guardrails { app, caller, work } => s.engine.guardrails(app, caller, work),
         .List { app, record, ask, caller } => s.engine.list(app, record, ask, caller),
         .Watch { app, caller } => match s.engine.watch(app, caller) {
             .Some(answer) => answer,

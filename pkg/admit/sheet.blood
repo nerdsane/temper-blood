@@ -24,7 +24,9 @@ pub fn format_admit_sheet(admitted: AdmittedApp) -> str {
 }
 
 priv fn put_proof(mut out: str, p: RecordProof) {
-    let reach = if p.exhaustive {
+    let reach = if p.unreached() {
+        "UNREACHED: no run that was tried opened a record, so nothing here was checked"
+    } else if p.exhaustive {
         "Exhaustive: every state the samples lead to was checked"
     } else if p.real_runs {
         "Real runs only: a rule breaks if a message, a timer or an answer comes that nothing set off"
@@ -38,6 +40,7 @@ priv fn put_proof(mut out: str, p: RecordProof) {
     put_line(mut out, "    Moves made: ${listed(p.reachable_moves)}")
     if p.rules.is_empty() { put_line(mut out, "    No rules to check") }
     for r in p.rules {
+        if !r.is_checked() { put_line(mut out, "    NOT CHECKED, no run got to it: ${r.name}. ${r.sentence}"); continue }
         let word = if r.exhaustive { "Proved" } else { "Held" }
         let where_checked = match r.kind {
             .Invariant => "${r.checked_states} states",
