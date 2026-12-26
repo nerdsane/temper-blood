@@ -1,0 +1,421 @@
+/// The moves of an automaton as they are made, and its new versions, over a WebSocket (RFC 6455):
+/// `GET /automatons/<name>/ws`.
+///
+/// A socket is a watcher like those of `/stream`, on the same loop: what wakes one wakes the other, and the same
+/// policy says what each may hear. It asks for nothing but to hear, so moves are still made with a POST. It is sent
+///
+///   HELLO    the version and the page that the automaton has as the socket opens
+///   RECORD   a move, with as much of the record as this caller may read
+///   EVOLVED  another version or another page than before. The socket stays as it is
+///   PONG     the answer to `{"type":"PING"}`, because a script in a browser can't send a ping of the protocol's own
+///   ERROR    the answer to any other message
+///
+/// one JSON object in each message.
+///
+/// The frames are those of `pkg/gateway/ws_wire.blood`, which goes when the gateway does.
+namespace temper_serve
+
+/// How long one may say nothing at all, not even to the pings that go out each `PING_MS`.
+priv const SILENT_MS: u64 = 45_000
+
+/// How long this side waits for a client to hang up after a close frame. Hanging up at once could lose the code.
+priv const LINGER_MS: u64 = 2_000
+
+/// The codes a socket is closed with (RFC 6455, 7.4.1), and one of this server's own.
+priv const DONE: u16 = 1000
+priv const BAD_PROTOCOL: u16 = 1002
+priv const NOT_TEXT: u16 = 1003
+priv const BAD_TEXT: u16 = 1007
+/// The caller may not hear any more: their token has ended, or a new version does not let them.
+priv const NOT_ALLOWED: u16 = 1008
+priv const TOO_BIG: u16 = 1009
+priv const COME_AGAIN: u16 = 1013
+/// The automaton is retired, so there is nothing to come back to.
+priv const RETIRED: u16 = 4410
+
+// ---- Opening one
+
+/// Whether this path is a socket's: `/automatons/<name>/ws`, maybe under a tenant. `path` has no `%` in it any more.
+priv fn is_socket_path(path: str) -> bool {
+    let parts = path.split("/")
+    let at: u64 = if parts.len() == 6 && parts[1] == "tenants" { 3 } else { 1 }
+    parts.len() == at + 3 && is_automatons(parts[at]) && parts[at + 2] == "ws"
+}
+
+/// Take the token that a browser puts in the query for one from the `Authorization` header, because a script can set
+/// no headers on a WebSocket. A header that is there goes before it.
+priv fn add_query_token(mut headers: Vec<(str, str)>, target: str) {
+    if headers.any({ h => is_header(h.0, "Authorization") }) { return }
+    let at = std.text.find(target, "?") catch { std.NotFound => return }
+    let query: str = target[at + 1..target.len()].clone()
+    for part in query.split("&") {
+        if part.starts_with("token=") && percent_decode(part[6..part.len()]) is .Some(token) { headers.push(("Authorization", "Bearer $token")); return }
+    }
+}
+
+/// What a request to a socket's path asks for.
+priv fn socket_in(r: Request, app: str, caller: Caller) -> Result<Call, Answer> {
+    if r.method != "GET" { return .Err(wrong_method("GET")) }
+    let key: Option<str> = if asks_for_socket(r) { .Some(r.header("Sec-WebSocket-Key") ?? "") } else { .None }
+    if key is .Some(k) && !is_nonce(k) { return .Err(Answer.refuse(400, "the Sec-WebSocket-Key should be 16 bytes in base64")) }
+    .Ok(.Socket { app: app.clone(), caller: caller.clone(), key, has_token: bearer_of(r).is_some() })
+}
+
+priv fn asks_for_socket(r: Request) -> bool {
+    has_word(r, "Upgrade", "websocket") && has_word(r, "Connection", "upgrade") && r.header("Sec-WebSocket-Version") == .Some("13")
+}
+
+/// Whether one of the headers of this name has `word` among those between its commas.
+priv fn has_word(r: Request, name: str, word: str) -> bool {
+    r.headers.any { h => is_header(h.0, name) && h.1.split(",").any({ w => std.text.eq_ignore_ascii_case(w.trim(), word) }) }
+}
+
+priv fn is_nonce(key: str) -> bool {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(key).view_of(), .Standard) catch { std.Malformed { .. } => [] }
+    raw.len() == 16
+}
+
+/// What the key of a handshake is hashed with (RFC 6455, 1.3).
+priv const MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
+priv fn accept_key(key: str) -> str { std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("$key$MAGIC")), .Standard) }
+
+/// What a socket was last told of its automaton.
+@derive(Eq, Show)
+priv struct Standing { version: u64, bundle_hash: str, surface_version: u64 }
+
+/// What makes a watcher a socket.
+priv struct Socket {
+    reader: FrameReader,
+    at: Standing,
+    /// When it last said anything, and when it was last pinged.
+    heard_ms: u64,
+    pinged_ms: u64,
+    /// It has been told goodbye. Hang up once its client does, or then at the latest.
+    linger_ms: Option<u64> = .None,
+}
+
+/// Open a socket on connection `i`, or give the answer that says why not. Nothing is upgraded before the caller is known
+/// and may read.
+fn Server.open_socket(mut s: Server, i: u64, app: str, caller: Caller, key: Option<str>, has_token: bool, keep_alive: bool, until_ms: Option<u64>) -> Option<Answer> needs { Outside } {
+    // A read without a token is nobody's, and may be allowed. A socket that stays open is never given to nobody where
+    // callers can say who they are.
+    let knows_callers = s.gate.jwt_secret.is_some() || s.gate.es256_key.is_some()
+    if knows_callers && !has_token { return .Some(Answer.refuse(401, "this needs an Authorization Bearer token, or a token in the query")) }
+    if s.engine.watch(app, caller) is .Some(answer) { return .Some(answer) }
+    let .Some(k) = key else {
+        let body = std.bytes.of_str("${Answer.refuse(426, "this path takes a WebSocket, version 13").body}\n")
+        write_bytes(mut s.conns[i].sending, 426, "Content-Type: application/json\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n", body.view_of(), keep_alive)
+        if !keep_alive { s.conns[i].last = true }
+        return .None
+    }
+    let at = match s.engine.stands(app) { .Ok(at) => at.clone(), .Err(answer) => return .Some(answer.clone()) }
+    let now = elapsed_ms()
+    s.conns[i].sending.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(k)}\r\n\r\n")
+    write_text(mut s.conns[i].sending, standing_text("HELLO", app, at))
+    s.conns[i].watcher = .Some(Watcher {
+        app: app.clone(),
+        caller: caller.clone(),
+        until_ms,
+        told_ms: now,
+        socket: .Some(Socket { reader: FrameReader.new(), at, heard_ms: now, pinged_ms: now }),
+    })
+    .None
+}
+
+/// The version and the page that an automaton has now, in the registry and so on every node.
+priv fn Engine.stands(mut e: Engine, app: str) -> Result<Standing, Answer> needs { Outside } {
+    let row = e.stores.standing(app) catch { why => return .Err(e.answer_for(app, why)) }
+    let .Some(a) = row else { return .Err(no_automaton(app)) }
+    if a.deleted { return .Err(Answer.refuse(410, "the automaton `$app` is retired")) }
+    .Ok(Standing { version: a.version, bundle_hash: a.bundle_hash.clone(), surface_version: a.surface_version })
+}
+
+priv fn standing_text(kind: str, app: str, at: Standing) -> str {
+    object([
+        ("type", std.json.encode(kind)),
+        ("app", std.json.encode(app)),
+        ("version", "${at.version}"),
+        ("bundle_hash", std.json.encode(at.bundle_hash)),
+        ("surface_version", "${at.surface_version}"),
+    ])
+}
+
+// ---- What a socket is told
+
+/// Tell a socket of a move, if its caller may read anything of the record.
+fn Server.tell_socket(mut s: Server, i: u64, news: News, caller: Caller) needs { Outside } {
+    if s.engine.record_text(news, caller) is .Some(text) { write_text(mut s.conns[i].sending, text) }
+}
+
+priv fn Engine.record_text(mut e: Engine, news: News, caller: Caller) -> Option<str> needs { std.sys.Clock } {
+    let now = e.now()
+    let app = e.loaded[e.place_of(news.app)?].admitted.app
+    let h = news.happened
+    let rec = app.find_record(h.record)?
+    let allowed = readable_of(app, h, caller, now)?
+    let status: Option<str> = if allowed.contains(rec.status_field) { .Some(h.row.status.clone()) } else { .None }
+    let fields: Vec<temper_ir.FieldVal> = []
+    for f in rec.fields { if allowed.contains(f.name) && h.row.get(f.name) is .Some(value) { fields.push(temper_ir.FieldVal { name: f.name.clone(), value: value.to_owned() }) } }
+    .Some(object([
+        ("type", "\"RECORD\""),
+        ("app", std.json.encode(news.app)),
+        ("record", std.json.encode(h.record)),
+        ("id", std.json.encode(h.id)),
+        ("move", std.json.encode(h.move_name)),
+        ("status", std.json.encode(status)),
+        ("seq", "${h.seq}"),
+        ("at", "${h.now_ms}"),
+        ("fields", object(row_members(rec, status, fields))),
+    ]))
+}
+
+/// Tell each socket whose automaton has another version or another page than it knows of, unless the new version no
+/// longer lets it hear. `stand_ms` is 0 once this node has deployed one or has heard that another did. Otherwise it
+/// looks now and then, as for moves, because a word can be lost and nodes on SQLite say none.
+fn Server.tell_evolved(mut s: Server) needs { Outside } {
+    let now = elapsed_ms()
+    if now < s.stand_ms { return }
+    s.stand_ms = now + if s.hears ?? false { HEARING_MS } else { LOOK_MS }
+    let known: Vec<(str, Result<Standing, Answer>)> = []
+    for i in 0..s.conns.len_linear() {
+        let .Some(w) = s.conns[i].watcher.take() else { continue }
+        if w.socket.take() is .Some(k) {
+            if k.linger_ms.is_none() {
+                if !known.any({ n => n.0 == w.app }) { known.push((w.app.clone(), s.engine.stands(w.app))) }
+                let found = known[known.find_index({ n => n.0 == w.app }) ?? 0].1
+                if found != .Ok(k.at.clone()) { s.tell_standing(i, w, mut k, found) }
+            }
+            w.socket = .Some(k)
+        }
+        s.conns[i].watcher = .Some(w)
+    }
+}
+
+priv fn Server.tell_standing(mut s: Server, i: u64, w: Watcher, mut k: Socket, found: Result<Standing, Answer>) needs { Outside } {
+    let refused: Option<Answer> = match found { .Ok(_) => s.engine.may_watch(w.app, w.caller), .Err(answer) => .Some(answer.clone()) }
+    if refused is .Some(answer) {
+        // What can't be asked now is asked the next time.
+        if answer.status == 503 { return }
+        say_goodbye(mut s.conns[i].sending, mut k, if answer.status is 404 | 410 { RETIRED } else { NOT_ALLOWED })
+        return
+    }
+    let .Ok(at) = found else { return }
+    k.at = at.clone()
+    write_text(mut s.conns[i].sending, standing_text("EVOLVED", w.app, at))
+}
+
+/// Close with a code, and wait a little for the client to hang up.
+priv fn say_goodbye(mut out: std.bytes.Bytes, mut k: Socket, code: u16) needs { std.sys.Clock } {
+    if k.linger_ms.is_some() { return }
+    write_close(mut out, code)
+    k.linger_ms = .Some(elapsed_ms() + LINGER_MS)
+}
+
+/// Keep the sockets: ping them, let go of those that are silent, and say goodbye to those that are to end.
+fn Server.tend_sockets(mut s: Server) needs { Outside } {
+    let now = elapsed_ms()
+    for i in 0..s.conns.len_linear() {
+        let .Some(w) = s.conns[i].watcher.take() else { continue }
+        if w.socket.take() is .Some(k) {
+            if k.linger_ms is .Some(end) {
+                if now >= end { s.conns[i].last = true }
+            } else if s.conns[i].last {
+                // Something ended it that knows of no close frames.
+                s.conns[i].last = false
+                let is_over = w.until_ms is .Some(end) && wall_ms() >= end
+                say_goodbye(mut s.conns[i].sending, mut k, if is_over { NOT_ALLOWED } else if s.engine.place_of(w.app).is_none() { RETIRED } else { COME_AGAIN })
+            } else if now >= k.heard_ms + SILENT_MS {
+                s.conns[i].broken = true
+            } else if now >= k.pinged_ms + PING_MS {
+                write_frame(mut s.conns[i].sending, PING, [])
+                k.pinged_ms = now
+            }
+            w.socket = .Some(k)
+        }
+        s.conns[i].watcher = .Some(w)
+    }
+}
+
+// ---- What a socket says
+
+/// Hear what a watcher has sent. Only a socket has anything to say.
+fn Conn.hear_watcher(mut c: Conn) needs { std.sys.Clock } {
+    if c.received.is_empty() { return }
+    let .Some(w) = c.watcher.take() else { return }
+    if w.socket.take() is .Some(k) {
+        k.heard_ms = elapsed_ms()
+        hear_frames(mut c, mut k)
+        w.socket = .Some(k)
+    } else {
+        c.received.clear()
+    }
+    c.watcher = .Some(w)
+}
+
+priv fn hear_frames(mut c: Conn, mut k: Socket) needs { std.sys.Clock } {
+    loop {
+        let heard = k.reader.next(mut c.received)
+        if heard is .Nothing { return }
+        if heard is .Close { code } {
+            // The one who closes is told the same code, and that is the end of it.
+            if k.linger_ms.is_none() { write_close(mut c.sending, code ?? DONE); k.linger_ms = .Some(elapsed_ms()) }
+            c.last = true
+            c.received.clear()
+            return
+        }
+        if heard is .Broken { code } {
+            say_goodbye(mut c.sending, mut k, code)
+            c.received.clear()
+            return
+        }
+        // Nothing may follow a close frame.
+        if k.linger_ms.is_some() { continue }
+        if heard is .Ping { data } { write_frame(mut c.sending, PONG, data) }
+        if heard is .Text { text } { write_text(mut c.sending, reply_to(text)) }
+    }
+}
+
+priv fn reply_to(text: str) -> str needs { std.sys.Clock } {
+    if (try std.json.Doc.parse(text)) is .Ok(doc) && doc.root().get("type") is .Some(n) && n.as_str() == .Some("PING") {
+        return object([("type", "\"PONG\""), ("at", "${wall_ms()}")])
+    }
+    object([("type", "\"ERROR\""), ("error", std.json.encode("this socket takes only a PING. Make a move with a POST"))])
+}
+
+// ---- Frames
+
+/// The longest message a client may send, in one frame or in many.
+priv const MESSAGE_MAX: u64 = 16_384
+
+priv const CONTINUES: u8 = 0x0
+priv const TEXT: u8 = 0x1
+priv const BINARY: u8 = 0x2
+priv const CLOSE: u8 = 0x8
+priv const PING: u8 = 0x9
+priv const PONG: u8 = 0xa
+
+@derive(Eq, Show)
+priv enum FrameHeard {
+    /// More bytes have to come.
+    Nothing,
+    Text { text: str },
+    Ping { data: Vec<u8> },
+    Pong,
+    /// The client is done. `code` is what it said, if it said why.
+    Close { code: Option<u16> },
+    /// The client broke the protocol, so close with this code.
+    Broken { code: u16 },
+}
+
+/// The message a client is in the middle of. Its frames may have pings between them.
+priv struct FrameReader { parts: std.bytes.Bytes, open: bool }
+
+fn FrameReader.new() -> FrameReader { FrameReader { parts: std.bytes.Bytes.new(), open: false } }
+
+/// Take the next message off the front of what a client has sent. After `Broken` or `Close` there is nothing
+/// more to read.
+fn FrameReader.next(mut r: FrameReader, mut sent: std.bytes.Bytes) -> FrameHeard {
+    loop {
+        let frame = match frame_in(sent.view_of(), std.u64.saturating_sub(MESSAGE_MAX, r.parts.len())) {
+            .Ok(.Some(f)) => f.clone(),
+            .Ok(.None) => return .Nothing,
+            .Err(code) => return .Broken { code },
+        }
+        sent.consume(frame.used)
+        match frame.opcode {
+            CONTINUES | TEXT => {
+                // A message starts with its kind, and only the frames after that continue it.
+                if (frame.opcode == TEXT) == r.open { return .Broken { code: BAD_PROTOCOL } }
+                r.parts.push_bytes(frame.payload.view_of())
+                r.open = !frame.last
+                if r.open { continue }
+                let text = r.parts.to_str() catch { std.Malformed { .. } => return .Broken { code: BAD_TEXT } }
+                r.parts.clear()
+                return .Text { text }
+            },
+            BINARY => return .Broken { code: NOT_TEXT },
+            PING => return .Ping { data: frame.payload },
+            PONG => return .Pong,
+            CLOSE => return closing(frame.payload),
+            _ => return .Broken { code: BAD_PROTOCOL },
+        }
+    }
+}
+
+/// One frame from a client, in the first `used` bytes. Its payload is unmasked.
+priv struct Frame { last: bool, opcode: u8, payload: Vec<u8>, used: u64 }
+
+/// The first frame in `sent`, `.None` if it is not all there yet, or the code to close with. A length over
+/// `room` is refused before its bytes come, so nobody can make this server hold them.
+priv fn frame_in(sent: [u8], room: u64) -> Result<Option<Frame>, u16> {
+    if sent.len() < 2 { return .Ok(.None) }
+    let last = sent[0] & 0x80 != 0
+    let opcode = sent[0] & 0x0f
+    // No extension is agreed on, so the three bits for them are 0, and a client's frames are masked.
+    if sent[0] & 0x70 != 0 || sent[1] & 0x80 == 0 { return .Err(BAD_PROTOCOL) }
+    let short = (sent[1] & 0x7f).to_u64()
+    let is_control = opcode >= 0x8
+    if is_control && (!last || short > 125) { return .Err(BAD_PROTOCOL) }
+    let wide: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    if sent.len() < 2 + wide { return .Ok(.None) }
+    let size = if wide == 0 { short } else { 0 }
+    for i in 0..wide {
+        // Eight bytes may say more than any number here, so stop at the first that is too many.
+        if size > MESSAGE_MAX { return .Err(TOO_BIG) }
+        size = size * 256 + sent[2 + i].to_u64()
+    }
+    if !is_control && size > room { return .Err(TOO_BIG) }
+    let mask_at = 2 + wide
+    let start = mask_at + 4
+    if sent.len() < start + size { return .Ok(.None) }
+    let payload: Vec<u8> = [sent[start + i] ^ sent[mask_at + i % 4] for i in 0..size]
+    .Ok(.Some(Frame { last, opcode, payload, used: start + size }))
+}
+
+/// A close frame says nothing, or a code and a reason in UTF-8.
+priv fn closing(payload: Vec<u8>) -> FrameHeard {
+    if payload.is_empty() { return .Close { code: .None } }
+    if payload.len() == 1 { return .Broken { code: BAD_PROTOCOL } }
+    let code = payload[0].to_u16() * 256 + payload[1].to_u16()
+    // 1004 to 1006 and 1015 are for programs to tell themselves, and what is not in these ranges is no code.
+    let known = (code >= 1000 && code <= 1014 && !(code >= 1004 && code <= 1006)) || (code >= 3000 && code <= 4999)
+    if !known { return .Broken { code: BAD_PROTOCOL } }
+    if (try std.Vec.to_str(payload.slice(2, payload.len()))).is_err() { return .Broken { code: BAD_TEXT } }
+    .Close { code: .Some(code) }
+}
+
+priv fn write_text(mut out: std.bytes.Bytes, text: str) { write_frame(mut out, TEXT, std.bytes.of_str(text)) }
+
+priv fn write_close(mut out: std.bytes.Bytes, code: u16) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(match code {
+        BAD_PROTOCOL => "Bad frame",
+        NOT_TEXT => "Text only",
+        BAD_TEXT => "Not UTF-8",
+        NOT_ALLOWED => "Not allowed any more",
+        TOO_BIG => "Message too long",
+        COME_AGAIN => "Come again",
+        RETIRED => "Retired",
+        _ => "",
+    })
+    write_frame(mut out, CLOSE, std.bytes.Bytes.into_vec(move payload))
+}
+
+/// One whole frame, unmasked, as a server sends them.
+priv fn write_frame(mut out: std.bytes.Bytes, opcode: u8, payload: Vec<u8>) {
+    let size = payload.len()
+    out.push_byte(0x80 | opcode)
+    if size < 126 {
+        out.push_byte(size.to_u8())
+    } else if size < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(size.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(size)
+    }
+    out.push_bytes(payload.view_of())
+}

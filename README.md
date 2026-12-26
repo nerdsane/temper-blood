@@ -210,6 +210,7 @@ A rule counts as proved only if it was checked on something. If no input that wa
 | `GET /automatons/<name>/sheet` or `/$sheet` | The policy and proof sheet as text, with a state diagram for each record type. `/$sheet` with `Accept: application/json` gives `{"lines":[..]}` |
 | `GET /automatons/<name>/openapi.json` | The automaton as OpenAPI 3.1: its records, its moves with their inputs, and which doors read which keys |
 | `GET /automatons/<name>/stream` | The automaton's moves as server-sent events, for as long as the connection stands |
+| `GET /automatons/<name>/ws` | The same moves over a WebSocket, with what the caller may read of each record, and each new version and page |
 | `POST /automatons/<name>/surface` | The automaton's page, as it is. 200 with its `surface_version`, or 403 unless the caller may deploy the automaton |
 | `GET /automatons/<name>/surface` | That page, with its version in `X-Temper-Surface-Version`. 404 if there is none |
 | `GET /automatons/<name>/policies/temporal` | The rules put on the running automaton, each with who asked for it and what it means in words. 403 unless the caller may change them |
@@ -315,6 +316,19 @@ A notice is saved with its move and leaves after the commit, so it is sent altho
 ### The stream
 
 Each move is `event: move` with `data: {"app","record","id","move","status","seq"}`. A watcher hears only of records they may read something of, and `status` is null if they may not read that. Moves of this node come at once. So do those of other nodes in Postgres, and in SQLite they come within half a second. Every move comes, also when several are quick. The stream ends when the token it came with does, and when the automaton is retired. It does not say what was missed while nobody was connected: read the list again after connecting.
+
+### The WebSocket
+
+A browser opens `ws://<node>/automatons/<name>/ws?token=<jwt>`, because a script can set no headers on a WebSocket. Any other client may send the token as `Authorization: Bearer <jwt>`. Who may open one is who may watch the stream, and on a node that checks tokens it also takes a token: without one it is a 401, with a bad one a 401, and a 403 for a caller who may read nothing. All of these come before the upgrade. A proxy's log may keep a query, so tokens for it should be short.
+
+Each message is one JSON object, by its `type`:
+
+- `HELLO` comes first, with `app`, `version`, `bundle_hash` and `surface_version` as they are then.
+- `RECORD` is a move: `app`, `record`, `id`, `move`, `status`, `seq`, `at` in milliseconds, and `fields` as the move left them, only those the caller may read.
+- `EVOLVED` has what `HELLO` has, when the automaton has another version or another page. The socket stays open. A caller whom the new version lets read nothing gets a close instead.
+- `PONG` answers `{"type":"PING"}`, and `ERROR` answers anything else. Moves are made with a POST.
+
+A socket is pinged every 15 seconds and is cut off once it has said nothing for 45. A message may have 16 KiB. The close code is 1008 when the token has ended or the caller may not read any more, 4410 when the automaton is retired, and 1013 when the client should come again. As with the stream, what was missed while nobody was connected is not said.
 
 ## How it holds together
 

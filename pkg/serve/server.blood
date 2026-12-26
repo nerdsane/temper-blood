@@ -116,6 +116,8 @@ pub enum Call {
     Guardrails { app: str, caller: Caller, work: RuleWork },
     /// Send the automaton's moves as they are made.
     Watch { app: str, caller: Caller },
+    /// The same over a WebSocket, with new versions too. `key` is its handshake's, if the request is one.
+    Socket { app: str, caller: Caller, key: Option<str>, has_token: bool },
     List { app: str, record: str, ask: ListAsk, caller: Caller },
     /// The records of a type as they change.
     Changes { app: str, ask: ChangesAsk, caller: Caller },
@@ -191,6 +193,7 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
             _ => .Sheet { app },
         })
     }
+    if parts.len() == 4 && parts[3] == "ws" { return socket_in(r, app, caller) }
     if parts.len() == 4 && parts[3] == "surface" {
         if r.method == "GET" { return .Ok(.GetSurface { app }) }
         if r.method != "POST" { return .Err(wrong_method("GET or POST")) }
@@ -477,6 +480,8 @@ priv struct Watcher {
     until_ms: Option<u64>,
     /// When it was last sent something.
     told_ms: u64,
+    /// What it takes to speak WebSocket with it, if it does.
+    socket: Option<Socket> = .None,
 }
 
 /// How often a watched automaton is asked for the moves of other nodes.
@@ -522,6 +527,8 @@ pub linear struct Server {
     /// When to look for the moves of other nodes next, for watchers and for waiting reads.
     priv look_ms: u64,
     priv peek_ms: u64,
+    /// When to look for new versions for the sockets next.
+    priv stand_ms: u64 = 0,
     /// Whether other nodes are heard at once, or `.None` until that is known.
     priv hears: Option<bool> = .None,
 }
@@ -595,7 +602,9 @@ pub fn Server.turn(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.
     s.reach_out(jobs)
     let moved = s.engine.take_moved()
     s.read_again(moved)
+    s.tell_evolved()
     s.tell_watchers(moved)
+    s.tend_sockets()
     for i in 0..s.conns.len_linear() {
         // An answer may have made room for the next request, which came in the same read.
         s.answer_requests(i)
@@ -651,7 +660,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 /// Start on the requests a connection has sent, one at a time and in order.
 priv fn Server.answer_requests(mut s: Server, i: u64) needs { Outside } {
     // A watcher's connection takes no more requests.
-    if s.conns[i].watcher.is_some() { s.conns[i].received.clear(); return }
+    if s.conns[i].watcher.is_some() { s.conns[i].hear_watcher(); return }
     while s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && !s.conns[i].last && !s.conns[i].broken {
         match parse_request(s.conns[i].received.view_of()) {
             .Partial => return,
@@ -723,7 +732,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
             },
             .Err(answer) => answer.clone(),
         },
-        .PutSurface { app, caller, content_type, body } => s.engine.put_surface(app, body, content_type, caller),
+        .PutSurface { app, caller, content_type, body } => { s.stand_ms = 0; s.engine.put_surface(app, body, content_type, caller) },
         .Webhooks { app, caller, work } => s.engine.webhooks(app, caller, work),
         .Guardrails { app, caller, work } => s.engine.guardrails(app, caller, work),
         .List { app, record, ask, caller } => s.engine.list(app, record, ask, caller),
@@ -735,6 +744,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
                 return
             },
         },
+        .Socket { app, caller, key, has_token } => match s.open_socket(i, app, caller, key, has_token, keep_alive, until_ms) { .Some(answer) => answer, .None => return },
         .Knock { knock } => match s.engine.hear(knock) {
             .Ok(check) => {
                 s.last_id += 1
@@ -845,11 +855,12 @@ priv fn Server.tell_watchers(mut s: Server, moved: Vec<str>) needs { Outside } {
             if n.app != w.app { continue }
             // What it may hear can't be told now. It has to come again, or it would miss this without knowing.
             let .Some(caller) = who else { s.conns[i].last = true; break }
+            if w.socket is .Some(k) { if k.linger_ms.is_none() { s.tell_socket(i, n, caller) }; continue }
             let .Some(text) = s.engine.news_for(n, caller) else { continue }
             s.conns[i].sending.push_str("event: move\ndata: $text\n\n")
             w.told_ms = now
         }
-        if now >= w.told_ms + PING_MS {
+        if w.socket.is_none() && now >= w.told_ms + PING_MS {
             s.conns[i].sending.push_str(": still here\n\n")
             w.told_ms = now
         }
@@ -950,7 +961,7 @@ priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
             s.conns[i].answer(s.engine.heard(check, verdict), keep_alive)
         },
         .Told { telling, why } => s.engine.told(telling, why),
-        .Heard { words } => s.engine.overhear(words),
+        .Heard { words } => { if words.any({ w => w.evolved }) { s.stand_ms = 0 }; s.engine.overhear(words) },
         .Listening => {
             s.hears = .Some(true)
             // Nobody heard what was done until now.
@@ -967,6 +978,7 @@ priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
         .Judged { id, judged } => {
             let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(.Deploy { id: its, .. }) && its == id }) else { return }
             let .Some(.Deploy { keep_alive, .. }) = s.conns[i].waiting.take() else { return }
+            s.stand_ms = 0
             s.conns[i].answer(s.engine.deploy(judged), keep_alive)
         },
     }

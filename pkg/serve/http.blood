@@ -71,6 +71,7 @@ pub fn parse_request(sent: [u8]) -> Parsed {
     let path = first[1].split("?")[0].clone()
     let plain = percent_decode(path) ?? ""
     let is_file = first[0] == "PUT" && plain.ends_with("/$$value") || first[0] == "POST" && plain.ends_with("/surface")
+    if is_socket_path(plain) { add_query_token(mut headers, first[1]) }
     let most = if is_file { FILE_MAX } else { BODY_MAX }
     if size > most { return bad(413, "the body is longer than $most bytes") }
     let used = end + 4 + size
@@ -185,6 +186,7 @@ priv fn phrase(status: u64) -> str {
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
         422 => "Unprocessable Content",
+        426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",

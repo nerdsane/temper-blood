@@ -495,6 +495,12 @@ priv fn Engine.turn_away(mut e: Engine, refused: Unheard) -> Answer {
 
 /// Whether this caller may watch the automaton's moves. The moves of now are looked up, so that later ones are news.
 pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> needs { Outside } {
+    let refused = e.may_watch(app, caller)
+    if refused.is_some() { refused } else { e.look_around(app) }
+}
+
+/// The answer to a caller who may not watch the automaton's moves, or `.None` for one who may.
+fn Engine.may_watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> needs { Outside } {
     let i = e.load(app) catch { Turned { answer } => return .Some(answer) }
     let now = e.now()
     let who = e.stores.granted(e.loaded[i].admitted, caller, now) catch { why => return .Some(e.answer_for(app, why)) }
@@ -504,7 +510,7 @@ pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> n
     if its.statements.any({ s => s.what == .ReadsOfApp(.AppEventStream) }) {
         for ctx in who.readers(0, "") { if temper_policy.decide_app_read(its, .AppEventStream, ctx) is .Deny { reason } { return .Some(Answer.refuse(403, reason)) } }
     }
-    e.look_around(app)
+    .None
 }
 
 /// Look for the moves of an automaton that are news, whichever node made them. Gives the answer that says so if
@@ -569,15 +575,7 @@ pub fn Engine.news_for(mut e: Engine, news: News, caller: Caller) -> Option<str>
 /// A move as this caller may hear of it, or `.None` if they may read nothing of the record.
 priv fn shown_move(app: temper_ir.AppIr, h: temper_sqldb.Happened, caller: Caller, now_ms: u64) -> Option<str> {
     let rec = app.find_record(h.record)?
-    let allowed: Vec<str> = [f.name.clone() for f in rec.fields]
-    allowed.push(rec.status_field.clone())
-    for ctx in caller.readers(now_ms, h.id) {
-        // A policy that can't be worked out shows nothing.
-        let holding = temper_step.holding_predicates(app, h.record, temper_policy.needed_predicates(app, h.record), h.row, ctx).ok()?
-        let its = temper_policy.allowed_read_fields(app, h.record, ctx, holding)
-        allowed.retain { f => its.contains(f) }
-    }
-    if allowed.is_empty() { return .None }
+    let allowed = readable_of(app, h, caller, now_ms)?
     .Some(std.json.encode(ShownMove {
         app: app.name.clone(),
         record: h.record.clone(),
@@ -586,6 +584,21 @@ priv fn shown_move(app: temper_ir.AppIr, h: temper_sqldb.Happened, caller: Calle
         status: if allowed.contains(rec.status_field) { .Some(h.row.status.clone()) } else { .None },
         seq: h.seq,
     }))
+}
+
+/// The names of the fields that this caller may read of a record as a move left it, the status among them. `.None` if
+/// there are none.
+priv fn readable_of(app: temper_ir.AppIr, h: temper_sqldb.Happened, caller: Caller, now_ms: u64) -> Option<Vec<str>> {
+    let rec = app.find_record(h.record)?
+    let allowed: Vec<str> = [f.name.clone() for f in rec.fields]
+    allowed.push(rec.status_field.clone())
+    for ctx in caller.readers(now_ms, h.id) {
+        // A policy that can't be worked out shows nothing.
+        let holding = temper_step.holding_predicates(app, h.record, temper_policy.needed_predicates(app, h.record), h.row, ctx).ok()?
+        let its = temper_policy.allowed_read_fields(app, h.record, ctx, holding)
+        allowed.retain { f => its.contains(f) }
+    }
+    if allowed.is_empty() { .None } else { .Some(allowed) }
 }
 
 // ---- Work that nobody asks for
