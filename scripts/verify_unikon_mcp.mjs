@@ -132,7 +132,8 @@ async function refuses(code, name, args, options) {
 }
 /** Ask the node without the connector. */
 async function direct(rest, { method = "GET", token = ADA, body, headers = {} } = {}) {
-  const answer = await fetch(`${NODE}${rest}`, { method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
+  const idem = method === "POST" && !Object.keys(headers).some((k) => k.toLowerCase() === "idempotency-key") ? { "Idempotency-Key": crypto.randomUUID() } : {};
+  const answer = await fetch(`${NODE}${rest}`, { method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...idem, ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
   const text = await answer.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* a page */ }
@@ -358,7 +359,8 @@ try {
   });
   await check("inspect_app tells an app's things, places and moves", async () => {
     const { app, things: [thing] } = await does("inspect_app", { app: "shop" });
-    assert.deepEqual([app.name, app.version, thing.name, thing.records], ["shop", 1, "Order", 0]);
+    assert.match(app.version, /^[0-9a-f]{64}$/);
+    assert.deepEqual([app.name, thing.name, thing.records], ["shop", "Order", 0]);
     assert.deepEqual(thing.places.map((p) => `${p.name} ${p.count}`), ["Draft 0", "Submitted 0", "Paid 0", "Expired 0"]);
     assert.deepEqual(thing.moves.map((m) => `${m.move}: ${m.from} > ${m.to}`), ["create:  > Draft", "add_item: Draft > Draft", "submit: Draft > Submitted", "mark_paid: Submitted > Paid", "expire: Submitted > Expired"]);
   });
@@ -370,7 +372,7 @@ try {
   });
   await check("a move that is not allowed is refused in Temper's own words, and changes nothing", async () => {
     const before = (await direct("/automatons/shop/tdata/Order('o1')/$history")).text;
-    for (const [code, move, input] of [["PlaceRefused", "mark_paid", {}], ["GuardRefused", "add_item", { amount_cents: -5 }], ["InputRefused", "add_item", { amount_cents: "lots" }]]) {
+    for (const [code, move, input] of [["wrong_status", "mark_paid", {}], ["guard", "add_item", { amount_cents: -5 }], ["bad_input", "add_item", { amount_cents: "lots" }]]) {
       const asked = await direct(`/automatons/shop/tdata/Order('o1')/App.${move}`, { method: "POST", body: input });
       const said = await refuses(code, "use_app", order({ id: "o1", move, input }));
       assert.deepEqual(said.refusal, asked.json, move);
@@ -454,12 +456,12 @@ try {
     assert.deepEqual([base, spec], [1, SHOP]);
     const next = SHOP.replace("Item amount must be positive.", "An item costs something.");
     assert.equal((await does("evolve_app", { app: "shop", base, temper: { spec: next } })).version, 2);
-    assert.equal((await refuses("GuardRefused", "use_app", order({ id: "k1", move: "add_item", input: { amount_cents: 0 } }))).reason, "An item costs something.");
+    assert.equal((await refuses("guard", "use_app", order({ id: "k1", move: "add_item", input: { amount_cents: 0 } }))).reason, "An item costs something.");
     const stale = await rpc("tools/call", { name: "evolve_app", arguments: { app: "shop", base, temper: { spec: SHOP } } });
     assert.equal(stale.json.result.structuredContent.status, 409);
     await refuses("RuleViolated", "evolve_app", { app: "shop", base: 2, temper: { spec: BROKEN.replace("app leaky", "app shop") } });
     assert.equal((await does("evolve_app", { app: "shop", restore: 1 })).version, 3);
-    assert.equal((await refuses("GuardRefused", "use_app", order({ id: "k1", move: "add_item", input: { amount_cents: 0 } }))).reason, "Item amount must be positive.");
+    assert.equal((await refuses("guard", "use_app", order({ id: "k1", move: "add_item", input: { amount_cents: 0 } }))).reason, "Item amount must be positive.");
     assert.equal((await does("inspect_app", { app: "shop" })).things[0].records, 2);
   });
   if (BLOOD_BIN) {
@@ -491,10 +493,10 @@ try {
     const loan = thing("loans", "Loan");
     await does("construct_app", { temper: MANUAL.code.loans });
     await does("use_app", loan({ move: "add", id: "l1", input: { title: "Ladder" } }));
-    assert.equal((await refuses("GuardRefused", "use_app", loan({ id: "l1", move: "take" }))).reason, "You can't borrow from yourself.");
+    assert.equal((await refuses("guard", "use_app", loan({ id: "l1", move: "take" }))).reason, "You can't borrow from yourself.");
     assert.equal((await does("use_app", loan({ id: "l1", move: "take" }), { token: KIM })).record.values.borrower, "kim");
-    await refuses("PolicyDenied", "use_app", loan({ id: "l1", move: "give_back" }), { token: NED });
-    await refuses("PolicyDenied", "use_app", loan({ id: "l1", move: "fall_due" }), { token: KIM });
+    await refuses("not_allowed", "use_app", loan({ id: "l1", move: "give_back" }), { token: NED });
+    await refuses("not_allowed", "use_app", loan({ id: "l1", move: "fall_due" }), { token: KIM });
     const grown = MANUAL.code.loans.replace("times_late: int\n", "times_late: int\n        note: str\n        initial { note: \"\" }\n").replace("set times_late = 0\n", "set times_late = 0\n            set note = \"\"\n");
     assert.equal((await does("evolve_app", { app: "loans", base: 1, temper: grown })).version, 2);
     assert.equal((await does("use_app", loan({ id: "l1", move: "give_back" }), { token: KIM })).record.values.note, "");
@@ -507,9 +509,9 @@ try {
     await does("construct_app", { temper: SKILLS.multiplayer.code.polls });
     await does("use_app", poll({ move: "add", id: "p1", input: { question: "Soup?" } }), { token: HOST });
     for (const move of ["say_yes", "say_no", "say_yes", "say_no", "say_yes"]) await does("use_app", poll({ id: "p1", move }), { token: KIM });
-    await refuses("PolicyDenied", "use_app", poll({ id: "p1", move: "say_no" }), { token: KIM });
+    await refuses("not_allowed", "use_app", poll({ id: "p1", move: "say_no" }), { token: KIM });
     assert.deepEqual((await does("use_app", poll({ id: "p1", move: "say_yes" }), { token: NED })).record.values.yes, ["kim", "ned"]);
-    await refuses("PolicyDenied", "use_app", poll({ id: "p1", move: "close" }), { token: BOT });
+    await refuses("not_allowed", "use_app", poll({ id: "p1", move: "close" }), { token: BOT });
     await does("use_app", poll({ id: "p1", move: "wind_up" }), { token: HOST });
     assert.equal((await does("use_app", poll({ id: "p1", move: "close" }), { token: BOT })).record.place, "Closed");
   });
@@ -517,9 +519,9 @@ try {
     const model = thing("models", "Model"), at = `${NODE}/automatons/models/tdata/Model('crate')/$value`;
     await does("construct_app", { temper: SKILLS.games.code.models });
     await does("use_app", model({ move: "add", id: "crate", input: { name: "Crate", source: "made here", licence: "ours" } }));
-    await refuses("PlaceRefused", "use_app", model({ id: "crate", move: "keep" }));
+    await refuses("wrong_status", "use_app", model({ id: "crate", move: "keep" }));
     const glb = Buffer.concat([Buffer.from("glTF"), crypto.randomBytes(3_000_000)]);
-    const put = (token) => fetch(at, { method: "PUT", headers: { "Content-Type": "model/gltf-binary", Authorization: `Bearer ${token}` }, body: glb });
+    const put = (token) => fetch(at, { method: "PUT", headers: { "Content-Type": "model/gltf-binary", "Idempotency-Key": crypto.randomUUID(), Authorization: `Bearer ${token}` }, body: glb });
     assert.equal((await put(KIM)).status, 403);
     const sent = await put(ADA);
     assert.equal(sent.status, 200, await sent.text());
@@ -568,7 +570,8 @@ try {
     } while (cursor);
     assert.deepEqual(paged, seen.moves);
     const all = await does("app_history", { app: "shop" });
-    assert.deepEqual([all.version, all.activity, (await does("app_history", { app: "shop", thing: "Order" })).activity], [3, (await does("inspect_app", { app: "shop", part: "activity" })).activity, all.activity]);
+    assert.match(all.version, /^[0-9a-f]{64}$/);
+    assert.deepEqual([all.activity, (await does("app_history", { app: "shop", thing: "Order" })).activity], [(await does("inspect_app", { app: "shop", part: "activity" })).activity, all.activity]);
     const { version, versions } = await does("app_history", { app: "shop", versions: true });
     assert.deepEqual([version, versions.map((v) => v.version), versions.some((v) => "source" in v)], [3, [1, 2, 3], false]);
     await refuses("bad_input", "app_history", { app: "shop", record: "o1", versions: true });
@@ -605,7 +608,7 @@ try {
     const said = await refuses(theirs.json.code, "delete_app", { app: "shop_two" }, { token: KIM });
     assert.deepEqual([theirs.status, said.status, said.refusal], [403, 403, theirs.json]);
     assert.match((await refuses("bad_input", "delete_app", { app: "shop_two", name: "shop" })).reason, /nothing was done/);
-    assert.equal((await does("inspect_app", { app: "shop_two" })).app.version, 1);
+    assert.match((await does("inspect_app", { app: "shop_two" })).app.version, /^[0-9a-f]{64}$/);
     const gone = await does("delete_app", { app: "shop_two", name: "shop_two", said: "Take the copy away" });
     assert.deepEqual([gone.app, gone.retired], ["shop_two", true]);
     for (const [name, args] of [["inspect_app", { app: "shop_two" }], ["use_app", { app: "shop_two", thing: "Order", move: "submit", id: "only-here" }], ["app_history", { app: "shop_two" }], ["delete_app", { app: "shop_two" }]]) {
@@ -613,7 +616,7 @@ try {
     }
     assert.equal((await direct("/automatons/shop_two/openapi.json")).status, 410);
     assert.ok(!(await does("find_app", { ask: "shop_two" })).apps.some((a) => a.app === "shop_two"));
-    assert.equal((await does("inspect_app", { app: "shop" })).app.version, 3);
+    assert.match((await does("inspect_app", { app: "shop" })).app.version, /^[0-9a-f]{64}$/);
   });
   if (BLOOD_BIN) {
     await check("set_app_hook seals the key that a webhook is checked with, and a request signed with another is turned away", async () => {
@@ -661,7 +664,7 @@ try {
   await check("many moves each row, and says of each that was refused why", async () => {
     const rows = [{ id: "m0", input: { total_cents: 1000, internal_margin: 0 } }, { id: "m1", input: { total_cents: -1, internal_margin: 0 } }, { input: "{\"total_cents\":3000,\"internal_margin\":0}" }];
     const said = await does("use_app", order({ move: "add", many: rows }));
-    assert.deepEqual([said.done, said.records.map((r) => r.index), said.refused.map((r) => [r.index, r.refused.error, r.refused.reason]), said.not_sent], [2, [0, 2], [[1, "GuardRefused", "Order total cannot be negative."]], []]);
+    assert.deepEqual([said.done, said.records.map((r) => r.index), said.refused.map((r) => [r.index, r.refused.error, r.refused.reason]), said.not_sent], [2, [0, 2], [[1, "guard", "Order total cannot be negative."]], []]);
     await refuses("bad_input", "use_app", order({ move: "add", many: [{ id: "m9", input: {} }, { nope: 1 }] }));
     assert.equal((await direct("/automatons/shop/tdata/Order('m9')")).status, 404);
   });
@@ -753,7 +756,7 @@ try {
       await assert.rejects(client.readResource({ uri: "unikon://skills/none" }), (err) => err.code === -32002);
       const found = await client.callTool({ name: "find_app", arguments: { ask: "shop" } });
       const refused = await client.callTool({ name: "use_app", arguments: order({ id: "o1", move: "submit" }) });
-      assert.deepEqual([tools.length, resources.length, found.structuredContent.apps[0].app, refused.isError, refused.structuredContent.error], [12, 4, "shop", true, "PlaceRefused"]);
+      assert.deepEqual([tools.length, resources.length, found.structuredContent.apps[0].app, refused.isError, refused.structuredContent.error], [12, 4, "shop", true, "wrong_status"]);
       const { version } = client.getServerVersion();
       await client.close();
       return `server version ${version}`;
@@ -790,7 +793,7 @@ try {
     await time("  one record, Temper alone", () => well(direct("/automatons/shop/tdata/Order('o1')")));
     await time("use_app, add", (i) => does("use_app", order({ move: "add", id: `t${i}`, input }), quiet));
     await time("  add, Temper alone", (i) => well(direct(`/automatons/shop/tdata/Order('d${i}')/App.create`, { method: "POST", body: input, headers: { "Idempotency-Key": `d${i}` } })));
-    await time("use_app, a refused move", () => refuses("PlaceRefused", "use_app", order({ id: "o1", move: "submit" }), quiet));
+    await time("use_app, a refused move", () => refuses("wrong_status", "use_app", order({ id: "o1", move: "submit" }), quiet));
     for (const [what, took] of timed) console.log(`      ${what.padEnd(28)} p50 ${at(took, 0.5).toFixed(2).padStart(7)} ms   p95 ${at(took, 0.95).toFixed(2).padStart(7)} ms   p99 ${at(took, 0.99).toFixed(2).padStart(7)} ms`);
     return `${ROUNDS} rounds each, one after another, this client's own time in it, load ${os.loadavg()[0].toFixed(1)} on ${os.cpus().length} cores`;
   });

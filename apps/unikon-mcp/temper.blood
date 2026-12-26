@@ -111,10 +111,10 @@ priv fn refused(status: u64, body: str) -> Stop {
 priv fn next_after(status: u64, code: str) -> str {
     match code {
         "PolicyDenied" | "not_allowed" => return "The app's rules don't let this caller do that. Tell the person, or ask the app's owner. No other tool gets around it.",
-        "GuardRefused" => return "Nothing changed. Send the move again with values that meet the reason.",
-        "PlaceRefused" => return "Nothing changed. Read the record with inspect_app (thing and id) for the moves it can make now.",
-        "InputRefused" | "TypeErrors" if status == 400 => return "Nothing changed. inspect_app with the app alone says what each move takes.",
-        "RuleRefused" => return "Nothing changed. The move would break one of the app's rules.",
+        "GuardRefused" | "guard" => return "Nothing changed. Send the move again with values that meet the reason.",
+        "PlaceRefused" | "wrong_status" => return "Nothing changed. Read the record with inspect_app (thing and id) for the moves it can make now.",
+        "InputRefused" | "bad_input" | "TypeErrors" if status == 400 => return "Nothing changed. inspect_app with the app alone says what each move takes.",
+        "RuleRefused" | "rule_violated" => return "Nothing changed. The move would break one of the app's rules.",
         _ => {},
     }
     match status {

@@ -71,7 +71,7 @@ app models {
 }
 ```
 
-No tool here sends files. Send one to Temper itself with your token: `PUT /automatons/models/tdata/Model('crate')/$value`, the bytes as the body. That makes the move that takes the file. `GET` on the same path gives the bytes back, as `application/octet-stream`.
+No tool here sends files. Send one to Temper itself with your token and an `Idempotency-Key` header: `PUT /automatons/models/tdata/Model('crate')/$value`, the bytes as the body. That makes the move that takes the file. `GET` on the same path gives the bytes back, as `application/octet-stream`.
 
 ## Light and ground
 

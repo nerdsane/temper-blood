@@ -240,7 +240,7 @@ priv fn read_app(t: Temper, links: Links, token: str, app: str) -> str needs { R
         things.push(thing.told(count_of(answers[at]), counts))
         at += 1 + thing.places.len()
     }
-    let members: Vec<(str, str)> = [("name", quoted(app)), ("version", shape.version.clone())]
+    let members: Vec<(str, str)> = [("name", quoted(app)), ("version", quoted(shape.version))]
     if !shape.summary.is_empty() { members.push(("summary", quoted(shape.summary))) }
     if links.app_at(app) is .Some(url) { members.push(("url", quoted(url))) }
     object([
@@ -364,7 +364,7 @@ priv fn offer_of(thing: Thing, verdict: std.json.DocNode) -> Option<str> {
     let input = thing.moves.find({ m => m.name == name })?.input
     if verdict.get("allowed")?.as_bool() == .Some(true) { return .Some(object([("move", quoted(name)), ("now", "\"yes\""), ("input", input)])) }
     let refusal = verdict.get("refusal")?
-    if text_in(refusal, "code") == .Some("InputRefused") { return .Some(object([("move", quoted(name)), ("now", "\"needs_input\""), ("input", input)])) }
+    if text_in(refusal, "code") is .Some("bad_input" | "InputRefused") { return .Some(object([("move", quoted(name)), ("now", "\"needs_input\""), ("input", input)])) }
     .Some(object([("move", quoted(name)), ("now", "\"no\""), ("why", member_of(refusal, "why")), ("would_pass", member_of(refusal, "would_pass"))]))
 }
 
@@ -697,7 +697,7 @@ priv fn app_history(t: Temper, token: str, args: std.json.DocNode) -> str needs 
     if name is .Some(one) { shape.things = [thing_in(shape, one)?] }
     if record is .Some(id) { return moves_of(t, token, shape, id, args)? }
     object([
-        ("app", quoted(app)), ("version", shape.version.clone()), ("activity", array(changes_in(t, token, shape)?)),
+        ("app", quoted(app)), ("version", quoted(shape.version)), ("activity", array(changes_in(t, token, shape)?)),
         ("next", quoted("Send record with an id for every move of that record, or versions for the app's versions.")),
     ])
 }

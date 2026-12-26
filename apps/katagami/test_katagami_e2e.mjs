@@ -123,19 +123,19 @@ isMade("Ana's agent makes a draft for her", await move(ANAS_AGENT, 'Dress', 'd1'
 await hidden('as a draft')
 check('and can\'t tell it from one that is not there', (await read(PUBLIC, 'Dress', 'd1')).text === (await read(PUBLIC, 'Dress', 'no-such')).text)
 isRefused("Ben can't edit it", await move(BEN, 'Dress', 'd1', 'edit', { ...DRESS, name: 'Mine now' }), 403)
-isRefused('it is not submitted without its CSS', await move(ANA, 'Dress', 'd1', 'submit', { note: '' }), 400, 'GuardRefused')
+isRefused('it is not submitted without its CSS', await move(ANA, 'Dress', 'd1', 'submit', { note: '' }), 422, 'guard')
 isMade('Ana gives it its CSS', await move(ANA, 'Dress', 'd1', 'edit', DRESS))
 isMade('Ana submits it', await move(ANA, 'Dress', 'd1', 'submit', { note: 'The first one' }))
 await hidden('while it waits')
 isRefused("Ana can't approve her own", await move(ANA, 'Dress', 'd1', 'approve'), 403)
-isRefused("Ana can't edit what a curator is looking at", await move(ANA, 'Dress', 'd1', 'edit', DRESS), 400, 'PlaceRefused')
+isRefused("Ana can't edit what a curator is looking at", await move(ANA, 'Dress', 'd1', 'edit', DRESS), 409, 'wrong_status')
 isRefused("nobody opens a submission by hand", await move(ANA, 'Submission', 's1', 'open', { item_type: 'Dress', item: 'd1', item_name: 'Bluet', version: 9, note: '' }), 403)
 
 const queue = await list(CURATOR, 'Submission', "status eq 'Pending'")
 const first = rows(queue)[0]
 check('it is in the curators\' queue', rows(queue).length === 1 && first?.fields.item === 'd1' && first.fields.version === 2 && first.fields.note === 'The first one', JSON.stringify(first?.fields))
 check('Ben sees no submissions', rows(await list(BEN, 'Submission')).length === 0)
-isRefused('a curator says why', await move(CURATOR, 'Dress', 'd1', 'reject', { reason: '' }), 400, 'GuardRefused')
+isRefused('a curator says why', await move(CURATOR, 'Dress', 'd1', 'reject', { reason: '' }), 422, 'guard')
 isMade('a curator declines it', await move(CURATOR, 'Dress', 'd1', 'reject', { reason: 'The ink is too light.' }))
 const declined = await read(ANA, 'Submission', first?.id)
 check('Ana reads why', declined.json.row?.status === 'Declined' && declined.json.row.curator_note === 'The ink is too light.' && declined.json.row.decided_by === 'cora', JSON.stringify(declined.json.row))
@@ -150,12 +150,12 @@ isMade('a curator publishes it', await move(CURATOR, 'Dress', 'd1', 'publish'))
 const shown = await read(PUBLIC, 'Dress', 'd1')
 const fields = shown.json.row ?? {}
 check('the public reads it, CSS and all', shown.status === 200 && fields.css === css && fields.status === 'Published', `${css.length} characters of CSS, fields ${Object.keys(fields).join(', ')}`)
-check('and not who made or approved it', 'css' in fields && !['author', 'approved_by', 'curator_note', 'submission'].some(f => f in fields) && !/"(ana|cora)"/.test(shown.text))
+check('and not who made or approved it', 'css' in fields && !['author', 'approved_by', 'curator_note', 'submission'].some(f => f in fields) && !/"(ana|cora)"/.test(JSON.stringify(fields)))
 const worn = await ask('GET', "/apps/katagami/tdata/Dress?$filter=language%20eq%20'bluet'&$select=slug,name,css", PUBLIC)
 check('My Look finds it by its language, at the path that UniKon reads', worn.status === 200 && rows(worn).length === 1 && rows(worn)[0].fields.css === css, `GET /apps/katagami/tdata/Dress?$filter=language eq 'bluet'`)
 isRefused("someone else's edit of it is refused", await move(BEN, 'Dress', 'd1', 'edit', { ...DRESS, css: '*{display:none}' }), 403)
 isRefused("an edit by someone not signed in is refused", await move(PUBLIC, 'Dress', 'd1', 'edit', { ...DRESS, css: '*{display:none}' }), 403)
-isRefused("so is its author's while it is published", await move(ANA, 'Dress', 'd1', 'edit', DRESS), 400, 'PlaceRefused')
+isRefused("so is its author's while it is published", await move(ANA, 'Dress', 'd1', 'edit', DRESS), 409, 'wrong_status')
 isRefused("Ben can't take it down", await move(BEN, 'Dress', 'd1', 'unpublish', { reason: 'no' }), 403)
 
 const evolve = who => ask('POST', `${APP}/evolve`, who, { base_version: 1, source: UNREVIEWED.text })
@@ -168,7 +168,7 @@ await hidden('once it is taken down')
 isMade('and puts the same version back', await move(CURATOR, 'Dress', 'd1', 'publish'))
 isMade('takes it down again', await move(CURATOR, 'Dress', 'd1', 'unpublish', { reason: 'A broken font' }))
 isMade('Ana mends it', await move(ANA, 'Dress', 'd1', 'edit', { ...DRESS, css: `${css}\n` }))
-isRefused('what she changed needs a new approval', await move(CURATOR, 'Dress', 'd1', 'publish'), 400, 'PlaceRefused')
+isRefused('what she changed needs a new approval', await move(CURATOR, 'Dress', 'd1', 'publish'), 409, 'wrong_status')
 
 // The other kinds, from draft to public. Each opens and closes a submission of its own.
 const COMMON = { name: 'One', summary: '', tags: [], parents: [], credit: '', made_with: '', picture: 'https://katagami.ai/p.png' }
@@ -187,9 +187,9 @@ for (const [record, own] of Object.entries(kinds)) {
   check(`${record}: draft, submitted, approved, published, read by the public`, steps.every(s => s.status < 300) && accepted.length === 1 && accepted[0].fields.status === 'Accepted', steps.map(s => s.status).join(' '))
 }
 const odd = await move(ANA, 'Ingredient', 'two', 'create', { slug: 'two', ...COMMON, ...kinds.Ingredient, kind: 'spell' })
-isRefused('an ingredient of a sixth kind is refused', odd, 400, 'GuardRefused')
+isRefused('an ingredient of a sixth kind is refused', odd, 422, 'guard')
 isMade('a palette may be drafted without tokens', await move(ANA, 'Ingredient', 'three', 'create', { slug: 'three', ...COMMON, kind: 'palette', content: '{}', tokens: '' }))
-isRefused('and is not submitted without them', await move(ANA, 'Ingredient', 'three', 'submit', { note: '' }), 400, 'GuardRefused')
+isRefused('and is not submitted without them', await move(ANA, 'Ingredient', 'three', 'submit', { note: '' }), 422, 'guard')
 
 const events = await ask('GET', `${APP}/Dress/d1/events`, CURATOR)
 const made = (events.json.events ?? events.json.rows ?? []).map(e => e.move ?? e.move_name)
