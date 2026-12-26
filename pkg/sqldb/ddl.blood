@@ -196,7 +196,7 @@ priv fn create_meta(app_name: str, dialect: Dialect) -> str {
 
 /// What a column of the package's own tables holds.
 @derive(Copy)
-priv enum Own { Text, MaybeText, Whole, Json, Bytes }
+priv enum Own { Text, MaybeText, Whole, MaybeWhole, Json, Bytes }
 
 priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, dialect: Dialect) -> str {
     let lines: Vec<str> = []
@@ -205,6 +205,7 @@ priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, 
             .Text => words(dialect, " NOT NULL"),
             .MaybeText => words(dialect),
             .Whole => "BIGINT NOT NULL",
+            .MaybeWhole => "BIGINT",
             .Json => json_type(dialect),
             .Bytes => if dialect is .Sqlite { "BLOB NOT NULL" } else { "BYTEA NOT NULL" },
         }}")
@@ -214,7 +215,7 @@ priv fn own_table(app_name: str, name: str, columns: Vec<(str, Own)>, key: str, 
 }
 
 /// Which tables `create_own` makes. A database that was made with others gets the ones it lacks when it is opened.
-priv const OWN_TABLES: str = "3"
+priv const OWN_TABLES: str = "4"
 
 /// The tables every automaton has.
 priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
@@ -251,6 +252,14 @@ priv fn create_own(app_name: str, dialect: Dialect) -> Vec<str> {
             ("hook", .Text), ("record", .Text), ("record_id", .Text), ("seq", .Whole), ("tries", .Whole), ("since_ms", .Whole), ("due_ms", .Whole),
         ], "\"hook\", $of_record, \"seq\"", dialect),
         "CREATE INDEX IF NOT EXISTS \"__notices.due_ms\" ON ${table_name(app_name, "__notices", dialect)} (\"hook\", \"due_ms\")",
+        own_table(app_name, "__sets", [("record", .Text), ("position", .Whole)], "\"record\"", dialect),
+        own_table(app_name, "__changes", [("record", .Text), ("record_id", .Text), ("position", .Whole)], of_record, dialect),
+        "CREATE INDEX IF NOT EXISTS \"__changes.position\" ON ${table_name(app_name, "__changes", dialect)} (\"record\", \"position\")",
+        own_table(app_name, "__grants", [
+            ("id", .Text), ("subject", .Text), ("issuer", .Text), ("kind", .Text), ("value", .Text), ("expiry_ms", .MaybeWhole), ("granted_by", .Text), ("created_at", .Whole),
+        ], "\"id\"", dialect),
+        "CREATE INDEX IF NOT EXISTS \"__grants.subject\" ON ${table_name(app_name, "__grants", dialect)} (\"subject\", \"issuer\")",
+        own_table(app_name, "__vault", [("handle", .Text), ("version", .Whole), ("ciphertext", .Text), ("updated_at", .Whole)], "\"handle\"", dialect),
     ]
     if dialect is .Postgres {
         // Where an event is among all of them, which SQLite numbers its rows by anyway. Two can have one time.

@@ -43,8 +43,9 @@ pub fn Engine.guardrails(mut e: Engine, app: str, caller: Caller, work: RuleWork
 
 priv fn Engine.guardrails_once(mut e: Engine, app: str, caller: Caller, work: RuleWork) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let i = e.load(app)?
+    let now = e.now()
     let its = e.loaded[i].admitted
-    let ctx = caller.ctx(e.now(), "")
+    let ctx = e.stores.granted(its, caller, now)?.ctx(now, "")
     let rule = match work {
         .List => return Answer { status: 200, body: std.json.encode(RulesNow { rules: [shown_rule(g) for g in e.stores.guardrails(its, ctx)?] }) },
         .Put { ask } => e.stores.put_guardrail(its, ask.id, ask.statement, ctx)?,
@@ -56,6 +57,7 @@ priv fn Engine.guardrails_once(mut e: Engine, app: str, caller: Caller, work: Ru
 /// Why this caller may not make all of these changes of the automaton now, if they may not. With `evolves` a new
 /// version is about to be deployed, and counts from now on.
 fn Engine.kept_from(mut e: Engine, i: u64, changes: Vec<temper_ir.AppChangeKind>, caller: Caller, evolves: bool = false) -> Option<Answer> needs { Outside } fails { temper_sqldb.StoreError } {
-    let ctx = caller.ctx(e.now(), "")
+    let now = e.now()
+    let ctx = e.stores.granted(e.loaded[i].admitted, caller, now)?.ctx(now, "")
     if e.stores.may_change(e.loaded[i].admitted, changes, ctx, evolves)? is .Deny { reason } { .Some(Answer.refuse(403, reason)) } else { .None }
 }

@@ -245,7 +245,7 @@ priv fn why_not(gate: Gate, token: str) -> str { if (try gate.read_token(token, 
 
 test "an ES256 token is read as others sign it, whatever its signature starts with" {
     let rfc = Gate { es256_key: read_es256_key(RFC_POINT) }
-    assert rfc.read_token(RFC_TOKEN, 0)? == Admitted { caller: Caller {}, until_ms: .Some(1_300_819_380_000) }
+    assert rfc.read_token(RFC_TOKEN, 0)? == Admitted { caller: Caller { issuer: .Some("joe") }, until_ms: .Some(1_300_819_380_000) }
     assert (try rfc.read_token(RFC_TOKEN, 1_300_819_380_000)) == .Err(BadToken { why: "the token has expired" })
 
     let gate = Gate { es256_key: read_es256_key(PEM), audience: .Some("inbox") }

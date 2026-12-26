@@ -204,8 +204,10 @@ pub fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
 priv fn admit_with(modules: Vec<temper_admit.ModuleSource>) -> temper_admit.AdmitConfig { temper_admit.AdmitConfig { modules: modules.clone(), ..temper_admit.AdmitConfig.default() } }
 
 /// The modules that came with an automaton as source, as its row in the registry has them.
-priv fn modules_of(row: temper_sqldb.Automaton) -> Vec<temper_admit.ModuleSource> {
-    let held: Map<str, str> = std.json.decode(row.modules) catch { std.json.Bad { .. } => return [] }
+priv fn modules_of(row: temper_sqldb.Automaton) -> Vec<temper_admit.ModuleSource> { held_modules(row.modules) }
+
+priv fn held_modules(text: str) -> Vec<temper_admit.ModuleSource> {
+    let held: Map<str, str> = std.json.decode(text) catch { std.json.Bad { .. } => return [] }
     modules_in(.Some(held))
 }
 
@@ -231,6 +233,9 @@ pub struct Proposal {
     priv by: Caller = Caller {},
     priv dialect: temper_sqldb.Dialect,
     priv now_ms: i64,
+    /// Whether it is a copy of another automaton, and that one's page. A copy never stands for one that is there already.
+    priv is_copy: bool = false,
+    priv surface: Option<temper_sqldb.Surface> = .None,
 }
 
 /// A version that is admitted and has yet to be deployed.
@@ -242,6 +247,8 @@ pub struct Candidate {
     priv was: Option<u64>,
     /// Who asks for a new version.
     priv by: Caller,
+    priv is_copy: bool,
+    priv surface: Option<temper_sqldb.Surface>,
     /// What a solver found, or `.None` if nobody has asked one.
     priv proofs: Option<Vec<temper_admit.SmtRecordProof>> = .None,
 }
@@ -298,7 +305,7 @@ pub fn Proposal.judge(p: Proposal) -> Result<Candidate, Answer> needs { std.sys.
         modules: object([(m.file.clone(), std.json.encode(m.source)) for m in p.modules]),
         admitted_json: temper_admit.evidence_json(admitted),
     }
-    .Ok(Candidate { was: if p.old is .Some(old) { .Some(old.version) } else { .None }, by: p.by.clone(), admitted, admit_ms, row })
+    .Ok(Candidate { was: if p.old is .Some(old) { .Some(old.version) } else { .None }, by: p.by.clone(), is_copy: p.is_copy, surface: p.surface.clone(), admitted, admit_ms, row })
 }
 
 /// Deploy a version that was judged, or say why not.
@@ -326,13 +333,14 @@ priv fn Engine.deploy_now(mut e: Engine, c: Candidate) -> Answer needs { Outside
     }
     // Some disks take `Desk.db` and `desk.db` for one file, and a database may move to one.
     for a in e.stores.all()? { if a.name != name && std.text.eq_ignore_ascii_case(a.name, name) { return Answer.refuse(409, "the automaton ${a.name} is here already, and its name differs from $name only in its capitals") } }
-    if e.stores.put(c.row, .None)? {
+    if e.stores.put(c.row, .None, c.surface)? {
         e.keep(admitted, modules_of(c.row))
         return deployed(admitted, c.admit_ms, proofs)
     }
+    if c.is_copy { return name_taken(name) }
     let i = e.load(name)?
     // A name is one automaton's, whichever tenant has it.
-    if e.stores.standing(name)? is .Some(row) && row.tenant != c.row.tenant { return Answer.refuse(409, "the name $name is taken") }
+    if e.stores.standing(name)? is .Some(row) && row.tenant != c.row.tenant { return name_taken(name) }
     let there = e.loaded[i].admitted
     if there.app.version == 1 && there.bundle_hash == admitted.bundle_hash { return deployed(there, c.admit_ms, proofs) }
     Answer.refuse(409, "the automaton $name is here already, at version ${there.app.version}. Change it with POST /automatons/$name/evolve")

@@ -332,6 +332,9 @@ test "a move locks its record, and keeps the row, the event and the answer in on
             "INSERT INTO \"app_blood_temper\".\"__events\" (\"record\", \"record_id\", \"seq\", \"prev_hash\", \"event_hash\", \"move_name\", \"from_status\", \"to_status\", \"principal\", \"cause\", \"now_ms\", \"row\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11, $$12)",
             "SELECT pg_notify($$1, $$2)",
             "SELECT \"id\", \"records\" FROM \"app_blood_temper\".\"__webhooks\" ORDER BY \"id\" ASC",
+            "INSERT INTO \"app_blood_temper\".\"__sets\" (\"record\", \"position\") VALUES ($$1, $$2) ON CONFLICT (\"record\") DO UPDATE SET \"position\" = \"__sets\".\"position\" + excluded.\"position\"",
+            "SELECT \"position\" FROM \"app_blood_temper\".\"__sets\" WHERE \"record\" = $$1",
+            "INSERT INTO \"app_blood_temper\".\"__changes\" (\"record\", \"record_id\", \"position\") VALUES ($$1, $$2, $$3) ON CONFLICT (\"record\", \"record_id\") DO UPDATE SET \"position\" = excluded.\"position\"",
             "INSERT INTO \"app_blood_temper\".\"__idempotency\" (\"record\", \"record_id\", \"key\", \"asked\", \"receipt\", \"now_ms\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6)",
             "COMMIT",
         ]
@@ -461,7 +464,10 @@ test "a room and its lobby are locked and written in one transaction" {
         let opening = log[begin[1]..begin[2]].to_vec()
         assert [first_words(line, 3) for line in opening if !line.starts_with("SELECT")] == [
             "BEGIN", "INSERT INTO \"app_castle_siege\".\"GameRoom\"", "INSERT INTO \"app_castle_siege\".\"__events\"", "INSERT INTO \"app_castle_siege\".\"__timers\"",
-            "INSERT INTO \"app_castle_siege\".\"Lobby\"", "INSERT INTO \"app_castle_siege\".\"__events\"", "INSERT INTO \"app_castle_siege\".\"__timers\"", "COMMIT",
+            "INSERT INTO \"app_castle_siege\".\"Lobby\"", "INSERT INTO \"app_castle_siege\".\"__events\"", "INSERT INTO \"app_castle_siege\".\"__timers\"",
+            // Every move takes its numbers last, and the types always in this order.
+            "INSERT INTO \"app_castle_siege\".\"__sets\"", "INSERT INTO \"app_castle_siege\".\"__changes\"",
+            "INSERT INTO \"app_castle_siege\".\"__sets\"", "INSERT INTO \"app_castle_siege\".\"__changes\"", "COMMIT",
         ]
         assert [line.split(" <- ")[1].clone() for line in opening if line.contains(" FOR UPDATE")] == ["r1", "global"]
     }

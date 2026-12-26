@@ -1,0 +1,159 @@
+/// Keys that an automaton is given while it runs, for its doors, its hooks and the notices of its moves.
+///
+/// They are in its database sealed with AES-256-GCM, under a key that only the nodes have. A sealed key is opened
+/// each time it is needed, so one that was just written counts at once, on every node. No answer, error or log says
+/// what a key is.
+namespace temper_serve
+
+/// The header that says which version of a key a writer saw, or 0 for none.
+priv const VAULT_VERSION: str = "x-temper-vault-version"
+
+/// How many bytes the key has that seals the others, and how many each sealed key has in front.
+priv const MASTER_LEN: u64 = 32
+priv const NONCE_LEN: u64 = 12
+
+/// The most bytes a key and its name may have. A key goes in a header, or signs.
+priv const SECRET_MAX: u64 = 8_192
+priv const HANDLE_MAX: u64 = 128
+
+/// What somebody sent as a key. It shows nothing of it.
+@derive(Eq)
+pub struct Secret { priv bytes: Vec<u8> }
+
+impl std.Show for Secret {
+    fn show(x: Self, mut s: str) { s.push("(a key)") }
+}
+
+/// What is asked of an automaton's keys. `version` is the one the writer saw, if they said so.
+@derive(Eq, Show)
+pub enum VaultWork { List, Write { handle: str, version: Option<u64>, secret: Secret }, Delete { handle: str, version: Option<u64> } }
+
+@derive(std.Json)
+priv struct ShownKey { handle: str, version: u64, updated_at: i64 }
+
+@derive(std.Json)
+priv struct KeysNow { ok: bool = true, keys: Vec<ShownKey> }
+
+@derive(std.Json)
+priv struct KeyNow { ok: bool = true, handle: str, version: u64 }
+
+// ---- Sealing
+
+/// What a sealed key is for. One that is moved to another place in the database can't be opened there.
+priv fn sealed_for(app: str, handle: str, version: u64) -> str { "$app/$handle#$version" }
+
+/// The key as it is stored: a nonce of its own and then the sealed bytes, in hex.
+priv fn seal(master: Vec<u8>, about: str, secret: Vec<u8>) -> Option<str> needs { std.sys.Random } {
+    let sealed: Option<str> = try {
+        let nonce = std.sys.Random.bytes(NONCE_LEN)?
+        let k = std.crypto.AesGcmKey.new(master.view_of())?
+        defer k.wipe()
+        let out = std.bytes.Bytes.new()
+        k.seal(nonce.view_of(), std.bytes.of_str(about).view_of(), secret.view_of(), mut out)?
+        "${std.enc.hex_str(nonce)}${std.enc.hex_str(out.view_of())}"
+    }
+    sealed
+}
+
+/// What was sealed, or `.None` if it was sealed with another key, for something else, or has changed since.
+priv fn unseal(master: Vec<u8>, about: str, sealed: str) -> Option<str> {
+    let opened: Option<str> = try {
+        let bytes = std.enc.hex_decode_vec(sealed)?
+        if bytes.len() < NONCE_LEN { fail std.Malformed { at: 0 } }
+        let k = std.crypto.AesGcmKey.new(master.view_of())?
+        defer k.wipe()
+        let out = std.bytes.Bytes.new()
+        k.open(bytes.view_of()[0..NONCE_LEN], std.bytes.of_str(about).view_of(), bytes.view_of()[NONCE_LEN..bytes.len()], mut out)?
+        out.to_str()?
+    }
+    opened
+}
+
+/// The key that seals the others, from 64 hex digits.
+pub fn master_key(hex: str) -> Option<Vec<u8>> {
+    let key: Option<Vec<u8>> = try std.enc.hex_decode_vec(hex.trim())
+    key.filter { k => k.len() == MASTER_LEN }
+}
+
+// ---- Using keys
+
+/// The keys of this automaton: those that this node was started with, and in their place those it was given since. One
+/// that was taken away since is not there, and one that can't be opened isn't either.
+fn Engine.keys_of(mut e: Engine, its: temper_admit.AdmittedApp) -> Map<str, str> needs { Outside } fails { temper_sqldb.StoreError } {
+    let keys = e.edges.vault.clone()
+    for k in e.stores.sealed_keys(its)? {
+        let _ = keys.remove(k.handle)
+        if k.sealed.is_empty() { continue }
+        let about = sealed_for(its.app.name, k.handle, k.version)
+        if unseal(e.edges.master_key, about, k.sealed) is .Some(secret) { keys.insert(k.handle.clone(), secret); continue }
+        // Said once, however often it is needed.
+        if !e.unopened.contains(about) {
+            e.unopened.push(about)
+            e.troubles.push("${its.app.name}: the key `${k.handle}` was sealed with another vault master key than this node's, or has changed since")
+        }
+    }
+    keys
+}
+
+// ---- What is asked for
+
+/// List an automaton's keys without what they hold, write one or take one away, if its policy lets this caller.
+pub fn Engine.vault(mut e: Engine, app: str, caller: Caller, work: VaultWork) -> Answer needs { Outside } {
+    for _ in 0..TURNS {
+        return e.vault_once(app, caller, work) catch {
+            Turned { answer } => answer,
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(app); continue },
+            why => e.answer_new(app, why),
+        }
+    }
+    Answer.retry("the automaton $app is being changed")
+}
+
+priv fn Engine.vault_once(mut e: Engine, app: str, caller: Caller, work: VaultWork) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(app)?
+    let now = e.now()
+    let its = e.loaded[i].admitted
+    let ctx = e.stores.granted(its, caller, now)?.ctx(now, "")
+    let (handle, version, sent) = match work {
+        .List => {
+            let keys = [ShownKey { handle: k.handle.clone(), version: k.version, updated_at: k.updated_at } for k in e.stores.vault(its, ctx)?]
+            return Answer { status: 200, body: std.json.encode(KeysNow { keys }) }
+        },
+        .Write { handle, version, secret } => (handle.clone(), version, Option.Some(secret.bytes.clone())),
+        .Delete { handle, version } => (handle.clone(), version, Option<Vec<u8>>.None),
+    }
+    let sealed: str = ""
+    let wrong: Option<Answer> = wrong_key(work)
+    if wrong.is_none() && sent is .Some(secret) {
+        match seal(e.edges.master_key, sealed_for(app, handle, (version ?? 0) + 1), secret) {
+            .Some(text) => { sealed = text },
+            .None => return Answer.retry("this node can't seal a key now"),
+        }
+    }
+    // Whether the caller may write is said first, so what is wrong with the request is asked with a version that no
+    // key has. Nothing is written then.
+    let at = if wrong.is_some() { WHOLE_MAX } else { version ?? 0 }
+    match e.stores.write_key(its, handle, at, sealed, ctx)? {
+        .At { version: made } => {
+            // A call or a notice may wait for it.
+            e.has_moved(i)
+            Answer { status: 200, body: std.json.encode(KeyNow { handle, version: made }) }
+        },
+        .Stale { current } => if wrong is .Some(why) { why.clone() } else {
+            let why = "the key `$handle` is at version $current"
+            Answer { status: 409, body: object([
+                ("ok", "false"), ("retryable", "false"), ("reason", std.json.encode(why)), ("code", std.json.encode("stale_version")), ("names", std.json.encode(VAULT_VERSION)), ("current", "$current"),
+            ]) }
+        },
+    }
+}
+
+/// What is wrong with a request to write or delete a key, said without the key.
+priv fn wrong_key(work: VaultWork) -> Option<Answer> {
+    let (handle, version) = match work { .List => return .None, .Write { handle, version, .. } => (handle.clone(), version), .Delete { handle, version } => (handle.clone(), version) }
+    if !is_name(handle) || handle.len() > HANDLE_MAX { return .Some(coded(400, "bad_handle", "a key's name has letters, digits and `_` only, and $HANDLE_MAX of them at most", "handle")) }
+    if version.is_none() { return .Some(coded(400, "bad_vault_version", "`$VAULT_VERSION` should be the version of the key that is there, or 0 for none", VAULT_VERSION)) }
+    let .Write { secret, .. } = work else { return .None }
+    let fits = !secret.bytes.is_empty() && secret.bytes.len() <= SECRET_MAX && secret.bytes.all({ b => b >= ' ' && b < 127 })
+    if fits { .None } else { .Some(coded(400, "bad_key", "a key has from 1 to $SECRET_MAX characters that can go in a header, and no line break")) }
+}

@@ -507,3 +507,23 @@ priv fn assert_too_deep(source: str) needs { std.test.Asserts } {
     let .Err(e) = parse_quint(source, 1) else { std.test.fail_msg("taken: ${source[0..40]}"); return }
     std.test.assert_eq("${source[0..40]}", e.message, "this nests more than 200 deep")
 }
+
+test "an automaton gets another name, and nothing else of its source changes" {
+    provide { std.sys.Host } {
+        for (file, was) in [("fixtures/notes.qnt", "notes"), ("fixtures/counter.blood", "counter")] {
+            let source = std.sys.Fs.read_text(file)?
+            let .Ok(made) = renamed(source, "copy_2") else { std.test.fail_msg("$file isn't renamed"); return }
+            assert made.len() == source.len() + "copy_2".len() - was.len()
+            assert parse_spec(made, 3)?.name == "copy_2"
+            // Back under its own name it is the text it was, comments and all.
+            assert renamed(made, was)? == source
+            for bad in ["", "two words", "9lives", "a::b", "a-b", "a {"] { assert renamed(source, bad).is_err() }
+        }
+        // A record's module has the name already.
+        assert renamed(std.sys.Fs.read_text("fixtures/notes.qnt")?, "note_record").is_err()
+        // A letter that takes more than one byte comes before the name.
+        assert (renamed("// é\nmodule é", "x")).is_err()
+        assert (renamed("not a spec", "x")).is_err()
+        assert (renamed("app", "x")).is_err()
+    }
+}

@@ -196,6 +196,55 @@ pub fn SqliteAppStore.drop_guardrail(mut s: SqliteAppStore, id: str, ctx: temper
     file_run<Option<Guardrail>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_drop_guardrail<StoreError>(here, id, ctx, { q => ask_file(mut db, q)? }) })?
 }
 
+/// Up to `top` records of a type that changed after position `after`, or without it the last `top` to change, for those
+/// who may read them. What changed up to `seen` was looked at before.
+pub fn SqliteAppStore.changes(mut s: SqliteAppStore, record_name: str, after: Option<u64>, seen: u64, top: u64, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> Changes needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Changes>(mut s.db, "BEGIN", { mut db => try run_changes<StoreError>(here, record_name, after, seen, top, readers(ctx, also), { q => ask_file(mut db, q)? }) })?
+}
+
+/// What would come of each move if `ctx` made it now. Nothing is made.
+pub fn SqliteAppStore.judge(mut s: SqliteAppStore, trials: Vec<Trial>, ctx: temper_ir.Ctx) -> Vec<Judged> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<Judged>>(mut s.db, "BEGIN", { mut db => try run_trials<StoreError>(here, trials, ctx, { q => ask_file(mut db, q)? }) })?
+}
+
+/// What this subject of this issuer holds by its grants at `now_ms`.
+pub fn SqliteAppStore.holding(mut s: SqliteAppStore, subject: str, issuer: str, now_ms: i64) -> Holding needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    holding_of(s.app, ask_file(mut s.db, here.held_by(subject, issuer, now_ms))?)?
+}
+
+/// The grants that count now, if `ctx` may see them.
+pub fn SqliteAppStore.grants(mut s: SqliteAppStore, ctx: temper_ir.Ctx) -> Vec<Grant> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<Grant>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_grants<StoreError>(here, ctx, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Give a grant, or with `take` take it back, if `ctx` may.
+pub fn SqliteAppStore.grant(mut s: SqliteAppStore, asked: GrantAsk, take: bool, ctx: temper_ir.Ctx) -> GrantDone needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<GrantDone>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_grant<StoreError>(here, asked, take, ctx, { q => ask_file(mut db, q)? }) })?
+}
+
+/// The keys there are, without what they hold, if `ctx` may see that.
+pub fn SqliteAppStore.vault(mut s: SqliteAppStore, ctx: temper_ir.Ctx) -> Vec<SealedKey> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<SealedKey>>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_vault<StoreError>(here, ctx, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Put a sealed key in place of the one at version `at`, or with "" take it away, if `ctx` may.
+pub fn SqliteAppStore.write_key(mut s: SqliteAppStore, handle: str, at: u64, sealed: str, ctx: temper_ir.Ctx) -> KeyWritten needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<KeyWritten>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_write_key<StoreError>(here, handle, at, sealed, ctx, { q => ask_file(mut db, q)? }) })?
+}
+
+/// Every key as it is stored, those that were taken away too, for the server to open.
+pub fn SqliteAppStore.sealed_keys(mut s: SqliteAppStore) -> Vec<SealedKey> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    read_keys(ask_file(mut s.db, here.sealed_keys())?)?
+}
+
 /// Go on with a later version of the automaton. Every record, event and timer stays.
 pub fn SqliteAppStore.evolve(mut s: SqliteAppStore, new_app: temper_ir.AppIr) needs { std.sys.Fs } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(new_app)

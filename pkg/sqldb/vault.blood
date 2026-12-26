@@ -1,0 +1,53 @@
+/// The keys an automaton is given while it runs. They come here sealed and leave sealed: nothing in this package can
+/// open one.
+///
+/// Each write names the version it saw, so of two that come at once the second is told. A key that is taken away
+/// leaves its version behind, and the next one goes on from there.
+namespace temper_sqldb
+
+/// `sealed` is "" for a key that was taken away.
+@derive(Eq, Show)
+pub struct SealedKey { pub handle: str, pub version: u64, pub sealed: str, pub updated_at: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum KeyWritten { At { version: u64 }, Stale { current: u64 } }
+
+/// Every key, those that were taken away too.
+fn Here.sealed_keys(here: Here) -> SqlQuery { bare("SELECT \"handle\", \"version\", \"ciphertext\", \"updated_at\" FROM ${here.table("__vault")} ORDER BY \"handle\" ASC") }
+
+priv fn read_keys(rows: Vec<Vec<SqlParam>>) -> Vec<SealedKey> fails { StoreError } {
+    let out: Vec<SealedKey> = []
+    for c in rows { out.push(SealedKey { handle: cell_text(c, 0)?, version: cell_int(c, 1)?.to_u64(), sealed: cell_text(c, 2)?, updated_at: cell_int(c, 3)? }) }
+    out
+}
+
+/// The keys there are, without what they hold, for a caller who may write them or whom the policy lets read of them.
+priv fn run_vault<E>(here: Here, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<SealedKey> fails { StoreError, E } {
+    if temper_policy.decide_app_read(here.app, .AppVaultKeys, ctx).is_allowed() {
+        here.check_version(ask(here.version())?)?
+    } else {
+        run_allowed<E>(here, [.AppWriteVaultKey], ctx, { q => ask(q)? })?
+    }
+    [SealedKey { sealed: "", ..k.clone() } for k in read_keys(ask(here.sealed_keys())?)? if !k.sealed.is_empty()]
+}
+
+/// Put `sealed` in place of the key at version `at`, where 0 means there is none, or with "" take it away. Whether
+/// `ctx` may is said before anything about the version.
+priv fn run_write_key<E>(here: Here, handle: str, at: u64, sealed: str, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> KeyWritten fails { StoreError, E } {
+    run_allowed<E>(here, [.AppWriteVaultKey], ctx, { q => ask(q)? })?
+    let find = Writer { dialect: here.dialect }
+    find.push("SELECT \"version\" FROM ${here.table("__vault")} WHERE \"handle\" = ")
+    find.bind(.Text(handle.clone()))
+    let there = ask(find.done())?
+    let current: u64 = if there.is_empty() { 0 } else { cell_int(there[0], 0)?.to_u64() }
+    if current != at { return .Stale { current } }
+    let version = current + 1
+    let w = here.insert("__vault", "handle version ciphertext updated_at", [.Text(handle.clone()), .Int(version.to_i64()), .Text(sealed.clone()), .Int(ctx.now_ms)])
+    w.push(" ON CONFLICT (\"handle\") DO UPDATE SET \"version\" = excluded.\"version\", \"ciphertext\" = excluded.\"ciphertext\", \"updated_at\" = excluded.\"updated_at\"")
+    let _ = ask(w.done())?
+    let next = temper_ir.Row.new("v${here.app.version}")
+    next.set("handle", .VStr(handle.clone()))
+    next.set("version", .VInt(version.to_i64()))
+    let _ = log_change<E>(here, if sealed.is_empty() { "delete_vault_key" } else { "write_vault_key" }, next, ctx, { q => ask(q)? })?
+    .At { version }
+}

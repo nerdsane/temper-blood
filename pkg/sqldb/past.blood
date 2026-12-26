@@ -92,16 +92,57 @@ priv fn run_change<E>(here: Here, changes: Vec<temper_ir.AppChangeKind>, ctx: te
         if !decided.is_allowed() { return decided }
     }
     if evolves {
-        let last = here.about("SELECT \"seq\", \"event_hash\" FROM ${here.table("__events")}", APP_RECORD, here.app.name)
-        last.push(" ORDER BY \"seq\" DESC LIMIT 1")
-        let found = ask(last.done())?
-        let seq: u64 = if found.is_empty() { 1 } else { cell_int(found[0], 0)?.to_u64() + 1 }
-        let head: str = if found.is_empty() { "" } else { cell_text(found[0], 1)? }
-        let next = temper_ir.Row.new("v${here.app.version + 1}")
-        let entry = temper_step.event_entry(here.app.name, seq, head, APP_RECORD, here.app.name, .Some("v${here.app.version}"), temper_ir.EVOLVE, ctx, next)
-        let _ = ask(here.write_event(entry, next, ctx))?
+        let _ = log_change<E>(here, temper_ir.EVOLVE, temper_ir.Row.new("v${here.app.version + 1}"), ctx, { q => ask(q)? })?
     }
     .Allow
+}
+
+/// Write a change of the automaton into its own log, and give its number there. `next` has the version it leaves.
+priv fn log_change<E>(here: Here, called: str, next: temper_ir.Row, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> u64 fails { StoreError, E } {
+    let last = here.about("SELECT \"seq\", \"event_hash\" FROM ${here.table("__events")}", APP_RECORD, here.app.name)
+    last.push(" ORDER BY \"seq\" DESC LIMIT 1")
+    let found = ask(last.done())?
+    let seq: u64 = if found.is_empty() { 1 } else { cell_int(found[0], 0)?.to_u64() + 1 }
+    let head: str = if found.is_empty() { "" } else { cell_text(found[0], 1)? }
+    let entry = temper_step.event_entry(here.app.name, seq, head, APP_RECORD, here.app.name, .Some("v${here.app.version}"), called, ctx, next)
+    let _ = ask(here.write_event(entry, next, ctx))?
+    seq
+}
+
+/// The statements, with each one about deploying the automaton said of `change` as well.
+priv fn also_said_of(statements: Vec<temper_ir.PolicyStmt>, change: temper_ir.AppChangeKind) -> Vec<temper_ir.PolicyStmt> {
+    let out = statements.clone()
+    for s in statements { if s.what == .ChangesOfApp(.AppDeploy) { out.push(temper_ir.PolicyStmt { what: .ChangesOfApp(change), ..s.clone() }) } }
+    out
+}
+
+/// The automaton and its live rules as they are asked about `change`. One that the policy says nothing of is for those
+/// who may deploy the automaton.
+priv fn asked_about(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, change: temper_ir.AppChangeKind) -> (temper_ir.AppIr, Vec<temper_ir.PolicyStmt>) {
+    let out = app.clone()
+    if app.statements.any({ s => s.what == .ChangesOfApp(change) }) { return (out, live.clone()) }
+    out.statements = also_said_of(app.statements, change)
+    (out, also_said_of(live, change))
+}
+
+/// Go on only if `ctx` may make one of these changes now. Whoever goes on has its turn, so two such changes of one
+/// automaton come one after the other.
+priv fn run_allowed<E>(here: Here, changes: Vec<temper_ir.AppChangeKind>, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    if here.dialect is .Postgres { let _ = ask(here.turn())? }
+    let in_turn = true
+    let rows = ask(here.version())?
+    here.check_version(rows)?
+    let live = live_statements(rows)?
+    let refused: str = ""
+    for change in changes {
+        let (app, rules) = asked_about(here.app, live, change)
+        let past = look_back<E>(here, temper_policy.change_needs(app, rules, change, ctx), mut in_turn, { q => ask(q)? })?
+        match temper_policy.decide_app_change_with_history(app, rules, change, ctx, past) {
+            .Allow => return,
+            .Deny { reason } => { refused = reason.clone() },
+        }
+    }
+    fail StoreError.Refused(refusal(.PolicyDenied, refused, ""))
 }
 
 // ---- Rules put on while it runs

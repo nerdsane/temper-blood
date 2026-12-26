@@ -232,7 +232,7 @@ impl verify.Model<Sent, Change> for Gates {
     fn check(m: Self, w: Sent, mut broken: Vec<verify.FailureId>) {
         // Another tenant's automaton is not there, whoever asks.
         if m.is_there(w.path) != (w.path is .Own | .Bare) { broken.push(verify.FailureId.invariant("path", .Custom("another tenant's"))) }
-        let kim = Caller { person: .Some("kim") }
+        let kim = Caller { person: .Some("kim"), issuer: match w.iss { .Ours => .Some("https://id.example"), .Other => .Some("https://other.example"), .Missing => .None } }
         match m.answer(w) {
             .Ok(a) => {
                 if w.sig is .Absent && !w.also {
@@ -240,7 +240,7 @@ impl verify.Model<Sent, Change> for Gates {
                     if a.caller != (Caller {}) { broken.push(verify.FailureId.invariant("no token", .Custom("is somebody"))) }
                 } else {
                     if !w.is_good() { broken.push(verify.FailureId.invariant("a wrong token", .Custom("gets in"))) }
-                    let who = if w.also { Caller { person: .Some("rita"), also: [kim] } } else { kim }
+                    let who = if w.also { Caller { person: .Some("rita"), also: [kim], issuer: .Some("https://id.example") } } else { kim }
                     if a.caller != who || (w.also && w.post) { broken.push(verify.FailureId.invariant("a token", .Custom("is another's"))) }
                 }
             },

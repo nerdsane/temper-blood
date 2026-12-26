@@ -196,6 +196,55 @@ pub fn PgAppStore.drop_guardrail(mut s: PgAppStore, id: str, ctx: temper_ir.Ctx)
     server_run<Option<Guardrail>>(mut s.conn, "BEGIN", { mut c => try run_drop_guardrail<StoreError>(here, id, ctx, { q => ask_server(mut c, q)? }) })?
 }
 
+/// Up to `top` records of a type that changed after position `after`, or without it the last `top` to change, for those
+/// who may read them. What changed up to `seen` was looked at before.
+pub fn PgAppStore.changes(mut s: PgAppStore, record_name: str, after: Option<u64>, seen: u64, top: u64, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> Changes needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Changes>(mut s.conn, BEGIN_READING, { mut c => try run_changes<StoreError>(here, record_name, after, seen, top, readers(ctx, also), { q => ask_server(mut c, q)? }) })?
+}
+
+/// What would come of each move if `ctx` made it now. Nothing is made.
+pub fn PgAppStore.judge(mut s: PgAppStore, trials: Vec<Trial>, ctx: temper_ir.Ctx) -> Vec<Judged> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Judged>>(mut s.conn, BEGIN_READING, { mut c => try run_trials<StoreError>(here, trials, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// What this subject of this issuer holds by its grants at `now_ms`.
+pub fn PgAppStore.holding(mut s: PgAppStore, subject: str, issuer: str, now_ms: i64) -> Holding needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    holding_of(s.app, ask_server(mut s.conn, here.held_by(subject, issuer, now_ms))?)?
+}
+
+/// The grants that count now, if `ctx` may see them.
+pub fn PgAppStore.grants(mut s: PgAppStore, ctx: temper_ir.Ctx) -> Vec<Grant> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<Grant>>(mut s.conn, "BEGIN", { mut c => try run_grants<StoreError>(here, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Give a grant, or with `take` take it back, if `ctx` may.
+pub fn PgAppStore.grant(mut s: PgAppStore, asked: GrantAsk, take: bool, ctx: temper_ir.Ctx) -> GrantDone needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<GrantDone>(mut s.conn, "BEGIN", { mut c => try run_grant<StoreError>(here, asked, take, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// The keys there are, without what they hold, if `ctx` may see that.
+pub fn PgAppStore.vault(mut s: PgAppStore, ctx: temper_ir.Ctx) -> Vec<SealedKey> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<SealedKey>>(mut s.conn, "BEGIN", { mut c => try run_vault<StoreError>(here, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Put a sealed key in place of the one at version `at`, or with "" take it away, if `ctx` may.
+pub fn PgAppStore.write_key(mut s: PgAppStore, handle: str, at: u64, sealed: str, ctx: temper_ir.Ctx) -> KeyWritten needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<KeyWritten>(mut s.conn, "BEGIN", { mut c => try run_write_key<StoreError>(here, handle, at, sealed, ctx, { q => ask_server(mut c, q)? }) })?
+}
+
+/// Every key as it is stored, those that were taken away too, for the server to open.
+pub fn PgAppStore.sealed_keys(mut s: PgAppStore) -> Vec<SealedKey> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    read_keys(ask_server(mut s.conn, here.sealed_keys())?)?
+}
+
 /// Go on with a later version of the automaton. Every record, event and timer stays.
 pub fn PgAppStore.evolve(mut s: PgAppStore, new_app: temper_ir.AppIr) needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let bundle = temper_ir.bundle_hash(new_app)

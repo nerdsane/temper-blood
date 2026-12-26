@@ -1,0 +1,359 @@
+/// What changes while an automaton runs: the records somebody waits for, the grants and keys it is given, and what a
+/// move would do if it were made. Each story runs on a SQLite file and on a real Postgres if there is one.
+namespace temper_sqldb
+
+/// Everybody reads the notes that are open, and an owner reads all of them.
+priv const PADS: str = """
+app pads {
+    roles: ["owner", "writer", "helper"]
+    groups: ["staff"]
+    record Pad {
+        status { Open, Sealed }
+        text: str
+        size: i64
+        move write(text: str) from FirstMove -> Open { set text = text  set size = 1 }
+        move grow() from [Open] -> Open { set size = self.size + 1 }
+        move seal() from [Open] -> Sealed { }
+    }
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("owner") on Pad read *
+        permit role("owner") on Pad move [write, grow, seal]
+        permit role("writer") on Pad move [write, grow]
+        permit group("staff") on Pad read *
+    }
+}
+"""
+
+/// The same with an own say about grants and keys.
+priv const SAYS: str = """
+        permit role("helper") on app give_grant
+        permit role("helper") on app take_grant
+        permit role("helper") on app write_vault_key
+        permit role("writer") on app read grants
+"""
+
+priv fn pads(name: str, more: str = "") -> temper_ir.AppIr needs { std.test.Asserts } {
+    match move temper_parse.parse_spec(PADS.replace("app pads", "app $name").replace("        permit group(", "$more        permit group("), 1) {
+        .Ok(app) => app,
+        .Err(why) => { std.test.fail_msg("${why.line}:${why.col}: ${why.message}"); temper_ir.AppIr.new("none", "", 0) },
+    }
+}
+
+/// The calls of this file on either store. Blood has no trait for the two.
+@derive(Show)
+priv enum Live {
+    Move(str, str, i64), Changes(Option<u64>, u64, u64, temper_ir.Ctx), Give(GrantAsk, temper_ir.Ctx), Take(GrantAsk, temper_ir.Ctx), Grants(temper_ir.Ctx), Holding(str, str, i64),
+    WriteKey(str, u64, str, temper_ir.Ctx), Vault(temper_ir.Ctx), Sealed, Judge(Vec<Trial>, temper_ir.Ctx), Rule(str),
+}
+
+priv fn to(subject: str, kind: GrantKind, value: str, expiry_ms: Option<i64> = .None) -> GrantAsk { GrantAsk { subject: subject.clone(), issuer: "https://id", kind, value: value.clone(), expiry_ms } }
+
+priv fn changes_word(got: Result<Changes, StoreError>) -> str {
+    match got { .Ok(c) => "${std.text.join(["${r.id}@${r.event_seq}" for r in c.rows], " ")} after ${c.after} seen ${c.seen}", .Err(why) => trouble_word(why) }
+}
+
+priv fn done_word(got: Result<GrantDone, StoreError>) -> str { match got { .Ok(.At { position }) => "at $position", .Ok(d) => std.text.show(d), .Err(why) => trouble_word(why) } }
+
+priv fn grants_word(got: Result<Vec<Grant>, StoreError>) -> str {
+    match got { .Ok(all) => std.text.join(["${g.ask.subject} ${g.ask.kind.word()} ${g.ask.value} ${g.ask.expiry_ms ?? 0} by ${g.granted_by} at ${g.created_at}" for g in all], ", "), .Err(why) => trouble_word(why) }
+}
+
+priv fn keys_word(got: Result<Vec<SealedKey>, StoreError>) -> str { match got { .Ok(all) => std.text.join(["${k.handle} ${k.version} '${k.sealed}' ${k.updated_at}" for k in all], ", "), .Err(why) => trouble_word(why) } }
+
+priv fn key_word(got: Result<KeyWritten, StoreError>) -> str { match got { .Ok(.At { version }) => "version $version", .Ok(.Stale { current }) => "stale, $current", .Err(why) => trouble_word(why) } }
+
+priv fn judged_word(got: Result<Vec<Judged>, StoreError>) -> str {
+    match got { .Ok(all) => std.text.join(["${j.position} ${if j.refusal is .Some(r) { std.text.show(r.code).replace("RefusalCode.", "") } else { "yes" }}" for j in all], ", "), .Err(why) => trouble_word(why) }
+}
+
+priv fn holding_word(got: Result<Holding, StoreError>) -> str { match got { .Ok(h) => "${h.roles} ${h.groups}", .Err(why) => trouble_word(why) } }
+
+priv fn text_of_pad(called: str, id: str) -> Vec<temper_ir.FieldVal> { if called == "write" { [words_in("text", "of $id")] } else { [] } }
+
+priv fn live_in_file(mut s: SqliteAppStore, step: Live) -> str needs { std.sys.Fs } {
+    match step {
+        .Move(id, called, at) => outcome(try s.apply_move("Pad", id, called, text_of_pad(called, id), owner(at), .None)),
+        .Changes(after, seen, top, ctx) => changes_word(try s.changes("Pad", after, seen, top, ctx)),
+        .Give(asked, ctx) => done_word(try s.grant(asked, false, ctx)),
+        .Take(asked, ctx) => done_word(try s.grant(asked, true, ctx)),
+        .Grants(ctx) => grants_word(try s.grants(ctx)),
+        .Holding(who, issuer, at) => holding_word(try s.holding(who, issuer, at)),
+        .WriteKey(handle, at, sealed, ctx) => key_word(try s.write_key(handle, at, sealed, ctx)),
+        .Vault(ctx) => keys_word(try s.vault(ctx)),
+        .Sealed => keys_word(try s.sealed_keys()),
+        .Judge(trials, ctx) => judged_word(try s.judge(trials, ctx)),
+        .Rule(statement) => rule_word(try s.put_guardrail(.Some("r"), statement, owner(1))),
+    }
+}
+
+priv fn live_on_server(mut s: PgAppStore, step: Live) -> str needs { std.sys.Net, std.sys.Poll } {
+    match step {
+        .Move(id, called, at) => outcome(try s.apply_move("Pad", id, called, text_of_pad(called, id), owner(at), .None)),
+        .Changes(after, seen, top, ctx) => changes_word(try s.changes("Pad", after, seen, top, ctx)),
+        .Give(asked, ctx) => done_word(try s.grant(asked, false, ctx)),
+        .Take(asked, ctx) => done_word(try s.grant(asked, true, ctx)),
+        .Grants(ctx) => grants_word(try s.grants(ctx)),
+        .Holding(who, issuer, at) => holding_word(try s.holding(who, issuer, at)),
+        .WriteKey(handle, at, sealed, ctx) => key_word(try s.write_key(handle, at, sealed, ctx)),
+        .Vault(ctx) => keys_word(try s.vault(ctx)),
+        .Sealed => keys_word(try s.sealed_keys()),
+        .Judge(trials, ctx) => judged_word(try s.judge(trials, ctx)),
+        .Rule(statement) => rule_word(try s.put_guardrail(.Some("r"), statement, owner(1))),
+    }
+}
+
+// Each gives the step of its name, and leaves its caller what it was given.
+
+priv fn changes(after: Option<u64>, seen: u64, top: u64, ctx: temper_ir.Ctx) -> Live { .Changes(after, seen, top, ctx.clone()) }
+
+priv fn give(asked: GrantAsk, ctx: temper_ir.Ctx) -> Live { .Give(asked.clone(), ctx.clone()) }
+
+priv fn take(asked: GrantAsk, ctx: temper_ir.Ctx) -> Live { .Take(asked.clone(), ctx.clone()) }
+
+priv fn grants(ctx: temper_ir.Ctx) -> Live { .Grants(ctx.clone()) }
+
+priv fn write_key(handle: str, at: u64, sealed: str, ctx: temper_ir.Ctx) -> Live { .WriteKey(handle.clone(), at, sealed.clone(), ctx.clone()) }
+
+priv fn vault(ctx: temper_ir.Ctx) -> Live { .Vault(ctx.clone()) }
+
+priv fn judge(trials: Vec<Trial>, ctx: temper_ir.Ctx) -> Live { .Judge(trials.clone(), ctx.clone()) }
+
+priv fn trial(id: str, called: str) -> Trial { Trial { record: "Pad", id: id.clone(), move_name: called.clone(), inputs: .Some(text_of_pad(called, id)) } }
+
+/// What is done to an automaton whose policy says nothing of grants and keys, and what comes of each step.
+priv fn live_steps() -> Vec<(Live, str)> {
+    let who = owner(5_000)
+    let helper = person("hal", 5_000, ["helper"])
+    let clerk = person("cleo", 5_000, [])
+    let role = to("joel", .Role, "writer")
+    [
+        // Nothing has changed yet, and there is no record to read.
+        (changes(.None, 0, 9, who), " after 0 seen 0"),
+        (.Move("a", "write", 1), "ok"), (.Move("b", "write", 2), "ok"), (.Move("c", "write", 3), "ok"), (.Move("a", "grow", 4), "ok"),
+        // A record is there once, where it last changed.
+        (changes(.Some(0), 0, 9, who), "b@1 c@1 a@2 after 4 seen 4"),
+        (changes(.None, 0, 9, who), "b@1 c@1 a@2 after 4 seen 4"),
+        (changes(.None, 0, 2, who), "c@1 a@2 after 4 seen 4"),
+        // Pages: each goes on where the last one ended.
+        (changes(.Some(0), 0, 2, who), "b@1 c@1 after 3 seen 4"),
+        (changes(.Some(3), 0, 2, who), "a@2 after 4 seen 4"),
+        (changes(.Some(4), 0, 2, who), " after 4 seen 4"),
+        (changes(.Some(99), 0, 2, who), " after 99 seen 4"),
+        (changes(.Some(0), 4, 9, who), " after 0 seen 4"),
+        // A refused move changes nothing.
+        (.Move("a", "write", 4), "PlaceRefused write"),
+        (changes(.Some(4), 0, 9, who), " after 4 seen 4"),
+        (changes(.None, 0, 9, clerk), "PolicyDenied "),
+        // Whether a move could be made, and nothing is made by asking.
+        (judge([trial("a", "grow"), trial("a", "write"), trial("n", "write"), trial("n", "grow"), Trial { inputs: .None, ..trial("b", "seal") }], who), "2 yes, 2 PlaceRefused, 0 yes, 0 NotFound, 1 yes"),
+        (judge([trial("a", "grow"), trial("n", "write")], clerk), "0 PolicyDenied, 0 PolicyDenied"),
+        (judge([trial("a", "grow")], person("w", 5_000, ["writer"])), "2 yes"),
+        (judge([], clerk), ""),
+        (changes(.Some(4), 0, 9, who), " after 4 seen 4"),
+        // The policy says nothing of grants, so whoever may deploy the automaton gives them.
+        (give(role, clerk), "PolicyDenied "), (give(role, helper), "PolicyDenied "),
+        (give(role, who), "at 1"), (give(role, who), "GrantDone.HeldAlready"),
+        (give(to("joel", .Role, "boss"), who), "GrantDone.NotDeclared"), (give(to("joel", .Group, "writer"), who), "GrantDone.NotDeclared"),
+        (give(to("joel", .Class, "staff", .Some(6_000)), who), "at 2"),
+        (give(to("joel", .Approver, "helper", .Some(5_000)), who), "GrantDone.OverAlready"),
+        (give(to("kim", .Ownership, "owner"), who), "at 3"), (give(to("kim", .Ownership, "helper"), who), "GrantDone.NotDeclared"),
+        (.Holding("joel", "https://id", 5_999), "[writer] [staff]"), (.Holding("joel", "https://id", 6_000), "[writer] []"),
+        (.Holding("kim", "https://id", 1), "[owner] []"),
+        // Somebody of the same name from elsewhere is somebody else.
+        (.Holding("joel", "https://other", 1), "[] []"), (.Holding("joel", "", 1), "[] []"),
+        // Another end takes the place of the one before.
+        (give(to("joel", .Role, "writer", .Some(7_000)), who), "at 4"), (.Holding("joel", "https://id", 7_000), "[] []"),
+        (grants(clerk), "PolicyDenied "),
+        (grants(owner(6_500)), "joel role writer 7000 by person:mira at 5000, kim ownership owner 0 by person:mira at 5000"),
+        (take(role, clerk), "PolicyDenied "), (take(role, who), "at 5"), (take(role, who), "GrantDone.NotHeld"),
+        // One that is over is not there to be taken, and can be given again.
+        (take(to("joel", .Class, "staff"), owner(6_000)), "GrantDone.NotHeld"), (give(to("joel", .Class, "staff"), owner(6_000)), "at 6"),
+        // A key: permission comes before the version.
+        (write_key("k", 9, "aa", clerk), "PolicyDenied "), (write_key("k", 9, "aa", who), "stale, 0"),
+        (write_key("k", 0, "aa", who), "version 1"), (write_key("k", 0, "bb", who), "stale, 1"), (write_key("k", 1, "bb", who), "version 2"),
+        (write_key("j", 0, "cc", who), "version 1"), (vault(clerk), "PolicyDenied "), (vault(who), "j 1 '' 5000, k 2 '' 5000"),
+        (write_key("k", 2, "", who), "version 3"), (vault(who), "j 1 '' 5000"), (.Sealed, "j 1 'cc' 5000, k 3 '' 5000"),
+        (write_key("k", 0, "dd", who), "stale, 3"), (write_key("k", 3, "dd", who), "version 4"),
+        // A live rule about grants counts, though the policy itself has no word on them.
+        (.Rule("forbid person on app give_grant when temporal count(Pad.write, within 5m) >= 1"), "r by person:mira"), (give(role, who), "PolicyDenied "), (write_key("k", 4, "ee", who), "version 5"),
+        // What a reader may not see gives no hint, but the store knows how far it looked.
+        (.Move("b", "seal", 9), "ok"),
+    ]
+}
+
+/// The same automaton with an own say about who gives grants and writes keys.
+priv fn said_steps() -> Vec<(Live, str)> {
+    let helper = person("hal", 5_000, ["helper"])
+    let writer = person("wim", 5_000, ["writer"])
+    let role = to("joel", .Role, "writer")
+    [
+        (give(role, owner(1)), "PolicyDenied "), (give(role, writer), "PolicyDenied "), (give(role, helper), "at 1"),
+        (grants(owner(1)), "PolicyDenied "), (grants(helper), "joel role writer 0 by person:hal at 5000"), (grants(writer), "joel role writer 0 by person:hal at 5000"),
+        (write_key("k", 0, "aa", owner(1)), "PolicyDenied "), (write_key("k", 0, "aa", helper), "version 1"), (vault(writer), "PolicyDenied "),
+        (take(role, owner(1)), "PolicyDenied "), (take(role, helper), "at 3"),
+    ]
+}
+
+test "changes have numbers, grants and keys have their rules, and a trial makes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let s = SqliteAppStore.open(dir.path(), pads("pads"))?
+            defer s.close()
+            for (step, want) in live_steps() {
+                let said = live_in_file(mut s, step)
+                if said != want { std.test.fail_msg("$said, and not $want: ${std.text.show(step)}") }
+            }
+            // The automaton's own log says who changed what, and is a chain like any record's.
+            assert look(mut s, "SELECT seq, move_name, principal, row FROM __events WHERE record = '__app' ORDER BY seq LIMIT 1")? == ["1|give_grant|person:mira|{\"issuer\":\"https://id\",\"kind\":\"role\",\"subject\":\"joel\",\"value\":\"writer\"}"]
+            assert look(mut s, "SELECT row FROM __events WHERE record = '__app' AND move_name LIKE '%vault_key' ORDER BY seq LIMIT 1")? == ["{\"handle\":\"k\",\"version\":1}"]
+            assert look(mut s, "SELECT COUNT(*) FROM __events a JOIN __events b ON b.record = a.record AND b.seq = a.seq + 1 WHERE a.record = '__app' AND a.event_hash = b.prev_hash")? == look(mut s, "SELECT COUNT(*) - 1 FROM __events WHERE record = '__app'")?
+        }
+        let s = SqliteAppStore.open(dir.path(), pads("says", SAYS))?
+        defer s.close()
+        for (step, want) in said_steps() {
+            let said = live_in_file(mut s, step)
+            if said != want { std.test.fail_msg("$said, and not $want: ${std.text.show(step)}") }
+        }
+    }
+}
+
+test "a trial writes nothing at all" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(source("fixtures/watchloop.qnt")?))?
+        defer s.close()
+        let before = contents(mut s)?
+        let asked: Vec<Trial> = [Trial { record: "Probe", id: "p", move_name: "create", inputs: .Some(create_probe()) }]
+        assert judged_word(try s.judge(asked, owner(1))) == "0 yes"
+        assert contents(mut s)? == before
+        // The move itself leaves a timer and more.
+        let _ = s.apply_move("Probe", "p", "create", create_probe(), owner(1), .None)?
+        assert contents(mut s)?.any({ line => line.starts_with("__timers") })
+    }
+}
+
+/// A scribe's note is read by a judge until it is sealed.
+test "a change that a reader may not see is neither shown nor counted for them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(source("fixtures/notes.qnt")?))?
+        defer s.close()
+        let scribe = person("sam", 1, ["scribe"])
+        let judge = person("jo", 1, ["judge"])
+        for id in ["a", "b", "c"] { let _ = s.apply_move("Note", id, "write", [words_in("title", id), input("mark", .VInt(1))], scribe, .None)? }
+        for id in ["b", "c"] { let _ = s.apply_move("Note", id, "seal", [], scribe, .None)? }
+        assert changes_word(try s.changes("Note", .None, 0, 9, scribe)) == "a@1 b@2 c@2 after 5 seen 5"
+        // Two of them changed after the last one a judge may see, and nothing in the answer says so.
+        assert changes_word(try s.changes("Note", .None, 0, 9, judge)) == "a@1 after 1 seen 5"
+        assert changes_word(try s.changes("Note", .Some(1), 0, 9, judge)) == " after 1 seen 5"
+        assert changes_word(try s.changes("Note", .None, 0, 9, scribe, [judge])) == "a@1 after 1 seen 5"
+        // A field that the reader may not read isn't there.
+        let left = temper_ir.Ctx { groups: ["lefts"], ..person("kim", 1, []) }
+        let seen = s.changes("Note", .Some(4), 0, 9, left)?
+        assert [f.name.clone() for f in seen.rows[0].fields] == ["title", "mark", "left"]
+    }
+}
+
+test "more changes than one look takes are all found" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), parsed(source("fixtures/notes.qnt")?))?
+        defer s.close()
+        let scribe = person("sam", 1, ["scribe"])
+        let judge = person("jo", 1, ["judge"])
+        // The one that a judge may see is behind more than a whole look of sealed ones, from either end.
+        let many = SCAN_ROWS + 9
+        let _ = s.apply_move("Note", "first", "write", [words_in("title", "x"), input("mark", .VInt(1))], scribe, .None)?
+        for i in 0..many {
+            let _ = s.apply_move("Note", "n$i", "write", [words_in("title", "x"), input("mark", .VInt(1))], scribe, .None)?
+            let _ = s.apply_move("Note", "n$i", "seal", [], scribe, .None)?
+        }
+        assert changes_word(try s.changes("Note", .None, 0, 9, judge)) == "first@1 after 1 seen ${1 + 2 * many}"
+        let _ = s.apply_move("Note", "last", "write", [words_in("title", "x"), input("mark", .VInt(1))], scribe, .None)?
+        assert changes_word(try s.changes("Note", .Some(1), 0, 9, judge)) == "last@1 after ${2 + 2 * many} seen ${2 + 2 * many}"
+        assert s.changes("Note", .Some(0), 0, 1_000, scribe)?.rows.len() == many + 2
+    }
+}
+
+// ---- In Postgres
+
+/// Write `turns` pads of one's own, one after the other.
+priv fn write_many_there(config: pg.Config, app: temper_ir.AppIr, who: str, turns: u64) -> u64 needs { Dial } {
+    let done: u64 = 0
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        for i in 0..turns { if (try s.apply_move("Pad", "$who$i", "write", [words_in("text", who)], owner(1), .None)) is .Ok(_) { done += 1 } }
+    }
+    done
+}
+
+/// Follow the changes until there are `all` of them, and give the ids that came.
+priv fn follow_there(config: pg.Config, app: temper_ir.AppIr, all: u64) -> Vec<str> needs { Dial } {
+    let seen: Vec<str> = []
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        let after: u64 = 0
+        for _ in 0..20_000 {
+            let got = try s.changes("Pad", .Some(after), 0, 7, owner(1))
+            let .Ok(page) = got else { break }
+            for r in page.rows { seen.push(r.id.clone()) }
+            after = page.after
+            if after >= all { break }
+        }
+    }
+    seen
+}
+
+test "a real Postgres numbers, grants and seals as SQLite does, and a follower loses nothing while several write" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        for name in ["pads_story", "says_story", "pads_race"] { clear(config, name)? }
+        {
+            let s = dial(config, pads("pads_story"))?
+            defer s.close()
+            for (step, want) in live_steps() {
+                let said = live_on_server(mut s, step)
+                if said != want { std.test.fail_msg("$said, and not $want: ${std.text.show(step)}") }
+            }
+            // From before changes had numbers.
+            for sql in ["DROP TABLE \"app_pads_story\".\"__changes\"", "DROP TABLE \"app_pads_story\".\"__sets\"", "UPDATE \"app_pads_story\".\"__meta\" SET \"value\" = '3' WHERE \"key\" = 'own'"] { let _ = ask_server(mut s.conn, bare(sql))? }
+        }
+        {
+            let s = dial(config, pads("pads_story"))?
+            defer s.close()
+            assert changes_word(try s.changes("Pad", .Some(0), 0, 9, owner(1))) == "c@1 a@2 b@2 after 3 seen 3"
+        }
+        {
+            let s = dial(config, pads("says_story", SAYS))?
+            defer s.close()
+            for (step, want) in said_steps() {
+                let said = live_on_server(mut s, step)
+                if said != want { std.test.fail_msg("$said, and not $want: ${std.text.show(step)}") }
+            }
+        }
+        let app = pads("pads_race")
+        { let s = dial(config, app)?; s.close() }
+        let (done, seen) = scope {
+            let a = fork { write_many_there(config, app, "a", 60) }
+            let b = fork { write_many_there(config, app, "b", 60) }
+            let c = fork { write_many_there(config, app, "c", 60) }
+            let f = fork { follow_there(config, app, 180) }
+            (std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move f))
+        }
+        assert done == 180
+        assert seen.len() == 180
+        seen.sort_by_key { id => id.clone() }
+        for i in 1..seen.len() { assert seen[i] != seen[i - 1] }
+        for name in ["pads_story", "says_story", "pads_race"] { clear(config, name)? }
+    }
+}

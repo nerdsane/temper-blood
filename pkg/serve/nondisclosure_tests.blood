@@ -252,6 +252,91 @@ test "a stopped agent and one without a permit are told of the rule and not of a
     }
 }
 
+/// Whether some row of the automaton's tables or of the tables that all share says `text`, in any column.
+priv fn is_on_server(config: pg.Config, app: str, text: str) -> bool needs { Outside } {
+    let all: str = "SELECT query_to_xml(format('SELECT * FROM %I.%I', schemaname, tablename), true, false, '')::text AS said FROM pg_tables WHERE schemaname = 'app_$app' OR (schemaname = 'public' AND tablename LIKE '\\_\\_%')"
+    (try on_server(config, "SELECT 1 / (CASE WHEN count(*) = 0 THEN 1 ELSE 0 END) FROM ($all) x WHERE position('$text' IN said) > 0")).is_err()
+}
+
+/// Give a node keys by its paths, use them, get them wrong and take them away, and give back all it says meanwhile.
+priv fn keep_given_key(mut a: Engine, app: str) -> Vec<str> needs { Outside, std.test.Asserts } {
+    let answers: Vec<str> = []
+    let under: str = "/apps/$app/vault"
+    let owner_at: str = "$OWNER\r\nX-Temper-Vault-Version:"
+    for (line, headers, key, status) in [
+        ("POST $under/probe_token", "$owner_at 0", CANARY.clone(), 200u64)
+        ("POST $under/spare", "$owner_at 0", CANARY.clone(), 200)
+        ("POST $under/spare", "$owner_at 1", "x$CANARY", 200)
+        // Too late, not allowed, without a version, and as no key can be.
+        ("POST $under/probe_token", "$owner_at 0", CANARY.clone(), 409)
+        ("POST $under/probe_token", "$STAFF\r\nX-Temper-Vault-Version: 1", CANARY.clone(), 403)
+        ("POST $under/probe_token", OWNER, CANARY.clone(), 400)
+        ("POST $under/probe_token", "$owner_at $CANARY", CANARY.clone(), 400)
+        ("POST $under/probe_token", "$owner_at 1", "$CANARY\n$CANARY", 400)
+        ("POST $under/no.name", "$owner_at 0", CANARY.clone(), 400)
+        ("PUT $under/probe_token", "$owner_at 1", CANARY.clone(), 405)
+        ("POST /apps/nope/vault/probe_token", "$owner_at 0", CANARY.clone(), 404)
+        ("GET $under", OWNER, "", 200)
+        ("GET $under", STAFF, "", 403)
+        ("GET $under/probe_token", OWNER, "", 405)
+    ] {
+        let got = web(mut a, Gate {}, sent(line, headers, key))
+        std.test.assert_eq("$line: ${got.body}", got.status, status)
+        answers.push(got.body.clone())
+    }
+    // The key is the one that signs, and a wrong signature is told nothing of it.
+    let body = "{\"id\":\"x\",\"by\":\"van\"}"
+    for (key, status) in [("other", 401u64), (CANARY, 200)] {
+        let got = web(mut a, Gate {}, sent("POST /hooks/$app/carrier", signed(key, body), body))
+        std.test.assert_eq("a hook: ${got.body}", got.status, status)
+        answers.push(got.body.clone())
+    }
+    let kept = web(mut a, Gate {}, sent("DELETE $under/spare", "$owner_at 2", ""))
+    assert kept.status == 200
+    answers.push(kept.body.clone())
+    for line in ["openapi.json", "sheet", "vault", "versions", "grants", "webhooks", "policies/temporal", "tdata/$$metadata", "tdata/$$events?set=Parcel", "tdata/Parcel('x')", "tdata/Parcel('x')/$$history", "Parcel/x/events"] {
+        answers.push(web(mut a, Gate {}, sent("GET /apps/$app/$line", "$OWNER\r\nX-Caller-Group: staff", "")).body.clone())
+    }
+    answers.push(a.status().body.clone())
+    answers.push(std.json.encode(a.health()))
+    answers.append_cloned(a.take_troubles())
+    answers
+}
+
+test "a key that a node was given by its paths is in no answer, error, log or database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-canary")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app: str = "given_inbox"
+        let source = edited(INBOX, "module inbox {", "module $app {")
+        for at in stores_there()? {
+            let sql = dir.join("sql")?
+            let a = node("a", at, sql)?
+            defer Engine.close(move a)
+            forget(at, [app.clone()])?
+            assert a.admit(source).status == 200
+            assert web(mut a, Gate {}, sent("POST /apps/$app/Parcel('x')/App.file", STAFF, FILED)).status == 200
+            let answers = keep_given_key(mut a, app)
+            for text in answers { assert !text.is_empty() }
+            assert_kept("the node", answers)
+            // The names of keys are there to be found, so the key would be.
+            match at {
+                .None => {
+                    assert_files_kept(sql, app)
+                    let there = std.sys.Fs.read("$sql/$app.db")?
+                    let later = std.sys.Fs.read("$sql/$app.db-wal") catch { std.sys.IoError { .. } => [] }
+                    assert std.bytes.find(there, 0, there.len(), "probe_token") < there.len() || std.bytes.find(later, 0, later.len(), "probe_token") < later.len()
+                },
+                .Some(config) => {
+                    assert is_on_server(config, app, "probe_token")
+                    for form in [CANARY.clone(), std.enc.hex_str(bytes(CANARY)), std.enc.base64_str(bytes(CANARY), .UrlNoPad)] { assert !is_on_server(config, app, form) }
+                },
+            }
+            forget(at, [app.clone()])?
+        }
+    }
+}
+
 /// A port that nobody listens on.
 priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?

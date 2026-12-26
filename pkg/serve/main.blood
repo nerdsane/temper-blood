@@ -13,7 +13,7 @@ temper-blood: runs automatons written in Blood or Quint
                      (--postgres-url <url> | --sql-dir <dir> | --data <dir>)
                      [--bind 127.0.0.1]
                      [--egress-override <destination>=http[s]://<host>:<port>]
-                     [--vault-key <key>=<value>] [--vault-file <path>]
+                     [--vault-key <key>=<value>] [--vault-file <path>] [--vault-master-key <64 hex digits>]
                      [--wasm-dir <dir>] [--module-runner-cmd <path>] [--module-runner-url <url>]
                      [--blood-bin <path>] [--jwt-issuer <url>] [--smt-on-admit] [--pg-timeout-ms <ms>]
       Run one node, serving HTTP. Its automatons and their records are in a SQL database, a table for each
@@ -42,6 +42,9 @@ temper-blood: runs automatons written in Blood or Quint
 
       --vault-file (or TEMPER_VAULT_FILE) names a file of KEY=VALUE lines that only its owner can read.
       A --vault-key is used in place of the file's key of that name.
+      TEMPER_VAULT_MASTER_KEY (or --vault-master-key, which others on this machine can read) seals the keys that
+      an automaton is given while it runs, before they go in the database. It is 32 bytes as 64 hex digits, the same
+      for every node. Without one a node makes one up, and nobody can open those keys once it has stopped.
       TEMPER_JWT_SECRET makes callers prove who they are, with HS256 tokens signed with it, and so does
       TEMPER_JWT_ES256_PUBLIC_KEY, with ES256 tokens signed with that P-256 key's private half. It is a
       PEM public key, or its uncompressed point in hex. TEMPER_JWT_AUDIENCE says who those tokens have
@@ -122,6 +125,10 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
                 s.edges.vault.insert(key, secret)
             },
             "--vault-file" => { s.vault_file = .Some(value) },
+            "--vault-master-key" => {
+                let .Some(key) = master_key(value) else { fail BadArgs { why: "--vault-master-key should be 64 hex digits" } }
+                s.edges.master_key = key
+            },
             _ => fail BadArgs { why: "serve has no $flag" },
         }
         i += 2
@@ -311,6 +318,11 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
     edges.compiler = compiler
     edges.solver = solver
     for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
+    if edges.master_key.is_empty() && std.sys.Env.var_non_empty("TEMPER_VAULT_MASTER_KEY") is .Some(hex) {
+        let .Some(key) = master_key(hex) else { return complain("TEMPER_VAULT_MASTER_KEY should be 64 hex digits") }
+        edges.master_key = key
+    }
+    if edges.master_key.is_empty() { std.sys.Stdio.eprintln("temper-blood: no TEMPER_VAULT_MASTER_KEY, so keys that automatons are given can't be opened once this node has stopped") }
     let place = backend.place()
     let peers = backend.peers()
     let engine = Engine.open(node, move backend, move edges) catch { why => return complain("cannot use the database at $place: ${std.text.show(why)}") }

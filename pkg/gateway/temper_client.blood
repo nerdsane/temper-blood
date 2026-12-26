@@ -21,8 +21,8 @@ pub enum Errand {
     Move { key: Key, token: str, name: str, input: str, once: str },
     /// Ask which automatons there are, and read again what the fields of those that have changed are.
     Look,
-    /// Send a request on as it came, to this path.
-    Pass { method: str, path: str, headers: Vec<(str, str)>, body: Vec<u8> },
+    /// Send a request on as it came, to this path. With `is_held` Temper may take its time to answer.
+    Pass { method: str, path: str, headers: Vec<(str, str)>, body: Vec<u8>, is_held: bool },
 }
 
 @derive(Eq, Show)
@@ -45,6 +45,9 @@ pub bundle Abroad = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std
 /// How long a move may take, and a read that waits for nothing.
 priv const MOVE_MS: u64 = 60_000
 priv const READ_MS: u64 = 10_000
+
+/// How long a request for changes may take. Temper keeps one for up to 60 seconds, and then says that there are none.
+priv const CHANGES_MS: u64 = 75_000
 
 /// The longest answer read into memory. Temper itself takes no more than this in one move.
 priv const ANSWER_MAX: u64 = 16_777_216
@@ -137,8 +140,8 @@ pub fn run_errand(shapes: std.sync.Mutex<Shapes>, base: str, errand: Errand) -> 
             refresh_shapes(shapes, base, status)
             .Found { status }
         },
-        .Pass { method, path, headers, body } => {
-            let answer = ask(method, "$base$path", headers, body, if method == "GET" { READ_MS } else { MOVE_MS }) catch { Unanswered { why } => return .Lost { why } }
+        .Pass { method, path, headers, body, is_held } => {
+            let answer = ask(method, "$base$path", headers, body, if is_held { CHANGES_MS } else if method == "GET" { READ_MS } else { MOVE_MS }) catch { Unanswered { why } => return .Lost { why } }
             .Passed { status: answer.status, kind: answer.header("Content-Type") ?? "application/json", body: answer.body }
         },
     }

@@ -1,0 +1,87 @@
+/// The versions an automaton has had, going back to one of them, and making another automaton like it.
+///
+/// The registry keeps every version as it was admitted. Going back deploys an old source as the next version, so
+/// the versions only ever count up, and it is judged like any other. As with any other, a field that it does not have is
+/// no longer read (its column stays, under another name), and one that lacks a status or a type of record that is there
+/// now is refused.
+namespace temper_serve
+
+@derive(std.Json)
+priv struct ShownVersion { version: u64, bundle_hash: str, admitted_at: i64, surface_version: u64, source: str }
+
+@derive(std.Json)
+priv struct VersionsNow { ok: bool = true, automaton: str, current_version: u64, versions: Vec<ShownVersion> }
+
+@derive(Copy, std.Json)
+priv struct RewindBody { target_version: u64 }
+
+@derive(std.Json)
+priv struct ReplicateBody { new_name: str }
+
+/// Every version of the automaton with its source, first to last, for a caller who may deploy it.
+pub fn Engine.versions(mut e: Engine, name: str, caller: Caller) -> Answer needs { Outside } {
+    for _ in 0..TURNS {
+        return e.versions_once(name, caller) catch {
+            Turned { answer } => answer,
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(name); continue },
+            why => e.answer_for(name, why),
+        }
+    }
+    Answer.retry("the automaton $name is being changed")
+}
+
+/// Propose the source of version `target` as the next version, if this caller may.
+pub fn Engine.rewind(mut e: Engine, name: str, target: u64, caller: Caller) -> Result<Proposal, Answer> needs { Outside } {
+    for _ in 0..TURNS {
+        return .Ok(e.rewind_once(name, target, caller) catch {
+            Turned { answer } => return .Err(answer),
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(name); continue },
+            why => return .Err(e.answer_for(name, why)),
+        })
+    }
+    .Err(Answer.retry("the automaton $name is being changed"))
+}
+
+/// Propose an automaton called `new_name` with this one's source, modules and page, if this caller may deploy this
+/// one. It gets none of its records, grants and keys.
+pub fn Engine.replicate(mut e: Engine, name: str, new_name: str, caller: Caller) -> Result<Proposal, Answer> needs { Outside } {
+    for _ in 0..TURNS {
+        return .Ok(e.replicate_once(name, new_name, caller) catch {
+            Turned { answer } => return .Err(answer),
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(name); continue },
+            why => return .Err(e.answer_for(name, why)),
+        })
+    }
+    .Err(Answer.retry("the automaton $name is being changed"))
+}
+
+priv fn Engine.versions_once(mut e: Engine, name: str, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(name)?
+    if e.kept_from(i, [.AppDeploy], caller)? is .Some(refused) { return refused }
+    let versions = [ShownVersion { version: v.version, bundle_hash: v.bundle_hash.clone(), admitted_at: v.admitted_at, surface_version: v.surface_version, source: v.source.clone() } for v in e.stores.versions(name, .None)?]
+    Answer { status: 200, body: std.json.encode(VersionsNow { automaton: name.clone(), current_version: e.loaded[i].admitted.app.version, versions }) }
+}
+
+priv fn Engine.rewind_once(mut e: Engine, name: str, target: u64, caller: Caller) -> Proposal needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(name)?
+    // Which versions there are is for those who may deploy.
+    if e.kept_from(i, [.AppPropose, .AppDeploy], caller)? is .Some(answer) { fail Turned { answer } }
+    let found = if target > WHOLE_MAX { [] } else { e.stores.versions(name, .Some(target))? }
+    if found.is_empty() { fail Turned { answer: coded(404, "no_such_version", "$name has had no version $target", "target_version") } }
+    match move e.propose_next(name, e.loaded[i].admitted.app.version, found[0].source, caller, held_modules(found[0].modules)) { .Ok(p) => move p, .Err(answer) => fail Turned { answer } }
+}
+
+priv fn Engine.replicate_once(mut e: Engine, name: str, new_name: str, caller: Caller) -> Proposal needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(name)?
+    if e.kept_from(i, [.AppDeploy], caller)? is .Some(answer) { fail Turned { answer } }
+    let .Some(row) = e.stores.find(name)? else { fail Turned { answer: no_automaton(name) } }
+    let bad = coded(400, "bad_name", "an automaton can't be called `$new_name`", "new_name")
+    let source = match temper_parse.renamed(row.quint_source, new_name) { .Ok(text) => text.clone(), .Err(_) => fail Turned { answer: bad } }
+    let .Ok(app) = temper_parse.parse_spec(source, 1) else { fail Turned { answer: bad } }
+    if (try temper_sqldb.schema_ddl(app, e.stores.backend.dialect())) is .Err(_) { fail Turned { answer: bad } }
+    // Asked again when it is deployed.
+    if e.stores.standing(new_name)?.is_some() { fail Turned { answer: name_taken(new_name) } }
+    Proposal { surface: e.stores.surface(name)?, is_copy: true, ..e.propose(source, held_modules(row.modules), row.tenant) }
+}
+
+priv fn name_taken(name: str) -> Answer { Answer.refuse(409, "the name $name is taken") }

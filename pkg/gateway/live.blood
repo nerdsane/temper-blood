@@ -161,17 +161,17 @@ fn Gateway.serve_surface(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) ->
     true
 }
 
-// ---- /api/automatons
+// ---- /api
 
 /// The headers of a request that mean something to Temper.
 priv fn passed_on(r: Request) -> Vec<(str, str)> {
     let all: Vec<(str, str)> = []
-    for name in ["Authorization", "Content-Type", "Accept", "Idempotency-Key"] { if r.header(name) is .Some(value) { all.push((name.clone(), value)) } }
+    for name in ["Authorization", "Content-Type", "Accept", "Idempotency-Key", "X-Temper-Vault-Version"] { if r.header(name) is .Some(value) { all.push((name.clone(), value)) } }
     all
 }
 
 /// Answer a request with what Temper said to it.
-fn Gateway.hand_back(mut g: Gateway, conn: u64, keep_alive: bool, reply: Reply) {
+fn Gateway.hand_back(mut g: Gateway, conn: u64, keep_alive: bool, reply: Reply) needs { std.sys.Clock } {
     let answer = if reply is .Passed { status, kind, body } {
         Answer { status, kind: kind.clone(), headers: [("Cache-Control", "no-store")], body: body.clone() }
     } else {
@@ -204,17 +204,48 @@ priv fn Gateway.signed_in(g: Gateway, r: Request) -> Option<str> needs { std.sys
     g.issuer.verify(said["Bearer ".len()..said.len()], wall_ms() / 1_000)
 }
 
-/// Start on a request to `/api/automatons`. False if this is no such request.
+/// Start on a request to `/api/automatons` or `/api/authorize`. False if this is no such request.
 fn Gateway.serve_api(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) -> bool needs { Loop } {
+    if parts.len() == 3 && parts[1] == "api" && parts[2] == "authorize" {
+        if r.method == "POST" {
+            g.pass(i, Request { body: g.for_temper(r.body), ..r.clone() }, "/api/authorize", false)
+        } else {
+            g.reply_to(g.conns[i].token, Answer.refuse(405, "this path takes POST"), r.keep_alive)
+        }
+        return true
+    }
     if parts.len() < 3 || parts[1] != "api" || parts[2] != "automatons" { return false }
     if g.start_api(i, parts, r) is .Some(answer) { g.reply_to(g.conns[i].token, answer, r.keep_alive) }
     true
 }
 
+/// A body that names an automaton in `app`, with the name that Temper has for it. What does not read so stays as it is,
+/// and Temper says what is wrong with it.
+priv fn Gateway.for_temper(g: Gateway, body: Vec<u8>) -> Vec<u8> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return body.clone() }
+    let .Some(name) = text_in(doc.root(), "app") else { return body.clone() }
+    let app = g.temper_name(name)
+    if app == name { return body.clone() }
+    std.bytes.of_str(object([(m.0.clone(), if m.0 == "app" { std.json.encode(app) } else { m.1.clone() }) for m in members_of(doc.root())]))
+}
+
+/// Whether an automaton has this path, `rest` under its own, for something it is given while it runs. Temper says
+/// which methods each of them takes.
+priv fn is_kept(rest: Vec<str>) -> bool {
+    match rest.len() {
+        1 => rest[0] is "grants" | "vault" | "webhooks" | "versions" | "rewind" | "replicate",
+        2 => rest[0] is "vault" | "webhooks" || (rest[0] == "grants" && rest[1] == "take") || (rest[0] == "policies" && rest[1] == "temporal"),
+        3 => rest[0] == "policies" && rest[1] == "temporal",
+        _ => false,
+    }
+}
+
 /// Send the request on, or give the answer that needs no more of Temper.
 priv fn Gateway.start_api(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) -> Option<Answer> needs { Loop } {
     let writes = r.method == "POST"
-    if !writes && r.method != "GET" { return .Some(Answer.refuse(405, "this path takes GET or POST")) }
+    let under = parts.slice(std.num.min(4, parts.len()), parts.len())
+    let kept = is_kept(under)
+    if !writes && r.method != "GET" && !(kept && r.method == "DELETE") { return .Some(Answer.refuse(405, "this path takes GET or POST")) }
     if parts.len() == 3 {
         if !writes { return .Some(Answer.json(200, g.list_json())) }
         return g.construct(i, r)
@@ -222,11 +253,14 @@ priv fn Gateway.start_api(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) -
     let .Some(known) = g.known_as(parts[3]) else { return .Some(Answer.refuse(404, "there is no automaton `${parts[3]}`")) }
     let app = g.temper_name(known)
     let what: str = if parts.len() > 4 { parts[4].clone() } else { "" }
+    // Something on the way to Temper may read these as steps up, out of this automaton.
+    if under.any({ p => decoded(p) is .None | .Some("." | "..") }) { return .Some(Answer.refuse(400, "the path has a part that names nothing")) }
     if what == "tdata" && parts.len() > 5 {
-        let rest = parts.slice(5, parts.len())
-        // Something on the way to Temper may read these as steps up, out of this automaton.
-        if rest.any({ p => decoded(p) is .None | .Some("." | "..") }) { return .Some(Answer.refuse(400, "the path has a part that names nothing")) }
-        g.pass(i, r, "/apps/$app/tdata/${std.text.join(rest, "/")}", false)
+        g.pass(i, r, "/apps/$app/${std.text.join(under, "/")}", false)
+        return .None
+    }
+    if kept {
+        g.pass(i, r, "/automatons/$app/${std.text.join(under, "/")}", writes && what is "rewind" | "replicate")
         return .None
     }
     if parts.len() != 5 { return .Some(Answer.refuse(404, "no such path")) }
@@ -242,8 +276,14 @@ priv fn Gateway.start_api(mut g: Gateway, i: u64, parts: Vec<str>, r: Request) -
 
 priv fn Gateway.pass(mut g: Gateway, i: u64, r: Request, path: str, changes: bool) {
     g.conns[i].waiting = true
-    let whole: str = if r.query.is_empty() { path.clone() } else { "$path?${r.query}" }
-    g.ask(.Pass { method: r.method.clone(), path: whole, headers: passed_on(r), body: r.body.clone() }, .Pass { conn: g.conns[i].token, keep_alive: r.keep_alive, changes })
+    let query: str = r.query.clone()
+    let is_held = r.method == "GET" && path.ends_with("/tdata/$$events") && g.held < HELD_MAX
+    if is_held { g.held += 1 } else if path.ends_with("/tdata/$$events") {
+        // There is no room for one more that waits, so this one is told what there is now.
+        query = if query.is_empty() { "timeout_ms=0" } else { "$query&timeout_ms=0" }
+    }
+    let whole: str = if query.is_empty() { path.clone() } else { "$path?$query" }
+    g.ask(.Pass { method: r.method.clone(), path: whole, headers: passed_on(r), body: r.body.clone(), is_held }, .Pass { conn: g.conns[i].token, keep_alive: r.keep_alive, changes, is_held })
 }
 
 /// Have Temper deploy a new automaton, as whoever asks. Only with `--dev-constructor-token` does someone this gateway

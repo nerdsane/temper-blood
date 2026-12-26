@@ -155,13 +155,8 @@ priv fn run_list<E>(
     if !readers.all({ ctx => may_read_some(here.app, rec, ctx) }) { fail no_reading() }
     let asked = read_ask(rec, filter, orderby, cursor) catch { QueryError { reason, names } => fail StoreError.Refused(refusal(.InputRefused, reason, names)) }
     let named = asked.names()
-    let plan: Option<temper_policy.ReadPlan> = .None
-    for ctx in readers {
-        let its = temper_policy.compile_read_where(here.app, rec.name, ctx)
-        plan = .Some(if plan is .Some(p) { p.with(its) } else { its })
-    }
     let nothing = ListPage { rows: [], next: .None, count: 0 }
-    let .Some(sight) = plan else { return nothing }
+    let .Some(sight) = sight_of(here.app, rec, readers) else { return nothing }
     let tests: Vec<temper_policy.RowTest> = [sight.visible()]
     // A record is not told of by a field of it that the readers may not read.
     for n in named { tests.push(sight.shows(n)) }
@@ -213,6 +208,16 @@ priv fn run_list<E>(
     }
     let next: Option<str> = if more && !rows.is_empty() { .Some(cursor_text(wanted.order, place_of(rec, wanted.order, last))) } else { .None }
     ListPage { rows, next, count }
+}
+
+/// What the policy lets all the readers see of records of this type.
+priv fn sight_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr, readers: Vec<temper_ir.Ctx>) -> Option<temper_policy.ReadPlan> {
+    let plan: Option<temper_policy.ReadPlan> = .None
+    for ctx in readers {
+        let its = temper_policy.compile_read_where(app, rec.name, ctx)
+        plan = .Some(if plan is .Some(p) { p.with(its) } else { its })
+    }
+    plan
 }
 
 /// What a row of `stored_columns` holds in the columns it is sorted by.

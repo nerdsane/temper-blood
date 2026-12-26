@@ -1,0 +1,38 @@
+/// What would come of moves if they were made now. Nothing is made: every statement only reads.
+namespace temper_sqldb
+
+/// A move to be judged. Without `inputs` only its record's position is looked up.
+@derive(Eq, Show)
+pub struct Trial { pub record: str, pub id: str, pub move_name: str, pub inputs: Option<Vec<temper_ir.FieldVal>> }
+
+/// `position` is the number of the record's last move. It is 0 for a record that is not there, and for one that the
+/// caller may neither move so nor read.
+@derive(Eq, Show)
+pub struct Judged { pub position: u64, pub refusal: Option<Refusal> }
+
+/// Judge each move by itself, as `run_move` would judge it now for this caller.
+priv fn run_trials<E>(here: Here, trials: Vec<Trial>, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<Judged> fails { StoreError, E } {
+    let standing = ask(here.version())?
+    here.check_version(standing)?
+    let live = live_statements(standing)?
+    let out: Vec<Judged> = []
+    for t in trials {
+        let rec = here.record(t.record)?
+        let its = temper_ir.Ctx { own_id: t.id.clone(), ..ctx.clone() }
+        let stored = read_first(rec, ask(here.load(rec, t.id, false))?)?
+        let refused: Option<Refusal> = .None
+        if t.inputs is .Some(inputs) {
+            refused = check_call(rec, Call { record: t.record.clone(), id: t.id.clone(), move_name: t.move_name.clone(), inputs: inputs.clone(), ctx: its.clone(), key: .None }, stored.is_none())
+            if refused.is_none() {
+                // It reads one moment of the database, so there is no turn to wait for.
+                let in_turn = true
+                let past = look_back<E>(here, here.move_needs(live, rec, t.move_name, its), mut in_turn, { q => ask(q)? })?
+                if (try make(here.app, live, past, rec, t.id, stored, t.move_name, inputs, its)) is .Err(why) { refused = .Some(why.clone()) }
+            }
+        }
+        let allowed = t.inputs.is_some() && refused.is_none()
+        let position: u64 = if stored is .Some(s) && (allowed || !readable(here.app, rec, s.row, its).is_empty()) { s.seq } else { 0 }
+        out.push(Judged { position, refusal: refused })
+    }
+    out
+}

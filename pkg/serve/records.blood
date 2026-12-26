@@ -30,6 +30,8 @@ pub struct Caller {
     pub only_roles: Option<Vec<str>> = .None,
     /// Who else has to be allowed what this caller is shown. Only a read has any.
     pub also: Vec<Caller> = [],
+    /// Who says that `person` is who they are, if a token does.
+    pub issuer: Option<str> = .None,
 }
 
 /// Those this caller reads for besides themselves.

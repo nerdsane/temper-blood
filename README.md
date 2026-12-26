@@ -33,6 +33,10 @@ blood build pkg/serve --release -o /tmp/temper-blood
 
 # Run watchloop.qnt on two nodes, kill -9 one, trip the breaker, evolve it to version 2
 bash scripts/demo_watchloop.sh /tmp/temper-blood
+
+# Run two nodes and a gateway, and try what an automaton is given while it runs at both
+blood build pkg/gateway --release -o /tmp/temper-blood-gateway
+node scripts/verify_live_capabilities.mjs /tmp/temper-blood /tmp/temper-blood-gateway
 ```
 
 By hand:
@@ -211,6 +215,14 @@ A rule counts as proved only if it was checked on something. If no input that wa
 | `GET /automatons/<name>/policies/temporal` | The rules put on the running automaton, each with who asked for it and what it means in words. 403 unless the caller may change them |
 | `POST /automatons/<name>/policies/temporal` | `{"statement","id"}`, where `id` may be left out. 200 with the rule, 400 for one that is not such a rule, or 403 |
 | `DELETE /automatons/<name>/policies/temporal/<id>` | Take the rule off. 200, 403 or 404 |
+| `GET /automatons/<name>/versions` | `{"ok","automaton","current_version","versions":[{"version","bundle_hash","admitted_at","surface_version","source"}]}`, first to last. 403 unless the caller may deploy the automaton |
+| `POST /automatons/<name>/rewind` | `{"target_version"}`. Deploy that version's source again, as the version after the last. As for `/evolve`, and 404 if there was no such version |
+| `POST /automatons/<name>/replicate` | `{"new_name"}`. Deploy the same source and page as version 1 of another automaton. 200 with the proofs, 400 for a name that can't be one, 409 for one that is taken, or 403 unless the caller may deploy the automaton |
+| `GET /automatons/<name>/grants` | `{"ok","grants":[{"id","subject","issuer","kind","value","expiry_ms","granted_by","created_at"}]}`, of those that count now |
+| `POST /automatons/<name>/grants` and `/grants/take` | `{"subject","role","expiry","issuer"}`. Give someone a role or take it back. 200 with its `position`, 400, 403, 422, or 404 for one that is not held |
+| `GET /automatons/<name>/vault` | `{"ok","keys":[{"handle","version","updated_at"}]}`, and never what a key is |
+| `POST /automatons/<name>/vault/<key>` and `DELETE` | The key as it is, with `x-temper-vault-version`. 200 with its new `version`, 403, or 409 with the `current` version |
+| `POST /api/authorize` | `{"app","moves":[{"set","id","action","input"}]}`. What would come of each move, and none is made |
 | `DELETE /automatons/<name>` or `/tenants/<tenant>/automatons/<name>` | Retire the automaton for good. 403 unless the caller may delete it. After it, every request for the automaton is a 410 |
 | `POST /automatons/<name>/<record>/<id>/<move>` | The move's inputs, with an optional `req_id`. 200, 400 with the automaton's own refusal, 403, 404, or 503 while the database can't be reached |
 | `GET /automatons/<name>/<record>/<id>` | The fields this caller may read |
@@ -220,6 +232,7 @@ A rule counts as proved only if it was checked on something. If no input that wa
 | `POST /automatons/<name>/<Record>('<id>')/App.<move>` | The move's inputs. An `Idempotency-Key` header does what `req_id` does, and comes before it |
 | `PUT /automatons/<name>/<Record>('<id>')/$value` | The bytes of the record's file, as they are. It makes the one move that takes a file |
 | `GET /automatons/<name>/<Record>('<id>')/$value` | Those bytes, for a caller who may read the field. With `Range: bytes=<from>-<to>` a part of them, as a 206 |
+| `GET /automatons/<name>/tdata/$events?set=<Record>&after=<n>` | `{"rows":[{"id","position","fields"}],"after","several_actors"}`, the records that changed after position `n` |
 | `POST /automatons/<name>/webhooks` | `{"url","secret_key","records"}`. Have an address hear of the automaton's moves |
 | `GET /automatons/<name>/webhooks`, `DELETE /automatons/<name>/webhooks/<id>` | The addresses, and an end to one |
 | `POST /hooks/<name>/<route>` | Make the move of a `RouteDoor`, for a request whose signature holds |
@@ -230,7 +243,7 @@ Each path that starts with `/automatons` also works after `/tenants/<tenant>`. A
 
 The `<Record>` paths are UniKon's, and also work with `tdata/` before the record type. Without it, a list needs a record type that starts with a capital.
 
-A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"}`. `why` and `reason` are the same sentence. `names` is the move, field or rule it is about. The code is `PlaceRefused` (with the statuses that would do in `would_pass`), `GuardRefused`, `RuleRefused`, `InputRefused`, `PolicyDenied`, `Unauthorized`, `NotFound`, `Conflict`, `Gone` or `Unavailable`.
+A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"}`. `why` and `reason` are the same sentence. `names` is the move, field or rule it is about. The code is `PlaceRefused` (with the statuses that would do in `would_pass`), `GuardRefused`, `RuleRefused`, `InputRefused`, `PolicyDenied`, `Unauthorized`, `NotFound`, `Conflict`, `Gone` or `Unavailable`. The paths for grants, keys, versions, `$events` and `/api/authorize` have some codes of their own, in small letters, such as `not_allowed`, `malformed_body`, `bad_grant` or `stale_version`.
 
 ### Lists
 
@@ -241,6 +254,14 @@ A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"
 - `$skip` leaves out so many records.
 - `next` is a query for the page after, `?$skiptoken=<cursor>`. Send it with the same `$orderby`. `$cursor` takes it too, whole or only the cursor.
 - `$select` names the fields to show. Any other option is a 400.
+
+### Changes
+
+`$events` tells a client which records of one type have changed, and none is missed between two requests. Without `after` it answers at once with the records that changed last. Each answer has the `after` to ask with next. If nothing the caller may read has changed since, the request is kept until something does, on whichever node that is, and after 60 seconds, or `timeout_ms` if that is less, it is a 200 with no rows and the same `after`. A record that changed several times is there once, as it is now. `$top` is 1 to 200, and 100 if it is left out. A record that a caller may no longer read is not in the answer, and nothing says so.
+
+### Asking first
+
+`POST /api/authorize` takes up to 64 moves. Each answer has `allowed`, the record's `position` and, for a move that would not be made, the `refusal` it would get. It looks at the policy, the record's place, the guard and the rules as they are at that moment. Nothing is written, no timer is set and no door is called, and a move that is made later may still be refused.
 
 ### Callers
 
@@ -254,9 +275,22 @@ Without either the caller is named by `X-Caller-Role` and `X-Caller-Group` (seve
 
 `TEMPER_AUTH_TOKEN` is one bearer token for the whole node. Every request but a `GET` has to bring it, or a caller's token if there is a key to check those with.
 
+### Grants
+
+A grant gives a caller something on top of what their token says, from their next request on. The body has a `subject`, which is a token's `sub`, and one of these:
+
+- `role` and `approver` give a role of the automaton, and `group` and `class` one of its groups. The policy speaks of roles and groups only.
+- `ownership`, with `"owner"` or a role that may deploy the automaton, gives every role that may.
+
+`expiry` is in milliseconds since 1970. After it the grant counts no more, with no request to end it. `issuer` is the `iss` of the tokens it is for, and the giver's own if it is left out. The policy says who may give and take, by `AppGiveGrant` and `AppTakeGrant`. In an automaton whose policy names neither, whoever may deploy it may. Grants are kept with the automaton's records and are in its log of changes.
+
 ### Keys
 
 `--vault-file <path>` or `TEMPER_VAULT_FILE` names a file of `KEY=VALUE` lines. It has to be a file that only its owner can read (mode 600), or the node does not start. `--vault-key` gives one key on the command line and wins over the file.
+
+Whoever may deploy an automaton may give it keys while it runs, at `/automatons/<name>/vault/<key>`. Such a key is that automaton's alone, goes before one of the same name that the node was started with, and is used from the next call, hook or notice on by every node. `x-temper-vault-version` is the version the writer saw, and 0 if there is none. Deleting a key counts as a version too, and also ends the use of the node's own key of that name in this automaton. A caller who may not write is told that, before anything else that is wrong.
+
+These keys are in the database sealed with AES-256-GCM, under `TEMPER_VAULT_MASTER_KEY` (64 hex digits, the same for every node). Without it a node makes one up when it starts, says so, and nobody can open the keys once it has stopped. A key that can't be opened is not used, and the node says which one it was.
 
 ### Hooks
 
@@ -289,6 +323,8 @@ Each move is `event: move` with `data: {"app","record","id","move","status","seq
 - The registry holds each automaton's version, its Quint text and whether it is retired. Each request asks it, so a version deployed on one node is the one every node answers with. A node that still had the version before finds out inside its transaction and starts again.
 - What was proved of an automaton is kept beside its source in the registry (`admitted_json`). Another node checks that the source is the one that was proved, and its policy and types, and does not take the walk again. A row from before that has it proved once more, by the first node that needs it.
 - Admission and building modules run on workers, two at a time, and the node answers other requests meanwhile. A client that hangs up before its automaton is judged gets nothing deployed.
+- Every record type counts its changes, and a record keeps the number of its last one. A move takes the next number at the end of its transaction and holds the count until it commits, so nobody is told of a number before the ones below it are there to be read.
+- Every version that was admitted stays in the registry with its source. Grants and sealed keys are in the automaton's own tables, and what is asked about a caller or a key reads them each time.
 - A new version changes the tables with `ALTER TABLE ... ADD COLUMN` in the transaction that deploys it.
 - Retiring marks the automaton in the registry. Its tables and its source stay, and the name is not used again.
 - A read may wait for a record to come to a position, with `x-temper-min-position`. A move on this node wakes it at once.
@@ -314,7 +350,8 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | The same automaton's first answer from another node, which reads what was proved | A node with it and two more starts in 0.15 to 0.22 s. With nothing written down that takes 8.3 to 8.7 s |
 | Moves and reads of another automaton on the same node while that one is judged | median 0.86 and 0.59 ms, at most 62 ms |
 | A read that waits on one node for a move on another, in Postgres | 1.1 and 2.1 ms after the mover has its answer in two runs of 200, at most 11 ms |
-| All packages | 530 tests pass, 0 lint findings, no `unsafe` |
+| New records of one type, 16 clients on two nodes, in Postgres | 2,500 and 4,000 moves a second in two runs of 1,600. It was 5,200 before changes were counted |
+| All packages | 548 tests pass, 0 lint findings, no `unsafe` |
 
 How long one request takes over HTTP, for a `GameRoom` of the Castle Siege automaton, in milliseconds as median / 95th percentile. Each row is 100 to 1,000 requests of one run. Other runs of the same rows came out up to three times faster or slower, but for the moves in SQLite.
 
@@ -357,7 +394,11 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - An answer that comes late can be taken by a later check that waits for the same move. The automaton has to tell them apart if that matters.
 - Events and `req_id`s are kept for ever, and reading a log reads all of it.
 - Files go through the serving thread too, which is why they are small.
-- A webhook goes on with the roles its owner had when they named it. Delete it when they lose them. It may name a private address, as a door may.
+- **Going back to an older version hides the fields that it does not have.** What records hold in them stays in the database, in a column named `<field>~<version>`, but nothing reads it: going forward again gives those fields their initial value and not the old one. It is judged like any new version: if one since then added a status or a type of record, or changed a field's type, it is a 422.
+- Moves of one record type in Postgres wait for each other from the count of changes to the commit, also on different records.
+- Changing `TEMPER_VAULT_MASTER_KEY` leaves the keys that were sealed before unusable. They have to be written again.
+- An automaton's own keys are sealed for its name and their version. Someone who can write to the database can put an older row back whole, version and all.
+- A webhook goes on with the roles its owner's token had when they named it, and with their grants as they are. Delete it when they lose them. It may name a private address, as a door may.
 - A module that comes as source gets and gives JSON as text. What it gives is checked when it runs, and not when it is deployed. Tests in its source are not run.
 - `--module-runner-url` does not build modules: its runner has a directory of its own.
 - Anyone may `GET` a surface. A page that is not for everyone should not hold what is private, and read it from the records instead.

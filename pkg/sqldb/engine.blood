@@ -608,6 +608,7 @@ priv fn run_all<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, had_turn: bool, 
     let queue: Vec<Work> = [first.clone()]
     let ran = Ran {}
     let hooks: Option<Vec<(str, Vec<str>)>> = .None
+    let moved: Vec<(str, str)> = []
     let in_turn = had_turn
     let at: u64 = 0
     while at < queue.len() {
@@ -629,6 +630,7 @@ priv fn run_all<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, had_turn: bool, 
         let mail: Vec<Letter> = []
         if made is .Some(m) {
             for q in here.write(rec, work, m, stored.is_none(), mut mail) { let _ = ask(q)? }
+            moved.push((rec.name.clone(), work.id.clone()))
             if hooks.is_none() { hooks = .Some(read_hooks(ask(here.hooks())?)?) }
             for (hook, records) in hooks ?? [] {
                 if records.is_empty() || records.contains(rec.name) { let _ = ask(here.write_notice(hook, m.entry))? }
@@ -658,6 +660,7 @@ priv fn run_all<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, had_turn: bool, 
             }
         }
     }
+    number_changes<E>(here, moved, { q => ask(q)? })?
     ran
 }
 
@@ -717,6 +720,7 @@ priv fn run_open<E>(here: Here, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fa
             let changes = evolve_ddl(before, app, here.dialect) catch { why => fail StoreError.Schema(why) }
             for sql in changes { let _ = ask(bare(sql))? }
         }
+        if !has_own { for r in app.records { number_all<E>(here, r, { q => ask(q)? })? } }
     }
     let version = std.num.max(app.version, std.num.parse_u64(known.get("version") ?? "") ?? 0)
     let facts: Vec<(str, str)> = [("app", app.name.clone()), ("version", "$version"), ("bundle", here.bundle.to_owned()), ("shape", shape_json(app)), ("own", OWN_TABLES)]

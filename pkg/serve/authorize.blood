@@ -1,0 +1,109 @@
+/// What would come of some moves if this caller made them now: `POST /api/authorize`. Nothing is made and nothing is
+/// written. A page asks this to show only what can be done.
+namespace temper_serve
+
+/// The most moves one request may ask about.
+priv const TRIALS_MAX: u64 = 64
+
+/// A move somebody asks about. `inputs` is a JSON object.
+@derive(Eq, Show)
+pub struct MoveAsk { pub record: str, pub id: str, pub action: str, pub inputs: str }
+
+@derive(Eq, Show)
+pub struct MovesAsk { pub app: str, pub moves: Vec<MoveAsk> }
+
+@derive(std.Json)
+priv struct Verdicts { caller: Option<str>, @std.Json(raw) answers: str }
+
+/// Read `{"app", "moves": [{"set", "id", "action", "input"?}]}`.
+priv fn asked_in(body: Vec<u8>) -> Result<MovesAsk, Answer> {
+    let bad = coded(400, "malformed_body", "the body should be a JSON object with an app and its moves, each with a set, an id, an action and, if it takes any, its input")
+    let text = std.Vec.to_str(body) catch { std.Malformed { .. } => return .Err(bad) }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Err(bad) }
+    let root = doc.root()
+    if !root.is_object() { return .Err(bad) }
+    let app: Option<str> = .None
+    let moves: Option<Vec<MoveAsk>> = .None
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        match member.key_str() {
+            "app" => { app = member.value.as_str() },
+            "moves" => {
+                if !member.value.is_array() { return .Err(bad) }
+                let all: Vec<MoveAsk> = []
+                let count: u64 = 0
+                let each = member.value.elems()
+                while each.next(member.value) is .Some(one) {
+                    count += 1
+                    if count > TRIALS_MAX { return .Err(coded(400, "too_many_asks", "one request asks about $TRIALS_MAX moves at most", "moves")) }
+                    let .Some(ask) = move_asked(one) else { return .Err(bad) }
+                    all.push(ask)
+                }
+                moves = .Some(all)
+            },
+            _ => return .Err(bad),
+        }
+    }
+    let (.Some(name), .Some(all)) = (app, moves) else { return .Err(bad) }
+    .Ok(MovesAsk { app: name, moves: all })
+}
+
+priv fn move_asked(n: std.json.DocNode) -> Option<MoveAsk> {
+    if !n.is_object() { return .None }
+    let ask = MoveAsk { record: n.get("set")?.as_str()?, id: n.get("id")?.as_str()?, action: n.get("action")?.as_str()?, inputs: "{}" }
+    for (name, value) in members_of(n) {
+        if name == "input" { ask.inputs = value.clone() } else if !(name is "set" | "id" | "action") { return .None }
+    }
+    .Some(ask)
+}
+
+/// Say of each move whether it would be made, in the order they are asked. One that would not has the answer it
+/// would get.
+pub fn Engine.authorize(mut e: Engine, asked: MovesAsk, caller: Caller) -> Answer needs { Outside } {
+    for _ in 0..TURNS {
+        return e.authorize_once(asked, caller) catch {
+            Turned { answer } => answer,
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(asked.app); continue },
+            why => e.answer_new(asked.app, why),
+        }
+    }
+    Answer.retry("the automaton ${asked.app} is being changed")
+}
+
+priv fn Engine.authorize_once(mut e: Engine, asked: MovesAsk, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(asked.app)?
+    let now = e.now()
+    let its = e.loaded[i].admitted
+    let ctx = e.stores.granted(its, caller, now)?.ctx(now, "")
+    // What is wrong with a move before its record is looked at, and the trials of the records there can be.
+    let wrong: Vec<Option<Answer>> = []
+    let trials: Vec<temper_sqldb.Trial> = []
+    let at: Vec<Option<u64>> = []
+    for m in asked.moves {
+        let place = Place { app: asked.app.clone(), record: m.record.clone(), id: m.id.clone() }
+        let .Some(rec) = its.app.find_record(m.record) else { wrong.push(.Some(no_record_type(place))); at.push(.None); continue }
+        if !is_id(m.id) { wrong.push(.Some(bad_id())); at.push(.None); continue }
+        let given = try wire_inputs(rec, m.action, m.inputs, true)
+        at.push(.Some(trials.len()))
+        trials.push(temper_sqldb.Trial { record: m.record.clone(), id: m.id.clone(), move_name: m.action.clone(), inputs: if given is .Ok(all) { .Some(all.clone()) } else { .None } })
+        wrong.push(if given is .Err(why) { .Some(why.answer()) } else { .None })
+    }
+    let judged = e.stores.judge(its, trials, ctx)?
+    let answers: Vec<str> = []
+    for n in 0..asked.moves.len() {
+        let m = asked.moves[n]
+        let position: u64 = 0
+        let refusal = wrong[n].clone()
+        if at[n] is .Some(t) {
+            position = judged[t].position
+            if judged[t].refusal is .Some(why) { refusal = .Some(refusal_of(why).answer()) }
+        }
+        let said: Vec<(str, str)> = [
+            ("set", std.json.encode(m.record)), ("id", std.json.encode(m.id)), ("action", std.json.encode(m.action)),
+            ("allowed", "${refusal.is_none()}"), ("position", "$position"),
+        ]
+        if refusal is .Some(why) { said.push(("refusal", why.body.clone())) }
+        answers.push(object(said))
+    }
+    Answer { status: 200, body: std.json.encode(Verdicts { caller: ctx.principal.acting_for(), answers: array(answers) }) }
+}

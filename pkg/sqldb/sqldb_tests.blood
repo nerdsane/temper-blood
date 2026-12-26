@@ -96,7 +96,7 @@ priv fn look(mut s: SqliteAppStore, sql: str) -> Vec<str> needs { std.sys.Fs } f
 priv fn contents(mut s: SqliteAppStore) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<str> = []
     let names = [r.name.clone() for r in s.app.records]
-    for own in ["__meta", "__events", "__timers", "__outbox", "__idempotency", "__blobs", "__webhooks", "__notices"] { names.push(own.clone()) }
+    for own in ["__meta", "__events", "__timers", "__outbox", "__idempotency", "__blobs", "__webhooks", "__notices", "__sets", "__changes", "__grants", "__vault"] { names.push(own.clone()) }
     for name in names { for row in look(mut s, "SELECT * FROM \"$name\"")? { out.push("$name: $row") } }
     out
 }

@@ -134,10 +134,11 @@ pub fn Stores.find(mut s: Stores, name: str) -> Option<temper_sqldb.Automaton> n
     if s.backend is .Files { .. } { s.book[0].find(name)? } else { s.line_book[0].find(name)? }
 }
 
-/// Store `a` in place of version `was`, or as a new automaton. False if something else stands there.
-pub fn Stores.put(mut s: Stores, a: temper_sqldb.Automaton, was: Option<u64>) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
+/// Store `a` in place of version `was`, or as a new automaton, which may bring its surface. False if something else
+/// stands there.
+pub fn Stores.put(mut s: Stores, a: temper_sqldb.Automaton, was: Option<u64>, surface: Option<temper_sqldb.Surface> = .None) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
     s.open_book()?
-    if s.backend is .Files { .. } { s.book[0].put(a, was)? } else { s.line_book[0].put(a, was)? }
+    if s.backend is .Files { .. } { s.book[0].put(a, was, surface)? } else { s.line_book[0].put(a, was, surface)? }
 }
 
 /// Write down what was proved of the version with this digest, if nobody has.
@@ -155,6 +156,12 @@ pub fn Stores.put_surface(mut s: Stores, name: str, body: str, content_type: str
 pub fn Stores.surface(mut s: Stores, name: str) -> Option<temper_sqldb.Surface> needs { Outside } fails { temper_sqldb.StoreError } {
     s.open_book()?
     if s.backend is .Files { .. } { s.book[0].surface(name)? } else { s.line_book[0].surface(name)? }
+}
+
+/// The versions of an automaton that were admitted, first to last, or only one of them.
+pub fn Stores.versions(mut s: Stores, name: str, only: Option<u64>) -> Vec<temper_sqldb.Version> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].versions(name, only)? } else { s.line_book[0].versions(name, only)? }
 }
 
 // ---- One automaton
@@ -305,6 +312,55 @@ pub fn Stores.put_guardrail(mut s: Stores, a: temper_admit.AdmittedApp, id: Opti
 
 pub fn Stores.drop_guardrail(mut s: Stores, a: temper_admit.AdmittedApp, id: str, ctx: temper_ir.Ctx) -> Option<temper_sqldb.Guardrail> needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? { .Some(i) => s.files[i].store.drop_guardrail(id, ctx)?, .None => s.lines[0].drop_guardrail(id, ctx)? }
+}
+
+/// Up to `top` records of a type that changed after `after`, or the last ones to change.
+pub fn Stores.changes(mut s: Stores, a: temper_admit.AdmittedApp, record: str, after: Option<u64>, seen: u64, top: u64, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> temper_sqldb.Changes needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.changes(record, after, seen, top, ctx, also)?, .None => s.lines[0].changes(record, after, seen, top, ctx, also)? }
+}
+
+/// What would come of these moves. None of them is made.
+pub fn Stores.judge(mut s: Stores, a: temper_admit.AdmittedApp, trials: Vec<temper_sqldb.Trial>, ctx: temper_ir.Ctx) -> Vec<temper_sqldb.Judged> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.judge(trials, ctx)?, .None => s.lines[0].judge(trials, ctx)? }
+}
+
+/// The grants that count now.
+pub fn Stores.grants(mut s: Stores, a: temper_admit.AdmittedApp, ctx: temper_ir.Ctx) -> Vec<temper_sqldb.Grant> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.grants(ctx)?, .None => s.lines[0].grants(ctx)? }
+}
+
+/// Give a grant, or with `take` take it back.
+pub fn Stores.grant(mut s: Stores, a: temper_admit.AdmittedApp, ask: temper_sqldb.GrantAsk, take: bool, ctx: temper_ir.Ctx) -> temper_sqldb.GrantDone needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.grant(ask, take, ctx)?, .None => s.lines[0].grant(ask, take, ctx)? }
+}
+
+/// The caller with all they hold in this automaton: what their token says, and what they were granted since. So are
+/// those they read for.
+pub fn Stores.granted(mut s: Stores, a: temper_admit.AdmittedApp, caller: Caller, now_ms: u64) -> Caller needs { Outside } fails { temper_sqldb.StoreError } {
+    let out = caller.clone()
+    out.also = []
+    for other in caller.also { out.also.push(s.granted(a, other, now_ms)?) }
+    let .Some(subject) = caller.person else { return out }
+    let issuer: str = caller.issuer ?? ""
+    let held = match s.turn(a)? { .Some(i) => s.files[i].store.holding(subject, issuer, now_ms.to_i64())?, .None => s.lines[0].holding(subject, issuer, now_ms.to_i64())? }
+    for role in held.roles { if !out.roles.contains(role) { out.roles.push(role.clone()) } }
+    for group in held.groups { if !out.groups.contains(group) { out.groups.push(group.clone()) } }
+    out
+}
+
+/// The keys the automaton was given, without what they hold.
+pub fn Stores.vault(mut s: Stores, a: temper_admit.AdmittedApp, ctx: temper_ir.Ctx) -> Vec<temper_sqldb.SealedKey> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.vault(ctx)?, .None => s.lines[0].vault(ctx)? }
+}
+
+/// Put a sealed key in place of the one at version `at`, or with "" take it away.
+pub fn Stores.write_key(mut s: Stores, a: temper_admit.AdmittedApp, handle: str, at: u64, sealed: str, ctx: temper_ir.Ctx) -> temper_sqldb.KeyWritten needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.write_key(handle, at, sealed, ctx)?, .None => s.lines[0].write_key(handle, at, sealed, ctx)? }
+}
+
+/// Every key as it is stored, for this node to open.
+pub fn Stores.sealed_keys(mut s: Stores, a: temper_admit.AdmittedApp) -> Vec<temper_sqldb.SealedKey> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.sealed_keys()?, .None => s.lines[0].sealed_keys()? }
 }
 
 pub fn Stores.claim_notices(mut s: Stores, a: temper_admit.AdmittedApp, now_ms: i64, hold_ms: u64) -> Vec<temper_sqldb.Notice> needs { Outside } fails { temper_sqldb.StoreError } {

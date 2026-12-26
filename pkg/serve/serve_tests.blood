@@ -387,7 +387,7 @@ priv fn request_for(source: str, edges: Edges, inputs: str) -> str needs { std.t
     let effect = temper_sqldb.Effect {
         record: "Probe", id: "p", seq: 1, n: 0, kind: .CallOutside, target: "target_health", target_record: "", target_id: "", move_name: "", inputs: inputs.clone(), paths: temper_ir.EffectPaths.none(), again: false,
     }
-    let made = try outbound(a.app, edges, effect)
+    let made = try outbound(a.app, edges.overrides, edges.vault, effect)
     match made {
         .Ok(call) => shown_call(call),
         .Err(CannotCall { why }) => "cannot: $why",

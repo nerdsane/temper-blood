@@ -1,7 +1,7 @@
 /// Addresses that hear of an automaton's moves.
 ///
 /// An owner names an address, and a POST goes there for each move of the records it is for. It says of a
-/// move what that owner may read of it, signed with a key of this node's vault.
+/// move what that owner may read of it, signed with a key of the automaton's or of this node's.
 ///
 /// `temper_sqldb` writes a notice with its move, and keeps it until the address has taken it, so it outlives
 /// the node that wrote it. An address may get one twice, and tells by its `event_id`.
@@ -69,17 +69,19 @@ pub fn Engine.webhooks(mut e: Engine, app: str, caller: Caller, work: HookWork) 
 priv fn Engine.webhooks_once(mut e: Engine, app: str, caller: Caller, work: HookWork) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let i = e.load(app)?
     if e.kept_from(i, [.AppDeploy], caller)? is .Some(refused) { return refused }
-    let its = e.loaded[i].admitted
+    let its = e.loaded[i].admitted.clone()
     match work {
         .List => Answer { status: 200, body: std.json.encode(HooksNow { webhooks: [shown_hook(h) for h in e.stores.webhooks(its)?] }) },
         .Add { ask } => {
             if !is_hook_url(ask.url) { return bad_option("url", "`url` should be http[s]://<host>[:<port>]/<path>") }
-            if e.edges.vault.get_view(ask.secret_key).is_none() { return bad_option("secret_key", "`secret_key` should name a key in this server's vault") }
+            if e.keys_of(its)?.get_view(ask.secret_key).is_none() { return bad_option("secret_key", "`secret_key` should name a key in this server's vault") }
+            let now = e.now()
+            let who = e.stores.granted(its, caller, now)?
             for name in ask.records {
                 if its.app.find_record(name).is_none() { return bad_option("records", "$app has no record type `$name`") }
             }
             for r in its.app.records {
-                if (ask.records.is_empty() || ask.records.contains(r.name)) && !may_read_some(its.app, r, caller) {
+                if (ask.records.is_empty() || ask.records.contains(r.name)) && !may_read_some(its.app, r, who) {
                     return Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read ${r.name}.")
                 }
             }
@@ -106,22 +108,24 @@ priv fn Engine.webhooks_once(mut e: Engine, app: str, caller: Caller, work: Hook
 fn Engine.claim_notices(mut e: Engine, its: temper_admit.AdmittedApp) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
     let now = e.now()
     let taken = e.stores.claim_notices(its, now.to_i64(), NOTICE_MS + CLAIM_MARGIN_MS)?
+    if taken.is_empty() { return false }
+    let keys = e.keys_of(its)?
     for n in taken {
         let h = n.about
         let caller: Caller = std.json.decode(n.hook.asked_by) catch { std.json.Bad { .. } => fail temper_sqldb.StoreError.Corrupt { what: "who asked for a webhook" } }
         // What the owner may read is decided now, so one who lost a role hears no more.
-        let .Some(shown) = shown_move(its.app, h, caller, now) else { e.stores.told(its, n, .None)?; continue }
+        let .Some(shown) = shown_move(its.app, h, e.stores.granted(its, caller, now)?, now) else { e.stores.told(its, n, .None)?; continue }
         let event_id: str = hex_sha256(std.bytes.of_str("${its.app.name}/${h.record}/${h.id} ${h.seq}"))[0..32].clone()
         let body = "{\"event_id\":\"$event_id\",${shown[1..shown.len()]}"
         let telling = Telling { app: its.app.name.clone(), notice: n.clone(), signature: "", event_id, body }
-        let .Some(secret) = e.edges.vault.get_view(n.hook.secret_key) else {
+        let .Some(secret) = keys.get_view(n.hook.secret_key) else {
             e.not_told(its, telling, "`${n.hook.secret_key}` is not in this node's vault")?
             continue
         }
         telling.signature = std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(telling.body)))
         e.tellings.push(telling)
     }
-    !taken.is_empty()
+    true
 }
 
 /// The requests to make, each once. `told` says what came of one.

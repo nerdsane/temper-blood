@@ -215,6 +215,7 @@ priv fn claimed(claims: std.json.DocNode) -> Caller fails { BadToken } {
         agent_kind: either_claim(claims, "agent_kind", "kind")?,
         roles: names_claim(claims, "roles")?,
         groups: names_claim(claims, "groups")?,
+        issuer: text_claim(claims, "iss")?,
     }
     // An agent is allowed nothing but by the roles it was hired for, whatever else its token gives it.
     for cap in ["allowed_roles", "hired_roles", "only_roles"] {

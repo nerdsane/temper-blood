@@ -65,7 +65,7 @@ priv enum Why {
     /// To know which automatons there are.
     Look,
     /// To answer a request with what Temper says. After one that `changes` something, look again.
-    Pass { conn: u64, keep_alive: bool, changes: bool },
+    Pass { conn: u64, keep_alive: bool, changes: bool, is_held: bool },
 }
 
 // ---- What the loop holds
@@ -371,14 +371,16 @@ priv fn Gateway.hear(mut g: Gateway, i: u64) needs { Loop } {
     }
 }
 
-priv fn Conn.answer(mut c: Conn, a: Answer, keep_alive: bool) {
+priv fn Conn.answer(mut c: Conn, a: Answer, keep_alive: bool) needs { std.sys.Clock } {
     write_answer(mut c.sending, a, keep_alive)
     c.waiting = false
+    // The answer may have taken longer than a connection may be quiet, and it has yet to leave.
+    c.active_ms = elapsed_ms()
     if !keep_alive { c.last = true }
 }
 
 /// Answer the request that a connection waits for, if it is still there.
-fn Gateway.reply_to(mut g: Gateway, conn: u64, a: Answer, keep_alive: bool) { if g.conn_at(conn) is .Some(i) { g.conns[i].answer(a, keep_alive) } }
+fn Gateway.reply_to(mut g: Gateway, conn: u64, a: Answer, keep_alive: bool) needs { std.sys.Clock } { if g.conn_at(conn) is .Some(i) { g.conns[i].answer(a, keep_alive) } }
 
 /// Answer a request, or start on what it asks for.
 priv fn Gateway.route(mut g: Gateway, i: u64, r: Request) needs { Loop } {
@@ -497,7 +499,8 @@ priv fn Gateway.finish(mut g: Gateway, n: u64, reply: Reply) needs { Loop } {
             g.conns[i].answer(answer, true)
         },
         .Look => g.has_looked(reply),
-        .Pass { conn, keep_alive, changes } => {
+        .Pass { conn, keep_alive, changes, is_held } => {
+            if is_held { g.held -= 1 }
             if changes && reply is .Passed { status, .. } && status < 300 { g.look_soon() }
             g.hand_back(conn, keep_alive, reply)
         },

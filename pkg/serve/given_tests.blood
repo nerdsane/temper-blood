@@ -1,0 +1,490 @@
+/// What an automaton is given while it runs: grants, keys and another version of itself, and how its clients hear of
+/// changes and ask what they may do. Each runs on two nodes over SQLite, and over Postgres if `TEMPER_PG_URL` names one.
+namespace temper_serve
+
+/// What owners of one app call it in their tokens.
+priv const HERE: str = "https://id.example"
+
+/// The databases to run on. `.None` is SQLite.
+priv fn stores_there() -> Vec<Option<pg.Config>> needs { std.sys.Env } fails { pg.Error } {
+    let all: Vec<Option<pg.Config>> = [.None]
+    if std.sys.Env.var_non_empty("TEMPER_PG_URL") is .Some(url) { all.push(.Some(pg.Config.from_url(url)?)) }
+    all
+}
+
+/// One master key for every node, as an operator would set.
+priv fn sealed_edges() -> Edges {
+    let edges = Edges.none()
+    edges.master_key = [7u8; 32].to_vec()
+    edges.overrides.insert("target_health", Origin { scheme: "http", host: "127.0.0.1", port: 18_080 })
+    edges
+}
+
+priv fn node(name: str, at: Option<pg.Config>, dir: str) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
+    let backend = match at { .None => Backend.Files { dir: dir.clone() }, .Some(config) => Backend.Postgres { config: config.clone(), roots: tls.TrustStore.new(), timeout_ms: 5_000 } }
+    Engine.open(name, move backend, sealed_edges())?
+}
+
+priv fn forget(at: Option<pg.Config>, names: Vec<str>) needs { Outside } fails { pg.Error } {
+    let .Some(config) = at else { return }
+    // The first node makes the tables that every automaton is in.
+    for name in names { on_server(config, "DROP SCHEMA IF EXISTS \"app_$name\" CASCADE; DELETE FROM public.\"__temper_automatons\" WHERE name = '$name'; DELETE FROM public.\"__versions\" WHERE name = '$name'")? }
+}
+
+/// A token of `sub`'s for the gate `gate_of("k")`.
+priv fn bearer(sub: str, more: str = "", iss: str = HERE) -> str needs { std.sys.Clock } {
+    "Authorization: Bearer ${token(HS256, "{\"sub\":\"$sub\",\"aud\":\"inbox\",\"iss\":\"$iss\",\"exp\":${wall_ms() / 1_000 + 600}$more}", "k")}"
+}
+
+/// Ask a node, and fail the test at another status than `status`.
+priv fn ask_as(mut e: Engine, status: u64, line: str, headers: str, body: str = "") -> str needs { Outside, std.test.Asserts } {
+    let got = web(mut e, gate_of("k"), sent(line, headers, body))
+    std.test.assert_eq("${got.status} ${got.body} to $line $body", got.status, status)
+    got.body
+}
+
+priv const NAMES: [str; 2] = ["given_notes", "given_copy"]
+
+priv fn given_names() -> Vec<str> { [NAMES[0].clone(), NAMES[1].clone()] }
+
+test "the paths for what an automaton is given mean one thing each, however they start" {
+    let caller = Caller { person: .Some("kim") }
+    let as_kim: Vec<(str, str)> = [("X-Caller-Person", "kim"), ("x-temper-vault-version", "3")]
+    let ask = temper_sqldb.GrantAsk { subject: "lee", issuer: "", kind: .Group, value: "staff", expiry_ms: .Some(5) }
+    let given: str = "{\"subject\":\"lee\",\"group\":\"staff\",\"expiry\":5}"
+    let all: Vec<(str, str, str, Call)> = [
+        ("GET", "tdata/$$events?set=Probe&after=4&$$top=900&timeout_ms=90000", "", .Changes { app: "w", ask: ChangesAsk { record: "Probe", after: .Some(4), top: TOP_MAX, hold_ms: 60_000 }, caller: caller.clone() })
+        ("GET", "grants", "", .Grants { app: "w", caller: caller.clone(), work: .List })
+        ("POST", "grants", given.clone(), .Grants { app: "w", caller: caller.clone(), work: .Give { ask: ask.clone() } })
+        ("POST", "grants/take", given.clone(), .Grants { app: "w", caller: caller.clone(), work: .Take { ask: ask.clone() } })
+        ("GET", "vault", "", .Vault { app: "w", caller: caller.clone(), work: .List })
+        ("POST", "vault/k", "s", .Vault { app: "w", caller: caller.clone(), work: .Write { handle: "k", version: .Some(3), secret: Secret { bytes: bytes("s") } } })
+        ("DELETE", "vault/k", "", .Vault { app: "w", caller: caller.clone(), work: .Delete { handle: "k", version: .Some(3) } })
+        ("GET", "versions", "", .Versions { app: "w", caller: caller.clone() })
+        ("POST", "rewind", "{\"target_version\":2}", .Rewind { app: "w", target: 2, caller: caller.clone() })
+        ("POST", "replicate", "{\"new_name\":\"x\"}", .Replicate { app: "w", new_name: "x", caller: caller.clone() })
+    ]
+    for (method, rest, body, call) in all {
+        for start in ["/apps/w", "/automatons/w", "/tenants/t/apps/w", "/tenants/t/automatons/w"] {
+            let text = sent("$method $start/$rest", "X-Caller-Person: kim\r\nX-Temper-Vault-Version: 3", body)
+            let .Whole { request, .. } = parse_request(bytes(text)) else { std.test.fail_msg("no request: $text"); return }
+            let got = route_as(request, query_of(bytes(text)), caller)
+            if got != .Ok(call.clone()) { std.test.fail_msg("$method $start/$rest is $got") }
+        }
+        // A key is not to be read out of what a node shows of its calls.
+        assert !"$call".contains("[115]")
+    }
+    for (method, rest) in [("PUT", "grants"), ("GET", "grants/take"), ("POST", "versions"), ("GET", "rewind"), ("GET", "replicate"), ("GET", "vault/k"), ("POST", "vault"), ("POST", "tdata/$$events")] {
+        assert meaning(method, "/apps/w/$rest", as_kim, "{}") == .Err(405)
+    }
+    assert meaning("GET", "/api/authorize", [], "") == .Err(405) && meaning("POST", "/api/authorise", [], "{}") == .Err(404)
+}
+
+test "a node takes 64 hex digits as its vault master key and repeats no others" {
+    let given: Vec<str> = ["--node", "n1", "--port", "1", "--sql-dir", "/s"]
+    let good = "0f".repeat(32)
+    assert read_flags(more_args(given, ["--vault-master-key", good]))?.edges.master_key == [15u8; 32].to_vec()
+    for bad in ["", "0f", "zz".repeat(32), "0f".repeat(33)] {
+        let read = try read_flags(more_args(given, ["--vault-master-key", bad.clone()]))
+        match read {
+            .Ok(_) => std.test.fail_msg("$bad was taken"),
+            .Err(BadArgs { why }) => { assert bad.is_empty() || !why.contains(bad) },
+        }
+    }
+}
+
+// ---- Grants
+
+priv fn grants_hold(mut a: Engine, mut b: Engine) needs { Outside, std.test.Asserts } {
+    let app = NAMES[0].clone()
+    let rita = bearer("rita", ",\"roles\":[\"owner\"]")
+    let kim = bearer("kim")
+    let note: str = "{\"title\":\"one\",\"mark\":2}"
+    let give = "POST /apps/$app/grants"
+    let _ = ask_as(mut a, 403, "POST /apps/$app/Note('n1')/App.write", kim, note)
+
+    // The very next request of the same token has the role, on every node. Somebody else's `kim` has not.
+    assert has(ask_as(mut a, 200, give, rita, "{\"subject\":\"kim\",\"role\":\"scribe\"}"), ["\"ok\":true"])
+    assert has(ask_as(mut b, 200, "POST /apps/$app/Note('n1')/App.write", kim, note), ["\"status\":\"Open\""])
+    let _ = ask_as(mut a, 403, "POST /apps/$app/Note('n2')/App.write", bearer("kim", "", "https://other.example"), note)
+    let _ = ask_as(mut a, 403, "POST /apps/$app/Note('n2')/App.write", bearer("lee"), note)
+
+    // Only an owner gives, takes and lists.
+    let refused = ask_as(mut a, 403, "POST /automatons/$app/grants", kim, "{\"subject\":\"lee\",\"role\":\"owner\"}")
+    assert has(refused, ["\"code\":\"not_allowed\""])
+    let _ = ask_as(mut a, 403, "GET /automatons/$app/grants", kim)
+    let _ = ask_as(mut a, 403, "POST /apps/$app/grants/take", kim, "{\"subject\":\"kim\",\"role\":\"scribe\"}")
+    assert has(ask_as(mut b, 200, "GET /automatons/$app/grants", rita), ["\"subject\":\"kim\",\"issuer\":\"$HERE\",\"kind\":\"role\",\"value\":\"scribe\",\"expiry_ms\":null,\"granted_by\":\"person:rita\""])
+
+    // What is no grant, and what changes nothing.
+    for odd in ["", "[]", "{}", "{\"subject\":\"kim\"}", "{\"role\":\"scribe\"}", "{\"subject\":\"\",\"role\":\"scribe\"}", "{\"subject\":\"kim\",\"role\":\"scribe\",\"group\":\"lefts\"}", "{\"subject\":\"kim\",\"role\":3}", "{\"subject\":\"kim\",\"role\":\"scribe\",\"until\":3}", "{\"subject\":\"kim\",\"role\":\"scribe\",\"expiry\":\"soon\"}", "{\"subject\":\"kim\",\"subject\":\"lee\",\"role\":\"scribe\"}"] {
+        assert has(ask_as(mut a, 400, give, rita, odd), ["\"code\":\"malformed_body\""])
+    }
+    assert has(ask_as(mut a, 422, give, rita, "{\"subject\":\"kim\",\"role\":\"boss\"}"), ["\"code\":\"bad_grant\""])
+    assert has(ask_as(mut a, 422, give, rita, "{\"subject\":\"kim\",\"role\":\"judge\",\"expiry\":5}"), ["\"code\":\"bad_grant\""])
+    assert has(ask_as(mut a, 422, give, rita, "{\"subject\":\"kim\",\"role\":\"scribe\"}"), ["\"code\":\"no_change\""])
+
+    // A group shows its half, also to somebody whom the reader reads for.
+    let _ = ask_as(mut a, 403, "GET /apps/$app/Note('n1')", bearer("ann"))
+    let _ = ask_as(mut a, 200, give, rita, "{\"subject\":\"ann\",\"group\":\"lefts\"}")
+    let half = ask_as(mut b, 200, "GET /apps/$app/Note('n1')", bearer("ann"))
+    assert has(half, ["\"left\":\"L\""]) && !half.contains("\"right\"")
+    let for_ann = "$ALSO: ${bearer("ann").replace("Authorization: Bearer ", "")}"
+    let both = ask_as(mut b, 200, "GET /apps/$app/Note('n1')", "$kim\r\n$for_ann")
+    assert has(both, ["\"left\":\"L\""]) && !both.contains("\"right\"")
+
+    // Taken back, it is gone from the next request on.
+    let _ = ask_as(mut b, 200, "POST /automatons/$app/grants/take", rita, "{\"subject\":\"kim\",\"role\":\"scribe\"}")
+    let _ = ask_as(mut a, 403, "POST /apps/$app/Note('n3')/App.write", kim, note)
+    assert has(ask_as(mut a, 404, "POST /apps/$app/grants/take", rita, "{\"subject\":\"kim\",\"role\":\"scribe\"}"), ["\"code\":\"no_such_grant\""])
+
+    // One with an end stops by the clock alone.
+    let _ = ask_as(mut a, 200, give, rita, "{\"subject\":\"kim\",\"role\":\"scribe\",\"expiry\":${wall_ms() + 700}}")
+    let _ = ask_as(mut b, 200, "POST /apps/$app/Note('n4')/App.write", kim, note)
+    std.sys.Clock.sleep(std.time.millis(750))
+    let _ = ask_as(mut b, 403, "POST /apps/$app/Note('n5')/App.write", kim, note)
+    assert !ask_as(mut a, 200, "GET /apps/$app/grants", rita).contains("\"kim\"")
+
+    // An owner by grant may do what an owner may.
+    let _ = ask_as(mut a, 200, give, rita, "{\"subject\":\"kim\",\"ownership\":\"owner\"}")
+    let _ = ask_as(mut b, 200, "GET /apps/$app/grants", kim)
+    let _ = ask_as(mut b, 200, "GET /apps/$app/versions", kim)
+    let _ = ask_as(mut b, 200, "POST /apps/$app/grants/take", rita, "{\"subject\":\"kim\",\"ownership\":\"owner\"}")
+    let _ = ask_as(mut b, 403, "GET /apps/$app/versions", kim)
+}
+
+// ---- Asking first
+
+priv fn verdicts_hold(mut a: Engine) needs { Outside, std.test.Asserts } {
+    let app = NAMES[0].clone()
+    let scribe = bearer("ned", ",\"roles\":[\"scribe\"]")
+    let _ = ask_as(mut a, 200, "POST /apps/$app/Note('v1')/App.write", scribe, "{\"title\":\"v\",\"mark\":1}")
+    let before = ask_as(mut a, 200, "GET /apps/$app/Note/v1/events", scribe)
+    let moves: Vec<str> = [
+        "{\"set\":\"Note\",\"id\":\"v1\",\"action\":\"seal\"}",
+        "{\"set\":\"Note\",\"id\":\"v9\",\"action\":\"write\",\"input\":{\"title\":\"x\",\"mark\":3}}",
+        "{\"set\":\"Note\",\"id\":\"v9\",\"action\":\"seal\",\"input\":{}}",
+        "{\"set\":\"Note\",\"id\":\"v1\",\"action\":\"write\",\"input\":{\"title\":\"x\",\"mark\":3}}",
+        "{\"set\":\"Note\",\"id\":\"v1\",\"action\":\"fly\"}",
+        "{\"set\":\"Kite\",\"id\":\"v1\",\"action\":\"fly\"}",
+        "{\"set\":\"Note\",\"id\":\"v9\",\"action\":\"write\",\"input\":{\"title\":3}}",
+    ]
+    let body: str = "{\"app\":\"$app\",\"moves\":[${std.text.join(moves, ",")}]}"
+    let said = ask_as(mut a, 200, "POST /api/authorize", scribe, body)
+    let doc = std.json.Doc.parse(said) catch { std.json.Bad { .. } => { std.test.fail_msg("no JSON: $said"); return } }
+    let .Some(answers) = doc.root().get("answers") else { std.test.fail_msg("no answers: $said"); return }
+    let got: Vec<str> = []
+    let each = answers.elems()
+    while each.next(answers) is .Some(one) {
+        let code = if one.get("refusal") is .Some(why) { if why.get("code") is .Some(c) { c.as_str() ?? "?" } else { "?" } } else { "" }
+        got.push("${if one.get("id") is .Some(n) { n.as_str() ?? "" } else { "" }} ${if one.get("allowed") is .Some(n) { n.encode() } else { "" }} ${if one.get("position") is .Some(n) { n.encode() } else { "" }} $code")
+    }
+    std.test.assert_eq("the verdicts: $said", got.len(), 7)
+    std.test.assert_eq("what may be sealed", got[0], "v1 true 1 ")
+    std.test.assert_eq("what may be written", got[1], "v9 true 0 ")
+    for i in 2..7u64 { assert got[i].contains(" false ") && !got[i].ends_with(" ") }
+    assert has(got[3], ["v1 false 1 "]) && has(member(said, "caller"), ["ned"])
+    // The refusal is the one the move would get.
+    let real = ask_as(mut a, 400, "POST /apps/$app/Note('v1')/App.write", scribe, "{\"title\":\"x\",\"mark\":3}")
+    assert has(said, [real])
+
+    // A stranger may do none of it, nothing was written, and nothing waits to be done.
+    let stranger = ask_as(mut a, 200, "POST /api/authorize", bearer("eve"), body)
+    assert !stranger.contains("\"allowed\":true")
+    assert ask_as(mut a, 200, "GET /apps/$app/Note/v1/events", scribe) == before
+    let _ = ask_as(mut a, 404, "GET /apps/$app/Note('v9')", scribe)
+
+    std.test.assert_eq("no moves", member(ask_as(mut a, 200, "POST /api/authorize", scribe, "{\"app\":\"$app\",\"moves\":[]}"), "answers"), "[]")
+    let one: str = "{\"set\":\"Note\",\"id\":\"v1\",\"action\":\"seal\"}"
+    let many: Vec<str> = []
+    for _ in 0..64 { many.push(one.clone()) }
+    let _ = ask_as(mut a, 200, "POST /api/authorize", scribe, "{\"app\":\"$app\",\"moves\":[${std.text.join(many, ",")}]}")
+    many.push(one)
+    assert has(ask_as(mut a, 400, "POST /api/authorize", scribe, "{\"app\":\"$app\",\"moves\":[${std.text.join(many, ",")}]}"), ["\"code\":\"too_many_asks\""])
+    for odd in ["", "[]", "{\"app\":\"$app\"}", "{\"moves\":[]}", "{\"app\":\"$app\",\"moves\":[],\"as\":\"rita\"}", "{\"app\":\"$app\",\"moves\":{}}", "{\"app\":\"$app\",\"moves\":[{\"set\":\"Note\",\"id\":\"v1\"}]}", "{\"app\":\"$app\",\"moves\":[{\"set\":\"Note\",\"id\":\"v1\",\"action\":\"seal\",\"why\":1}]}"] {
+        assert has(ask_as(mut a, 400, "POST /api/authorize", scribe, odd), ["\"code\":\"malformed_body\""])
+    }
+    let _ = ask_as(mut a, 404, "POST /api/authorize", scribe, "{\"app\":\"nope\",\"moves\":[]}")
+}
+
+// ---- Versions
+
+priv fn versions_hold(mut a: Engine, mut b: Engine, source: str) needs { Outside, std.test.Asserts } {
+    let app = NAMES[0].clone()
+    let copy = NAMES[1].clone()
+    let rita = bearer("rita", ",\"roles\":[\"owner\"]")
+    let kim = bearer("kim")
+    let first = member(ask_as(mut a, 200, "GET /automatons/$app/versions", rita), "versions")
+    let hash = member(first[1..first.len() - 1], "bundle_hash")
+    let next = edited(source, "{ next: { ...t, place: Sealed }, follow: [] }", "{ next: { ...t, place: Sealed, mark: 0 }, follow: [] }")
+    assert a.evolve(app, 1, next, owner()).status == 200
+    let _ = ask_as(mut a, 200, "POST /apps/$app/surface", "$rita\r\nContent-Type: text/html", "<p>notes</p>")
+
+    // The older one is the next one now, on every node, and what is between stays in the list.
+    let _ = ask_as(mut b, 403, "POST /automatons/$app/rewind", kim, "{\"target_version\":1}")
+    for odd in ["", "{}", "{\"target_version\":\"1\"}"] { assert has(ask_as(mut b, 400, "POST /automatons/$app/rewind", rita, odd), ["\"code\":\"malformed_body\""]) }
+    for gone in ["0", "9", "9999999999999999999"] { assert has(ask_as(mut b, 404, "POST /automatons/$app/rewind", rita, "{\"target_version\":$gone}"), ["\"code\":\"no_such_version\""]) }
+    assert has(ask_as(mut b, 200, "POST /automatons/$app/rewind", rita, "{\"target_version\":1}"), ["\"version\":3", "\"bundle_hash\":\"$hash\""])
+    let all = ask_as(mut a, 200, "GET /apps/$app/versions", rita)
+    assert has(all, ["\"ok\":true,\"automaton\":\"$app\",\"current_version\":3", "\"version\":1,\"bundle_hash\":\"$hash\"", "\"version\":2,", "\"version\":3,\"bundle_hash\":\"$hash\"", "mark: 0 }"])
+    let _ = ask_as(mut a, 403, "GET /apps/$app/versions", kim)
+    // Records and their logs go on.
+    let scribe = bearer("ned", ",\"roles\":[\"scribe\"]")
+    let _ = ask_as(mut a, 200, "POST /apps/$app/Note('v1')/App.seal", scribe, "{}")
+    assert has(ask_as(mut b, 200, "GET /apps/$app/Note/v1/events", scribe), ["\"chain_valid\":true", "\"mark\":1"])
+
+    // One like it, with its page and none of its records and grants.
+    let _ = ask_as(mut a, 200, "POST /apps/$app/grants", rita, "{\"subject\":\"kim\",\"role\":\"scribe\"}")
+    let _ = ask_as(mut a, 403, "POST /automatons/$app/replicate", kim, "{\"new_name\":\"$copy\"}")
+    for odd in ["", "{}", "{\"new_name\":3}"] { assert has(ask_as(mut a, 400, "POST /automatons/$app/replicate", rita, odd), ["\"code\":\"malformed_body\""]) }
+    for bad in ["", "a b", "a::b", "no-dash", "1st", "a\\n"] { assert has(ask_as(mut a, 400, "POST /automatons/$app/replicate", rita, "{\"new_name\":\"$bad\"}"), ["\"code\":\"bad_name\""]) }
+    assert has(ask_as(mut a, 200, "POST /automatons/$app/replicate", rita, "{\"new_name\":\"$copy\"}"), ["\"app\":\"$copy\",\"version\":1"])
+    for taken in [app.clone(), copy.clone()] { let _ = ask_as(mut b, 409, "POST /automatons/$app/replicate", rita, "{\"new_name\":\"$taken\"}") }
+    let page = b.surface(copy)
+    assert page is .Ok(s) && s.body == "<p>notes</p>"
+    let _ = ask_as(mut b, 404, "GET /apps/$copy/Note('v1')", scribe)
+    let _ = ask_as(mut b, 403, "POST /apps/$copy/Note('c1')/App.write", kim, "{\"title\":\"c\",\"mark\":1}")
+    let _ = ask_as(mut b, 200, "POST /apps/$copy/Note('c1')/App.write", scribe, "{\"title\":\"c\",\"mark\":1}")
+    let _ = ask_as(mut a, 404, "GET /apps/$app/Note('c1')", scribe)
+    assert has(ask_as(mut b, 200, "GET /apps/$copy/versions", rita), ["\"automaton\":\"$copy\",\"current_version\":1"])
+    assert has(ask_as(mut b, 200, "GET /apps/$copy/grants", rita), ["\"grants\":[]"])
+}
+
+test "roles, verdicts and versions hold on every node of either database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-given")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = edited(fixture("notes")?, "module notes {", "module ${NAMES[0]} {")
+        for at in stores_there()? {
+            let a = node("a", at, dir.join("sql")?)?
+            defer Engine.close(move a)
+            let b = node("b", at, dir.join("sql")?)?
+            defer Engine.close(move b)
+            forget(at, given_names())?
+            let admitted = a.admit(source)
+            std.test.assert_eq("${admitted.body}", admitted.status, 200)
+            grants_hold(mut a, mut b)
+            verdicts_hold(mut a)
+            versions_hold(mut a, mut b, source)
+            forget(at, given_names())?
+        }
+    }
+}
+
+// ---- Changes
+
+/// The ids of the rows in an answer about changes, and the position to ask from next.
+priv fn heard_ids(text: str) -> (str, u64) needs { std.test.Asserts } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => { std.test.fail_msg("no JSON: $text"); return ("", 0) } }
+    let ids: Vec<str> = []
+    let root = doc.root()
+    if root.get("rows") is .Some(rows) {
+        let each = rows.elems()
+        while each.next(rows) is .Some(row) { if row.get("id") is .Some(id) { ids.push(id.as_str() ?? "?") } }
+    }
+    let after = if root.get("after") is .Some(n) { n.as_i64() ?? -1 } else { -1 }
+    (std.text.join(ids, " "), std.num.max(after, 0).to_u64())
+}
+
+test "a client that asks from where it was hears of every change once it is there, and only of what it may read" {
+    let source = provide { std.sys.Host } { fixture("notes")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = engine("a")?
+        defer Engine.close(move a)
+        write_notes(mut a, source)
+        let at: str = "GET /apps/notes/tdata/$$events"
+        let (first, tip) = heard_ids(ask_plain(mut a, 200, "$at?set=Note", SCRIBE))
+        assert first == "a b" && tip > 0
+        let shown = ask_plain(mut a, 200, "$at?set=Note", SCRIBE)
+        assert has(shown, ["\"several_actors\":true", "\"id\":\"b\",\"position\":2,\"fields\":{", "\"place\":\"Sealed\""])
+        // From the start, in pages: `b` moved twice and is there once, as it is now.
+        let (one, then) = heard_ids(ask_plain(mut a, 200, "$at?set=Note&after=0&$$top=1", SCRIBE))
+        let (two, last) = heard_ids(ask_plain(mut a, 200, "$at?set=Note&after=$then&$$top=1", SCRIBE))
+        assert "$one $two" == "a b" && then < last && last == tip
+        // At the tip there is nothing yet, and that is no error.
+        assert ask_plain(mut a, 200, "$at?set=Note&after=$tip", SCRIBE) == "{\"rows\":[],\"after\":$tip,\"several_actors\":true}"
+        assert ask_plain(mut a, 200, "GET /automatons/notes/tdata/$$events?set=Note&after=$tip&timeout_ms=10", SCRIBE).contains("\"rows\":[]")
+
+        // Whoever may read half hears of half. A judge may read `a` alone, and gets no hint that there is `b`.
+        let lefts = ask_plain(mut a, 200, "$at?set=Note", "X-Caller-Person: ann\r\nX-Caller-Group: lefts")
+        assert has(lefts, ["\"left\":\"L\""]) && !lefts.contains("\"right\"")
+        let (judged, _) = heard_ids(ask_plain(mut a, 200, "$at?set=Note&after=0", "X-Caller-Person: jo\r\nX-Caller-Role: judge"))
+        assert judged == "a"
+        let _ = ask_plain(mut a, 403, "$at?set=Note", "X-Caller-Person: eve")
+
+        for (query, status, code) in [
+            ("", 400u64, "missing_query_option"), ("?after=1", 400, "missing_query_option"), ("?set=Note&after=x", 400, "bad_query_value"), ("?set=Note&after=-1", 400, "bad_query_value"),
+            ("?set=Note&$$top=0", 400, "bad_query_value"), ("?set=Note&timeout_ms=x", 400, "bad_query_value"), ("?set=Note&since=1", 400, "unknown_query_option"), ("?set=Kite", 404, "undeclared_set"),
+        ] { assert has(ask_plain(mut a, status, "$at$query", SCRIBE), ["\"code\":\"$code\""]) }
+        let _ = ask_plain(mut a, 405, "POST /apps/notes/tdata/$$events?set=Note", SCRIBE)
+    }
+}
+
+/// Ask a node that believes the headers.
+priv fn ask_plain(mut e: Engine, status: u64, line: str, headers: str, body: str = "") -> str needs { Outside, std.test.Asserts } {
+    let got = web(mut e, Gate {}, sent(line, headers, body))
+    std.test.assert_eq("${got.status} ${got.body} to $line $body", got.status, status)
+    got.body
+}
+
+/// These run while others do, so this one has a name of its own on Postgres.
+priv const CHANGING: str = "given_changes"
+
+test "a client is told of a change as it happens on either node, and of nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("temper-changes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app: str = CHANGING
+        let source = edited(fixture("notes")?, "module notes {", "module $app {")
+        for at in stores_there()? {
+            let b = node("b", at, dir.join("sql")?)?
+            defer Engine.close(move b)
+            forget(at, [CHANGING])?
+            let backend = match at { .None => Backend.Files { dir: dir.join("sql")? }, .Some(config) => Backend.Postgres { config: config.clone(), roots: tls.TrustStore.new(), timeout_ms: 5_000 } }
+            let peers = backend.peers()
+            let server = Server.open(Engine.open("a", move backend, sealed_edges())?, 0)?
+            defer Server.close(move server)
+            assert server.engine.admit(source).status == 200
+            let bell = server.bell()?
+            defer std.sys.Waker.release(move bell)
+            let jobs = std.sync.Channel.unbounded<Order>()
+            defer std.sync.Channel.release(move jobs)
+            let done = std.sync.Channel.unbounded<Finished>()
+            defer std.sync.Channel.release(move done)
+            let waits = client_of(server)?
+            defer std.sys.Net.close_quiet(move waits)
+            let took = scope {
+                let ear = fork { hear_peers(peers, done, bell) }
+                let took = try {
+                    if at.is_some() { assert until_hears(mut server, jobs, done, true)? }
+                    held_changes(mut server, mut b, jobs, done, waits)?
+                }
+                done.close()
+                std.tasks.Task.join_ok(move ear)
+                took
+            }
+            let (here_ms, there_ms) = took?
+            std.sys.Stdio.eprintln("${if at.is_some() { "Postgres" } else { "SQLite" }}: told of this node's change after $here_ms ms, and of another's after $there_ms ms")
+            assert here_ms < 500.0 && there_ms < (if at.is_some() { 500.0 } else { 3_000.0 })
+            forget(at, [CHANGING])?
+        }
+    }
+}
+
+/// How long it took until the client was told of a change on this node, and on another one.
+priv fn held_changes(mut s: Server, mut other: Engine, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, waits: std.os.Fd) -> (f64, f64) needs { Outside, std.test.Asserts } fails { std.sys.IoError } {
+    let app: str = CHANGING
+    let at = "GET /apps/$app/tdata/$$events?set=Note"
+    let written = "{\"title\":\"t\",\"mark\":1}"
+    send_text(waits, sent("$at&after=0", SCRIBE, ""))?
+    assert is_quiet(mut s, jobs, done, waits)?
+    let start = std.sys.Clock.now()
+    assert web(mut s.engine, Gate {}, sent("POST /apps/$app/Note('h1')/App.write", SCRIBE, written)).status == 200
+    let first = hear(mut s, jobs, done, waits, "}\n")?
+    let here_ms = ms_since(start)
+    let (ids, after) = heard_ids(body_of(first))
+    assert has(first, ["HTTP/1.1 200 OK"]) && ids == "h1"
+
+    // What this caller may not read wakes nobody, and its time runs out without a word of it.
+    send_text(waits, sent("$at&after=$after&timeout_ms=900", "X-Caller-Person: jo\r\nX-Caller-Role: judge", ""))?
+    assert is_quiet(mut s, jobs, done, waits)?
+    assert web(mut s.engine, Gate {}, sent("POST /apps/$app/Note('h1')/App.seal", SCRIBE, "{}")).status == 200
+    assert is_quiet(mut s, jobs, done, waits)?
+    let nothing = hear(mut s, jobs, done, waits, "}\n")?
+    assert has(nothing, ["HTTP/1.1 200 OK", "{\"rows\":[],\"after\":$after,\"several_actors\":true}"])
+
+    // One who may is told of that one at once, and then of what another node does.
+    send_text(waits, sent("$at&after=$after", SCRIBE, ""))?
+    let (sealed, next) = heard_ids(body_of(hear(mut s, jobs, done, waits, "}\n")?))
+    assert sealed == "h1" && next > after
+    send_text(waits, sent("$at&after=$next", SCRIBE, ""))?
+    assert is_quiet(mut s, jobs, done, waits)?
+    let there = std.sys.Clock.now()
+    assert web(mut other, Gate {}, sent("POST /apps/$app/Note('h2')/App.write", SCRIBE, written)).status == 200
+    let (theirs, _) = heard_ids(body_of(hear(mut s, jobs, done, waits, "}\n")?))
+    let there_ms = ms_since(there)
+    assert theirs == "h2"
+    (here_ms, there_ms)
+}
+
+priv fn body_of(text: str) -> str { let at = std.text.find(text, "\r\n\r\n") catch { std.NotFound => return "" }; text[at + 4..text.len()].clone() }
+
+// ---- Keys
+
+priv fn write_key(mut e: Engine, status: u64, app: str, handle: str, version: str, headers: str, key: str) -> str needs { Outside, std.test.Asserts } {
+    let said = if version.is_empty() { "" } else { "\r\nX-Temper-Vault-Version: $version" }
+    ask_plain(mut e, status, "POST /apps/$app/vault/$handle", "$headers$said", key)
+}
+
+test "a key that is written counts at once at every door and hook, and is gone once it is taken away" {
+    let source = provide { std.sys.Host } { watchloop()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = Engine.open("a", .Files { dir: SQL_DIR.clone() }, sealed_edges())?
+        defer Engine.close(move a)
+        let b = Engine.open("b", .Files { dir: SQL_DIR.clone() }, sealed_edges())?
+        defer Engine.close(move b)
+        assert a.admit(INBOX).status == 200 && a.admit(source).status == 200
+        for id in ["x", "y", "z"] { file(mut a, id, "one", 1) }
+
+        // Who may not write is told that, whatever else is wrong with what they sent.
+        for (version, key) in [("0", "k"), ("7", "k"), ("", "k"), ("0", ""), ("x", "k")] {
+            assert has(write_key(mut a, 403, "inbox", "probe_token", version, STAFF, key), ["\"code\":\"not_allowed\""])
+        }
+        let _ = ask_plain(mut a, 403, "GET /apps/inbox/vault", STAFF)
+        let _ = ask_plain(mut a, 403, "DELETE /apps/inbox/vault/probe_token", "$STAFF\r\nX-Temper-Vault-Version: 9")
+
+        // A hook is signed with the key that is there now.
+        assert knock(mut a, "first", "x") == 401
+        assert has(write_key(mut a, 200, "inbox", "probe_token", "0", OWNER, "first"), ["\"version\":1"])
+        assert knock(mut b, "other", "x") == 401 && knock(mut b, "first", "x") == 200
+        assert has(write_key(mut b, 409, "inbox", "probe_token", "0", OWNER, "second"), ["\"code\":\"stale_version\"", "\"current\":1"])
+        assert has(write_key(mut b, 200, "inbox", "probe_token", "1", OWNER, "second"), ["\"version\":2"])
+        assert knock(mut a, "first", "y") == 401 && knock(mut a, "second", "y") == 200
+        assert has(ask_plain(mut a, 200, "DELETE /apps/inbox/vault/probe_token", "$OWNER\r\nX-Temper-Vault-Version: 2"), ["\"version\":3"])
+        assert knock(mut a, "second", "z") == 401 && knock(mut b, "second", "z") == 401
+        for version in ["", "x", "-1"] { assert has(write_key(mut a, 400, "inbox", "spare", version, OWNER, "k"), ["\"code\":\"bad_vault_version\""]) }
+        for key in ["", "two\nlines", "gr\u{fc}n"] { assert has(write_key(mut a, 400, "inbox", "spare", "0", OWNER, key), ["\"code\":\"bad_key\""]) }
+        assert has(write_key(mut a, 400, "inbox", "no.name", "0", OWNER, "k"), ["\"code\":\"bad_handle\""])
+
+        // A door sends the one that is there when the call is made.
+        for (version, key) in [("0", "one"), ("1", "two")] {
+            let _ = write_key(mut b, 200, "watchloop", "probe_token", version, OWNER, key)
+            assert make(mut a, probe("p$version"), "create", "", CREATE).status == 200
+            pass(mut a, 5_200)
+            let sent_out = [shown_call(c) for c in a.take_calls()]
+            assert !sent_out.is_empty()
+            for r in sent_out { assert has(r, ["gets probe_token: $key"]) }
+        }
+        let listed = ask_plain(mut a, 200, "GET /automatons/watchloop/vault", OWNER)
+        assert has(listed, ["\"keys\":[{\"handle\":\"probe_token\",\"version\":2,\"updated_at\":"]) && !listed.contains("two")
+    }
+}
+
+/// What a carrier that signs with `key` is answered.
+priv fn knock(mut e: Engine, key: str, id: str) -> u64 needs { Outside, std.test.Asserts } {
+    let body = "{\"id\":\"$id\",\"by\":\"van\"}"
+    web(mut e, Gate {}, sent("POST /hooks/inbox/carrier", signed(key, body), body)).status
+}
+
+test "a key that was sealed by another master key, or for another place, is not used" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let a = Engine.open("a", .Files { dir: SQL_DIR.clone() }, sealed_edges())?
+        defer Engine.close(move a)
+        assert a.admit(INBOX).status == 200
+        file(mut a, "x", "one", 1)
+        for handle in ["probe_token", "spare"] { let _ = write_key(mut a, 200, "inbox", handle, "0", OWNER, "of $handle") }
+        // The node's own key of that name does not stand in for one that can't be opened.
+        let edges = Edges.none()
+        edges.vault.insert("probe_token", "of its own")
+        let other = Engine.open("b", .Files { dir: SQL_DIR.clone() }, move edges)?
+        defer Engine.close(move other)
+        assert knock(mut other, "of probe_token", "x") == 401 && knock(mut other, "of its own", "x") == 401
+        let told = other.take_troubles().filter { t => t.contains("vault master key") }
+        assert told.len() == 2 && has(told[0], ["inbox", "probe_token"])
+        meddle("inbox", "UPDATE __vault SET ciphertext = (SELECT ciphertext FROM __vault WHERE handle = 'spare') WHERE handle = 'probe_token'")?
+        assert knock(mut a, "of spare", "x") == 401 && knock(mut a, "of probe_token", "x") == 401
+    }
+}

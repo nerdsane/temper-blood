@@ -1,0 +1,86 @@
+/// The records of one type as they change: `GET .../tdata/$events?set=<Record>&after=<position>`.
+///
+/// Every answer has a position to ask from next, so a client that asks again and again misses nothing, whichever
+/// node it asks. If nothing has changed since, the node keeps the request until something does, or its time is up.
+namespace temper_serve
+
+/// How many records an answer has if nobody says.
+priv const CHANGES_USUAL: u64 = 100
+
+/// How long a request waits for a change at most, and if nobody says.
+priv const CHANGES_HOLD_MS: u64 = 60_000
+
+/// The largest number that every client reads as it is written.
+priv const WHOLE_MAX: u64 = 9_007_199_254_740_991
+
+@derive(Eq, Show)
+pub struct ChangesAsk { pub record: str, pub after: Option<u64> = .None, pub top: u64 = CHANGES_USUAL, pub hold_ms: u64 = CHANGES_HOLD_MS }
+
+/// Read the query. A part this server does not know is refused, as in a list.
+pub fn ChangesAsk.parse(query: str) -> Result<ChangesAsk, Answer> {
+    let ask = ChangesAsk { record: "" }
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let at = std.text.find(part, "=") catch { std.NotFound => part.len() }
+        let (.Some(name), .Some(value)) = (query_text(part[0..at]), query_text(part[std.num.min(at + 1, part.len())..part.len()])) else {
+            return .Err(Answer.refuse(400, "the query has a broken % in it"))
+        }
+        if name == "set" { ask.record = value; continue }
+        if !(name is "after" | "$$after" | "$$top" | "timeout_ms") { return .Err(coded(400, "unknown_query_option", "`$$events` takes no `$name`", name)) }
+        let number = (try std.num.parse_u64(value)).ok().filter { n => n <= WHOLE_MAX }
+        let .Some(n) = number else { return .Err(coded(400, "bad_query_value", "`$name` should be a whole number", name)) }
+        match name {
+            "$$top" => {
+                if n == 0 { return .Err(coded(400, "bad_query_value", "`$$top` should be a number from 1", name)) }
+                // There is a next page for the others.
+                ask.top = std.num.min(n, TOP_MAX)
+            },
+            "timeout_ms" => { ask.hold_ms = std.num.min(n, CHANGES_HOLD_MS) },
+            _ => { ask.after = .Some(n) },
+        }
+    }
+    if ask.record.is_empty() { return .Err(coded(400, "missing_query_option", "`set` should name a type of record", "set")) }
+    .Ok(ask)
+}
+
+/// A refusal with a word of its own for what is wrong. `names` is the part of the request it is about.
+priv fn coded(status: u64, code: str, reason: str, names: str = "") -> Answer { Refusal { status, reason: reason.clone(), code: code.clone(), names: names.clone() }.answer() }
+
+/// What there is to tell. With `waits` it is nothing yet, and the search went as far as `seen`.
+@derive(Eq, Show)
+pub struct Changed { pub answer: Answer, pub waits: bool = false, pub seen: u64 = 0 }
+
+@derive(std.Json)
+priv struct ShownChanges { @std.Json(raw) rows: str, after: u64, several_actors: bool = true }
+
+/// The records of a type that changed after the position that `ask` names, or the last ones to change if it names
+/// none. What changed up to `seen` was looked at before.
+pub fn Engine.changes(mut e: Engine, app: str, ask: ChangesAsk, seen: u64, caller: Caller) -> Changed needs { Outside } {
+    for _ in 0..TURNS {
+        return e.changes_once(app, ask, seen, caller) catch {
+            Turned { answer } => Changed { answer },
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(app); continue },
+            why => Changed { answer: e.answer_new(app, why) },
+        }
+    }
+    Changed { answer: Answer.retry("the automaton $app is being changed") }
+}
+
+priv fn Engine.changes_once(mut e: Engine, app: str, ask: ChangesAsk, seen: u64, caller: Caller) -> Changed needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(app)?
+    let now = e.now()
+    let its = e.loaded[i].admitted
+    let .Some(rec) = its.app.find_record(ask.record) else { return Changed { answer: coded(404, "undeclared_set", "$app has no record type `${ask.record}`", ask.record) } }
+    let who = e.stores.granted(its, caller, now)?
+    let found = e.stores.changes(its, ask.record, ask.after, seen, ask.top, who.ctx(now, ""), who.others(now, ""))?
+    let rows = [object([
+        ("id", std.json.encode(r.id)),
+        ("position", "${r.event_seq}"),
+        ("fields", object(with_times(row_members(rec, r.status, r.fields), r.created, r.updated))),
+    ]) for r in found.rows]
+    Changed {
+        waits: rows.is_empty() && ask.after.is_some(),
+        answer: Answer { status: 200, body: std.json.encode(ShownChanges { rows: array(rows), after: found.after }) },
+        seen: found.seen,
+    }
+}

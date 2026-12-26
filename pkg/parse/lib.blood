@@ -21,6 +21,23 @@ pub fn parse_spec(source: str, version: u64) -> Result<temper_ir.AppIr, ParseErr
     if is_blood_spec(source) { parse_blood(source, version) } else { parse_quint(source, version) }
 }
 
+/// The same source as an automaton of another name. Only its name changes, and all else stays as it was written.
+pub fn renamed(source: str, name: str) -> Result<str, ParseError> {
+    try {
+        let words = bs_lex(name)?
+        if words.len() != 2 || words[0].kind != .Word { fail wrong(Pos { line: 1, col: 1 }, "`$name` can't be the name of an automaton") }
+        let pos = if is_blood_spec(source) { bs_lex(source)?[1].pos } else { app_module(parse_file(source)?)?.pos }
+        let c = Cursor { at: 0, pos: Pos { line: 1, col: 1 } }
+        while c.pos != pos { advance(mut c, source, 1) }
+        let from = c.at
+        skip_word(mut c, source)
+        let out = "${source[..from]}$name${source[c.at..]}"
+        let app = parse_spec(out, 1)?
+        if app.name != name { fail wrong(pos, "`$name` can't be the name of an automaton") }
+        out
+    }
+}
+
 priv fn wrong(pos: Pos, message: str) -> ParseError {
     ParseError { line: pos.line, col: pos.col, message: message.clone() }
 }

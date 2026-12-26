@@ -99,6 +99,8 @@ priv fn automaton(name: str, version: u64, deleted: bool = false) -> Automaton {
 
 priv fn briefly(all: Vec<Automaton>) -> str { std.text.join(["${a.name}@${a.version}${if a.deleted { " deleted" } else { "" }}${a.quint_source}" for a in all], ", ") }
 
+priv fn versions_of(all: Vec<Version>) -> str { std.text.join(["${v.version} ${v.bundle_hash} ${v.source} ${v.admitted_at}" for v in all], ", ") }
+
 test "two nodes on one directory share a registry, and only one wins a version" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
@@ -123,12 +125,17 @@ test "two nodes on one directory share a registry, and only one wins a version" 
         assert other.find("desk")? == .Some(Automaton { admitted_json: "proved", ..automaton("desk", 2) })
         assert other.standing("desk")? == .Some(Automaton { quint_source: "", ..automaton("desk", 2) })
         assert one.put(automaton("arena", 1), .None)?
+        // Each version that won is kept as it was, whatever came after.
+        assert versions_of(other.versions("desk")?) == "1 b1 module desk { 'é' } 10, 2 b2 module desk { 'é' } 10"
+        assert versions_of(other.versions("desk", .Some(1))?) == "1 b1 module desk { 'é' } 10"
+        assert other.versions("desk", .Some(9))?.is_empty()
         assert briefly(one.list()?) == "arena@1, desk@2"
         assert one.put(automaton("desk", 2, true), .Some(2))?
         // It is gone for good.
         assert !other.put(automaton("desk", 1), .None)?
         assert !other.put(automaton("desk", 3), .Some(2))?
         assert briefly(other.list()?) == "arena@1, desk@2 deleted"
+        assert other.versions("desk")?.len() == 2
         assert (try schema_ddl(temper_ir.AppIr.new("_Registry", "", 1), .Sqlite)) is .Err(.BadName { .. })
     }
 }
@@ -149,6 +156,8 @@ priv fn shared_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs 
         said.push((r.find(app.name)? ?? automaton("nobody", 0)).admitted_json.clone())
         let _ = r.put(automaton(app.name, 2, true), .Some(2))?
         said.push("${r.find(app.name)?.is_some()} ${r.put(automaton(app.name, 3), .Some(2))?}")
+        said.push(std.text.join(["${v.version} ${v.bundle_hash} ${v.source == automaton(app.name, 1).quint_source}" for v in r.versions(app.name)?], ", "))
+        said.push("${r.versions(app.name, .Some(2))?.len()}")
     }
     let one = dial(config, app)?
     defer one.close()
@@ -168,7 +177,7 @@ priv fn shared_story(config: pg.Config, app: temper_ir.AppIr) -> Vec<str> needs 
 }
 
 priv fn shared_told(name: str) -> str {
-    "true false true false\ntrue true $name@2\nproved\ntrue false\nmade, nothing\nProbe p1 2.0 EffectKind.CallOutside target_health again=false, 0\n1 1\nmade, nothing\n2 tick_check Checking, 3 check_ok Idle"
+    "true false true false\ntrue true $name@2\nproved\ntrue false\n1 b1 true, 2 b2 true\n1\nmade, nothing\nProbe p1 2.0 EffectKind.CallOutside target_health again=false, 0\n1 1\nmade, nothing\n2 tick_check Checking, 3 check_ok Idle"
 }
 
 test "two stores in Postgres share the work, and skip what the other has locked" {

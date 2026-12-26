@@ -29,6 +29,10 @@ pub struct Automaton {
 @derive(Eq, Show)
 pub struct Surface { pub body: str, pub content_type: str, pub version: u64, pub updated_at: i64 }
 
+/// A version of an automaton, as it was admitted. `surface_version` is the page it had when it came.
+@derive(Eq, Show)
+pub struct Version { pub version: u64, pub bundle_hash: str, pub source: str, pub modules: str, pub admitted_at: i64, pub surface_version: u64 }
+
 pub linear struct SqliteRegistry { priv db: bsqlite.Database }
 
 pub linear struct PgRegistry { priv conn: pg.Conn }
@@ -38,6 +42,48 @@ priv fn registry_table(dialect: Dialect) -> str { if dialect is .Sqlite { "\"__t
 priv fn create_registry(dialect: Dialect) -> str {
     let text = words(dialect, " NOT NULL")
     "CREATE TABLE IF NOT EXISTS ${registry_table(dialect)} (\n  \"name\" ${words(dialect, " PRIMARY KEY")},\n  \"version\" BIGINT NOT NULL,\n  \"bundle_hash\" $text,\n  \"quint_source\" $text,\n  \"admitted_at\" BIGINT NOT NULL,\n  \"deleted\" ${column_type(.TBool, dialect)} NOT NULL\n)"
+}
+
+/// Every version that was ever admitted. Nothing changes or deletes one.
+priv fn versions_table(dialect: Dialect) -> str { if dialect is .Sqlite { "\"__versions\"" } else { "\"public\".\"__versions\"" } }
+
+priv fn create_versions(dialect: Dialect) -> str {
+    let text = words(dialect, " NOT NULL")
+    "CREATE TABLE IF NOT EXISTS ${versions_table(dialect)} (\n  \"name\" $text,\n  \"version\" BIGINT NOT NULL,\n  \"bundle_hash\" $text,\n  \"source\" $text,\n  \"modules\" $text,\n  \"admitted_at\" BIGINT NOT NULL,\n  \"surface_version\" BIGINT NOT NULL,\n  PRIMARY KEY (\"name\", \"version\")\n)"
+}
+
+/// Copy the version that stands, of every automaton or of one, into the versions. One that is there stays as it is.
+priv fn keep_versions(dialect: Dialect, only: Option<str>) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("INSERT INTO ${versions_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"source\", \"modules\", \"admitted_at\", \"surface_version\")")
+    w.push(" SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"modules\", \"admitted_at\", \"surface_version\" FROM ${registry_table(dialect)} WHERE NOT \"deleted\"")
+    if only is .Some(name) {
+        w.push(" AND \"name\" = ")
+        w.bind(.Text(name.clone()))
+    }
+    w.push(" ON CONFLICT (\"name\", \"version\") DO NOTHING")
+    w.done()
+}
+
+/// The versions of an automaton, first to last, or only one of them.
+priv fn versions_query(dialect: Dialect, name: str, only: Option<u64>) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT \"version\", \"bundle_hash\", \"source\", \"modules\", \"admitted_at\", \"surface_version\" FROM ${versions_table(dialect)} WHERE \"name\" = ")
+    w.bind(.Text(name.clone()))
+    if only is .Some(version) {
+        w.push(" AND \"version\" = ")
+        w.bind(.Int(version.to_i64()))
+    }
+    w.push(" ORDER BY \"version\" ASC")
+    w.done()
+}
+
+priv fn read_versions(rows: Vec<Vec<SqlParam>>) -> Vec<Version> fails { StoreError } {
+    let out: Vec<Version> = []
+    for c in rows {
+        out.push(Version { version: cell_int(c, 0)?.to_u64(), bundle_hash: cell_text(c, 1)?, source: cell_text(c, 2)?, modules: cell_text(c, 3)?, admitted_at: cell_int(c, 4)?, surface_version: cell_int(c, 5)?.to_u64() })
+    }
+    out
 }
 
 /// The columns that came after the first registries were made, each with what an automaton has that never said.
@@ -53,7 +99,7 @@ priv fn later_columns(dialect: Dialect) -> Vec<(str, str)> {
     ]
 }
 
-/// Make the registry's table, or give one that is there the columns it lacks.
+/// Make the registry's tables, or give the one that is there the columns it lacks.
 priv fn run_registry<E>(dialect: Dialect, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
     let _ = ask(bare(create_registry(dialect)))?
     let there: str = if dialect is .Sqlite { cell_text(ask(bare("SELECT \"sql\" FROM \"sqlite_master\" WHERE \"name\" = '__temper_automatons'"))?[0], 0)? } else { "" }
@@ -62,6 +108,9 @@ priv fn run_registry<E>(dialect: Dialect, ask: |SqlQuery| -> Vec<Vec<SqlParam>> 
         if there.contains("\"$name\"") { continue }
         let _ = ask(bare("ALTER TABLE ${registry_table(dialect)} ADD COLUMN ${if dialect is .Postgres { "IF NOT EXISTS " } else { "" }}\"$name\" $kind"))?
     }
+    let _ = ask(bare(create_versions(dialect)))?
+    // A registry from before versions were kept has only the ones that stand.
+    let _ = ask(keep_versions(dialect, .None))?
 }
 
 /// Every automaton, or the one of this name, without its source, by name.
@@ -102,8 +151,9 @@ priv fn read_automatons(rows: Vec<Vec<SqlParam>>) -> Vec<Automaton> fails { Stor
 }
 
 /// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
-/// The tenant of one that is there stays too, and so does its surface until the automaton is deleted.
-priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> bool fails { StoreError, E } {
+/// The tenant of one that is there stays too, and so does its surface until the automaton is deleted. With a `surface`
+/// it shows that one from now on.
+priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, surface: Option<Surface>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> bool fails { StoreError, E } {
     let there = read_automatons(ask(find_query(a.name, dialect, true))?)?
     let free = if there.is_empty() { was.is_none() } else { !there[0].deleted && was == .Some(there[0].version) && there[0].tenant == a.tenant }
     if !free { return false }
@@ -119,6 +169,8 @@ priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, ask: |SqlQu
     }
     w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\", \"admitted_json\" = excluded.\"admitted_json\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
     let _ = ask(w.done())?
+    if surface is .Some(page) { let _ = run_put_surface<E>(dialect, a.name, page.body, page.content_type, a.admitted_at, { q => ask(q)? })? }
+    let _ = ask(keep_versions(dialect, .Some(a.name.clone())))?
     if dialect is .Postgres { let _ = ask(announce(EVOLVED, "${a.name}:${a.version}:${if there.is_empty() { 0 } else { there[0].surface_version }}"))? }
     true
 }
@@ -191,8 +243,8 @@ pub fn SqliteRegistry.find(mut r: SqliteRegistry, name: str) -> Option<Automaton
 pub fn SqliteRegistry.standing(mut r: SqliteRegistry, name: str) -> Option<Automaton> needs { std.sys.Fs } fails { StoreError } { first_automaton(ask_file(mut r.db, list_query(.Sqlite, .Some(name.clone())))?)? }
 
 /// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
-pub fn SqliteRegistry.put(mut r: SqliteRegistry, a: Automaton, was: Option<u64>) -> bool needs { std.sys.Fs } fails { StoreError } {
-    file_run<bool>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_put<StoreError>(.Sqlite, a, was, { q => ask_file(mut c, q)? }) })?
+pub fn SqliteRegistry.put(mut r: SqliteRegistry, a: Automaton, was: Option<u64>, surface: Option<Surface> = .None) -> bool needs { std.sys.Fs } fails { StoreError } {
+    file_run<bool>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_put<StoreError>(.Sqlite, a, was, surface, { q => ask_file(mut c, q)? }) })?
 }
 
 /// Put a surface in place of the automaton's, and give its version. `.None` if there is no such automaton.
@@ -204,6 +256,9 @@ pub fn SqliteRegistry.put_surface(mut r: SqliteRegistry, name: str, body: str, c
 pub fn SqliteRegistry.put_evidence(mut r: SqliteRegistry, name: str, bundle: str, admitted_json: str) needs { std.sys.Fs } fails { StoreError } { let _ = ask_file(mut r.db, evidence_query(.Sqlite, name, bundle, admitted_json))? }
 
 pub fn SqliteRegistry.surface(mut r: SqliteRegistry, name: str) -> Option<Surface> needs { std.sys.Fs } fails { StoreError } { first_surface(ask_file(mut r.db, surface_query(name, .Sqlite))?)? }
+
+/// The versions of an automaton that were admitted, first to last, or only one of them.
+pub fn SqliteRegistry.versions(mut r: SqliteRegistry, name: str, only: Option<u64> = .None) -> Vec<Version> needs { std.sys.Fs } fails { StoreError } { read_versions(ask_file(mut r.db, versions_query(.Sqlite, name, only))?)? }
 
 // ---- On a server
 
@@ -240,8 +295,8 @@ pub fn PgRegistry.find(mut r: PgRegistry, name: str) -> Option<Automaton> needs 
 pub fn PgRegistry.standing(mut r: PgRegistry, name: str) -> Option<Automaton> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_automaton(ask_server(mut r.conn, list_query(.Postgres, .Some(name.clone())))?)? }
 
 /// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
-pub fn PgRegistry.put(mut r: PgRegistry, a: Automaton, was: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    server_run<bool>(mut r.conn, "BEGIN", { mut c => try run_put<StoreError>(.Postgres, a, was, { q => ask_server(mut c, q)? }) })?
+pub fn PgRegistry.put(mut r: PgRegistry, a: Automaton, was: Option<u64>, surface: Option<Surface> = .None) -> bool needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_run<bool>(mut r.conn, "BEGIN", { mut c => try run_put<StoreError>(.Postgres, a, was, surface, { q => ask_server(mut c, q)? }) })?
 }
 
 /// Put a surface in place of the automaton's, and give its version. `.None` if there is no such automaton.
@@ -253,3 +308,6 @@ pub fn PgRegistry.put_surface(mut r: PgRegistry, name: str, body: str, content_t
 pub fn PgRegistry.put_evidence(mut r: PgRegistry, name: str, bundle: str, admitted_json: str) needs { std.sys.Net, std.sys.Poll } fails { StoreError } { let _ = ask_server(mut r.conn, evidence_query(.Postgres, name, bundle, admitted_json))? }
 
 pub fn PgRegistry.surface(mut r: PgRegistry, name: str) -> Option<Surface> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_surface(ask_server(mut r.conn, surface_query(name, .Postgres))?)? }
+
+/// The versions of an automaton that were admitted, first to last, or only one of them.
+pub fn PgRegistry.versions(mut r: PgRegistry, name: str, only: Option<u64> = .None) -> Vec<Version> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { read_versions(ask_server(mut r.conn, versions_query(.Postgres, name, only))?)? }

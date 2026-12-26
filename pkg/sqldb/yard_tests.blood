@@ -197,7 +197,9 @@ test "a database and a registry of the version before get what they lack when th
         {
             let s = SqliteAppStore.open(dir.path(), app)?
             defer s.close()
-            for sql in ["DROP TABLE __blobs", "DROP TABLE __webhooks", "DROP TABLE __notices", "DELETE FROM __meta WHERE key = 'own'"] { let _ = s.db.exec(sql)? }
+            for (id, at) in [("late", 900i64), ("early", 100)] { let _ = s.apply_move("Memo", id, "keep", [words_in("text", id)], staff(at), .None)? }
+            for own in ["blobs", "webhooks", "notices", "sets", "changes", "grants", "vault"] { let _ = s.db.exec("DROP TABLE __$own")? }
+            for sql in ["DELETE FROM __meta WHERE key = 'own'"] { let _ = s.db.exec(sql)? }
             let old = bsqlite.Database.open_rw("${dir.path()}/_registry.db")?
             defer old.close()
             let _ = old.exec(create_registry(.Sqlite))?
@@ -206,9 +208,14 @@ test "a database and a registry of the version before get what they lack when th
         let s = SqliteAppStore.open(dir.path(), app)?
         defer s.close()
         let _ = s.apply_move("Memo", "n", "keep", [words_in("text", "x")], staff(2_000), .None)?
+        // The records of before have their numbers in the order they last changed, and the next change goes on from them.
+        let all = s.changes("Memo", .Some(0), 0, 9, staff(3_000))?
+        assert "${[r.id.clone() for r in all.rows]} ${all.after}" == "[early, late, n] 3"
         let r = SqliteRegistry.open(dir.path())?
         defer r.close()
         assert r.find("album")? == .Some(Automaton { name: "album", version: 1, bundle_hash: "b", quint_source: "module album", admitted_at: 5 })
+        // The version that stood when versions began to be kept is the first of them.
+        assert r.versions("album")? == [Version { version: 1, bundle_hash: "b", source: "module album", modules: "{}", admitted_at: 5, surface_version: 0 }]
         assert surface_story(mut r)? == "none 1 2 2 text/css b{} 30 2 2 none none"
     }
 }

@@ -1,0 +1,105 @@
+/// Roles and groups that an automaton gives its callers while it runs. `temper_sqldb` keeps them with its records and
+/// says who may give them, and every request counts those of its caller, on top of what their token says.
+namespace temper_serve
+
+/// What is asked of an automaton's grants.
+@derive(Eq, Show)
+pub enum GrantWork { List, Give { ask: temper_sqldb.GrantAsk }, Take { ask: temper_sqldb.GrantAsk } }
+
+@derive(std.Json)
+priv struct ShownGrant { id: str, subject: str, issuer: str, kind: str, value: str, expiry_ms: Option<i64>, granted_by: str, created_at: i64 }
+
+@derive(std.Json)
+priv struct GrantsNow { ok: bool = true, grants: Vec<ShownGrant> }
+
+@derive(Copy, std.Json)
+priv struct GrantNow { ok: bool = true, position: u64 }
+
+/// Read `{"subject", "role" | "group" | "class" | "ownership" | "approver", "expiry"?, "issuer"?}`. Whoever names no
+/// issuer means their own.
+priv fn grant_in(body: Vec<u8>, caller: Caller) -> Result<temper_sqldb.GrantAsk, Answer> {
+    let wrong = "the body should be a JSON object with a subject, one of role, group, class, ownership and approver, and if need be an expiry in milliseconds and an issuer"
+    let bad = coded(400, "malformed_body", wrong)
+    let text = std.Vec.to_str(body) catch { std.Malformed { .. } => return .Err(bad) }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Err(bad) }
+    let root = doc.root()
+    if !root.is_object() { return .Err(bad) }
+    let subject: str = ""
+    let issuer: str = caller.issuer.clone() ?? ""
+    let kind: Option<temper_sqldb.GrantKind> = .None
+    let value: str = ""
+    let expiry_ms: Option<i64> = .None
+    let named: Vec<str> = []
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        let name = member.key_str()
+        if named.contains(name) { return .Err(bad) }
+        named.push(name.clone())
+        if name == "expiry" {
+            if member.value.is_null() { continue }
+            let .Some(at) = member.value.as_i64() else { return .Err(bad) }
+            expiry_ms = .Some(at)
+            continue
+        }
+        if name == "issuer" && member.value.is_null() { continue }
+        let .Some(said) = member.value.as_str() else { return .Err(bad) }
+        if said.len() > ID_MAX || std.bytes.of_str(said).contains(0) { return .Err(bad) }
+        if name == "subject" { subject = said; continue }
+        if name == "issuer" { issuer = said; continue }
+        let of = temper_sqldb.GrantKind.of(name)
+        if of.is_none() || kind.is_some() { return .Err(bad) }
+        kind = of
+        value = said
+    }
+    let .Some(given) = kind else { return .Err(bad) }
+    if subject.is_empty() { return .Err(bad) }
+    .Ok(temper_sqldb.GrantAsk { subject, issuer, kind: given, value, expiry_ms })
+}
+
+/// List an automaton's grants, give one or take one back, if its policy lets this caller.
+pub fn Engine.grants(mut e: Engine, app: str, caller: Caller, work: GrantWork) -> Answer needs { Outside } {
+    for _ in 0..TURNS {
+        return e.grants_once(app, caller, work) catch {
+            Turned { answer } => answer,
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(app); continue },
+            why => e.answer_new(app, why),
+        }
+    }
+    Answer.retry("the automaton $app is being changed")
+}
+
+priv fn Engine.grants_once(mut e: Engine, app: str, caller: Caller, work: GrantWork) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(app)?
+    let now = e.now()
+    let its = e.loaded[i].admitted
+    let ctx = e.stores.granted(its, caller, now)?.ctx(now, "")
+    let (ask, done) = match work {
+        .List => {
+            let grants = [ShownGrant {
+                id: g.id.clone(), subject: g.ask.subject.clone(), issuer: g.ask.issuer.clone(), kind: g.ask.kind.word(), value: g.ask.value.clone(),
+                expiry_ms: g.ask.expiry_ms, granted_by: g.granted_by.clone(), created_at: g.created_at,
+            } for g in e.stores.grants(its, ctx)?]
+            return Answer { status: 200, body: std.json.encode(GrantsNow { grants }) }
+        },
+        .Give { ask } => (ask.clone(), e.stores.grant(its, ask, false, ctx)?),
+        .Take { ask } => (ask.clone(), e.stores.grant(its, ask, true, ctx)?),
+    }
+    let what = "the ${ask.kind.word()} `${ask.value}`"
+    match done {
+        .At { position } => {
+            // Whoever waits for something that they may see from now on is told by the next look.
+            e.has_moved(i)
+            Answer { status: 200, body: std.json.encode(GrantNow { position }) }
+        },
+        .NotDeclared => coded(422, "bad_grant", "$app has no such ${ask.kind.word()} as `${ask.value}`", ask.kind.word()),
+        .OverAlready => coded(422, "bad_grant", "the grant would end before it begins", "expiry"),
+        .HeldAlready => coded(422, "no_change", "${ask.subject} holds $what already", ask.kind.word()),
+        .NotHeld => coded(404, "no_such_grant", "${ask.subject} does not hold $what", ask.kind.word()),
+    }
+}
+
+/// As `answer_for`. The paths that came with grants say `not_allowed` to a caller whom the policy does not let.
+fn Engine.answer_new(mut e: Engine, name: str, why: temper_sqldb.StoreError) -> Answer {
+    if why is .Refused(r) && r.code is .PolicyDenied { return coded(403, "not_allowed", r.reason) }
+    e.answer_for(name, why)
+}

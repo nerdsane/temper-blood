@@ -60,6 +60,8 @@ pub linear struct Engine {
     /// The latest time seen. The system may set its clock back, and records must not notice.
     priv clock: u64,
     priv edges: Edges,
+    /// The sealed keys that this node could not open, so that each is said once.
+    priv unopened: Vec<str>,
     /// Requests for the server to make, and modules for it to run.
     priv calls: Vec<Outbound>,
     priv runs: Vec<ModuleRun>,
@@ -87,6 +89,12 @@ pub struct Deployment { name: str, version: u64, bundle_hash: str, admitted_at: 
 
 /// Run a node called `name` over the databases of `backend`.
 pub fn Engine.open(name: str, move backend: Backend, move edges: Edges) -> Engine needs { Outside } fails { temper_sqldb.StoreError } {
+    // Keys that are sealed with this one can't be opened by another node, or by this one once it was started again.
+    let troubles: Vec<str> = []
+    if edges.master_key.is_empty() {
+        // Without one no key can be sealed, and whoever writes one is told so.
+        match (try std.sys.Random.bytes(MASTER_LEN)) { .Ok(key) => { edges.master_key = key.clone() }, .Err(why) => { troubles.push("this node can't make a vault master key: $why") } }
+    }
     Engine {
         name: name.clone(),
         stores: Stores.open(move backend)?,
@@ -97,6 +105,7 @@ pub fn Engine.open(name: str, move backend: Backend, move edges: Edges) -> Engin
         at: 0,
         clock: 0,
         edges,
+        unopened: [],
         calls: [],
         runs: [],
         tellings: [],
@@ -105,7 +114,7 @@ pub fn Engine.open(name: str, move backend: Backend, move edges: Edges) -> Engin
         moved: [],
         watched: [],
         news: [],
-        troubles: [],
+        troubles,
     }
 }
 
@@ -262,10 +271,14 @@ priv fn Engine.ask_once(mut e: Engine, place: Place, command: Command) -> Answer
     let i = e.record_type(place)?
     let now = e.now()
     match command {
-        .Move { caller, move_name, req_id, inputs } => e.make_move(i, place, caller.ctx(now, place.id), move_name, inputs, true, client_key(req_id))?,
+        .Move { caller, move_name, req_id, inputs } => {
+            let ctx = e.stores.granted(e.loaded[i].admitted, caller, now)?.ctx(now, place.id)
+            e.make_move(i, place, ctx, move_name, inputs, true, client_key(req_id))?
+        },
         .Upload { caller, req_id, body } => {
             let its = e.loaded[i].admitted
-            let done = e.stores.upload(its, place, body, caller.ctx(now, place.id), client_key(req_id))?
+            let ctx = e.stores.granted(its, caller, now)?.ctx(now, place.id)
+            let done = e.stores.upload(its, place, body, ctx, client_key(req_id))?
             let called: str = if its.app.find_record(place.record) is .Some(rec) && rec.file_move() is .Some((name, _)) { name } else { "" }
             e.receipt(i, place, called, done)?
         },
@@ -279,12 +292,13 @@ priv fn Engine.ask_once(mut e: Engine, place: Place, command: Command) -> Answer
             let ctx = temper_ir.Ctx { principal: .App(from_app.clone()), cause: .ByMessage, sender: sender.clone(), ..(Caller {}).ctx(now, place.id) }
             e.make_move(i, place, ctx, move_name, inputs, true, .Some(key.clone()))?
         },
-        .Read { caller, brief } => e.read(i, place, caller, now, brief)?,
-        .Events { caller } => e.events(i, place, caller, now)?,
+        .Read { caller, brief } => e.read(i, place, e.stores.granted(e.loaded[i].admitted, caller, now)?, now, brief)?,
+        .Events { caller } => e.events(i, place, e.stores.granted(e.loaded[i].admitted, caller, now)?, now)?,
         .History { caller, top } => {
             let its = e.loaded[i].admitted
             let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
-            let past = e.stores.read_history(its, place, top, caller.ctx(now, place.id), caller.others(now, place.id))?
+            let who = e.stores.granted(its, caller, now)?
+            let past = e.stores.read_history(its, place, top, who.ctx(now, place.id), who.others(now, place.id))?
             let moves = [PastMove { position: m.seq, action: m.move_name.clone(), time: m.now_ms, fields: object(row_members(rec, m.to_status, m.fields)) } for m in past.moves]
             Answer { status: 200, body: std.json.encode(Moves { moves }) }
         },
@@ -299,16 +313,23 @@ priv fn no_record_type(place: Place) -> Answer { Answer.refuse(404, "${place.app
 priv fn Engine.record_type(mut e: Engine, place: Place) -> u64 needs { Outside } fails { Turned } {
     let i = e.load(place.app)?
     if e.loaded[i].admitted.app.find_record(place.record).is_none() { fail Turned { answer: no_record_type(place) } }
-    if !is_id(place.id) { fail Turned { answer: Answer.refuse(400, "the record's id is empty, too long or has a zero byte") } }
+    if !is_id(place.id) { fail Turned { answer: bad_id() } }
     i
+}
+
+priv fn bad_id() -> Answer { Answer.refuse(400, "the record's id is empty, too long or has a zero byte") }
+
+/// The inputs of the move that a client calls `called`, or why they are not that move's.
+priv fn wire_inputs(rec: temper_ir.RecordIr, called: str, inputs: str, strict: bool) -> Vec<temper_ir.FieldVal> fails { Refusal } {
+    let .Some(mv) = rec.find_wire_move(called) else { fail Refusal { status: 404, reason: "${rec.name} has no move `$called`", names: called.clone() } }
+    inputs_for(mv, inputs, strict)?
 }
 
 /// Make a move that someone outside asks for, once for each `key`. A refusal leaves no trace, so its key is free.
 priv fn Engine.make_move(mut e: Engine, i: u64, place: Place, ctx: temper_ir.Ctx, called: str, inputs: str, strict: bool, key: Option<str>) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
-    let .Some(mv) = rec.find_wire_move(called) else { fail Turned { answer: Refusal { status: 404, reason: "${rec.name} has no move `$called`", names: called.clone() }.answer() } }
-    let given = inputs_for(mv, inputs, strict) catch { why => fail Turned { answer: why.answer() } }
+    let given = wire_inputs(rec, called, inputs, strict) catch { why => fail Turned { answer: why.answer() } }
     let done = e.stores.apply_move(its, place, called, given, ctx, key)?
     e.receipt(i, place, called, done)?
 }
@@ -342,7 +363,7 @@ priv fn Engine.receipt(mut e: Engine, i: u64, place: Place, called: str, done: t
 }
 
 /// This node moved a record of the automaton, so there may be work for it and news of it.
-priv fn Engine.has_moved(mut e: Engine, i: u64) {
+fn Engine.has_moved(mut e: Engine, i: u64) {
     e.loaded[i].look_ms = 0
     let name: str = e.loaded[i].admitted.app.name.clone()
     if !e.moved.contains(name) { e.moved.push(name) }
@@ -419,7 +440,8 @@ priv fn Engine.list_once(mut e: Engine, app: str, record: str, ask: ListAsk, cal
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(record) else { return no_record_type(Place { app: app.clone(), record: record.clone(), id: "" }) }
     if unknown_field(rec, ask.select) is .Some(name) { return bad_option(name, "${rec.name} has no field `$name`") }
-    let page = e.stores.list_records(its, record, ask, caller.ctx(now, ""), caller.others(now, ""))?
+    let who = e.stores.granted(its, caller, now)?
+    let page = e.stores.list_records(its, record, ask, who.ctx(now, ""), who.others(now, ""))?
     Answer { status: 200, body: page_json(rec, page, ask.select) }
 }
 
@@ -438,7 +460,8 @@ pub fn Engine.file(mut e: Engine, place: Place, caller: Caller) -> Result<temper
 priv fn Engine.file_once(mut e: Engine, place: Place, caller: Caller) -> temper_sqldb.StoredFile needs { Outside } fails { temper_sqldb.StoreError, Turned } {
     let i = e.record_type(place)?
     let now = e.now()
-    e.stores.read_file(e.loaded[i].admitted, place, caller.ctx(now, place.id), caller.others(now, place.id))?
+    let who = e.stores.granted(e.loaded[i].admitted, caller, now)?
+    e.stores.read_file(e.loaded[i].admitted, place, who.ctx(now, place.id), who.others(now, place.id))?
 }
 
 // ---- Hooks
@@ -447,7 +470,9 @@ priv fn Engine.file_once(mut e: Engine, place: Place, caller: Caller) -> temper_
 /// `heard` goes on from what the route's module says.
 pub fn Engine.hear(mut e: Engine, k: Knock) -> Result<Check, Answer> needs { Outside } {
     let i = e.load(k.app) catch { Turned { answer } => return .Err(answer) }
-    match hear_knock(e.loaded[i].admitted.app, e.edges.vault, k) {
+    let its = e.loaded[i].admitted.clone()
+    let keys = e.keys_of(its) catch { why => return .Err(e.answer_for(k.app, why)) }
+    match hear_knock(its.app, keys, k) {
         .Ok(check) => .Ok(check),
         .Err(refused) => .Err(e.turn_away(refused)),
     }
@@ -471,11 +496,13 @@ priv fn Engine.turn_away(mut e: Engine, refused: Unheard) -> Answer {
 /// Whether this caller may watch the automaton's moves. The moves of now are looked up, so that later ones are news.
 pub fn Engine.watch(mut e: Engine, app: str, caller: Caller) -> Option<Answer> needs { Outside } {
     let i = e.load(app) catch { Turned { answer } => return .Some(answer) }
+    let now = e.now()
+    let who = e.stores.granted(e.loaded[i].admitted, caller, now) catch { why => return .Some(e.answer_for(app, why)) }
     let its = e.loaded[i].admitted.app
-    if !its.records.any({ r => may_read_some(its, r, caller) }) { return .Some(Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.")) }
+    if !its.records.any({ r => may_read_some(its, r, who) }) { return .Some(Answer.refuse(403, "NoMatchingPermit: nothing lets this caller read this.")) }
     // An automaton that says who may watch it is held to that. Any other shows each move to those who may read it.
     if its.statements.any({ s => s.what == .ReadsOfApp(.AppEventStream) }) {
-        for ctx in caller.readers(0, "") { if temper_policy.decide_app_read(its, .AppEventStream, ctx) is .Deny { reason } { return .Some(Answer.refuse(403, reason)) } }
+        for ctx in who.readers(0, "") { if temper_policy.decide_app_read(its, .AppEventStream, ctx) is .Deny { reason } { return .Some(Answer.refuse(403, reason)) } }
     }
     e.look_around(app)
 }
@@ -524,6 +551,13 @@ priv struct ShownMove {
     move_name: str,
     status: Option<str>,
     seq: u64,
+}
+
+/// The caller with what they hold now, for `news_for`, or `.None` if that can't be asked.
+pub fn Engine.held_now(mut e: Engine, app: str, caller: Caller) -> Option<Caller> needs { Outside } {
+    let now = e.now()
+    let i = e.place_of(app)?
+    (try e.stores.granted(e.loaded[i].admitted, caller, now)).ok()
 }
 
 /// A move as one watcher may hear of it, or `.None` if they may read nothing of the record.
@@ -624,7 +658,8 @@ priv fn Engine.work_of(mut e: Engine, i: u64, mut room: Room) needs { Outside } 
     if agenda.kinds.contains(.CallOutside) && room.calls > 0 {
         for x in e.stores.claim(its, [.CallOutside], room.calls, now.to_i64(), call_hold_ms(its.app))? {
             room.calls -= 1
-            e.call_out(its.app, x)
+            let keys = e.keys_of(its)?
+            e.call_out(its.app, x, keys)
         }
     }
     if agenda.kinds.contains(.RunModule) && room.runs > 0 {
@@ -652,10 +687,10 @@ priv fn Engine.send_to(mut e: Engine, app: str, x: temper_sqldb.Effect) needs { 
     e.settle(app, x, if answer.status == 200 { .Applied } else { .Refused }, "{}")
 }
 
-priv fn Engine.call_out(mut e: Engine, app: temper_ir.AppIr, x: temper_sqldb.Effect) needs { Outside } {
+priv fn Engine.call_out(mut e: Engine, app: temper_ir.AppIr, x: temper_sqldb.Effect, keys: Map<str, str>) needs { Outside } {
     // Whoever had it before may have made the call, and this door is not to be called twice.
     if x.again && find_door(app, x.target) is .Some(d) && d.at_most_once { e.settle(app.name, x, .Unknown, "{}"); return }
-    match move (try outbound(app, e.edges, x)) {
+    match move (try outbound(app, e.edges.overrides, keys, x)) {
         .Ok(call) => e.calls.push(call),
         .Err(CannotCall { why }) => {
             e.troubles.push("${effect_name(app.name, x)}: $why")

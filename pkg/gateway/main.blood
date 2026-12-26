@@ -23,12 +23,15 @@ temper-blood-gateway: puts the automatons of a Temper in front of browsers
       --dynamic serves every automaton that Temper runs, by the name that Temper has for it, also one that is
       deployed later. No --app is needed then, and one that is given goes first. When an automaton gets a new
       version or page, each of its open WebSockets is sent EVOLVED and stays open. /api/automatons lists the
-      automatons, and under /api/automatons/<name>/ are openapi, sheet, tdata/..., evolve and surface, which
-      go on to Temper with the caller's own token. /automatons/ is the same as /apps/ in every path.
+      automatons, and under /api/automatons/<name>/ are openapi, sheet, tdata/..., evolve, surface, grants,
+      grants/take, vault, vault/<key>, versions, rewind, replicate, webhooks, webhooks/<id>, policies/temporal and
+      policies/temporal/<id>, which go on to Temper with the caller's own token. So does /api/authorize.
+      /automatons/ is the same as /apps/ in every path.
       This gateway keeps no automaton, record or page: each page is Temper's, and Temper says who may change it.
       A page runs on this gateway's own address, so whoever may write one can act for the guests who open it.
       --allow-constructor passes a POST to /api/automatons on to Temper too, which deploys a new automaton for
-      whoever brings a token that it takes. The guests of this gateway have one.
+      whoever brings a token that it takes. The guests of this gateway have one. Replicating needs no such flag,
+      since Temper lets only those do it who may deploy the automaton that is replicated.
 
       --dev-constructor-token is for development and labs ONLY. Whoever this gateway signed in, any guest too,
       then deploys new automatons as the holder of this token, and not as themselves. Others on this machine can

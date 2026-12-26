@@ -1,0 +1,121 @@
+/// Which records of a type changed since somebody last looked.
+///
+/// Every type of record counts its changes from 1. `__sets` has how far the count is, and `__changes` the number of
+/// each record's last change. A transaction takes its numbers as the last thing it does, and nobody else can take one
+/// of that type until it has committed. So the numbers are committed in their order: whoever has read up to one
+/// never finds a lower one later, however many servers there are.
+namespace temper_sqldb
+
+/// The records of one type that changed after a position, each once and as it is now, in the order of their last
+/// changes. `after` is the last one's position, or the position asked about if there are none. `seen` is how far the
+/// search went, which the reader is not to know: it may count changes that are not for them.
+@derive(Eq, Show)
+pub struct Changes { pub rows: Vec<RecordView>, pub after: u64, pub seen: u64 }
+
+/// Give each of these records, as type and id, the next number of its type. All transactions go through the types in
+/// one order, so two of them never wait for each other.
+priv fn number_changes<E>(here: Here, moved: Vec<(str, str)>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    let types: Vec<str> = []
+    for (record, _) in moved { if !types.contains(record) { types.push(record.clone()) } }
+    types.sort_by_key { t => t.clone() }
+    for record in types {
+        let ids: Vec<str> = []
+        for (of, id) in moved { if of == record && !ids.contains(id) { ids.push(id.clone()) } }
+        let count = here.insert("__sets", "record position", [.Text(record.clone()), .Int(ids.len().to_i64())])
+        count.push(" ON CONFLICT (\"record\") DO UPDATE SET \"position\" = \"__sets\".\"position\" + excluded.\"position\"")
+        let _ = ask(count.done())?
+        let at = set_position(ask(here.position_of(record))?)? - ids.len()
+        for id in ids {
+            at += 1
+            let w = here.insert("__changes", "record record_id position", [.Text(record.clone()), .Text(id.clone()), .Int(at.to_i64())])
+            w.push(" ON CONFLICT (\"record\", \"record_id\") DO UPDATE SET \"position\" = excluded.\"position\"")
+            let _ = ask(w.done())?
+        }
+    }
+}
+
+fn Here.position_of(here: Here, record: str) -> SqlQuery {
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT \"position\" FROM ${here.table("__sets")} WHERE \"record\" = ")
+    w.bind(.Text(record.clone()))
+    w.done()
+}
+
+priv fn set_position(rows: Vec<Vec<SqlParam>>) -> u64 fails { StoreError } { if rows.is_empty() { 0 } else { cell_int(rows[0], 0)?.to_u64() } }
+
+/// Number the records of a database that was made before changes were counted, by when they last changed. If some were
+/// counted before, the count goes on from there.
+priv fn number_all<E>(here: Here, rec: temper_ir.RecordIr, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    let at = set_position(ask(here.position_of(rec.name))?)?
+    // A record type's name is an identifier, so it needs no quoting as a text.
+    let (changes, records) = (here.table("__changes"), here.table(rec.name))
+    let _ = ask(bare("DELETE FROM $changes WHERE \"record\" = '${rec.name}'"))?
+    let _ = ask(bare("INSERT INTO $changes (\"record\", \"record_id\", \"position\") SELECT '${rec.name}', \"id\", $at + ROW_NUMBER() OVER (ORDER BY \"updated\", \"id\") FROM $records"))?
+    let _ = ask(bare("DELETE FROM ${here.table("__sets")} WHERE \"record\" = '${rec.name}'"))?
+    let _ = ask(bare("INSERT INTO ${here.table("__sets")} (\"record\", \"position\") SELECT '${rec.name}', $at + COUNT(*) FROM $records"))?
+}
+
+/// Up to `top` records that changed after `after`, or without it the last `top` that changed at all. What changed up to
+/// `seen` was looked at before and is not for these readers.
+priv fn run_changes<E>(here: Here, record: str, after: Option<u64>, seen: u64, top: u64, readers: Vec<temper_ir.Ctx>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Changes fails { StoreError, E } {
+    here.check_version(ask(here.version())?)?
+    let rec = here.record(record)?
+    if !readers.all({ ctx => may_read_some(here.app, rec, ctx) }) { fail no_reading() }
+    let found = Changes { rows: [], after: after ?? 0, seen: set_position(ask(here.position_of(record))?)? }
+    let .Some(sight) = sight_of(here.app, rec, readers) else { return found }
+    let visible = sight.visible()
+    if visible is .No { return found }
+    let newest = after.is_none()
+    let at = if newest { found.seen + 1 } else { std.num.max(found.after, seen) }
+    // Nothing is left to look at: the usual case for a reader who waits.
+    if !newest && at >= found.seen { return found }
+    loop {
+        let numbered = ask(here.numbered(record, at, newest))?
+        if numbered.is_empty() { break }
+        let there = Map.new<str, Stored>()
+        for cells in ask(here.these(rec, visible, [cell_text(n, 0)? for n in numbered]))? {
+            let s = read_stored(rec, cells)?
+            there.insert(s.id.clone(), s)
+        }
+        for n in numbered {
+            at = cell_int(n, 1)?.to_u64()
+            let .Some(s) = there.get_view(cell_text(n, 0)?) else { continue }
+            let allowed = readable_by(here.app, rec, s.id, s.row, readers)
+            if allowed.is_empty() { continue }
+            found.after = std.num.max(found.after, at)
+            found.rows.push(view_of(rec, s, allowed))
+            if found.rows.len() == top { break }
+        }
+        if found.rows.len() == top || numbered.len() < SCAN_ROWS { break }
+    }
+    if newest { found.rows.reverse() }
+    found
+}
+
+/// The next records after position `at`, or with `newest` the ones before it, each with its position.
+fn Here.numbered(here: Here, record: str, at: u64, newest: bool) -> SqlQuery {
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT \"record_id\", \"position\" FROM ${here.table("__changes")} WHERE \"record\" = ")
+    w.bind(.Text(record.clone()))
+    w.push(" AND \"position\" ${if newest { "<" } else { ">" }} ")
+    w.bind(.Int(at.to_i64()))
+    w.push(" ORDER BY \"position\" ${if newest { "DESC" } else { "ASC" }} LIMIT ")
+    w.bind(limit(SCAN_ROWS))
+    w.done()
+}
+
+/// Those of the records `ids` that pass `visible`.
+fn Here.these(here: Here, rec: temper_ir.RecordIr, visible: temper_policy.RowTest, ids: Vec<str>) -> SqlQuery {
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT ${column_list(stored_columns(rec), here.dialect)} FROM ${here.table(rec.name)} WHERE \"id\" IN (")
+    for i in 0..ids.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(.Text(ids[i].clone()))
+    }
+    w.push(")")
+    if !(visible is .Yes) {
+        w.push(" AND ")
+        write_filter(mut w, filter_from(rec, visible))
+    }
+    w.done()
+}

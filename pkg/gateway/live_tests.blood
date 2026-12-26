@@ -51,3 +51,16 @@ test "the operator's token has to be asked for by a name that says what it is fo
     assert !accepts(" --dynamic --dev-constructor-token t") && !accepts(" --app desk=desk --dev-constructor-token t")
     assert HELP.contains("--dev-constructor-token is for development and labs ONLY")
 }
+
+priv fn of_path(path: str) -> bool { is_kept(path.split("/")) }
+
+test "what an automaton is given while it runs goes on to Temper, and no path beside it does" {
+    for path in ["grants", "grants/take", "vault", "vault/shop_key", "webhooks", "webhooks/w1", "policies/temporal", "policies/temporal/r1", "versions", "rewind", "replicate"] { assert of_path(path) }
+    for path in ["", "evolve", "Grants", "grants/give", "grants/take/x", "vault/a/b", "policies", "policies/other", "policies/temporal/a/b", "versions/1", "webhooks/a/b"] { assert !of_path(path) }
+}
+
+test "a writer's version of a key goes on with the request, and headers that say who is calling do not" {
+    let sent = "DELETE /api/automatons/desk/vault/k HTTP/1.1\r\nauthorization: Bearer t\r\nx-temper-vault-version: 3\r\nX-Caller-Role: owner\r\n\r\n"
+    let bytes = std.bytes.of_str(sent)
+    assert parse_request(bytes) is .Whole { request, .. } && passed_on(request) == [("Authorization", "Bearer t"), ("X-Temper-Vault-Version", "3")]
+}

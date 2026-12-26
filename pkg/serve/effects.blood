@@ -52,7 +52,10 @@ priv fn call_hold_ms(app: temper_ir.AppIr) -> u64 {
 pub struct Edges {
     /// An address to use in place of the one a door declares, by the door's name.
     pub overrides: Map<str, Origin>,
+    /// The keys this node was started with.
     pub vault: Map<str, str>,
+    /// What seals the keys that an automaton is given while it runs. Without one the node makes one up.
+    pub master_key: Vec<u8> = [],
     /// Where this node keeps its modules, if it runs any from files.
     pub wasm_dir: str = "",
     /// What builds the modules that come as source.
@@ -135,11 +138,11 @@ pub struct ModuleRun { pub app: str, pub effect: temper_sqldb.Effect, pub decl: 
 @derive(Eq, Show)
 pub struct CannotCall { pub why: str }
 
-/// The request that an effect makes through its door.
-pub fn outbound(app: temper_ir.AppIr, edges: Edges, effect: temper_sqldb.Effect) -> Outbound fails { CannotCall } {
+/// The request that an effect makes through its door. `overrides` is of `Edges`, and `vault` has the automaton's keys.
+pub fn outbound(app: temper_ir.AppIr, overrides: Map<str, Origin>, vault: Map<str, str>, effect: temper_sqldb.Effect) -> Outbound fails { CannotCall } {
     let name = effect.target
     let .Some(door) = find_door(app, name) else { fail CannotCall { why: "the automaton has no door `$name`" } }
-    let origin = if edges.overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
+    let origin = if overrides.get_view(name) is .Some(other) { other.to_owned() } else { door.origin.clone() }
     let ask = read_ask(effect.inputs)?
     let prefix = without_slash(door.path_prefix)
     let path = "$prefix${ask.path}"
@@ -157,7 +160,7 @@ pub fn outbound(app: temper_ir.AppIr, edges: Edges, effect: temper_sqldb.Effect)
         headers.push(temper_modules.Header { name: "Idempotency-Key", value: std.enc.hex_str(hash[0..16]) })
     }
     if !ask.body.is_empty() { headers.push(temper_modules.Header { name: "Content-Type", value: "application/json" }) }
-    let keys = keys_for(edges.vault, door.keys) catch { NoSuchKey { key } => fail CannotCall { why: "the door `$name` needs the key `$key`, which this node does not have" } }
+    let keys = keys_for(vault, door.keys) catch { NoSuchKey { key } => fail CannotCall { why: "the door `$name` needs the key `$key`, which this node does not have" } }
     let signer: Option<Signer> = .None
     if door.middleware is .Some(by) {
         let .Some(decl) = find_module(app, by) else { fail CannotCall { why: "the automaton has no module `$by`" } }
