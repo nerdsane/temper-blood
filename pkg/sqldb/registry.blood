@@ -117,7 +117,10 @@ priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, ask: |SqlQu
         if i > 0 { w.push(", ") }
         w.bind(values[i].clone())
     }
-    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\", \"admitted_json\" = excluded.\"admitted_json\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
+    // Nobody can lock a name that isn't there yet. If two store it at once, the second fails here, is done over, and
+    // finds the first one's.
+    w.push(")")
+    if !there.is_empty() { w.push(" ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\", \"admitted_json\" = excluded.\"admitted_json\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}") }
     let _ = ask(w.done())?
     if dialect is .Postgres { let _ = ask(announce(EVOLVED, "${a.name}:${a.version}:${if there.is_empty() { 0 } else { there[0].surface_version }}"))? }
     true
