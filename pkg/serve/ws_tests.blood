@@ -1,0 +1,161 @@
+/// The WebSocket of an automaton: who gets one, what it is told and how it ends, and the frames of RFC 6455 by its own
+/// examples and by what a client may not send.
+namespace temper_serve
+
+/// A frame as a browser sends one. `first` is its first byte: the last-frame bit and the opcode.
+priv fn masked(first: u8, payload: Vec<u8>) -> Vec<u8> {
+    let mask: Vec<u8> = [0x37, 0xfa, 0x21, 0x3d]
+    let out = std.bytes.Bytes.new()
+    write_frame(mut out, 0, payload)
+    let all = std.bytes.Bytes.into_vec(move out)
+    let head = all.len() - payload.len()
+    all[0] = first
+    all[1] |= 0x80
+    let frame = all.slice(0, head)
+    for b in mask { frame.push(b) }
+    for i in 0..payload.len() { frame.push(payload[i] ^ mask[i % 4]) }
+    frame
+}
+
+priv fn text_frame(first: u8, text: str) -> Vec<u8> { masked(first, bytes(text)) }
+
+/// All there is to hear in these bytes, up to where more have to come or nothing more counts.
+priv fn frames_heard(chunks: Vec<Vec<u8>>) -> Vec<FrameHeard> {
+    let r = FrameReader.new()
+    let sent = std.bytes.Bytes.new()
+    let all: Vec<FrameHeard> = []
+    for chunk in chunks {
+        sent.push_bytes(chunk.view_of())
+        loop {
+            let one = FrameReader.next(mut r, mut sent)
+            if one is .Nothing { break }
+            let is_last = one is .Close { .. } | .Broken { .. }
+            all.push(one)
+            if is_last { return all }
+        }
+    }
+    all
+}
+
+test "a message is heard whole, in pieces or a byte at a time" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert frames_heard([[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]]) == [.Text { text: "Hello" }]
+    for n in [0u64, 1, 125, 126, MESSAGE_MAX] { assert frames_heard([text_frame(0x81, "x".repeat(n))]) == [.Text { text: "x".repeat(n) }] }
+    assert frames_heard([[b] for b in text_frame(0x81, "slow")]) == [.Text { text: "slow" }]
+    let chunks: Vec<Vec<u8>> = [text_frame(0x01, "He"), text_frame(0x89, "mid"), text_frame(0x80, "llo"), masked(0x8a, []), masked(0x88, [0x03, 0xe8])]
+    assert frames_heard(chunks) == [.Ping { data: bytes("mid") }, .Text { text: "Hello" }, .Pong, .Close { code: .Some(1000) }]
+}
+
+test "what the protocol does not allow has a code to close with" {
+    let cases: Vec<(Vec<Vec<u8>>, u16)> = [
+        // Not masked, a bit of an extension, an opcode that means nothing, a piece of no message, one message in another.
+        ([[0x81, 0x02, 'o', 'k']], BAD_PROTOCOL),
+        ([text_frame(0xc1, "ok")], BAD_PROTOCOL),
+        ([text_frame(0x83, "ok")], BAD_PROTOCOL),
+        ([text_frame(0x80, "ok")], BAD_PROTOCOL),
+        ([text_frame(0x01, "a"), text_frame(0x81, "b")], BAD_PROTOCOL),
+        // A ping in pieces, one that is too long, and closes that say nothing right.
+        ([text_frame(0x09, "a")], BAD_PROTOCOL),
+        ([text_frame(0x89, "x".repeat(126))], BAD_PROTOCOL),
+        ([masked(0x88, [0x03])], BAD_PROTOCOL),
+        ([masked(0x88, [0x03, 0xed])], BAD_PROTOCOL),
+        ([masked(0x82, [1, 2])], NOT_TEXT),
+        ([masked(0x81, [0xff, 0xfe])], BAD_TEXT),
+        // Too long in all, though no piece is, and by its length alone.
+        ([text_frame(0x01, "x".repeat(MESSAGE_MAX)), text_frame(0x80, "x")], TOO_BIG),
+        ([[0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]], TOO_BIG),
+    ]
+    for (chunks, code) in cases { assert frames_heard(chunks) == [.Broken { code }] }
+}
+
+/// The `Authorization` header that a request is read with.
+priv fn read_bearer(line: str, headers: str) -> str {
+    let .Whole { request, .. } = parse_request(bytes(sent(line, headers, ""))) else { return "not a request" }
+    request.header("Authorization") ?? "none"
+}
+
+test "the query's token counts on a socket's path alone, and after a header" {
+    assert read_bearer("GET /apps/w/ws?x=1&token=a%2Eb", "") == "Bearer a.b"
+    assert read_bearer("GET /tenants/t/automatons/w/ws?token=a", "") == "Bearer a"
+    assert read_bearer("GET /apps/w/ws?token=a", "Authorization: Bearer b") == "Bearer b"
+    for line in ["GET /apps/w/ws", "GET /apps/w/stream?token=a", "GET /apps/w/Probe/ws?token=a", "POST /apps/w/Probe/p/ws?token=a", "GET /ws?token=a"] { assert read_bearer(line, "") == "none" }
+}
+
+// ---- On a real connection
+
+priv const UPGRADE: str = "Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+
+/// The headers of an upgrade by whoever `claims` says, signed with `secret`.
+priv fn upgrade_by(claims: str, secret: str) -> str { "$UPGRADE\r\nAuthorization: Bearer ${token(HS256, "{\"exp\":4000000000,$claims}", secret)}" }
+
+/// Send a request to the socket's path of `inbox`, and give back the connection and what came of it.
+priv fn knock_for(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, client: std.os.Fd, headers: str, want: str) -> str needs { Outside } fails { std.sys.IoError } {
+    send_text(client, sent("GET /apps/inbox/ws", headers, ""))?
+    hear_text(mut s, jobs, done, client, want)?
+}
+
+/// `hear` for answers with frames in them, whose first bytes are no UTF-8: each of those is read as a dot.
+priv fn hear_text(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Channel<Finished>, client: std.os.Fd, want: str) -> str needs { Outside } fails { std.sys.IoError } {
+    let got: str = ""
+    let until = elapsed_ms() + 10_000
+    while elapsed_ms() < until && !got.contains(want) {
+        s.turn(jobs, done, 1)?
+        let more = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(client, mut more, 65_536) catch { e => { if would_block(e) { continue } else { fail e } } }
+        if n == 0 { break }
+        let plain: Vec<u8> = [if b < 0x80 { b } else { '.' } for b in more.view_of()]
+        got.push(std.Vec.to_str(plain) ?? "")
+    }
+    got
+}
+
+test "a socket is for those who may read, hears of moves and versions, and is let go of when it ends" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-ws")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", .Files { dir: dir.join("sql")? }, Edges.none())?
+        let server = Server.open_bound(move engine, std.sys.Ipv4Addr.LOCALHOST, 0, Gate { jwt_secret: .Some("k") })?
+        defer Server.close(move server)
+        // Nobody takes these jobs, and these sockets ask for none.
+        let jobs = std.sync.Channel.unbounded<Order>()
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.unbounded<Finished>()
+        defer std.sync.Channel.release(move done)
+        assert server.engine.admit(INBOX).status == 200
+        let staff = "\"sub\":\"kim\",\"groups\":[\"staff\"]"
+
+        // One connection asks for all of these, so none of them was upgraded.
+        let client = client_of(server)?
+        defer std.sys.Net.close_quiet(move client)
+        let refused: Vec<(str, u16)> = [(UPGRADE, 401), (upgrade_by(staff, "other"), 401), (upgrade_by("\"agent\":\"\"", "k"), 403), (upgrade_by(staff, "k").replace("Upgrade: WebSocket", "X: y"), 426), (upgrade_by(staff, "k").replace("dGhlIHNhbXBsZSBub25jZQ==", "c2hvcnQ="), 400)]
+        for (headers, status) in refused {
+            assert has(knock_for(mut server, jobs, done, client, headers, "}\n")?, ["HTTP/1.1 $status "])
+        }
+        let opened = knock_for(mut server, jobs, done, client, upgrade_by(staff, "k"), "}")?
+        assert has(opened, ["HTTP/1.1 101 Switching Protocols\r\n", "\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "{\"type\":\"HELLO\",\"app\":\"inbox\",\"version\":1,"])
+
+        // Someone who reads three fields of a parcel is told those.
+        let other = client_of(server)?
+        defer std.sys.Net.close_quiet(move other)
+        assert has(knock_for(mut server, jobs, done, other, upgrade_by("\"sub\":\"lee\"", "k"), "\"HELLO\"")?, ["101"])
+        assert server.engine.ask(parcel("p"), .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}" }).status == 200
+        let whole = hear_text(mut server, jobs, done, client, "}}")?
+        assert has(whole, ["{\"type\":\"RECORD\",\"app\":\"inbox\",\"record\":\"Parcel\",\"id\":\"p\",\"move\":\"file\",\"status\":\"Waiting\",\"seq\":1,", "\"secret\":\"s\""])
+        let part = hear_text(mut server, jobs, done, other, "}}")?
+        assert has(part, ["\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1}"]) && !part.contains("secret")
+
+        // A version that lets only staff read parcels: they hear of it, and lee's socket is closed.
+        let v2 = edited(INBOX, "who: CallerPerson, what: ReadsOf", "who: HasRole(\"owner\"), what: ReadsOf")
+        assert server.engine.evolve("inbox", 1, v2, Caller { person: .Some("rita"), roles: ["owner"] }).status == 200
+        assert has(hear_text(mut server, jobs, done, client, "\"EVOLVED\"")?, ["{\"type\":\"EVOLVED\""])
+        assert has(hear_text(mut server, jobs, done, other, "Not allowed any more")?, ["Not allowed any more"])
+
+        // What it says is answered, and once it says goodbye nothing of it is left.
+        let _ = std.sys.Net.send_from(client, std.bytes.Bytes.from_vec(text_frame(0x81, "{\"type\":\"PING\"}")), 0)?
+        assert has(hear_text(mut server, jobs, done, client, "\"PONG\"")?, ["\"PONG\""])
+        let _ = std.sys.Net.send_from(client, std.bytes.Bytes.from_vec(masked(0x88, [])), 0)?
+        let until = elapsed_ms() + LINGER_MS + 1_000
+        while !server.conns.is_empty_linear() && elapsed_ms() < until { server.turn(jobs, done, 5)? }
+        assert server.conns.is_empty_linear()
+    }
+}
