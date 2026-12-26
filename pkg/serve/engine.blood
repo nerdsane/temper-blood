@@ -177,6 +177,13 @@ fn Engine.place_of(e: Engine, name: str) -> Option<u64> { e.loaded.find_index { 
 /// The digest of the bundle that this node runs `app` from, or "" if it runs none.
 fn Engine.bundle_of(e: Engine, app: str) -> str { if e.place_of(app) is .Some(i) { e.loaded[i].digest.clone() } else { "" } }
 
+/// The answer to a request whose path says that `app` is `tenant`'s, if it isn't: the same as if it were not
+/// here at all.
+pub fn Engine.not_of(mut e: Engine, tenant: str, app: str) -> Option<Answer> needs { Outside } {
+    let row = e.stores.standing(app) catch { why => return .Some(e.answer_for(app, why)) }
+    if belongs(row, tenant) { .None } else { .Some(no_automaton(app)) }
+}
+
 priv fn belongs(row: Option<temper_sqldb.Automaton>, tenant: str) -> bool { row is .Some(a) && a.tenant == tenant }
 
 /// Run this version from now on. `row` is what the registry has of it.

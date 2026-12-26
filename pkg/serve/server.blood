@@ -880,7 +880,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
                 return
             },
         },
-        .Socket { app, caller, key, has_token } => match s.open_socket(i, app, caller, key, has_token, keep_alive, until_ms) { .Some(answer) => answer, .None => return },
+        .Socket { app, caller, key, has_token } => match s.open_socket(i, app, caller, key, SocketOpen { has_token, keep_alive }, until_ms) { .Some(answer) => answer, .None => return },
         .Knock { knock } => match s.engine.hear(knock) {
             .Ok(check) => {
                 s.last_id += 1

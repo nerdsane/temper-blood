@@ -107,7 +107,8 @@ function ask(url, { method = "POST", by = NED, body = "" } = {}) {
   const sent = typeof body === "string" ? body : JSON.stringify(body);
   return new Promise((done, fail) => {
     const began = performance.now();
-    const req = http.request(url, { method, agent, headers: { Authorization: `Bearer ${by}`, "Content-Length": Buffer.byteLength(sent) } }, (res) => {
+    const headers = { Authorization: `Bearer ${by}`, "Content-Length": Buffer.byteLength(sent), ...(method === "POST" ? { "Idempotency-Key": crypto.randomUUID() } : {}) };
+    const req = http.request(url, { method, agent, headers }, (res) => {
       let text = "";
       res.on("data", (d) => { text += d; });
       res.on("end", () => {

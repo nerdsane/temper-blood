@@ -96,18 +96,21 @@ priv struct Socket {
     linger_ms: Option<u64> = .None,
 }
 
+@derive(Copy, Eq, Show)
+struct SocketOpen { has_token: bool, keep_alive: bool }
+
 /// Open a socket on connection `i`, or give the answer that says why not. Nothing is upgraded before the caller is known
 /// and may read.
-fn Server.open_socket(mut s: Server, i: u64, app: str, caller: Caller, key: Option<str>, has_token: bool, keep_alive: bool, until_ms: Option<u64>) -> Option<Answer> needs { Outside } {
+fn Server.open_socket(mut s: Server, i: u64, app: str, caller: Caller, key: Option<str>, open: SocketOpen, until_ms: Option<u64>) -> Option<Answer> needs { Outside } {
     // A read without a token is nobody's, and may be allowed. A socket that stays open is never given to nobody where
     // callers can say who they are.
-    let knows_callers = s.gate.jwt_secret.is_some() || s.gate.es256_key.is_some()
-    if knows_callers && !has_token { return .Some(Answer.refuse(401, "this needs an Authorization Bearer token, or a token in the query")) }
+    let knows_callers = s.gate.jwt_secret.is_some() || s.gate.es256_key.is_some() || s.gate.platform.is_some()
+    if knows_callers && !open.has_token { return .Some(Answer.refuse(401, "this needs an Authorization Bearer token, or a token in the query")) }
     if s.engine.watch(app, caller) is .Some(answer) { return .Some(answer) }
     let .Some(k) = key else {
         let body = std.bytes.of_str("${Answer.refuse(426, "this path takes a WebSocket, version 13").body}\n")
-        write_bytes(mut s.conns[i].sending, 426, "Content-Type: application/json\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n", body.view_of(), keep_alive)
-        if !keep_alive { s.conns[i].last = true }
+        write_bytes(mut s.conns[i].sending, 426, "Content-Type: application/json\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n", body.view_of(), open.keep_alive)
+        if !open.keep_alive { s.conns[i].last = true }
         return .None
     }
     let at = match s.engine.stands(app) { .Ok(at) => at.clone(), .Err(answer) => return .Some(answer.clone()) }
