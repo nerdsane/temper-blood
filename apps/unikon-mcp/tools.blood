@@ -29,7 +29,7 @@ priv const JUDGED_MAX: u64 = 64
 priv const ROWS_NS: u64 = 45_000_000_000
 
 /// The names of the tools.
-pub fn is_tool(name: str) -> bool { name is "whoami" | "find_app" | "inspect_app" | "use_app" | "construct_app" | "evolve_app" | "set_app_interface" }
+pub fn is_tool(name: str) -> bool { name is "whoami" | "find_app" | "inspect_app" | "use_app" | "construct_app" | "evolve_app" | "set_app_interface" | "construction_manual" | "app_history" | "replicate_app" | "delete_app" | "set_app_hook" }
 
 /// Do what a call asks. The answer is a JSON object.
 pub fn run_tool(t: Temper, links: Links, ask: Ask) -> str needs { Reach, std.tasks.Tasks } fails { Stop } {
@@ -44,6 +44,11 @@ pub fn run_tool(t: Temper, links: Links, ask: Ask) -> str needs { Reach, std.tas
         "construct_app" => { takes(args, ["temper", "why"])?; construct_app(t, links, ask.token, args)? },
         "evolve_app" => { takes(args, ["app", "base", "temper", "restore", "why"])?; evolve_app(t, links, ask.token, args)? },
         "set_app_interface" => { takes(args, ["app", "files", "why"])?; set_app_interface(t, links, ask.token, args)? },
+        "construction_manual" => { takes(args, ["topic"])?; construction_manual(t, ask.token, args)? },
+        "app_history" => { takes(args, ["app", "record", "thing", "versions", "limit", "cursor"])?; app_history(t, ask.token, args)? },
+        "replicate_app" => { takes(args, ["from", "name", "why"])?; replicate_app(t, links, ask.token, args)? },
+        "delete_app" => { takes(args, ["app", "name", "said"])?; delete_app(t, ask.token, args)? },
+        "set_app_hook" => { takes(args, ["app", "hook", "secret", "why"])?; set_app_hook(t, ask.token, args)? },
         other => fail bad_input("There is no tool $other.", "tools/list names the tools."),
     }
 }
@@ -79,10 +84,18 @@ priv fn number(args: std.json.DocNode, name: str) -> Option<u64> fails { Stop } 
     n
 }
 
+/// Whether an argument says yes, also as a text.
+priv fn is_true(args: std.json.DocNode, name: str) -> bool { if args.get(name) is .Some(v) { v.as_bool() == .Some(true) || v.as_str() == .Some("true") } else { false } }
+
 /// The app a call is about. It goes in paths as it is, so nothing but a name may pass.
 priv fn app_named(args: std.json.DocNode) -> str fails { Stop } {
-    let .Some(app) = said(args, "app")? else { fail bad_input("This call names no app.", "Send app: its name as find_app gives it.") }
-    if !is_name(app) { fail bad_input("That can't be an app's name.", "Send app: its name as find_app gives it.") }
+    app_in(args, "app")?
+}
+
+priv fn app_in(args: std.json.DocNode, argument: str) -> str fails { Stop } {
+    let how = "Send $argument: its name as find_app gives it."
+    let .Some(app) = said(args, argument)? else { fail bad_input("This call names no app.", how) }
+    if !is_name(app) { fail bad_input("That can't be an app's name.", how) }
     app
 }
 
@@ -252,15 +265,7 @@ priv fn inspect_part(t: Temper, token: str, app: str, part: str) -> str needs { 
         ]),
         "temper" => {
             let doc = doc_of(t.ask(Call { path: "/automatons/$app/versions", token: token.clone() })?.body)?
-            let versions: Vec<str> = []
-            let source: str = "null"
-            if doc.root().get("versions") is .Some(all) {
-                let each = all.elems()
-                while each.next(all) is .Some(one) {
-                    source = member_of(one, "source")
-                    versions.push(object([(name.clone(), value.clone()) for (name, value) in members_of(one) if name != "source"]))
-                }
-            }
+            let (versions, source) = versions_in(doc.root())
             object([
                 ("base", member_of(doc.root(), "current_version")), ("spec", source), ("versions", array(versions)),
                 ("next", quoted("Change the spec and send it to evolve_app with this base. restore with a version's number brings that version back.")),
@@ -270,17 +275,31 @@ priv fn inspect_part(t: Temper, token: str, app: str, part: str) -> str needs { 
             let page = t.ask(Call { path: "/automatons/$app/surface", token: token.clone() })?
             object([("interface", if is_name(page.surface_version) { page.surface_version } else { "null" }), ("page", quoted(page.body)), ("next", quoted("Send a changed page whole with set_app_interface."))])
         },
-        "activity" => activity(t, token, app)?,
+        "activity" => object([("activity", array(changes_in(t, token, shape_of(t, token, app)?)?)), ("next", quoted("Read a record with its thing and id."))]),
         _ => fail bad_input("There is no part $part here.", "The parts are sheet, temper, surface and activity."),
     }
+}
+
+/// Every version of an app without its source, and the source of the last.
+priv fn versions_in(root: std.json.DocNode) -> (Vec<str>, str) {
+    let versions: Vec<str> = []
+    let source: str = "null"
+    if root.get("versions") is .Some(all) {
+        let each = all.elems()
+        while each.next(all) is .Some(one) {
+            source = member_of(one, "source")
+            versions.push(object([(name.clone(), value.clone()) for (name, value) in members_of(one) if name != "source"]))
+        }
+    }
+    (versions, source)
 }
 
 /// A change as the activity tells it, with when it was made to sort by.
 priv struct Recent { at: u64, thing: str, id: str, place: str }
 
-/// The ten records that changed last, and the last move of each.
-priv fn activity(t: Temper, token: str, app: str) -> str needs { Reach, std.tasks.Tasks } fails { Stop } {
-    let shape = shape_of(t, token, app)?
+/// The ten records of these things that changed last, and the last move of each.
+priv fn changes_in(t: Temper, token: str, shape: Shape) -> Vec<str> needs { Reach, std.tasks.Tasks } fails { Stop } {
+    let app = shape.app.clone()
     let changes = t.ask_all([Call { path: "/automatons/$app/tdata/$$events?set=${thing.name}&$$top=10", token: token.clone() } for thing in shape.things])
     let all: Vec<Recent> = []
     for i in 0..shape.things.len() {
@@ -304,7 +323,7 @@ priv fn activity(t: Temper, token: str, app: str) -> str needs { Reach, std.task
         if logs[i] is .Ok(reply) && (try std.json.Doc.parse(reply.body)) is .Ok(doc) && doc.root().get("moves") is .Some(moves) && moves.at(0) is .Some(last) { step = member_of(last, "action") }
         told.push(object([("thing", quoted(r.thing)), ("id", quoted(r.id)), ("place", r.place.clone()), ("move", step), ("at", "${r.at}")]))
     }
-    object([("activity", array(told)), ("next", quoted("Read a record with its thing and id."))])
+    told
 }
 
 /// One record whole, its last moves, and which moves it can make now.
@@ -378,7 +397,7 @@ priv fn record_told(thing: Thing, row: std.json.DocNode, whole: bool) -> str {
 
 /// A page of a thing's records.
 priv fn read_records(t: Temper, token: str, app: str, thing: Thing, args: std.json.DocNode) -> str needs { Reach } fails { Stop } {
-    let full = if args.get("full") is .Some(v) { v.as_bool() == .Some(true) || v.as_str() == .Some("true") } else { false }
+    let full = is_true(args, "full")
     let limit = number(args, "limit")? ?? RECORDS_USUAL
     if limit == 0 || limit > RECORDS_MAX { fail bad_input("`limit` should be from 1 to $RECORDS_MAX.", "Send a smaller one, and cursor for the records after.") }
     let tests: Vec<str> = []
@@ -490,9 +509,7 @@ priv fn use_app(t: Temper, ask: Ask, args: std.json.DocNode) -> str needs { Reac
         said_move
     }
     let makes = makers.contains(step)
-    let once: str = if ask.once is .Some(key) { key.clone() } else {
-        std.enc.hex_str((std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail stop("unavailable", "This server has no random numbers.", "Try again in a moment.") }).view_of())
-    }
+    let once: str = if ask.once is .Some(key) { key.clone() } else { random_hex(16)? }
     let started = std.sys.Clock.now()
     let many = args.get("many").filter { v => !v.is_null() }
     let .Some(listed) = many else {
@@ -642,4 +659,171 @@ priv fn set_app_interface(t: Temper, links: Links, token: str, args: std.json.Do
     if links.app_at(app) is .Some(url) { members.push(("url", quoted(url))) }
     members.push(("next", quoted("The page is in use, and whoever has the app open sees it at once. Give the person the link.")))
     object(members)
+}
+
+// ---- construction_manual
+
+/// The manual, or one further topic of it. The text is the same for everyone, and still only for whoever Temper lets
+/// in, so that a client with an old token learns it here and not at its first change.
+priv fn construction_manual(t: Temper, token: str, args: std.json.DocNode) -> str needs { Reach } fails { Stop } {
+    let _ = t.ask(Call { path: "/status", token: token.clone() })?
+    let all = skills()
+    let .Some(topic) = said(args, "topic")? else {
+        return object([
+            ("manual", quoted(GUIDE_APP)),
+            ("topics", array([object([("topic", quoted(s.topic)), ("about", quoted(s.about))]) for s in all])),
+            ("next", quoted("Write down the app's things, places and rules, then send construct_app. Read a topic only if this app needs it.")),
+        ])
+    }
+    let .Some(s) = all.find({ s => s.topic == topic }) else { fail bad_input("The manual has no topic $topic.", "Its topics are ${std.text.join([s.topic.clone() for s in all], ", ")}.") }
+    object([("topic", quoted(topic)), ("manual", quoted(s.text)), ("next", quoted("Use what fits this app, then send construct_app or evolve_app."))])
+}
+
+// ---- app_history
+
+priv fn app_history(t: Temper, token: str, args: std.json.DocNode) -> str needs { Reach, std.tasks.Tasks } fails { Stop } {
+    let app = app_named(args)?
+    let record = said(args, "record")?
+    let name = said(args, "thing")?
+    if is_true(args, "versions") {
+        if record.is_some() || name.is_some() { fail bad_input("`versions` is about the whole app.", "Leave record and thing out.") }
+        let doc = doc_of(t.ask(Call { path: "/automatons/$app/versions", token: token.clone() })?.body)?
+        return object([
+            ("app", quoted(app)), ("version", member_of(doc.root(), "current_version")), ("versions", array(versions_in(doc.root()).0)),
+            ("next", quoted("evolve_app with restore and a version's number brings that version back. inspect_app part temper gives the source.")),
+        ])
+    }
+    let shape = shape_of(t, token, app)?
+    if name is .Some(one) { shape.things = [thing_in(shape, one)?] }
+    if record is .Some(id) { return moves_of(t, token, shape, id, args)? }
+    object([
+        ("app", quoted(app)), ("version", shape.version.clone()), ("activity", array(changes_in(t, token, shape)?)),
+        ("next", quoted("Send record with an id for every move of that record, or versions for the app's versions.")),
+    ])
+}
+
+/// The moves of the one record that has this id, a page at a time and the newest first.
+priv fn moves_of(t: Temper, token: str, shape: Shape, id: str, args: std.json.DocNode) -> str needs { Reach, std.tasks.Tasks } fails { Stop } {
+    let limit = number(args, "limit")? ?? RECORDS_USUAL
+    if limit == 0 || limit > RECORDS_MAX { fail bad_input("`limit` should be from 1 to $RECORDS_MAX.", "Send a smaller one, and cursor for the moves before.") }
+    let before = number(args, "cursor")?
+    // Nobody has to say which thing it is, unless two of them have a record with this id.
+    let answers = t.ask_all([Call { path: "/automatons/${shape.app}/${thing.name}/${escaped(id)}/events", token: token.clone() } for thing in shape.things])
+    let found = [i for i in 0..answers.len() if answers[i] is .Ok(_)]
+    if found.len() > 1 { fail bad_input("${std.text.join([shape.things[i].name.clone() for i in found], " and ")} each have a record $id.", "Send thing with the one you mean.") }
+    // With none found, a refusal says more than that a thing has no such record.
+    let which = if found.is_empty() { [i for i in 0..answers.len()].find({ i => !is_missing(answers[i]) }) ?? 0 } else { found[0] }
+    let doc = doc_of(got(answers, which)?.body)?
+    let all: Vec<str> = []
+    let last: u64 = 0
+    let total: u64 = 0
+    if doc.root().get("events") is .Some(events) {
+        total = events.len()
+        let at = total
+        while at > 0 && all.len() < limit {
+            at -= 1
+            let .Some(e) = events.at(at) else { continue }
+            let position = count_in(e, "seq")
+            if before is .Some(end) && position >= end { continue }
+            last = position
+            let step: Vec<(str, str)> = [("position", "$position")]
+            for (told, name) in [("move", "move"), ("from", "from_status"), ("to", "to_status"), ("by", "principal"), ("cause", "cause"), ("at", "now_ms")] { step.push((told.clone(), member_of(e, name))) }
+            all.push(object(step))
+        }
+        if at == 0 { last = 0 }
+    }
+    object([
+        ("app", quoted(shape.app)), ("thing", quoted(shape.things[which].name)), ("record", quoted(id)),
+        ("moves", array(all)), ("total", "$total"), ("chain_valid", member_of(doc.root(), "chain_valid")),
+        ("cursor", if last > 0 { quoted("$last") } else { "null" }),
+        ("next", quoted(if last > 0 { "Send cursor for the moves before these." } else { "These go back to the move that made the record." })),
+    ])
+}
+
+/// Whether Temper said that there is no such record.
+priv fn is_missing(answer: std.Result<Reply, Stop>) -> bool {
+    let .Err(.Refused { body }) = answer else { return false }
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return false }
+    count_in(doc.root(), "status") == 404
+}
+
+// ---- replicate_app and delete_app
+
+priv fn replicate_app(t: Temper, links: Links, token: str, args: std.json.DocNode) -> str needs { Reach } fails { Stop } {
+    let from = app_in(args, "from")?
+    // Which names are free and well made is Temper's to say.
+    let .Some(name) = said(args, "name")? else { fail bad_input("This call gives the copy no name.", "Send name: small letters, digits and _.") }
+    let reply = t.ask(Call { method: "POST", path: "/automatons/$from/replicate", token: token.clone(), headers: [("Content-Type", "application/json")], body: object([("new_name", quoted(name))]), ms: CHANGE_MS })?
+    deployed(links, reply, "The copy is live with no records and no keys. Add its first records with use_app, and change it with evolve_app.")?
+}
+
+priv fn delete_app(t: Temper, token: str, args: std.json.DocNode) -> str needs { Reach } fails { Stop } {
+    let app = app_named(args)?
+    if said(args, "name")? is .Some(name) && name != app { fail bad_input("`name` is $name and `app` is $app, so nothing was done.", "Ask the person which app they mean.") }
+    let doc = doc_of(t.ask(Call { method: "DELETE", path: "/automatons/$app", token: token.clone(), ms: CHANGE_MS })?.body)?
+    object([
+        ("app", quoted(app)), ("retired", member_of(doc.root(), "retired")), ("version", member_of(doc.root(), "version")),
+        ("next", quoted("The app is retired for good. What it held stays in Temper's database, where whoever runs it can reach it, so don't tell the person that the data is erased.")),
+    ])
+}
+
+// ---- set_app_hook
+
+/// Seal the key that a route checks requests with. Which keys a route reads is in the app's own description.
+priv fn set_app_hook(t: Temper, token: str, args: std.json.DocNode) -> str needs { Reach } fails { Stop } {
+    let app = app_named(args)?
+    let .Some(hook) = said(args, "hook")? else { fail bad_input("This call names no hook.", "Send hook: the name of a door route of the app.") }
+    let doc = doc_of(t.ask(Call { path: "/automatons/$app/openapi.json", token: token.clone() })?.body)?
+    let mine: Vec<str> = []
+    let hooks: Vec<str> = []
+    let others: Vec<(str, str)> = []
+    if doc.root().get("x-temper-vault") is .Some(entries) {
+        let each = entries.elems()
+        while each.next(entries) is .Some(one) {
+            let key = text_in(one, "handle") ?? ""
+            if text_in(one, "route") is .Some(route) {
+                if route == hook { mine.push(key); continue }
+                if !hooks.contains(route) { hooks.push(route.clone()) }
+                others.push((key, route))
+            } else if text_in(one, "destination") is .Some(door) { others.push((key, door)) }
+        }
+    }
+    if mine.is_empty() { fail stop("not_found", "$app has no hook $hook with a key.", if hooks.is_empty() { "None of its door routes has a key. Add one with evolve_app: door key k, and keys: [\"k\"] on the route." } else { "Its hooks are ${std.text.join(hooks, ", ")}." }) }
+    // A key that nothing else reads can change without breaking another door.
+    let key = mine.find({ k => !others.any({ o => o.0 == k }) }) ?? mine[0].clone()
+    let shared = [o.1.clone() for o in others if o.0 == key]
+    let given = said(args, "secret")?
+    let secret = given ?? random_hex(32)?
+    let call = Call { method: "POST", path: "/automatons/$app/vault/$key", token: token.clone(), headers: [("Content-Type", "application/octet-stream"), (VAULT_VERSION, "0")], body: secret.clone(), ms: CHANGE_MS }
+    let replaced = false
+    let reply = t.ask(call) catch { why => {
+        // Temper replaces a key only for someone who says which version of it they replace.
+        let .Some(version) = version_now(why) else { fail why }
+        replaced = true
+        t.ask(Call { method: "POST", path: call.path.clone(), token: token.clone(), headers: [("Content-Type", "application/octet-stream"), (VAULT_VERSION, "$version")], body: secret.clone(), ms: CHANGE_MS })?
+    } }
+    let members: Vec<(str, str)> = [
+        ("app", quoted(app)), ("hook", quoted(hook)), ("path", quoted("/hooks/$app/$hook")), ("key", quoted(key)),
+        ("version", member_of(doc_of(reply.body)?.root(), "version")), ("replaced", "$replaced"),
+    ]
+    if !shared.is_empty() { members.push(("also_read_by", array([quoted(door) for door in shared]))) }
+    if given.is_none() { members.push(("secret", quoted(secret))) }
+    members.push(("next", quoted("${if given.is_none() { "Give the other service this secret now: it is sealed and is not shown again. " } else { "The secret is sealed. " }}The service sends its requests as POST to path, at the address where Temper is reached.")))
+    object(members)
+}
+
+/// The header that says which version of a key is replaced, 0 for none.
+priv const VAULT_VERSION: str = "x-temper-vault-version"
+
+/// The version a key is at, if that is why Temper refused.
+priv fn version_now(why: Stop) -> Option<u64> {
+    let .Refused { body } = why else { return .None }
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return .None }
+    if text_in(doc.root(), "error") != .Some("stale_version") { return .None }
+    doc.root().get("refusal")?.get("current")?.as_u64()
+}
+
+/// `n` random bytes in hex.
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Stop } {
+    std.enc.hex_str((std.sys.Random.bytes(n) catch { std.os.Errno { .. } => fail stop("unavailable", "This server has no random numbers.", "Try again in a moment.") }).view_of())
 }

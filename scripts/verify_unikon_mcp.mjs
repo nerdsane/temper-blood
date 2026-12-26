@@ -12,7 +12,7 @@
 // and said to be. TRANSCRIPT names a file for every request and answer, without the tokens. ROUNDS is how many times each
 // call is timed.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -81,6 +81,9 @@ const ADA = mint({ sub: "ada", roles: ["owner", "admin"] });
 const KIM = mint({ sub: "kim" });
 const NED = mint({ sub: "ned", roles: ["scribe"] });
 const FORGED = mint({ sub: "ada", roles: ["owner", "admin"] }, { key: stranger.privateKey });
+/** Bo is an agent. */
+const BOT = mint({ sub: "bo", agent: "bo", agent_kind: "helper" });
+const HOST = mint({ sub: "hana", roles: ["host"] });
 const EXPIRED = mint({ sub: "ada", roles: ["owner", "admin"] }, { seconds: -60 });
 
 // ---- Asking
@@ -202,6 +205,67 @@ pub fn call(envelope: str) -> str {
 }
 `;
 
+/** An app that another service knocks at, and the module that checks the service's signature. */
+const INBOX = `app inbox {
+    summary: "What another service tells this app."
+    roles: ["owner"]
+    module check { source_hash: "@check.blood", form: Verifying }
+    door key signing_key
+    door route orders { path: "/orders", middleware: "check", keys: ["signing_key"], record: Note, move: hear }
+
+    record Note {
+        status NoteStatus { Heard }
+        text: str
+        move hear(text: str) from FirstMove -> Heard { set text = text }
+    }
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("owner") on app write_vault_key
+        permit role("owner") on Note read *
+        permit hook on Note move [hear]
+    }
+}
+`;
+const INBOX_CHECK = `namespace module
+
+/// \`X-Signature-256: sha256=<hex>\` is the HMAC-SHA256 of the body, under any of the route's keys.
+pub fn call(envelope: str) -> str {
+    let doc = std.json.Doc.parse(envelope) catch { std.json.Bad { .. } => return no("not JSON") }
+    let (.Some(request), .Some(keys)) = (doc.root().get("request"), doc.root().get("keys")) else { return no("no request") }
+    let body: str = if request.get("body") is .Some(b) { b.as_str() ?? "" } else { "" }
+    let said: str = ""
+    if request.get("headers") is .Some(headers) {
+        let each = headers.elems()
+        while each.next(headers) is .Some(h) {
+            let name: str = if h.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            if std.text.eq_ignore_ascii_case(name, "X-Signature-256") && h.get("value") is .Some(v) { said = v.as_str() ?? "" }
+        }
+    }
+    let holds = false
+    let each = keys.fields()
+    while each.next(keys) is .Some(key) {
+        let secret = std.bytes.of_str(key.value.as_str() ?? "")
+        if secret.is_empty() { continue }
+        let want = "sha256=\${std.enc.hex_str(std.crypto.hmac_sha256(secret, std.bytes.of_str(body)))}"
+        if std.crypto.ct_eq(std.bytes.of_str(said), std.bytes.of_str(want)) { holds = true }
+    }
+    if holds { "{\\"ok\\":true,\\"reason\\":\\"\\",\\"inputs_json\\":\${std.json.encode(body)}}" } else { no("the signature does not hold") }
+}
+
+fn no(why: str) -> str { "{\\"ok\\":false,\\"reason\\":\${std.json.encode(why)},\\"inputs_json\\":\\"{}\\"}" }
+`;
+/** The guides as they stand in the connector's source, by topic, and the named blocks of code in each. */
+const guide = (file) => {
+  const text = fs.readFileSync(path.join(ROOT, `apps/unikon-mcp/guide_${file}.blood`), "utf8").match(/ = r##"([\s\S]*)"##/)[1];
+  return { text, code: Object.fromEntries([...text.matchAll(/^```\w+ (\S+)\n([\s\S]*?)^```$/gm)].map(([, name, code]) => [name, code])) };
+};
+const MANUAL = guide("app");
+const SKILLS = { games: guide("games"), "blood-wasm": guide("blood_wasm"), multiplayer: guide("multiplayer"), "katagami-look": guide("katagami_look") };
+/** What is told in a guide, and so in no list. */
+const GUIDE_WORDS = /blender|\bbob\b|\.glb|\bPBR\b|playwright|pointer lock|three\.js|tone mapping|--k-page|EPHEMERAL|lean 4/i;
+
 const mcpArgs = ["serve", "--temper", NODE, "--listen", `127.0.0.1:${portMcp}`, "--app-url", `${NODE}/automatons/{app}/surface`, "--resource", MCP, "--auth-server", "https://id.example"];
 const order = (args) => ({ app: "shop", thing: "Order", ...args });
 const nodeWasm = path.join(DIR, "wasm");
@@ -209,7 +273,7 @@ const nodeWasm = path.join(DIR, "wasm");
 try {
   fs.mkdirSync(nodeWasm);
   const node = start("node", NODE_BIN, ["serve", "--node", "check", "--port", String(portNode), "--data", path.join(DIR, "data"), "--wasm-dir", nodeWasm, ...(BLOOD_BIN ? ["--blood-bin", BLOOD_BIN] : [])], {
-    TEMPER_JWT_ES256_PUBLIC_KEY: publicKey.export({ type: "spki", format: "pem" }), TEMPER_JWT_AUDIENCE: "temper", TEMPER_JWT_ISSUER: "unikon-check",
+    TEMPER_JWT_ES256_PUBLIC_KEY: publicKey.export({ type: "spki", format: "pem" }), TEMPER_JWT_AUDIENCE: "temper", TEMPER_JWT_ISSUER: "unikon-check", TEMPER_VAULT_MASTER_KEY: crypto.randomBytes(32).toString("hex"),
     ...Object.fromEntries(["BLOOD_CC", "BLOOD_WASM_LD", "HOME"].filter((name) => process.env[name]).map((name) => [name, process.env[name]])),
   });
   await until("the node", async () => (await fetch(`${NODE}/health`)).ok);
@@ -222,16 +286,56 @@ try {
     for (const [asked, given] of [["2025-06-18", "2025-06-18"], ["2025-03-26", "2025-03-26"], ["2025-11-25", "2025-11-25"], ["1999-01-01", "2025-11-25"]]) {
       const { json } = await rpc("initialize", { protocolVersion: asked, capabilities: {}, clientInfo: { name: "check", version: "1" } });
       assert.equal(json.result.protocolVersion, given);
-      assert.deepEqual(json.result.capabilities, { tools: { listChanged: false } });
+      assert.deepEqual(json.result.capabilities, { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } });
     }
     const heardIt = await post({ jsonrpc: "2.0", method: "notifications/initialized" });
     assert.deepEqual([heardIt.status, heardIt.text], [202, ""]);
     assert.deepEqual((await rpc("ping")).json.result, {});
   });
-  await check("tools/list names the seven tools, each with a schema that is JSON Schema's object", async () => {
+  await check("tools/list names the twelve tools, each with a schema that is JSON Schema's object", async () => {
     const { tools } = (await rpc("tools/list")).json.result;
-    assert.deepEqual(tools.map((t) => t.name), ["whoami", "find_app", "inspect_app", "use_app", "construct_app", "evolve_app", "set_app_interface"]);
+    assert.deepEqual(tools.map((t) => t.name), ["whoami", "find_app", "inspect_app", "use_app", "construct_app", "evolve_app", "set_app_interface", "construction_manual", "app_history", "replicate_app", "delete_app", "set_app_hook"]);
     for (const tool of tools) assert.ok(tool.description && tool.inputSchema.type === "object" && tool.inputSchema.additionalProperties === false, tool.name);
+  });
+  await check("what every client is given at the start holds nothing of the guides", async () => {
+    const opening = (await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })).text;
+    const tools = (await rpc("tools/list")).text;
+    for (const text of [opening, tools]) assert.doesNotMatch(text, GUIDE_WORDS);
+    // The words are in the guides, so they would be found.
+    for (const { text } of Object.values(SKILLS)) assert.match(text, GUIDE_WORDS);
+    return `initialize ${Buffer.byteLength(opening)} bytes, tools/list ${Buffer.byteLength(tools)} bytes`;
+  });
+  await check("resources/list is one short line for each of the four guides", async () => {
+    const { text, json } = await rpc("resources/list");
+    const { resources } = json.result;
+    assert.deepEqual(resources.map((r) => [r.uri, r.name, r.mimeType]), Object.keys(SKILLS).map((topic) => [`unikon://skills/${topic}`, topic, "text/markdown"]));
+    for (const { description } of resources) assert.ok(description.length > 20 && description.length <= 80 && !description.includes("\n"), description);
+    assert.deepEqual((await rpc("resources/templates/list")).json.result, { resourceTemplates: [] });
+    return `${Buffer.byteLength(JSON.stringify(json.result))} bytes of result, ${Buffer.byteLength(text)} with its envelope`;
+  });
+  await check("resources/read gives the one guide that is asked for, whole, and an error for any other address", async () => {
+    const sizes = [];
+    for (const [topic, { text }] of Object.entries(SKILLS)) {
+      const uri = `unikon://skills/${topic}`;
+      assert.deepEqual((await rpc("resources/read", { uri })).json.result, { contents: [{ uri, mimeType: "text/markdown", text }] });
+      assert.match(text, /^# .+\n/);
+      assert.doesNotMatch(text, /blood\s*rayne/i);
+      sizes.push(`${topic} ${Buffer.byteLength(text)}`);
+    }
+    for (const uri of ["unikon://skills/none", "unikon://skills/", "unikon://skills/games/", "UNIKON://skills/games", "file:///etc/passwd", ""]) {
+      const { status, json } = await rpc("resources/read", { uri });
+      assert.deepEqual([status, json.error, json.result], [200, { code: -32002, message: "Resource not found", data: { uri } }, undefined]);
+    }
+    for (const params of [undefined, {}, { uri: 7 }]) assert.equal((await rpc("resources/read", params)).json.error.code, -32602);
+    for (const [method, params] of [["resources/list"], ["resources/read", { uri: "unikon://skills/games" }]]) assert.equal((await rpc(method, params, { token: "" })).status, 401);
+    return `${sizes.join(", ")} bytes`;
+  });
+  await check("construction_manual gives the manual, and each guide by its topic", async () => {
+    const said = await does("construction_manual", {}, { token: KIM });
+    assert.equal(said.manual, MANUAL.text);
+    assert.deepEqual(said.topics.map((t) => t.topic), Object.keys(SKILLS));
+    for (const [topic, { text }] of Object.entries(SKILLS)) assert.equal((await does("construction_manual", { topic })).manual, text);
+    assert.match((await refuses("bad_input", "construction_manual", { topic: "knitting" })).would_pass, /games, blood-wasm, multiplayer, katagami-look/);
   });
   await check("a message that is wrong gets JSON-RPC's own code", async () => {
     const wrong = async (body, status, code, options) => { const a = await post(body, options); assert.deepEqual([a.status, a.json.error?.code], [status, code], a.text); };
@@ -239,7 +343,7 @@ try {
     await wrong([{ jsonrpc: "2.0", id: 1, method: "ping" }], 400, -32600);
     await wrong({ id: 1, method: "ping" }, 400, -32600);
     await wrong({ jsonrpc: "2.0", id: null, method: "ping" }, 400, -32600);
-    await wrong({ jsonrpc: "2.0", id: 1, method: "resources/list" }, 200, -32601);
+    await wrong({ jsonrpc: "2.0", id: 1, method: "resources/subscribe" }, 200, -32601);
     await wrong({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delete_everything" } }, 200, -32602);
     await wrong({ jsonrpc: "2.0", id: 1, method: "ping" }, 400, -32600, { headers: { "MCP-Protocol-Version": "1999-01-01" } });
     assert.equal((await post({ jsonrpc: "2.0", id: "a \"b\"", method: "ping" })).json.id, "a \"b\"");
@@ -292,7 +396,8 @@ try {
     const { automatons } = (await direct("/status")).json;
     for (const [what, token] of [["missing", ""], ["forged", FORGED], ["expired", EXPIRED], ["changed", raised], ["nonsense", "x"]]) {
       const theirs = token ? await direct("/status", { token }) : null;
-      for (const [name, args] of [["whoami", {}], ["find_app", {}], ["inspect_app", { app: "shop" }], ["inspect_app", order({ id: "o1" })], ["use_app", order({ move: "add", id: "evil", input: { total_cents: 1, internal_margin: 1 } })], ["construct_app", { temper: { spec: SHOP.replace("app shop", "app evil") } }], ["evolve_app", { app: "shop", base: 1, temper: { spec: SHOP } }], ["set_app_interface", { app: "shop", files: { "index.html": "<p>evil</p>" } }]]) {
+      for (const [name, args] of [["whoami", {}], ["find_app", {}], ["inspect_app", { app: "shop" }], ["inspect_app", order({ id: "o1" })], ["use_app", order({ move: "add", id: "evil", input: { total_cents: 1, internal_margin: 1 } })], ["construct_app", { temper: { spec: SHOP.replace("app shop", "app evil") } }], ["evolve_app", { app: "shop", base: 1, temper: { spec: SHOP } }], ["set_app_interface", { app: "shop", files: { "index.html": "<p>evil</p>" } }],
+        ["construction_manual", {}], ["app_history", { app: "shop" }], ["app_history", { app: "shop", record: "o1" }], ["app_history", { app: "shop", versions: true }], ["replicate_app", { from: "shop", name: "evil" }], ["delete_app", { app: "shop" }], ["set_app_hook", { app: "shop", hook: "orders" }]]) {
         const answer = await rpc("tools/call", { name, arguments: args }, { token });
         assert.equal(answer.status, 401, `${what} ${name}: ${answer.text.slice(0, 300)}`);
         assert.match(answer.signIn, /^Bearer resource_metadata="http.*\/\.well-known\/oauth-protected-resource\/mcp"/);
@@ -378,6 +483,165 @@ try {
     assert.equal((await does("find_app", { ask: "the shop" })).apps[0].interface, one.interface);
     await refuses("bad_input", "set_app_interface", { app: "shop", files: { "app.tsx": "export {}" } });
   });
+
+
+  // ---- The guides say what works: every app in them is made as it is written, and used
+  const thing = (app, name) => (args) => ({ app, thing: name, ...args });
+  await check("the manual's app is let in, keeps its rules, and grows a field as the manual says", async () => {
+    const loan = thing("loans", "Loan");
+    await does("construct_app", { temper: MANUAL.code.loans });
+    await does("use_app", loan({ move: "add", id: "l1", input: { title: "Ladder" } }));
+    assert.equal((await refuses("GuardRefused", "use_app", loan({ id: "l1", move: "take" }))).reason, "You can't borrow from yourself.");
+    assert.equal((await does("use_app", loan({ id: "l1", move: "take" }), { token: KIM })).record.values.borrower, "kim");
+    await refuses("PolicyDenied", "use_app", loan({ id: "l1", move: "give_back" }), { token: NED });
+    await refuses("PolicyDenied", "use_app", loan({ id: "l1", move: "fall_due" }), { token: KIM });
+    const grown = MANUAL.code.loans.replace("times_late: int\n", "times_late: int\n        note: str\n        initial { note: \"\" }\n").replace("set times_late = 0\n", "set times_late = 0\n            set note = \"\"\n");
+    assert.equal((await does("evolve_app", { app: "loans", base: 1, temper: grown })).version, 2);
+    assert.equal((await does("use_app", loan({ id: "l1", move: "give_back" }), { token: KIM })).record.values.note, "");
+    const bare = await rpc("tools/call", { name: "evolve_app", arguments: { app: "loans", base: 2, temper: grown.replace("note: str\n", "note: str\n        colour: str\n").replace("set note = \"\"\n", "set note = \"\"\n            set colour = \"\"\n") } });
+    assert.equal(bare.json.result.isError, true);
+    return bare.json.result.structuredContent.reason;
+  });
+  await check("the multiplayer guide's app limits how often, and lets an agent act only after a host", async () => {
+    const poll = thing("polls", "Poll");
+    await does("construct_app", { temper: SKILLS.multiplayer.code.polls });
+    await does("use_app", poll({ move: "add", id: "p1", input: { question: "Soup?" } }), { token: HOST });
+    for (const move of ["say_yes", "say_no", "say_yes", "say_no", "say_yes"]) await does("use_app", poll({ id: "p1", move }), { token: KIM });
+    await refuses("PolicyDenied", "use_app", poll({ id: "p1", move: "say_no" }), { token: KIM });
+    assert.deepEqual((await does("use_app", poll({ id: "p1", move: "say_yes" }), { token: NED })).record.values.yes, ["kim", "ned"]);
+    await refuses("PolicyDenied", "use_app", poll({ id: "p1", move: "close" }), { token: BOT });
+    await does("use_app", poll({ id: "p1", move: "wind_up" }), { token: HOST });
+    assert.equal((await does("use_app", poll({ id: "p1", move: "close" }), { token: BOT })).record.place, "Closed");
+  });
+  await check("the games guide's app holds a model, whose bytes come back as they went in", async () => {
+    const model = thing("models", "Model"), at = `${NODE}/automatons/models/tdata/Model('crate')/$value`;
+    await does("construct_app", { temper: SKILLS.games.code.models });
+    await does("use_app", model({ move: "add", id: "crate", input: { name: "Crate", source: "made here", licence: "ours" } }));
+    await refuses("PlaceRefused", "use_app", model({ id: "crate", move: "keep" }));
+    const glb = Buffer.concat([Buffer.from("glTF"), crypto.randomBytes(3_000_000)]);
+    const put = (token) => fetch(at, { method: "PUT", headers: { "Content-Type": "model/gltf-binary", Authorization: `Bearer ${token}` }, body: glb });
+    assert.equal((await put(KIM)).status, 403);
+    const sent = await put(ADA);
+    assert.equal(sent.status, 200, await sent.text());
+    assert.equal((await does("use_app", model({ id: "crate", move: "keep" }))).record.place, "Kept");
+    const back = await fetch(at, { headers: { Authorization: `Bearer ${KIM}` } });
+    assert.deepEqual([back.headers.get("content-type"), Buffer.from(await back.arrayBuffer()).equals(glb)], ["application/octet-stream", true]);
+    return `${glb.length} bytes`;
+  });
+  if (BLOOD_BIN) {
+    await check("the module guide's module answers the same on the server and in a browser's WebAssembly", async () => {
+      const { code } = SKILLS["blood-wasm"], quote = thing("quotes", "Quote");
+      const made = await rpc("tools/call", { name: "construct_app", arguments: { temper: { spec: code.quotes, modules: { "price.blood": code["price.blood"] } } } });
+      assert.ok(!made.json.result.isError, made.text.slice(0, 900));
+      const work = path.join(DIR, "browser");
+      for (const [file, text] of [["workspace.blood", code["workspace.blood"]], ["module/package.blood", code["module/package.blood"]], ["module/module.blood", code["price.blood"]], ["glue/package.blood", code["glue/package.blood"]], ["glue/glue.blood", code["glue/glue.blood"]], ["ask.mjs", code["ask.mjs"]]]) {
+        fs.mkdirSync(path.dirname(path.join(work, file)), { recursive: true });
+        fs.writeFileSync(path.join(work, file), text);
+      }
+      const [, ...args] = SKILLS["blood-wasm"].text.match(/^blood build glue .*$/m)[0].split(" ");
+      const built = spawnSync(BLOOD_BIN, args, { cwd: work, encoding: "utf8", timeout: 120_000 });
+      assert.equal(built.status, 0, built.stdout + built.stderr);
+      const wasm = fs.readFileSync(path.join(work, "price.wasm"));
+      const ask = await (await import(pathToFileURL(path.join(work, "ask.mjs")).href)).load(wasm);
+      for (const [pages, cents] of [[1, 12], [99, 1188], [100, 1197], [1000, 9297]]) {
+        await does("use_app", quote({ move: "add", id: `q${pages}`, input: { pages } }));
+        const { record } = await until("the price", async () => { const seen = await does("inspect_app", quote({ id: `q${pages}` })); return seen.record.place === "Asked" ? null : seen; });
+        assert.deepEqual([record.place, record.values.cents, ask({ pages }).cents], ["Priced", cents, cents]);
+      }
+      return `deployed in ${made.ms.toFixed(0)} ms with its module, ${wasm.length} bytes in the browser`;
+    });
+  } else skip("the module guide's module answers the same on the server and in a browser's WebAssembly", "no BLOOD_BIN");
+
+  // ---- An app's life: its history, a copy, its hooks, its end
+  await check("app_history tells what changed, every move of a record, and the versions", async () => {
+    const theirs = (await direct("/automatons/shop/Order/o1/events")).json;
+    const seen = await does("app_history", { app: "shop", record: "o1" });
+    assert.deepEqual([seen.thing, seen.total, seen.chain_valid, seen.cursor], ["Order", theirs.events.length, true, null]);
+    assert.deepEqual(seen.moves.map((m) => m.move), ["mark_paid", "submit", "add_item", "create"]);
+    assert.deepEqual(seen.moves.toReversed(), theirs.events.map((e) => ({ position: e.seq, move: e.move, from: e.from_status, to: e.to_status, by: e.principal, cause: e.cause, at: e.now_ms })));
+    const paged = [];
+    let cursor = null;
+    do {
+      const page = await does("app_history", { app: "shop", thing: "Order", record: "o1", limit: 3, ...(cursor ? { cursor } : {}) });
+      paged.push(...page.moves);
+      cursor = page.cursor;
+    } while (cursor);
+    assert.deepEqual(paged, seen.moves);
+    const all = await does("app_history", { app: "shop" });
+    assert.deepEqual([all.version, all.activity, (await does("app_history", { app: "shop", thing: "Order" })).activity], [3, (await does("inspect_app", { app: "shop", part: "activity" })).activity, all.activity]);
+    const { version, versions } = await does("app_history", { app: "shop", versions: true });
+    assert.deepEqual([version, versions.map((v) => v.version), versions.some((v) => "source" in v)], [3, [1, 2, 3], false]);
+    await refuses("bad_input", "app_history", { app: "shop", record: "o1", versions: true });
+    await refuses("not_found", "app_history", { app: "shop", thing: "Kite" });
+    // What Kim may not read is refused in the node's words, and so is a record that is not there.
+    for (const [args, rest, token] of [[{ record: "o1" }, "/Order/o1/events", KIM], [{ versions: true }, "/versions", KIM], [{ record: "nope" }, "/Order/nope/events", ADA]]) {
+      const theirs = await direct(`/automatons/shop${rest}`, { token });
+      const said = await refuses(theirs.json.code, "app_history", { app: "shop", ...args }, { token });
+      assert.deepEqual([said.status, said.refusal], [theirs.status, theirs.json]);
+    }
+    return `${theirs.events.length} moves`;
+  });
+  await check("replicate_app copies an app's rules and page and none of its records", async () => {
+    const theirs = await direct("/automatons/shop/replicate", { method: "POST", body: { new_name: "kims_shop" }, token: KIM });
+    const said = await refuses(theirs.json.code, "replicate_app", { from: "shop", name: "kims_shop" }, { token: KIM });
+    assert.deepEqual([theirs.status, said.status, said.refusal], [403, 403, theirs.json]);
+    const copy = await does("replicate_app", { from: "shop", name: "shop_two" });
+    assert.deepEqual([copy.app, copy.version], ["shop_two", 1]);
+    const [one, two] = [await does("inspect_app", { app: "shop" }), await does("inspect_app", { app: "shop_two" })];
+    assert.deepEqual([two.things[0].moves, two.things[0].records], [one.things[0].moves, 0]);
+    assert.equal((await does("inspect_app", { app: "shop_two", part: "surface" })).page, (await does("inspect_app", { app: "shop", part: "surface" })).page);
+    await does("use_app", { app: "shop_two", thing: "Order", move: "add", id: "only-here", input: { total_cents: 1, internal_margin: 0 } });
+    assert.equal((await direct("/automatons/shop/tdata/Order('only-here')")).status, 404);
+    for (const [name, status] of [["shop", 409], ["../x", 400]]) {
+      const theirs = await direct("/automatons/shop/replicate", { method: "POST", body: { new_name: name } });
+      const said = await refuses(theirs.json.code, "replicate_app", { from: "shop", name });
+      assert.deepEqual([said.status, said.refusal], [status, theirs.json]);
+    }
+    await refuses("bad_input", "replicate_app", { from: "../shop", name: "x" });
+    await refuses("bad_input", "replicate_app", { from: "shop" });
+  });
+  await check("delete_app retires an app for good, and only for whom the policy lets", async () => {
+    const theirs = await direct("/automatons/shop_two", { method: "DELETE", token: KIM });
+    const said = await refuses(theirs.json.code, "delete_app", { app: "shop_two" }, { token: KIM });
+    assert.deepEqual([theirs.status, said.status, said.refusal], [403, 403, theirs.json]);
+    assert.match((await refuses("bad_input", "delete_app", { app: "shop_two", name: "shop" })).reason, /nothing was done/);
+    assert.equal((await does("inspect_app", { app: "shop_two" })).app.version, 1);
+    const gone = await does("delete_app", { app: "shop_two", name: "shop_two", said: "Take the copy away" });
+    assert.deepEqual([gone.app, gone.retired], ["shop_two", true]);
+    for (const [name, args] of [["inspect_app", { app: "shop_two" }], ["use_app", { app: "shop_two", thing: "Order", move: "submit", id: "only-here" }], ["app_history", { app: "shop_two" }], ["delete_app", { app: "shop_two" }]]) {
+      assert.equal((await rpc("tools/call", { name, arguments: args })).json.result.structuredContent.status, 410, name);
+    }
+    assert.equal((await direct("/automatons/shop_two/openapi.json")).status, 410);
+    assert.ok(!(await does("find_app", { ask: "shop_two" })).apps.some((a) => a.app === "shop_two"));
+    assert.equal((await does("inspect_app", { app: "shop" })).app.version, 3);
+  });
+  if (BLOOD_BIN) {
+    await check("set_app_hook seals the key that a webhook is checked with, and a request signed with another is turned away", async () => {
+      await does("construct_app", { temper: { spec: INBOX, modules: { "check.blood": INBOX_CHECK } } });
+      const knock = async (key, text) => {
+        const body = JSON.stringify({ text });
+        return (await fetch(`${NODE}${hook.path}`, { method: "POST", body, headers: { "Content-Type": "application/json", "X-Event-Id": crypto.randomUUID(), "X-Signature-256": `sha256=${crypto.createHmac("sha256", key).update(body).digest("hex")}` } })).status;
+      };
+      const notes = async () => (await does("inspect_app", { app: "inbox", thing: "Note" })).records.map((r) => r.values.text).sort();
+      const theirs = await direct("/automatons/inbox/vault/signing_key", { method: "POST", body: "x", token: KIM, headers: { "x-temper-vault-version": "0" } });
+      const said = await refuses(theirs.json.code, "set_app_hook", { app: "inbox", hook: "orders" }, { token: KIM });
+      assert.deepEqual([theirs.status, said.status, said.refusal], [403, 403, theirs.json]);
+      let hook = await does("set_app_hook", { app: "inbox", hook: "orders" });
+      const made = hook.secret;
+      assert.match(made, /^[0-9a-f]{64}$/);
+      assert.deepEqual([hook.key, hook.replaced, hook.path], ["signing_key", false, "/hooks/inbox/orders"]);
+      assert.equal(await knock(made, "first"), 200);
+      assert.equal(await knock("guess", "no"), 401);
+      const given = `whsec_${crypto.randomBytes(12).toString("hex")}`;
+      hook = await does("set_app_hook", { app: "inbox", hook: "orders", secret: given });
+      assert.deepEqual([hook.replaced, "secret" in hook, JSON.stringify(hook).includes(given)], [true, false, false]);
+      assert.equal(await knock(made, "old"), 401);
+      assert.equal(await knock(given, "second"), 200);
+      assert.deepEqual(await until("both notes", async () => { const all = await notes(); return all.length === 2 ? all : null; }), ["first", "second"]);
+      assert.match((await refuses("not_found", "set_app_hook", { app: "inbox", hook: "payments" })).would_pass, /orders/);
+      await refuses("not_found", "set_app_hook", { app: "shop", hook: "orders" });
+    });
+  } else skip("set_app_hook seals the key that a webhook is checked with, and a request signed with another is turned away", "no BLOOD_BIN");
 
   // ---- Records
   await check("the same request twice makes one record, and one name for two requests is refused", async () => {
@@ -478,20 +742,23 @@ try {
     assert.ok(all.every((one, i) => one.caller.sub === (i % 2 ? "kim" : "ada")));
   });
   if (MCP_SDK) {
-    await check("the official MCP client connects, lists the tools and calls them", async () => {
+    await check("the official MCP client connects, lists the tools and calls them, and reads every guide", async () => {
       const from = (file) => import(pathToFileURL(path.join(MCP_SDK, "dist/esm/client", file)).href);
       const [{ Client }, { StreamableHTTPClientTransport }] = [await from("index.js"), await from("streamableHttp.js")];
       const client = new Client({ name: "check", version: "1" });
       await client.connect(new StreamableHTTPClientTransport(new URL(MCP), { requestInit: { headers: { Authorization: `Bearer ${ADA}` } } }));
       const { tools } = await client.listTools();
+      const { resources } = await client.listResources();
+      for (const { uri, name } of resources) assert.equal((await client.readResource({ uri })).contents[0].text, SKILLS[name].text);
+      await assert.rejects(client.readResource({ uri: "unikon://skills/none" }), (err) => err.code === -32002);
       const found = await client.callTool({ name: "find_app", arguments: { ask: "shop" } });
       const refused = await client.callTool({ name: "use_app", arguments: order({ id: "o1", move: "submit" }) });
-      assert.deepEqual([tools.length, found.structuredContent.apps[0].app, refused.isError, refused.structuredContent.error], [7, "shop", true, "PlaceRefused"]);
+      assert.deepEqual([tools.length, resources.length, found.structuredContent.apps[0].app, refused.isError, refused.structuredContent.error], [12, 4, "shop", true, "PlaceRefused"]);
       const { version } = client.getServerVersion();
       await client.close();
       return `server version ${version}`;
     });
-  } else skip("the official MCP client connects, lists the tools and calls them", "no MCP_SDK");
+  } else skip("the official MCP client connects, lists the tools and calls them, and reads every guide", "no MCP_SDK");
 
   // ---- How long it takes. What else this machine does is in it, so its load is told too.
   const timed = [];
@@ -513,6 +780,8 @@ try {
     await time("initialize", () => rpc("initialize", { protocolVersion: "2025-06-18" }, quiet));
     await time("ping", () => rpc("ping", undefined, quiet));
     await time("tools/list", () => rpc("tools/list", undefined, quiet));
+    await time("resources/list", () => rpc("resources/list", undefined, quiet));
+    await time("resources/read", () => rpc("resources/read", { uri: "unikon://skills/games" }, quiet));
     await time("whoami", () => does("whoami", {}, quiet));
     await time("find_app", () => does("find_app", { ask: "shop" }, quiet));
     await time("inspect_app, the app", () => does("inspect_app", { app: "shop" }, quiet));

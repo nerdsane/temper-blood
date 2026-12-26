@@ -1,0 +1,62 @@
+/// `unikon://skills/katagami-look`.
+namespace unikon_mcp
+
+const GUIDE_KATAGAMI_LOOK: str = r##"# A look from the Katagami Design Commons
+
+Katagami (katagami.ai) is a public library of finished design languages. Each one has its colours, faces, spacing, shapes and the few things that make it itself. Take one that fits the app rather than making up a look: the parts of a finished one already agree.
+
+## Find it
+
+Search in the app's own words, with what it is for and how it should feel. It needs no key.
+
+```sh
+curl "https://katagami.ai/api/search?q=quiet%20ledger%20on%20warm%20paper&lane=language&k=8&format=concise"
+curl "https://katagami.ai/language/<id>/DESIGN.md"
+```
+
+The search answers `id`, `name`, `url` and `design_md_url`. `DESIGN.md` is the whole language: tokens at the top as YAML (`colors`, `typography`, `rounded`, `spacing`, `components`, `google_fonts_url`), and then how to use them in words. With Katagami's own MCP server (`https://katagami.ai/mcp`), `ask_ingredients` searches and `get_design_tokens` gives the tokens. A language with `has_dress` also has a finished stylesheet for apps, its dress.
+
+Open the pictures of three or four, choose one, and give the person its name and link. Send only what the look is about in the search, and nothing about the person.
+
+## Put it on
+
+This connector doesn't put a dress on for you, so the page names the tokens itself, once, on `:root`. Every rule after that uses `var(--k-…)` and no plain colour or size.
+
+```css
+:root {
+  /* surfaces and text */
+  --k-page: ; --k-sheet: ; --k-tint: ; --k-ink: ; --k-soft: ; --k-quiet: ;
+  /* accents, each with one job: where you are, what is new, what is not now */
+  --k-here: ; --k-here-deep: ; --k-new: ; --k-notnow: ;
+  /* faces */
+  --k-font-display: ; --k-font-text: ; --k-font-code: ;
+  --k-size-text: ; --k-size-lead: ; --k-size-head: ; --k-size-name: ;
+  --k-weight-text: ; --k-weight-strong: ; --k-weight-display: ; --k-track-display: ; --k-leading: ;
+  /* room and shape */
+  --k-space-1: ; --k-space-2: ; --k-space-3: ; --k-space-4: ; --k-space-5: ; --k-space-6: ; --k-space-7: ;
+  --k-gutter: ; --k-measure: ; --k-control: ; --k-radius: ; --k-round: 9999px;
+  /* height and motion */
+  --k-raised: ; --k-lifted: ; --k-float: ; --k-sunk: ;
+  --k-fast: ; --k-time: ; --k-ease: ; --k-travel: ;
+}
+```
+
+Fill in every one from `DESIGN.md`. Where the language has no value, work one out from those it has, and don't bring one from elsewhere. Load its own faces from `google_fonts_url` with `font-display: swap` and a fallback of the same kind.
+
+## Keep it that language
+
+- **Its signature:** each language has one component or gesture that nobody would mistake. Find it in `DESIGN.md` and give it to what people do most in this app.
+- **Its ground:** the colour of the page stays the language's own. Don't turn it white or dark because that is usual.
+- **At most three accents,** one job each. If a colour means "new" in one place, it means that everywhere.
+- **The app's own subject on top:** a language is how it looks, not what it shows. Draw the records as what they are, a loan as a tag or a match as a board, and not as rows of equal cards.
+
+## Check it
+
+- Text on the page has a contrast of at least 7:1, and on tints and accents at least 4.5:1. Work it out from the hex values.
+- 390 px wide first. Nothing scrolls sideways, and what you press is at least 44 px for `(pointer: coarse)`.
+- Every control has a hover, a focus you can see, a pressed and a disabled state. Every list has an empty one, and every refusal shows Temper's own words.
+- Motion is on `transform` and `opacity` only, 160 to 220 ms, and stops under `prefers-reduced-motion`.
+- Take a picture at 390 and at 1440 px and put it beside the language's own. If someone who knows it would not name it from yours, go back to its signature.
+
+Then send the page with `set_app_interface`.
+"##

@@ -1,0 +1,121 @@
+/// `unikon://skills/games`. The check builds the app in it and sends it a model.
+namespace unikon_mcp
+
+const GUIDE_GAMES: str = r##"# Building 2D, 3D and multiplayer games
+
+There is no template here, on purpose: the game is the person's idea, not a changed copy of another. This is how to build it, how to see it and how to find out whether it is good. Before any code, write three lines: what the player does every second, what makes the tenth minute differ from the first, and one picture in words of the best moment. Show the person those lines.
+
+## Who does what
+
+| Part | Where it lives |
+| --- | --- |
+| Picture, sound, input, camera | The app's page, in the browser |
+| Rules that decide an outcome | One Blood module that the browser and the server both run (`unikon://skills/blood-wasm`) |
+| Matches, scores, who owns what | The app's records, with rules and a policy |
+| Other players | `unikon://skills/multiplayer` |
+
+## The stage
+
+- The page is one HTML file of at most 1 MiB, with its scripts in it. Canvas 2D or WebGL 2 is the safe choice. With WebGPU, keep a WebGL 2 way for browsers without it. If a library makes the page too big, load an exact version from a CDN with an integrity hash.
+- Run the rules at a fixed step, such as 60 a second, and draw as often as the screen does, between the last two states. Cap the time that one frame makes up for, or a tab that slept will freeze.
+- Draw at no more than 2 device pixels for each CSS pixel, and lower that when frames take longer than 16 ms.
+- Phone first: 390 px wide, controls whole and at least 44 px, a stick at the bottom left and the main action at the bottom right for `(pointer: coarse)`, `touch-action: none` on the stage, `setPointerCapture` for drags. Keyboard and gamepad as well.
+- Sound, pointer lock and fullscreen start only after a press, and each may be refused, so catch that.
+- `?seed=7` starts the same game every time. `?step=1` stops the clock, and `window.step(frames)` moves it on. All testing below stands on these two.
+
+## Real models
+
+Boxes and spheres are for the first hour, to find out if it is fun. What ships has modelled, textured `.glb` files.
+
+- **Hard surfaces** (props, vehicles, buildings): `bob` (github.com/Bndrwe/bob, MIT) makes them from a short text. `bob spec` prints its language. `bob eval --json --out x.glb --render x.png x.pipe` builds one, draws it and says whether each part is watertight. Install a pinned release and check its hash. Its procedural materials arrive elsewhere as one flat colour, so bake them to textures.
+- **Characters, organic shapes, rigs and clean-up:** Blender, `blender -b --python make.py`, or its MCP server if you have one. Apply transforms, set the origin at the feet or the base, unwrap, bake, export glTF binary.
+- **Made by others:** only with a licence that allows it. Keep the name and the licence with the file.
+- **Look at each model alone,** from four sides, before it goes in the game. Check its size in metres, that its normals face out and that nothing floats.
+- **Weight:** aim for under 1 MB each and a few thousand triangles for a prop. Use 1K textures unless it fills the screen, and instance whatever repeats.
+
+Small models go in the page as `data:`. Larger ones, up to 8 MiB, go in a record that holds a file:
+
+```blood models
+app models {
+    summary: "The 3D models a page draws, each checked before it is used."
+    roles: ["owner"]
+
+    record Model {
+        status ModelStatus { Asked, Made, Kept }
+        name: str
+        source: str
+        licence: str
+        glb: Option<Blob>
+
+        move ask(name: str, source: str, licence: str) from FirstMove -> Asked {
+            guard name != "" else "Name the model."
+            guard licence != "" else "Say whose it is and on what terms."
+            set name = name
+            set source = source
+            set licence = licence
+            set glb = None
+        }
+        move put(glb: Blob) from [Asked, Made] -> Made { set glb = Some(glb) }
+        move keep() from [Made] -> Kept { guard self.glb.is_some() else "There is no file yet." }
+
+        invariant kept_has_file "A kept model has its file." { self.status != Kept || self.glb.is_some() }
+    }
+
+    policy {
+        permit role("owner") on app propose
+        permit role("owner") on app deploy
+        permit role("owner") on app delete
+        permit role("owner") on Model move [ask, put, keep]
+        permit person on Model read *
+    }
+}
+```
+
+No tool here sends files. Send one to Temper itself with your token: `PUT /automatons/models/tdata/Model('crate')/$value`, the bytes as the body. That makes the move that takes the file. `GET` on the same path gives the bytes back, as `application/octet-stream`.
+
+## Light and ground
+
+These are where a scene starts. Change them on purpose, not by leaving them out.
+
+- **Colour:** textures of colour are sRGB, and roughness, metalness and normal maps are linear. Output is sRGB with ACES or AgX tone mapping, and exposure is set by looking.
+- **Light:** one key light that casts shadows, one image-based environment for fill and reflections, and a rim if shapes get lost. Metal without an environment is black. Ambient light alone is flat.
+- **Materials:** physically based. Metalness is 0 or 1 and hardly ever between. Roughness varies over a surface, and nothing real is 0.
+- **Grounding:** everything touches the ground with a contact shadow or ambient occlusion where it meets it. Fit the shadow camera to what is seen, and set the bias so shadows neither crawl nor come away from the feet.
+- **Depth:** fog or haze in the sky's colour, and a horizon that is not a hard edge.
+- **2D:** the same care. One light direction, one outline weight, whole-pixel positions for pixel art, and layers told apart by value before hue.
+
+## Rules that repeat
+
+The outcome comes from three functions, `init(seed)`, `step(inputs)` and `hash()`, in a Blood module and in nothing else.
+
+- `step` reads its own state and the inputs. It reads no clock, no random source but the seed, no frame time and no DOM.
+- Use whole numbers for whatever decides an outcome: positions in thousandths, angles in steps of a table. Drawing may use floats.
+- Go through things in a fixed order.
+- Record the inputs by step. The seed and the inputs are the whole replay.
+- Never trust a score that the browser sends. It sends the seed and the inputs, a move runs the module on the server, and the record goes from `Submitted` to `Verified` or `Rejected`. A long match goes in parts, because one run has 10 seconds and one request 1 MiB.
+- Take `hash()` every 60 steps in the browser and on the server. The first one that differs tells you where they part.
+
+## See it, every time
+
+Play it in a real browser after each change that can be seen. With Playwright:
+
+1. Open the page with `?seed=7&step=1`, at 390×844 with touch and at 1440×900.
+2. Send real key, mouse and touch events, call `window.step(60)`, and take a picture. Do that for the start, the middle, a win and a loss.
+3. Fail on any console error, failed request or lost graphics context.
+4. Open the pictures and look at them. Say what is wrong before you say what is right: what floats, what is too dark, what can't be read, what the eye goes to first.
+5. Play a minute at full speed and read the frame times: the middle one, and the slowest in a hundred.
+
+Without a graphics card, Chromium draws WebGPU in software with `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --use-angle=swiftshader`. Take pictures that way and not frame times.
+
+## A tester who doesn't know
+
+You know what the game should do, so you can't see what it fails to say. Give the page to an agent that has read neither the code nor the plan. If you can't start one, play as if you had not read them.
+
+- It gets the link and what a player gets, and nothing else. It plays with keys and touch, never by calling functions.
+- It answers: what is this, what am I to do, what stopped me, when was I bored, and would I play again?
+- It scores from 1 to 5 how clear it is, how it feels to control, how it looks, how fair it is and how it sounds. Each score comes with a picture or the second it is about.
+- A bug counts once its seed and inputs make it happen again. Keep them: that is the test for the fix.
+- Mend the worst thing, then get a new tester. Stop when two in a row find nothing that would make a player leave.
+
+Then the person plays it, and their word beats the scores.
+"##

@@ -8,6 +8,9 @@ priv const NOT_A_REQUEST: i64 = -32600
 priv const NO_METHOD: i64 = -32601
 priv const BAD_PARAMS: i64 = -32602
 
+/// MCP's code for a resource that is not there.
+priv const NO_RESOURCE: i64 = -32002
+
 /// Where people and clients find things. Each is empty if the command line does not say.
 @derive(Eq, Show)
 pub struct Links {
@@ -59,9 +62,12 @@ pub fn bearer_of(r: temper_gateway.Request) -> Option<str> {
     if token.is_empty() { .None } else { .Some(token) }
 }
 
-priv fn failure(id: str, code: i64, why: str) -> str { object([("jsonrpc", "\"2.0\""), ("id", id.clone()), ("error", object([("code", "$code"), ("message", quoted(why))]))]) }
+priv fn failure(id: str, code: i64, why: str) -> str { answered(id, "error", object([("code", "$code"), ("message", quoted(why))])) }
 
-priv fn success(id: str, result: str) -> temper_gateway.Answer { temper_gateway.Answer.json(200, object([("jsonrpc", "\"2.0\""), ("id", id.clone()), ("result", result.clone())])) }
+priv fn success(id: str, result: str) -> temper_gateway.Answer { temper_gateway.Answer.json(200, answered(id, "result", result)) }
+
+/// A JSON-RPC answer. `what` is `result` or `error`.
+priv fn answered(id: str, what: str, value: str) -> str { object([("jsonrpc", "\"2.0\""), ("id", id.clone()), (what.clone(), value.clone())]) }
 
 /// Answer one POST from someone who sent a token.
 pub fn answer_post(t: Temper, links: Links, token: str, r: temper_gateway.Request) -> temper_gateway.Answer needs { Reach, std.tasks.Tasks } {
@@ -83,6 +89,9 @@ pub fn answer_post(t: Temper, links: Links, token: str, r: temper_gateway.Reques
     match method {
         "ping" => success(id, "{}"),
         "tools/list" => success(id, object([("tools", TOOLS.clone())])),
+        "resources/list" => success(id, skills_listed()),
+        "resources/templates/list" => success(id, "{\"resourceTemplates\":[]}"),
+        "resources/read" => temper_gateway.Answer.json(200, read_resource(id, root)),
         "initialize" => {
             // A client signs in at the start, so a token that Temper does not take is told now and not at the first call.
             match (try t.ask(Call { path: "/status", token: token.clone() })) {
@@ -104,10 +113,17 @@ priv fn opening(root: std.json.DocNode) -> str {
     let spoken = std.slice.to_vec(PROTOCOLS)
     object([
         ("protocolVersion", quoted(if spoken.contains(asked) { asked } else { PROTOCOLS[0].clone() })),
-        ("capabilities", object([("tools", object([("listChanged", "false")]))])),
+        ("capabilities", object([("tools", object([("listChanged", "false")])), ("resources", object([("subscribe", "false"), ("listChanged", "false")]))])),
         ("serverInfo", object([("name", "\"unikon\""), ("title", "\"UniKon\""), ("version", quoted(VERSION))])),
         ("instructions", quoted(INSTRUCTIONS)),
     ])
+}
+
+/// One guide, whole. An address that names none is an error, and never the nearest one.
+priv fn read_resource(id: str, root: std.json.DocNode) -> str {
+    let .Some(uri) = root.get("params").and_then({ move params => text_in(params, "uri") }) else { return failure(id, BAD_PARAMS, "This request names no uri.") }
+    if skill_read(uri) is .Some(found) { return answered(id, "result", found) }
+    answered(id, "error", object([("code", "$NO_RESOURCE"), ("message", "\"Resource not found\""), ("data", object([("uri", quoted(uri))]))]))
 }
 
 /// Run a tool. What it was refused is its result, so the agent reads why. Only a token that Temper does not take is
