@@ -47,7 +47,7 @@ test "a read for two callers shows only what both may read" {
         assert told(mut a, "Note('a')", "lefts", "$right\r\n$other") == "403"
 
         let past = told(mut a, "Note('b')/$$history", "lefts", right)
-        assert has(past, ["\"position\":2", "\"position\":1", "\"fields\":{\"title\":\"two\"}"]) && !past.contains("\"L\"") && !past.contains("mark")
+        assert has(past, ["\"position\":1", "\"position\":0", "\"fields\":{\"title\":\"two\"}"]) && !past.contains("\"L\"") && !past.contains("mark")
     }
 }
 

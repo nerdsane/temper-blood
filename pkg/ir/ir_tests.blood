@@ -780,6 +780,9 @@ test "every type, stored value, mark and rule has a digest of its own" {
         .MoveSays { move_name: "x", says: "x" }, .MoveSays { move_name: "y", says: "x" }
         .MoveSays { move_name: "x", says: "y" }
         .FieldSays { field: "x", says: "x" }, .FieldSays { field: "y", says: "x" }, .FieldSays { field: "x", says: "y" }
+        .ServerDerived("x"), .ServerDerived("y")
+        .KeyStoredBytes { move_name: "x", key: "x" }, .KeyStoredBytes { move_name: "y", key: "x" }, .KeyStoredBytes { move_name: "x", key: "y" }
+        .FileLimit { field: "x", bytes: 1 }, .FileLimit { field: "y", bytes: 1 }, .FileLimit { field: "x", bytes: 2 }
     ]
     for m in marks { edit(mut edits, "$m", base) { mut a => a.records[0].marks = [m.clone()] } }
     let froms: Vec<MoveFrom> = [.FirstMove, .Imported, .Opening(["x"]), .Opening(["y"]), .Statuses(["x"]), .Statuses(["y"])]

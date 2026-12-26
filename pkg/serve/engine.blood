@@ -27,8 +27,9 @@ priv const SEND_HOLD_MS: u64 = 5_000
 /// two nodes' clocks may differ by less than this.
 priv const OVERLAP_MS: u64 = 5_000
 
-/// An automaton at the version this node knows, and when to look for its work next.
-priv struct Loaded { admitted: temper_admit.AdmittedApp, look_ms: u64 = 0 }
+/// An automaton at the version this node knows, and when to look for its work next. `digest` is that of the bundle it was
+/// deployed from, and one that is `held` does no work by itself.
+priv struct Loaded { admitted: temper_admit.AdmittedApp, digest: str, held: bool = false, look_ms: u64 = 0 }
 
 /// A version that can't be run, so that it isn't tried again and again.
 priv struct Broken { row: temper_sqldb.Automaton, why: str }
@@ -133,26 +134,32 @@ fn Engine.now(mut e: Engine) -> u64 needs { std.sys.Clock } {
 
 priv fn no_automaton(name: str) -> Answer { Answer.refuse(404, "there is no automaton `$name`") }
 
+priv fn retired(name: str) -> Answer { Answer.refuse(410, "the automaton `$name` is retired") }
+
 /// Where this node has the current version of an automaton. The registry is asked each time, so what another node
 /// deployed or retired holds here from the next request on.
 fn Engine.load(mut e: Engine, name: str) -> u64 needs { Outside } fails { Turned } {
     let row = e.stores.standing(name) catch { why => fail Turned { answer: e.answer_for(name, why) } }
     let .Some(now) = row else { e.drop(name); fail Turned { answer: no_automaton(name) } }
-    if now.deleted { e.drop(name); fail Turned { answer: Answer.refuse(410, "the automaton `$name` is retired") } }
-    if e.place_of(name) is .Some(i) && e.loaded[i].admitted.app.version == now.version && e.loaded[i].admitted.bundle_hash == now.bundle_hash { return i }
+    if now.deleted { e.drop(name); fail Turned { answer: retired(name) } }
+    if now.version == 0 { fail Turned { answer: coded(404, "no_bundle", "the automaton `$name` has no version yet", name) } }
+    if e.place_of(name) is .Some(i) && e.loaded[i].admitted.app.version == now.version && e.loaded[i].admitted.bundle_hash == now.bundle_hash {
+        e.loaded[i].held = now.held
+        return i
+    }
     if e.broken.find_index({ b => b.row == now }) is .Some(b) { fail Turned { answer: Answer.retry(e.broken[b].why) } }
     let whole = e.stores.find(name) catch { why => fail Turned { answer: e.answer_for(name, why) } }
     let .Some(found) = whole else { fail Turned { answer: no_automaton(name) } }
     let modules = modules_of(found)
     // What was proved of this source when it was deployed is in the registry, and holds on every node.
-    if temper_admit.recall(found.quint_source, found.version, modules, found.bundle_hash, found.admitted_json) is .Some(a) && a.app.name == name { return e.keep(a, modules) }
+    if temper_admit.recall(found.quint_source, found.version, modules, found.bundle_hash, found.admitted_json) is .Some(a) && a.app.name == name { return e.keep(a, found) }
     // Nobody wrote it down, or not in a way that this node can use. This keeps the node busy, but only once.
     let why: str = match move temper_admit.admit_quint(found.quint_source, found.version, admit_with(modules)) {
         .Ok(a) => {
             if a.bundle_hash == found.bundle_hash && a.app.name == name {
                 // If it can't be written now, the next node to load it tries again.
                 let _ = (try e.stores.put_evidence(name, found.bundle_hash, temper_admit.evidence_json(a))).is_ok()
-                return e.keep(a, modules)
+                return e.keep(a, found)
             }
             "its source is not the one that was deployed"
         },
@@ -167,24 +174,22 @@ fn Engine.load(mut e: Engine, name: str) -> u64 needs { Outside } fails { Turned
 
 fn Engine.place_of(e: Engine, name: str) -> Option<u64> { e.loaded.find_index { l => l.admitted.app.name == name } }
 
-/// The answer to a request whose path says that `app` is `tenant`'s, if it isn't: the same as if it were not
-/// here at all.
-pub fn Engine.not_of(mut e: Engine, tenant: str, app: str) -> Option<Answer> needs { Outside } {
-    let row = e.stores.standing(app) catch { why => return .Some(e.answer_for(app, why)) }
-    if belongs(row, tenant) { .None } else { .Some(no_automaton(app)) }
-}
+/// The digest of the bundle that this node runs `app` from, or "" if it runs none.
+fn Engine.bundle_of(e: Engine, app: str) -> str { if e.place_of(app) is .Some(i) { e.loaded[i].digest.clone() } else { "" } }
 
 priv fn belongs(row: Option<temper_sqldb.Automaton>, tenant: str) -> bool { row is .Some(a) && a.tenant == tenant }
 
-/// Run this version from now on. `modules` are those that came with it as source.
-fn Engine.keep(mut e: Engine, admitted: temper_admit.AdmittedApp, modules: Vec<temper_admit.ModuleSource>) -> u64 needs { std.sys.Fs } {
+/// Run this version from now on. `row` is what the registry has of it.
+fn Engine.keep(mut e: Engine, admitted: temper_admit.AdmittedApp, row: temper_sqldb.Automaton) -> u64 needs { std.sys.Fs } {
+    let modules = modules_of(row)
     for m in modules {
         for decl in admitted.app.modules {
             // Without its source here, a module that runs is said to be unknown to this node.
             if decl.source_hash == temper_ir.module_hash(m.source) && !e.edges.wasm_dir.is_empty() { temper_modules.keep_source(e.edges.wasm_dir, decl, m.source) ?? () }
         }
     }
-    let next = Loaded { admitted: admitted.clone() }
+    let digest: str = if row.digest.is_empty() { bundle_digest(framed(row.quint_source, modules)) } else { row.digest.clone() }
+    let next = Loaded { admitted: admitted.clone(), digest, held: row.held }
     e.broken.retain { b => b.row.name != admitted.app.name }
     if e.place_of(admitted.app.name) is .Some(i) { e.loaded[i] = next; return i }
     e.loaded.push(next)
@@ -213,13 +218,19 @@ fn Engine.answer_for(mut e: Engine, name: str, why: temper_sqldb.StoreError) -> 
 
 pub fn Engine.health(mut e: Engine) -> Health needs { Outside } {
     // A database that can't be asked is no reason to call the node unwell.
-    let names = [a.name.clone() for a in (try e.stores.all()).ok() ?? [] if !a.deleted]
+    let names = [a.name.clone() for a in (try e.stores.all()).ok() ?? [] if !a.deleted && a.version > 0]
     Health { node: e.name.clone(), automatons: names.clone(), apps: names }
+}
+
+/// Whether the node can answer: its database does.
+pub fn Engine.ready(mut e: Engine) -> Answer needs { Outside } {
+    let _ = e.stores.has_tenant("") catch { why => return e.answer_for("the registry", why) }
+    Answer { status: 200, body: "{\"ok\":true}" }
 }
 
 pub fn Engine.status(mut e: Engine) -> Answer needs { Outside } {
     let all = e.stores.all() catch { why => return e.answer_for("the registry", why) }
-    let automatons = [Deployment { name: a.name.clone(), version: a.version, bundle_hash: a.bundle_hash.clone(), admitted_at: a.admitted_at, surface_version: a.surface_version } for a in all if !a.deleted]
+    let automatons = [Deployment { name: a.name.clone(), version: a.version, bundle_hash: a.bundle_hash.clone(), admitted_at: a.admitted_at, surface_version: a.surface_version } for a in all if !a.deleted && a.version > 0]
     Answer { status: 200, body: std.json.encode(Status { node: e.name.clone(), backend: e.stores.backend.word(), automatons }) }
 }
 
@@ -228,26 +239,22 @@ pub fn Engine.sheet(mut e: Engine, app: str, lines: bool = false) -> Answer need
     let i = e.load(app) catch { Turned { answer } => return answer }
     let its = e.loaded[i].admitted
     let text = temper_admit.format_admit_sheet(its)
-    let bundle: str = its.bundle_hash.clone()
+    let bundle: str = e.loaded[i].digest.clone()
     if !lines { return Answer { status: 200, body: text, plain: true, bundle } }
-    Answer { status: 200, body: std.json.encode(SheetLines { lines: text.lines() }), bundle }
+    Answer { status: 200, body: object([("lines", std.json.encode(text.lines())), ("receipt", proof_receipt(its, e.edges.solver.is_some()))]), bundle }
 }
-
-@derive(std.Json)
-priv struct SheetLines { lines: Vec<str> }
 
 /// The OpenAPI document of an automaton.
 pub fn Engine.open_api(mut e: Engine, app: str) -> Answer needs { Outside } {
     let i = e.load(app) catch { Turned { answer } => return answer }
-    let its = e.loaded[i].admitted
-    Answer { status: 200, body: api_document(its.app), bundle: its.bundle_hash.clone() }
+    let bundle: str = e.loaded[i].digest.clone()
+    Answer { status: 200, body: api_document(e.loaded[i].admitted.app, bundle), bundle }
 }
 
 /// The OData v4.01 `$metadata` CSDL XML document of an automaton.
 pub fn Engine.metadata(mut e: Engine, app: str) -> Answer needs { Outside } {
     let i = e.load(app) catch { Turned { answer } => return answer }
-    let its = e.loaded[i].admitted
-    Answer { status: 200, body: metadata_xml(its.app), xml: true, bundle: its.bundle_hash.clone() }
+    Answer { status: 200, body: metadata_xml(e.loaded[i].admitted.app), xml: true, bundle: e.loaded[i].digest.clone() }
 }
 
 // ---- Records
@@ -275,12 +282,15 @@ priv fn Engine.ask_once(mut e: Engine, place: Place, command: Command) -> Answer
             let ctx = e.stores.granted(e.loaded[i].admitted, caller, now)?.ctx(now, place.id)
             e.make_move(i, place, ctx, move_name, inputs, true, client_key(req_id))?
         },
-        .Upload { caller, req_id, body } => {
+        .Upload { caller, req_id, body, inputs } => {
             let its = e.loaded[i].admitted
+            let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
+            let .Some(taker) = rec.file_move() else { fail Turned { answer: no_file_here(place.record) } }
+            if rec.file_limit() is .Some(most) && body.len() > most.to_u64() { fail Turned { answer: past_file_limit(most.to_u64()) } }
+            let beside = file_inputs(rec, taker, inputs, temper_sqldb.file_digest(body)) catch { why => fail Turned { answer: why.answer() } }
             let ctx = e.stores.granted(its, caller, now)?.ctx(now, place.id)
-            let done = e.stores.upload(its, place, body, ctx, client_key(req_id))?
-            let called: str = if its.app.find_record(place.record) is .Some(rec) && rec.file_move() is .Some((name, _)) { name } else { "" }
-            e.receipt(i, place, called, done)?
+            let done = e.stores.upload(its, place, body, ctx, client_key(req_id), beside)?
+            e.receipt(i, place, taker.0, done)?
         },
         // A sender decides what it posts, so what the move does not take is passed over.
         .Hook { route, move_name, req_id, inputs } => {
@@ -294,23 +304,40 @@ priv fn Engine.ask_once(mut e: Engine, place: Place, command: Command) -> Answer
         },
         .Read { caller, brief } => e.read(i, place, e.stores.granted(e.loaded[i].admitted, caller, now)?, now, brief)?,
         .Events { caller } => e.events(i, place, e.stores.granted(e.loaded[i].admitted, caller, now)?, now)?,
-        .History { caller, top } => {
+        .History { caller, top, before } => {
             let its = e.loaded[i].admitted
             let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
             let who = e.stores.granted(its, caller, now)?
-            let past = e.stores.read_history(its, place, top, who.ctx(now, place.id), who.others(now, place.id))?
-            let moves = [PastMove { position: m.seq, action: m.move_name.clone(), time: m.now_ms, fields: object(row_members(rec, m.to_status, m.fields)) } for m in past.moves]
-            Answer { status: 200, body: std.json.encode(Moves { moves }) }
+            // One more than are asked for says whether there are others.
+            let most = if before.is_some() { std.u64.MAX } else { top + 1 }
+            let past = e.stores.read_history(its, place, most, who.ctx(now, place.id), who.others(now, place.id))?
+            let found = past.moves.filter { m => before is .None || before is .Some(end) && wire_position(m.seq) < end }
+            let sizes = e.sizes_of(i, rec, [place.id.clone()])?
+            let moves: Vec<str> = []
+            for m in found.slice(0, std.num.min(top, found.len())) {
+                let members: Vec<(str, str)> = [("position", "${wire_position(m.seq)}"), ("action", std.json.encode(m.move_name)), ("time", "${m.now_ms}")]
+                members.append_cloned(credit_members("", credit_of(rec, temper_sqldb.Mover { move_name: m.move_name.clone(), principal: m.principal.clone(), cause: m.cause.clone() })))
+                members.push(("fields", object(with_files(rec, row_members(rec, m.to_status, m.fields), place.id, sizes))))
+                moves.push(object(members))
+            }
+            let next: str = if found.len() > top { std.json.encode("$NEXT${wire_position(found[top - 1].seq)}") } else { "null" }
+            Answer { status: 200, body: object([("moves", array(moves)), ("next", next)]) }
         },
     }
 }
 
 priv fn client_key(req_id: Option<str>) -> Option<str> { if req_id is .Some(req) { .Some("$CLIENT_KEY$req") } else { .None } }
 
-priv fn no_record_type(place: Place) -> Answer { Answer.refuse(404, "${place.app} has no record type `${place.record}`") }
+priv fn no_record_type(place: Place) -> Answer { coded(404, "undeclared_set", "${place.app} has no record type `${place.record}`", place.record) }
+
+/// How large the files of these records are, if records of this type have any.
+fn Engine.sizes_of(mut e: Engine, i: u64, rec: temper_ir.RecordIr, ids: Vec<str>) -> Vec<temper_sqldb.FileSize> needs { Outside } fails { temper_sqldb.StoreError } {
+    if ids.is_empty() || !rec.fields.any({ f => f.ty.is_file() }) { return [] }
+    e.stores.file_sizes(e.loaded[i].admitted, rec.name, ids)?
+}
 
 /// Where the automaton of this record is, if it has such records.
-priv fn Engine.record_type(mut e: Engine, place: Place) -> u64 needs { Outside } fails { Turned } {
+fn Engine.record_type(mut e: Engine, place: Place) -> u64 needs { Outside } fails { Turned } {
     let i = e.load(place.app)?
     if e.loaded[i].admitted.app.find_record(place.record).is_none() { fail Turned { answer: no_record_type(place) } }
     if !is_id(place.id) { fail Turned { answer: bad_id() } }
@@ -321,7 +348,7 @@ priv fn bad_id() -> Answer { Answer.refuse(400, "the record's id is empty, too l
 
 /// The inputs of the move that a client calls `called`, or why they are not that move's.
 priv fn wire_inputs(rec: temper_ir.RecordIr, called: str, inputs: str, strict: bool) -> Vec<temper_ir.FieldVal> fails { Refusal } {
-    let .Some(mv) = rec.find_wire_move(called) else { fail Refusal { status: 404, reason: "${rec.name} has no move `$called`", names: called.clone() } }
+    let .Some(mv) = rec.find_wire_move(called) else { fail Refusal { status: 404, code: "undeclared_action", reason: "${rec.name} has no move `$called`", names: called.clone() } }
     inputs_for(mv, inputs, strict)?
 }
 
@@ -339,6 +366,8 @@ priv fn Engine.receipt(mut e: Engine, i: u64, place: Place, called: str, done: t
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
     let pending = e.stores.waiting(its, place)?.timers.len()
+    let row = row_with_status(rec, done.status, done.fields)
+    if rec.fields.any({ f => f.ty.is_file() }) && (try std.json.Doc.parse(row)) is .Ok(doc) { row = object(with_files(rec, members_of(doc.root()), place.id, e.sizes_of(i, rec, [place.id.clone()])?)) }
     let answer = Answer { status: 200, body: std.json.encode(Receipt {
         app: place.app.clone(),
         record: place.record.clone(),
@@ -347,7 +376,7 @@ priv fn Engine.receipt(mut e: Engine, i: u64, place: Place, called: str, done: t
         app_version: done.app_version,
         node: e.name.clone(),
         status: done.status.clone(),
-        row: row_with_status(rec, done.status, done.fields),
+        row,
         created: done.created,
         updated: done.updated,
         event_seq: done.event_seq,
@@ -376,6 +405,7 @@ priv fn Engine.read(mut e: Engine, i: u64, place: Place, caller: Caller, now: u6
     let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
     let seen = e.stores.read_record(its, place, caller.ctx(now, place.id), caller.others(now, place.id))?
     let waiting = if brief { temper_sqldb.Waiting { timers: [], effects: 0 } } else { e.stores.waiting(its, place)? }
+    let sizes = e.sizes_of(i, rec, [place.id.clone()])?
     let timers = [PendingTimer { name: t.name(), fires: t.fires.clone(), due_ms: t.due_ms } for t in waiting.timers]
     Answer { status: 200, body: std.json.encode(Shown {
         app: place.app.clone(),
@@ -384,7 +414,7 @@ priv fn Engine.read(mut e: Engine, i: u64, place: Place, caller: Caller, now: u6
         app_version: its.app.version,
         node: e.name.clone(),
         status: seen.status,
-        row: object(row_members(rec, seen.status, seen.fields)),
+        row: object(with_files(rec, row_members(rec, seen.status, seen.fields), place.id, sizes)),
         created: seen.created,
         updated: seen.updated,
         event_seq: seen.event_seq,
@@ -392,6 +422,8 @@ priv fn Engine.read(mut e: Engine, i: u64, place: Place, caller: Caller, now: u6
         pending_timers: timers.len(),
         timers,
         pending_effects: waiting.effects,
+        first_event: credit_of(rec, seen.first),
+        last_event: credit_of(rec, seen.last),
     }) }
 }
 
@@ -400,6 +432,7 @@ priv fn Engine.events(mut e: Engine, i: u64, place: Place, caller: Caller, now: 
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(place.record) else { fail Turned { answer: no_record_type(place) } }
     let past = e.stores.read_history(its, place, std.u64.MAX, caller.ctx(now, place.id), caller.others(now, place.id))?
+    let sizes = e.sizes_of(i, rec, [place.id.clone()])?
     let events: Vec<ShownEvent> = []
     for back in 0..past.moves.len() {
         let m = past.moves[past.moves.len() - 1 - back]
@@ -413,7 +446,7 @@ priv fn Engine.events(mut e: Engine, i: u64, place: Place, caller: Caller, now: 
             principal: m.principal.clone(),
             cause: m.cause.clone(),
             now_ms: m.now_ms,
-            row: object(row_members(rec, m.to_status, m.fields)),
+            row: object(with_files(rec, row_members(rec, m.to_status, m.fields), place.id, sizes)),
         })
     }
     Answer { status: 200, body: std.json.encode(Log { app: place.app.clone(), record: place.record.clone(), id: place.id.clone(), node: e.name.clone(), chain_valid: past.chain_valid, events }) }
@@ -439,10 +472,11 @@ priv fn Engine.list_once(mut e: Engine, app: str, record: str, ask: ListAsk, cal
     let now = e.now()
     let its = e.loaded[i].admitted
     let .Some(rec) = its.app.find_record(record) else { return no_record_type(Place { app: app.clone(), record: record.clone(), id: "" }) }
-    if unknown_field(rec, ask.select) is .Some(name) { return bad_option(name, "${rec.name} has no field `$name`") }
+    if unknown_field(rec, ask.select) is .Some(name) { return coded(400, "unknown_property", "${rec.name} has no field `$name`", name) }
     let who = e.stores.granted(its, caller, now)?
     let page = e.stores.list_records(its, record, ask, who.ctx(now, ""), who.others(now, ""))?
-    Answer { status: 200, body: page_json(rec, page, ask.select) }
+    let sizes = e.sizes_of(i, rec, [r.id.clone() for r in page.rows])?
+    Answer { status: 200, body: page_json(rec, page, ask.select, sizes) }
 }
 
 /// The file of a record, for a caller who may read it.
@@ -481,7 +515,10 @@ pub fn Engine.hear(mut e: Engine, k: Knock) -> Result<Check, Answer> needs { Out
 /// Do what a checked request asks for, or turn it away.
 pub fn Engine.heard(mut e: Engine, check: Check, verdict: Result<temper_modules.VerifyOutcome, temper_modules.ModuleError>) -> Answer needs { Outside } {
     match believe(check, verdict) {
-        .Ok((place, command)) => e.ask(place, command),
+        .Ok((place, command)) => {
+            let answer = e.ask(place, command)
+            for_unikon(answer, e.bundle_of(place.app))
+        },
         .Err(refused) => e.turn_away(refused),
     }
 }
@@ -607,6 +644,7 @@ pub fn Engine.tick(mut e: Engine, room: Room) needs { Outside } {
         if e.loaded[e.at].look_ms > now { continue }
         // Whatever goes wrong here, the next look tries again.
         e.loaded[e.at].look_ms = now + ROUND_MS
+        if e.loaded[e.at].held { continue }
         let name: str = e.loaded[e.at].admitted.app.name.clone()
         e.work_of(e.at, mut left) catch {
             temper_sqldb.StoreError.Stale { .. } => e.drop(name),
@@ -626,7 +664,9 @@ priv fn Engine.find_automatons(mut e: Engine, now: u64) needs { Outside } {
         for a in all {
             let here = e.place_of(a.name)
             if a.deleted { if here.is_some() { e.drop(a.name) }; continue }
+            if a.version == 0 { continue }
             let same = here is .Some(i) && e.loaded[i].admitted.bundle_hash == a.bundle_hash && e.loaded[i].admitted.app.version == a.version
+            if here is .Some(i) { e.loaded[i].held = a.held }
             if !same && !e.broken.any({ b => b.row == a }) { e.to_load.push(a.name.clone()) }
         }
     }

@@ -236,7 +236,7 @@ test "a hook is believed when its route's module says so" {
         let edges = Edges.none()
         edges.vault.insert("hook_key", HOOK_KEY.clone())
         let heard = converse(dir.join("one")?, move edges, wasm_runner(dir.path()), lines)?
-        assert has(heard[3], ["HTTP/1.1 401 ", "\"code\":\"Unauthorized\""]) && has(heard[4], ["\"stage\":\"Counted\"", "\"payer\":\"\""])
+        assert has(heard[3], ["HTTP/1.1 401 ", "\"code\":\"not_verified\""]) && has(heard[4], ["\"stage\":\"Counted\"", "\"payer\":\"\""])
         assert has(heard[5], ["HTTP/1.1 200 OK", "\"move\":\"paid\""]) && has(heard[6], ["\"stage\":\"Paid\"", "\"payer\":\"ada\""])
         assert has(heard[7], ["HTTP/1.1 502 "]) && has(heard[8], ["the route `bank` could not check a request"])
         for text in heard { assert !text.contains(HOOK_KEY) }

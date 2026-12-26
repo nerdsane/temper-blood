@@ -321,6 +321,28 @@ priv fn field_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> str fail
     name
 }
 
+/// The field of `record` named by the text at `id`, which has to hold a file.
+priv fn file_field_at(file: File, record: temper_ir.RecordIr, id: NodeId) -> str fails { ParseError } {
+    let name = field_at(file, record, id)?
+    if !(record.find_field(name) is .Some(f) && f.ty.is_file()) { fail wrong(pos_of(file, id), "`$name` holds no file") }
+    name
+}
+
+/// `limits: [BlobSizeLimit({ record: "Doc", field: "file", bytes: 65536 })]`, each kept as a mark on its record.
+priv fn lower_limit(file: File, mut app: temper_ir.AppIr, id: NodeId) fails { ParseError } {
+    let limit = built_at(file, id, "a limit, as `BlobSizeLimit({ .. })`")?
+    if limit.name != "BlobSizeLimit" { fail wrong(pos_of(file, id), "the limit `${limit.name}` isn't supported") }
+    let entries = settings(file, limit.arg, "`BlobSizeLimit`", ["record", "field", "bytes"])?
+    let record_node = need(file, limit.arg, entries, "record")?
+    let name = text_at(file, record_node)?
+    let .Some(r) = app.records.find_index({ r => r.name == name }) else { fail wrong(pos_of(file, record_node), "the automaton has no record `$name`") }
+    let field = file_field_at(file, app.records[r], need(file, limit.arg, entries, "field")?)?
+    let bytes_node = need(file, limit.arg, entries, "bytes")?
+    let bytes = whole_number(file, bytes_node) ?? 0
+    if bytes < 1 { fail wrong(pos_of(file, bytes_node), "a limit is a number of bytes from 1") }
+    app.records[r].marks.push(.FileLimit { field, bytes })
+}
+
 priv fn check_field(record: temper_ir.RecordIr, name: str, pos: Pos) fails { ParseError } {
     if record.find_field(name) is .None { fail wrong(pos, "`${record.name}` has no field `$name`") }
 }
@@ -332,6 +354,17 @@ priv fn check_status(record: temper_ir.RecordIr, name: str, pos: Pos) fails { Pa
 priv fn lower_mark(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper_ir.MarkIr fails { ParseError } {
     let mark = built_at(file, id, "a mark, as `Indexed(\"title\")`")?
     if mark.name == "Indexed" { return .Indexed(field_at(file, record, mark.arg)?) }
+    if mark.name == "ServerDerived" { return .ServerDerived(file_field_at(file, record, mark.arg)?) }
+    if mark.name == "KeyStoredBytes" {
+        let entries = settings(file, mark.arg, "`KeyStoredBytes`", ["move", "key"])?
+        let move_name = move_at(file, record, need(file, mark.arg, entries, "move")?)?
+        let key_node = need(file, mark.arg, entries, "key")?
+        let key = text_at(file, key_node)?
+        if record.marks.any({ m => m is .KeyStoredBytes { .. } }) { fail wrong(pos_of(file, id), "`${record.name}` already says which move stores its bytes") }
+        let .Some(mv) = record.find_move(move_name) else { fail wrong(pos_of(file, id), "`${record.name}` has no move `$move_name`") }
+        if !mv.inputs.any({ d => d.name == key && d.ty.is_file() }) { fail wrong(pos_of(file, key_node), "`$move_name` takes no file named `$key`") }
+        return .KeyStoredBytes { move_name, key }
+    }
     let about = match mark.name {
         "StatusSays" => "status",
         "MoveSays" => "move",

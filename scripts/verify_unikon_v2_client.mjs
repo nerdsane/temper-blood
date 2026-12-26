@@ -87,7 +87,7 @@ async function call(method, at, { token = OWNER, body, headers = {}, node = NODE
   const began = performance.now();
   const res = await fetch(`${node}${at}`, {
     method,
-    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(method === "POST" ? { "Idempotency-Key": crypto.randomUUID() } : {}), ...headers },
     body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
     signal: AbortSignal.timeout(20_000),
   });
@@ -116,8 +116,8 @@ async function move(v1, body, options = {}) {
 async function act(v1, body, options) {
   const { asked, res } = await move(v1, body, options);
   assert.equal(res.status, 200, `${asked.path}: ${res.text}`);
-  assert.ok(Number.isInteger(res.json.position) && res.json.position > 0, `the move's position: ${res.text}`);
-  assert.equal(res.json.position, res.json.event_seq);
+  assert.ok(Number.isInteger(res.json.position) && res.json.position >= 0, `the move's position: ${res.text}`);
+  assert.equal(res.json.position + 1, res.json.event_seq);
   const after = await call("GET", asked.path.replace(/\/App\.\w+$/, ""), { ...options, headers: { "x-temper-min-position": String(res.json.position) } });
   assert.equal(after.status, 200, after.text);
   assert.ok(after.ms < SOON, `a read of what was just written took ${after.ms.toFixed(0)} ms`);
@@ -212,8 +212,10 @@ try {
     const second = await read(`${list}&$skiptoken=${encodeURIComponent(token)}`);
     assert.deepEqual(second.value.map((row) => row.entity_id), ["w-2", "it's a/b é"]);
     assert.equal(second["@odata.nextLink"], undefined);
+    // v2.ts passes on every name of these but `last_event_agent_type`, which V1 never had.
+    const who = (end) => ["at", "by", "for", "via"].map((name) => `${end}_event_${name}`);
     const oldest = await read(`/tdata/${NS}Waves?$orderby=first_event_at%20asc&$top=1&$select=entity_id,status,title,last_event_via`);
-    assert.deepEqual(Object.keys(oldest.value[0]).sort(), ["created", "entity_id", "first_event_at", "last_event_at", "phase", "status", "title", "updated"]);
+    assert.deepEqual(Object.keys(oldest.value[0]).filter((name) => !name.startsWith("@")).sort(), ["created", "entity_id", "first_event_agent_type", ...who("first"), ...who("last"), "phase", "status", "title", "updated"]);
     assert.equal((await read(`/tdata/${NS}Waves?$filter=${encodeURIComponent("title eq 'Wave 3' and wave_order eq 3")}`)).value.length, 1);
     assert.deepEqual(placesNotHeld("$filter=status eq 'Posted'", shape.Wave), ["Posted"]);
   });
@@ -226,28 +228,28 @@ try {
     assert.deepEqual((await read(`${story}?limit=2`)).events.map((e) => e.action), ["UpdateProgress", "Ship"]);
     assert.equal((await read(`${story}?limit=1000`)).events.length, 4);
     const raw = (await call("GET", `/apps/${APP}/tdata/Wave('w-1')/$history?$top=1`)).json;
-    assert.deepEqual(Object.keys(raw.moves[0]), ["position", "action", "time", "fields"]);
-    assert.deepEqual([raw.moves.length, raw.moves[0].position, raw.moves[0].action, raw.moves[0].fields.phase], [1, 4, "ship", "Shipped"]);
+    assert.deepEqual(Object.keys(raw.moves[0]), ["position", "action", "time", "via", "by", "for", "agent_type", "fields"]);
+    assert.deepEqual([raw.moves.length, raw.moves[0].position, raw.moves[0].action, raw.moves[0].fields.phase], [1, 3, "ship", "Shipped"]);
     assert.equal((await call("GET", `/apps/${APP}/tdata/Wave('w-1')/$history`, { token: "" })).status, 403);
   });
 
   console.log("---- 4. Refusals, by v1Refusal");
   await check("a guard's refusal in the app's own words", async () => {
     const { res } = await move(`${wave("w-9")}/${NS}.Plan`, plan("", 1));
-    assert.equal(res.status, 400);
-    assert.deepEqual(v1Refusal(res.text), { code: "GuardRefused", message: "GuardRefused: A wave needs a title.", why: "A wave needs a title.", from: [] });
+    assert.equal(res.status, 422);
+    assert.deepEqual(v1Refusal(res.text), { code: "guard", message: "guard: A wave needs a title.", why: "A wave needs a title.", from: [] });
     return v1Refusal(res.text).message;
   });
   await check("a move from the wrong place says where it works from", async () => {
     const { res } = await move(`${wave("w-2")}/${NS}.Pause`, {});
     const said = v1Refusal(res.text);
-    assert.deepEqual([res.status, said.code, said.from], [400, "PlaceRefused", ["Running"]]);
+    assert.deepEqual([res.status, said.code, said.from], [409, "wrong_status", ["Running"]]);
     return said.message;
   });
   await check("a person who is no owner may read and not move", async () => {
     assert.equal((await read(wave("w-2"), { token: PERSON })).title, "Wave 2");
     const { res } = await move(`${wave("w-2")}/${NS}.Begin`, {}, { token: PERSON });
-    assert.deepEqual([res.status, v1Refusal(res.text).code], [403, "PolicyDenied"]);
+    assert.deepEqual([res.status, v1Refusal(res.text).code], [403, "not_allowed"]);
   });
 
   console.log("---- 5. x-temper-min-position");
@@ -255,7 +257,7 @@ try {
   const from = (position) => ({ "x-temper-min-position": String(position) });
   await check("a gateway's poll for the next position wakes on the move that reaches it", async () => {
     const last = (await call("GET", at("w-2"))).json.position;
-    assert.equal(last, 1);
+    assert.equal(last, 0);
     let woken = 0;
     const poll = call("GET", at("w-2"), { headers: from(last + 1) }).then((res) => { woken = performance.now(); return res; });
     await sleep(700);
@@ -266,31 +268,31 @@ try {
     const done = performance.now();
     const res = await poll;
     assert.equal(moved.json.position, last + 1);
-    assert.deepEqual([res.status, res.json.position, res.json.event_seq, res.json.fields.phase], [200, last + 1, last + 1, "Running"]);
+    assert.deepEqual([res.status, res.json.position, res.json.event_seq, res.json.fields.phase], [200, last + 1, last + 2, "Running"]);
     assert.ok(woken - done < SOON, `it woke ${(woken - done).toFixed(0)} ms after the move`);
     return `held ${res.ms.toFixed(0)} ms, woke ${(woken - done).toFixed(1)} ms after the move's own answer`;
   });
   await check("a poll for a record that is not there yet wakes when it is made", async () => {
-    const poll = call("GET", at("w-new"), { headers: from(1) });
+    const poll = call("GET", at("w-new"), { headers: from(0) });
     await sleep(400);
     await call("POST", `${at("w-new")}/App.plan`, { body: plan("New", 5) });
     const res = await poll;
-    assert.deepEqual([res.status, res.json.position], [200, 1]);
+    assert.deepEqual([res.status, res.json.position], [200, 0]);
     assert.ok(res.ms >= 390 && res.ms < SOON, `${res.ms} ms`);
   });
   await check("fifty polls wake on one move, and requests go on beside them", async () => {
-    const polls = Array.from({ length: 50 }, () => call("GET", at("w-3"), { headers: from(2) }));
+    const polls = Array.from({ length: 50 }, () => call("GET", at("w-3"), { headers: from(1) }));
     await sleep(300);
     await call("POST", `${at("w-3")}/App.begin`, { body: {} });
     const done = performance.now();
-    for (const res of await Promise.all(polls)) assert.deepEqual([res.status, res.json.position], [200, 2]);
+    for (const res of await Promise.all(polls)) assert.deepEqual([res.status, res.json.position], [200, 1]);
     return `all within ${(performance.now() - done).toFixed(0)} ms`;
   });
   await check("a position already reached is answered at once, and one that never comes after the wait", async () => {
-    const res = await call("GET", at("w-2"), { headers: from(2) });
+    const res = await call("GET", at("w-2"), { headers: from(1) });
     assert.ok(res.status === 200 && res.ms < SOON, `${res.status} in ${res.ms} ms`);
-    const [never, none] = await Promise.all([call("GET", at("w-2"), { headers: from(99) }), call("GET", at("w-none"), { headers: from(1) })]);
-    assert.deepEqual([never.status, never.json.position, none.status], [200, 2, 404]);
+    const [never, none] = await Promise.all([call("GET", at("w-2"), { headers: from(99) }), call("GET", at("w-none"), { headers: from(0) })]);
+    assert.deepEqual([never.status, never.json.position, none.status], [200, 1, 404]);
     for (const late of [never, none]) assert.ok(late.ms > 4_500 && late.ms < 5_000 + SOON, `${late.ms} ms`);
     assert.equal((await call("GET", at("w-2"), { headers: from("soon") })).status, 400);
     return `after ${never.ms.toFixed(0)} ms`;
@@ -317,9 +319,10 @@ try {
       "HS256 with the public PEM as its secret": hs256({ sub: "rita", roles: ["owner"] }, PEM),
       "HS256 with the public point as its secret": hs256({ sub: "rita", roles: ["owner"] }, Buffer.from(POINT, "hex")),
     };
+    const codes = { "an expired one": "expired", "another audience": "unknown_issuer", "alg none": "malformed" };
     for (const [what, token] of Object.entries(as)) {
       const res = await call("GET", at("w-1"), { token });
-      assert.deepEqual([what, res.status, res.json?.code], [what, 401, "Unauthorized"]);
+      assert.deepEqual([what, res.status, res.json?.code], [what, 401, codes[what] ?? "bad_signature"]);
     }
     return `${Object.keys(as).length} kinds`;
   });

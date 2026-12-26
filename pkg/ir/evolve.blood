@@ -405,6 +405,9 @@ priv fn mark_digest(m: MarkIr) -> str {
         .StatusSays { status, says } => { put_str(mut c, "status"); put_str(mut c, status); put_str(mut c, says) },
         .MoveSays { move_name, says } => { put_str(mut c, "move"); put_str(mut c, move_name); put_str(mut c, says) },
         .FieldSays { field, says } => { put_str(mut c, "field"); put_str(mut c, field); put_str(mut c, says) },
+        .ServerDerived(field) => { put_str(mut c, "server_derived"); put_str(mut c, field) },
+        .KeyStoredBytes { move_name, key } => { put_str(mut c, "key_stored"); put_str(mut c, move_name); put_str(mut c, key) },
+        .FileLimit { field, bytes } => { put_str(mut c, "file_limit"); put_str(mut c, field); put_str(mut c, "$bytes") },
     }
     finish(c)
 }

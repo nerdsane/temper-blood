@@ -337,7 +337,7 @@ priv fn bs_parse_record(mut p: BsParser) -> temper_ir.RecordIr fails { ParseErro
             match mark {
                 .Indexed(field) | .FieldSays { field, .. } => if field != rec.status_field { check_field(rec, field, pos)? },
                 .StatusSays { status, .. } => check_status(rec, status, pos)?,
-                .MoveSays { .. } => {},
+                .MoveSays { .. } | .ServerDerived(_) | .KeyStoredBytes { .. } | .FileLimit { .. } => {},
             }
             rec.marks.push(mark)
         } else if p.eat_word("timer") {

@@ -8,8 +8,8 @@ namespace temper_serve
 
 priv fn quoted(text: str) -> str { std.json.encode(text) }
 
-/// The OpenAPI document of an automaton at its current version.
-pub fn api_document(app: temper_ir.AppIr) -> str {
+/// The OpenAPI document of an automaton at the version that was deployed from the bundle `digest`.
+pub fn api_document(app: temper_ir.AppIr, digest: str) -> str {
     let schemas = [(r.name.clone(), record_schema(r)) for r in app.records]
     let paths: Vec<(str, str)> = []
     for r in app.records {
@@ -18,8 +18,8 @@ pub fn api_document(app: temper_ir.AppIr) -> str {
     }
     object([
         ("openapi", quoted("3.1.0")),
-        ("info", object([("title", quoted(app.name)), ("version", quoted("${app.version}")), ("description", quoted(app.summary))])),
-        ("x-temper-bundle", quoted(temper_ir.bundle_hash(app))),
+        ("info", object([("title", quoted(app.name)), ("version", quoted(digest)), ("description", quoted(app.summary))])),
+        ("x-temper-bundle", quoted(digest)),
         ("x-temper-vault", array(vault_entries(app))),
         ("components", object([("schemas", object(schemas))])),
         ("paths", object(paths)),
@@ -85,10 +85,12 @@ priv fn put_paths(mut paths: Vec<(str, str)>, app: temper_ir.AppIr, r: temper_ir
             ("responses", answers("The record as the move left it", one)),
         ])
         paths.push(("$at('{id}')/App.${mv.wire()}", path_item(server, "post", true, make)))
+        // A record that this makes gets an id then.
+        if in_place && mv.from.starts() { paths.push(("$at/App.${mv.wire()}", path_item(server, "post", false, make))) }
     }
 }
 
-/// The path of a record's file, to read it and to send another.
+/// The path of a record's file: to read it, to send another, and to ask for an address that another can send it to.
 priv fn file_item(server: str, name: str, moved: str) -> str {
     let bytes = object([("application/octet-stream", object([("schema", object([("type", quoted("string")), ("format", quoted("binary"))]))]))])
     let digest = object([("description", quoted("`sha-256=:<base64>:` of the file")), ("schema", typed("string"))])
@@ -101,11 +103,21 @@ priv fn file_item(server: str, name: str, moved: str) -> str {
         ("requestBody", object([("required", "true"), ("content", bytes)])),
         ("responses", answers("The record as the move that takes the file left it", moved)),
     ])
+    let wanted = object([("type", quoted("object")), ("properties", object([("origin", typed("string")), ("input", typed("object"))]))])
+    let given = object([("type", quoted("object")), ("properties", object([
+        ("upload_path", typed("string")), ("headers", typed("object")), ("action", typed("string")), ("expires_at_ms", typed("integer")), ("most_bytes", typed("integer")),
+    ]))])
+    let address = object([
+        ("operationId", quoted("$name.file_address")),
+        ("requestBody", object([("content", json_content(wanted))])),
+        ("responses", answers("Where to PUT the file, with the headers to send, for the next five minutes", given)),
+    ])
     let members: Vec<(str, str)> = []
     if !server.is_empty() { members.push(("servers", array([object([("url", quoted(server))])]))) }
     members.push(("parameters", array([object([("name", quoted("id")), ("in", quoted("path")), ("required", "true"), ("schema", typed("string"))])])))
     members.push(("get", read))
     members.push(("put", send))
+    members.push(("post", address))
     object(members)
 }
 
@@ -173,7 +185,11 @@ priv fn schema_of(r: temper_ir.RecordIr, ty: temper_ir.FieldType) -> str {
         .TBool => typed("boolean"),
         .TStr => typed("string"),
         .TStatus => status_schema(r),
-        .TId(_) | .TUser | .TBlob => object([("type", quoted("string")), ("description", quoted(type_words(ty)))]),
+        .TBlob => object([
+            ("type", quoted("object")), ("description", quoted(type_words(ty))),
+            ("properties", object([("hash", typed("string")), ("size", object([("type", array([quoted("integer"), quoted("null")]))]))])), ("required", array([quoted("hash"), quoted("size")])),
+        ]),
+        .TId(_) | .TUser => object([("type", quoted("string")), ("description", quoted(type_words(ty)))]),
         .TOpt(inner) => object([("anyOf", array([schema_of(r, inner), typed("null")]))]),
         .TList(item) => object([("type", quoted("array")), ("items", schema_of(r, item))]),
         .TSet(item) => object([("type", quoted("array")), ("items", schema_of(r, item)), ("uniqueItems", "true")]),

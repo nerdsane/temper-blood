@@ -438,8 +438,12 @@ test "what a module can't declare is refused, never dropped" {
     let val = "  val not_negative"
     assert_refused(LAMP, val, "  pure val most: Limit = 5\n$val", "most: Limit", "`most` isn't something a record's module can declare")
     assert_refused(LAMP, val, "  pure def gone_guard(t: Row, i: NoInput, c: Ctx): bool = true\n$val", "gone_guard", "`gone_guard` isn't something")
-    assert_refused(LAMP, "  pure val roles", "  pure val limits: List[LimitDecl] = []\n  pure val roles", "limits:", "`limits` isn't something the automaton's module can declare")
-    assert_refused(LAMP, "Indexed(\"level\")", "ServerDerived(\"level\")", "ServerDerived", "the mark `ServerDerived` isn't supported")
+    assert_refused(LAMP, "  pure val roles", "  pure val quotas: List[QuotaDecl] = []\n  pure val roles", "quotas:", "`quotas` isn't something the automaton's module can declare")
+    assert_refused(LAMP, "Indexed(\"level\")", "Hashed(\"level\")", "Hashed", "the mark `Hashed` isn't supported")
+    // What is said of a file is said of a field, an input or a record that has one.
+    assert_refused(LAMP, "Indexed(\"level\")", "ServerDerived(\"level\")", "\"level\")", "`level` holds no file")
+    let limit = "BlobSizeLimit({ record: \"Lamp\", field: \"level\", bytes: 5 })"
+    assert_refused(LAMP, "  pure val roles", "  pure val limits: List[LimitDecl] = [$limit]\n  pure val roles", "\"level\", bytes", "`level` holds no file")
     assert_refused(LAMP, "every(lamp_record_rows, l =>", "leads_to(lamp_record_rows, l =>", "leads_to", "a rule here claims")
     assert_refused(LAMP, "every(lamp_record_rows, l =>", "every_step(lamp_record_rows, l =>", "l => l.level", "holds 2 of the record's rows, not 1")
     assert_refused(LAMP, "pure def set_guard", "pure def set_check", "\"set\", from", "this move needs `pure def set_guard`")

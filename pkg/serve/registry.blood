@@ -164,7 +164,7 @@ priv fn not_admitted(e: temper_admit.AdmitError) -> Answer {
         .PolicyIssues(_) => "PolicyIssues",
         .TypeErrors(_) => "TypeErrors",
         .EmptyPolicy => "EmptyPolicy",
-        .Evolution(_) => if stale { "StaleBaseVersion" } else { "Evolution" },
+        .Evolution(_) => if stale { "stale_version" } else { "Evolution" },
         .StepEvalError { .. } => "StepEvalError",
         .RuleViolated(_) => "RuleViolated",
     }
@@ -236,6 +236,7 @@ pub struct Proposal {
     /// Whether it is a copy of another automaton, and that one's page. A copy never stands for one that is there already.
     priv is_copy: bool = false,
     priv surface: Option<temper_sqldb.Surface> = .None,
+    priv came: Came = .AsSource,
 }
 
 /// A version that is admitted and has yet to be deployed.
@@ -249,6 +250,7 @@ pub struct Candidate {
     priv by: Caller,
     priv is_copy: bool,
     priv surface: Option<temper_sqldb.Surface>,
+    priv came: Came,
     /// What a solver found, or `.None` if nobody has asked one.
     priv proofs: Option<Vec<temper_admit.SmtRecordProof>> = .None,
 }
@@ -286,6 +288,10 @@ pub fn Engine.propose_next(mut e: Engine, name: str, base: u64, source: str, cal
 
 /// Admit it, or say why not.
 pub fn Proposal.judge(p: Proposal) -> Result<Candidate, Answer> needs { std.sys.Clock } {
+    match move p.judge_as_source() { .Ok(c) => .Ok(c), .Err(answer) => .Err(p.came.told(answer)) }
+}
+
+priv fn Proposal.judge_as_source(p: Proposal) -> Result<Candidate, Answer> needs { std.sys.Clock } {
     let start = std.sys.Clock.now()
     let config = admit_with(p.modules)
     let judged = if p.old is .Some(old) { temper_admit.admit_evolution(old, p.source, p.base, config) } else { temper_admit.admit_quint(p.source, 1, config) }
@@ -293,6 +299,8 @@ pub fn Proposal.judge(p: Proposal) -> Result<Candidate, Answer> needs { std.sys.
     let admit_ms = ms_since(start)
     let its = admitted.app
     if p.old is .Some(old) && its.name != old.name { return .Err(Answer.refuse(422, "the source is of the automaton `${its.name}`, not of `${old.name}`")) }
+    // One whose name could not be put in its place may still be a spec.
+    if p.came is .AsBundle { app, .. } && its.name != app { return .Err(Answer.refuse(422, "the source can't be given the name `$app`")) }
     let tables = if p.old is .Some(old) { try temper_sqldb.evolve_ddl(old, its, p.dialect) } else { try temper_sqldb.schema_ddl(its, p.dialect) }
     if tables is .Err(why) { return .Err(no_tables(why)) }
     let row = temper_sqldb.Automaton {
@@ -304,8 +312,11 @@ pub fn Proposal.judge(p: Proposal) -> Result<Candidate, Answer> needs { std.sys.
         tenant: p.tenant.clone(),
         modules: object([(m.file.clone(), std.json.encode(m.source)) for m in p.modules]),
         admitted_json: temper_admit.evidence_json(admitted),
+        digest: if p.came is .AsBundle { digest, .. } { digest.clone() } else { bundle_digest(framed(p.source, p.modules)) },
     }
-    .Ok(Candidate { was: if p.old is .Some(old) { .Some(old.version) } else { .None }, by: p.by.clone(), is_copy: p.is_copy, surface: p.surface.clone(), admitted, admit_ms, row })
+    // One that was made for somebody is in the registry before its first version.
+    let was: Option<u64> = if p.old is .Some(old) { .Some(old.version) } else if p.came is .AsBundle { .. } { .Some(0) } else { .None }
+    .Ok(Candidate { was, came: p.came.clone(), by: p.by.clone(), is_copy: p.is_copy, surface: p.surface.clone(), admitted, admit_ms, row })
 }
 
 /// Deploy a version that was judged, or say why not.
@@ -320,21 +331,37 @@ priv fn Engine.deploy_now(mut e: Engine, c: Candidate) -> Answer needs { Outside
     // Nothing gets by a node that asks for proofs without one.
     if e.edges.solver.is_some() && c.proofs.is_none() { return Answer.retry("no solver has looked at $name yet") }
     let proofs = c.proofs ?? []
-    if first_break(proofs) is .Some(refused) { return refused }
+    if first_break(proofs) is .Some(refused) { return c.came.told(refused) }
+    if c.came is .AsBundle { check_only: true, .. } { return c.checked() }
+    if c.came is .AsBundle { digest, skipped, .. } {
+        let was = c.was ?? 0
+        let moved = coded(409, "conflict", "another version of $name was deployed meanwhile")
+        let .Some(row) = e.stores.standing(name)? else { return no_automaton(name) }
+        if row.deleted { return retired(name) }
+        if row.version != was { return if row.digest == digest { e.bundle_deployed(name, skipped)? } else { moved } }
+        if was > 0 {
+            let i = e.load(name)?
+            // It is in the log from here on, so of two that come at once, the second finds the first.
+            if e.kept_from(i, [.AppPropose, .AppDeploy], c.by, true)? is .Some(refused) { return refused }
+        }
+        if !e.stores.put(c.row, c.was)? { return moved }
+        e.keep(admitted, c.row)
+        return e.bundle_deployed(name, skipped)?
+    }
     if c.was is .Some(was) {
-        let stale = "StaleBaseVersion: another version of $name was deployed meanwhile"
+        let stale = "another version of $name was deployed meanwhile"
         let i = e.load(name)?
-        if e.loaded[i].admitted.app.version != was { return Answer.refuse(409, stale) }
+        if e.loaded[i].admitted.app.version != was { return coded(409, "stale_version", stale) }
         // It is in the log from here on, so of two that come at once, the second finds the first.
         if e.kept_from(i, [.AppPropose, .AppDeploy], c.by, true)? is .Some(refused) { return refused }
-        if !e.stores.put(c.row, c.was)? { return Answer.refuse(409, stale) }
-        e.keep(admitted, modules_of(c.row))
+        if !e.stores.put(c.row, c.was)? { return coded(409, "stale_version", stale) }
+        e.keep(admitted, c.row)
         return deployed(admitted, c.admit_ms, proofs)
     }
     // Some disks take `Desk.db` and `desk.db` for one file, and a database may move to one.
     for a in e.stores.all()? { if a.name != name && std.text.eq_ignore_ascii_case(a.name, name) { return Answer.refuse(409, "the automaton ${a.name} is here already, and its name differs from $name only in its capitals") } }
     if e.stores.put(c.row, .None, c.surface)? {
-        e.keep(admitted, modules_of(c.row))
+        e.keep(admitted, c.row)
         return deployed(admitted, c.admit_ms, proofs)
     }
     if c.is_copy { return name_taken(name) }
@@ -393,7 +420,7 @@ pub fn Engine.surface(mut e: Engine, name: str) -> Result<temper_sqldb.Surface, 
 // ---- Retiring
 
 @derive(std.Json)
-priv struct RetiredNow { ok: bool = true, app: str, version: u64, retired: bool = true }
+priv struct RetiredNow { ok: bool = true, app: str, version: u64, retired: bool = true, position: u64, chain_head: str }
 
 /// Retire an automaton for good: it takes no more requests on any node, its timers and effects end, and its name
 /// is not used again. Its source and records stay in the database.
@@ -402,13 +429,21 @@ pub fn Engine.retire(mut e: Engine, name: str, caller: Caller) -> Answer needs {
 }
 
 priv fn Engine.retire_now(mut e: Engine, name: str, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
-    let i = e.load(name)?
-    let version = e.loaded[i].admitted.app.version
-    if e.kept_from(i, [.AppDelete], caller)? is .Some(refused) { return refused }
     let .Some(row) = e.stores.find(name)? else { return no_automaton(name) }
+    if row.deleted { return retired(name) }
+    let version = row.version
+    // Whoever runs the node may take any away. One with no version has no policy yet, so it is its maker's.
+    if version > 0 && !caller.is_platform {
+        let i = e.load(name)?
+        version = e.loaded[i].admitted.app.version
+        if e.kept_from(i, [.AppDelete], caller)? is .Some(refused) { return refused }
+    } else if !caller.is_platform && (row.maker.is_empty() || caller.principal().acting_for() != .Some(row.maker.clone())) {
+        return coded(403, "not_allowed", "only who made $name may retire it")
+    }
     row.deleted = true
     // The caller was judged by the policy of the version that is retired.
     if !e.stores.put(row, .Some(version))? { return Answer.refuse(409, "another version of $name was deployed meanwhile") }
     e.drop(name)
-    Answer { status: 200, body: std.json.encode(RetiredNow { app: name.clone(), version }) }
+    let at = e.standing_of(name)?
+    Answer { status: 200, body: std.json.encode(RetiredNow { app: name.clone(), version, position: at.position, chain_head: at.chain_head }) }
 }

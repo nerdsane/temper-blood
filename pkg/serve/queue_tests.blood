@@ -107,7 +107,7 @@ test "a move that needs a person says so to an agent that acts for none" {
         assert a.admit(source).status == 200
         let stray = Caller { agent: .Some("a1"), roles: ["owner"] }
         let answer = a.ask(queue("q"), .Move { caller: stray, move_name: "open", req_id: .None, inputs: "{\"title\":\"t\",\"capacity\":1}" })
-        assert answer.status == 400 && has(answer.body, ["`open` needs a person behind the call"])
+        assert answer.status == 422 && has(answer.body, ["`open` needs a person behind the call"])
         assert a.ask(queue("q"), .Read { caller: owner() }).status == 404
     }
 }

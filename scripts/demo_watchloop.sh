@@ -239,7 +239,7 @@ await 12 $N2$P1 'a["status"] == "Checking"'
 call POST $N2$P1/check_alert "${OWNER[@]}" -d '{"score":10,"cost":1,"req_id":"a1"}'; expect 200 '"status":"Escalated"'
 echo "   500 is past the budget of 100"
 call POST $N2$P1/remediate "${OWNER[@]}" -d '{"cost":500,"req_id":"m1"}'
-expect 400 '"reason":"Remediation cannot exceed the hard budget ceiling."'
+expect 422 '"code":"guard"' '"reason":"Remediation cannot exceed the hard budget ceiling."'
 call POST $N2$P1/remediate "${OWNER[@]}" -d '{"cost":5,"req_id":"m1"}'; expect 200 '"status":"Idle"'
 rm "$DIR/slow"
 
@@ -258,7 +258,7 @@ expect 200 '"app_version":2' '"note":"live under version 2"'
 await 20 $N2$P1 "a['row']['spent'] > $SPENT and a['status'] == 'Idle' and a['row']['note'] == 'live under version 2'"
 call GET $N2$P1/events "${OWNER[@]}"; expect 200 '"chain_valid":true'
 echo "  $(get 'len(a["events"])') events, still one chain"
-call POST $N1/automatons/watchloop/evolve "${OWNER[@]}" --data-binary "@$DIR/evolve.json"; expect 409 'StaleBaseVersion'
+call POST $N1/automatons/watchloop/evolve "${OWNER[@]}" --data-binary "@$DIR/evolve.json"; expect 409 'stale_version'
 
 echo; echo "== 9. Nothing left behind"
 if grep -rqF "$SECRET" "$DIR/sql" "$DIR"/*.log; then fail "the key was written somewhere"; fi

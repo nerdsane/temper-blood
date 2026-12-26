@@ -11,7 +11,14 @@ pub struct RecordView {
     pub updated: i64,
     pub event_seq: u64,
     pub event_hash: str,
+    /// Who made the record, and who moved it last.
+    pub first: Mover = Mover {},
+    pub last: Mover = Mover {},
 }
+
+/// Who made a move, as the log names them, and what set it off.
+@derive(Eq, Show)
+pub struct Mover { pub move_name: str = "", pub principal: str = "", pub cause: str = "" }
 
 /// The value of a field, if the caller may read it.
 pub fn RecordView.get(v: RecordView, name: str) -> Option<temper_ir.Value> {
@@ -110,30 +117,75 @@ priv fn run_read<E>(here: Here, record: str, id: str, readers: Vec<temper_ir.Ctx
     let stored = read_first(rec, ask(here.load(rec, id, false))?)?
     let allowed = seen(here.app, rec, id, stored, readers)?
     let .Some(s) = stored else { fail no_reading() }
-    view_of(rec, s, allowed)
+    let found: Vec<RecordView> = [view_of(rec, s, allowed)]
+    name_movers<E>(here, rec, mut found, { q => ask(q)? })?
+    found[0].clone()
+}
+
+/// Write on each of `rows` who made its record and who moved it last.
+priv fn name_movers<E>(here: Here, rec: temper_ir.RecordIr, mut rows: Vec<RecordView>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
+    if rows.is_empty() { return }
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT e.\"record_id\", e.\"seq\", e.\"move_name\", e.\"principal\", e.\"cause\" FROM ${here.table(rec.name)} r JOIN ${here.table("__events")} e ON e.\"record_id\" = r.\"id\" AND (e.\"seq\" = 1 OR e.\"seq\" = r.\"event_seq\") WHERE e.\"record\" = ")
+    w.bind(.Text(rec.name.clone()))
+    w.push(" AND r.\"id\" IN (")
+    let at = Map.new<str, u64>()
+    for i in 0..rows.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(.Text(rows[i].id.clone()))
+        at.insert(rows[i].id.clone(), i)
+    }
+    w.push(")")
+    for cells in ask(w.done())? {
+        let .Some(i) = at.lookup(cell_text(cells, 0)?) else { continue }
+        let who = Mover { move_name: cell_text(cells, 2)?, principal: cell_text(cells, 3)?, cause: cell_text(cells, 4)? }
+        let seq = cell_int(cells, 1)?.to_u64()
+        if seq == rows[i].event_seq { rows[i].last = who.clone() }
+        if seq == 1 { rows[i].first = who }
+    }
 }
 
 /// The file a record holds. `digest` is the SHA-256 of its bytes, in hex.
 @derive(Eq, Show)
-pub struct StoredFile { pub digest: str, pub body: Vec<u8> }
+pub struct StoredFile { pub digest: str, pub body: Vec<u8>, pub event_seq: u64 }
 
 priv fn run_file<E>(here: Here, record: str, id: str, readers: Vec<temper_ir.Ctx>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> StoredFile fails { StoreError, E } {
     let view_ = run_read<E>(here, record, id, readers, { q => ask(q)? })?
     let rec = here.record(record)?
-    let field: str = if rec.file_field() is .Some(name) { name.to_owned() } else { fail StoreError.Refused(refusal(.NotFound, "a $record has no one file that this path could mean", record)) }
+    let field: str = if rec.file_field() is .Some(name) { name.to_owned() } else { fail StoreError.Refused(refusal(.NoFilePath, "a $record has no one file that this path could mean", record)) }
     let digest: str = match view_.get(field) {
         .None => fail StoreError.Refused(refusal(.PolicyDenied, "NoMatchingPermit: nothing lets this caller read this file.", field)),
         .Some(.VStr(name)) | .Some(.VSome(.VStr(name))) => name.clone(),
-        .Some(_) => fail StoreError.Refused(refusal(.NotFound, "$record `$id` has no file yet", field)),
+        .Some(_) => fail StoreError.Refused(refusal(.NoFile, "$record `$id` has no file yet", field)),
     }
     let w = here.about("SELECT \"body\" FROM ${here.table("__blobs")}", record, id)
     w.push(" AND \"digest\" = ")
     w.bind(.Text(digest.clone()))
     let rows = ask(w.done())?
     // A message may have carried the name of another record's file here.
-    if rows.is_empty() { fail StoreError.Refused(refusal(.NotFound, "the file of $record `$id` is not in the store", field)) }
+    if rows.is_empty() { fail StoreError.Refused(refusal(.NoFile, "the file of $record `$id` is not in the store", field)) }
     let .Bytes(body) = rows[0][0] else { fail StoreError.Corrupt { what: "a file" } }
-    StoredFile { digest, body: body.clone() }
+    StoredFile { digest, body: body.clone(), event_seq: view_.event_seq }
+}
+
+/// How many bytes the file `digest` of record `id` has.
+@derive(Eq, Show)
+pub struct FileSize { pub id: str, pub digest: str, pub bytes: i64 }
+
+priv fn run_sizes<E>(here: Here, record: str, ids: Vec<str>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<FileSize> fails { StoreError, E } {
+    if ids.is_empty() { return [] }
+    let w = Writer { dialect: here.dialect }
+    w.push("SELECT \"record_id\", \"digest\", CAST(LENGTH(\"body\") AS BIGINT) FROM ${here.table("__blobs")} WHERE \"record\" = ")
+    w.bind(.Text(record.clone()))
+    w.push(" AND \"record_id\" IN (")
+    for i in 0..ids.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(.Text(ids[i].clone()))
+    }
+    w.push(")")
+    let sizes: Vec<FileSize> = []
+    for cells in ask(w.done())? { sizes.push(FileSize { id: cell_text(cells, 0)?, digest: cell_text(cells, 1)?, bytes: cell_int(cells, 2)? }) }
+    sizes
 }
 
 // ---- Lists
@@ -153,13 +205,15 @@ priv fn run_list<E>(
     here.check_version(ask(here.version())?)?
     let rec = here.record(record)?
     if !readers.all({ ctx => may_read_some(here.app, rec, ctx) }) { fail no_reading() }
-    let asked = read_ask(rec, filter, orderby, cursor) catch { QueryError { reason, names } => fail StoreError.Refused(refusal(.InputRefused, reason, names)) }
+    let asked = read_ask(rec, filter, orderby, cursor) catch { QueryError { reason, names, no_field } => fail StoreError.Refused(refusal(if no_field { .NoSuchField } else { .InputRefused }, reason, names)) }
+    let texts = asked.texts()
     let named = asked.names()
     let nothing = ListPage { rows: [], next: .None, count: 0 }
     let .Some(sight) = sight_of(here.app, rec, readers) else { return nothing }
     let tests: Vec<temper_policy.RowTest> = [sight.visible()]
     // A record is not told of by a field of it that the readers may not read.
     for n in named { tests.push(sight.shows(n)) }
+    asked = asked.within(rec, sight)
     let .Some(wanted) = asked.among(rec, temper_policy.every_test(tests)) else { return nothing }
     let to_skip = if wanted.after.is_some() { 0 } else { skip }
     let rows: Vec<RecordView> = []
@@ -193,7 +247,7 @@ priv fn run_list<E>(
                 for cells in found {
                     let s = read_stored(rec, cells)?
                     let allowed = readable_by(here.app, rec, s.id, s.row, readers)
-                    if allowed.is_empty() || !named.all({ n => allowed.contains(n) }) { continue }
+                    if allowed.is_empty() || !named.all({ n => allowed.contains(n) }) || !texts.all({ t => reads_alike(t, rec, s.row, allowed) }) { continue }
                     if counting { count += 1 }
                     if !taking || more { continue }
                     if passed < to_skip { passed += 1; continue }
@@ -206,6 +260,7 @@ priv fn run_list<E>(
             }
         }
     }
+    name_movers<E>(here, rec, mut rows, { q => ask(q)? })?
     let next: Option<str> = if more && !rows.is_empty() { .Some(cursor_text(wanted.order, place_of(rec, wanted.order, last))) } else { .None }
     ListPage { rows, next, count }
 }

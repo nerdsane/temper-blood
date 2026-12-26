@@ -68,7 +68,7 @@ async function ask(url, { method = "GET", token, body, headers = {} } = {}) {
   const began = performance.now();
   const answer = await fetch(url, {
     method, signal: AbortSignal.timeout(90_000), body: body === undefined || typeof body === "string" ? body : JSON.stringify(body),
-    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(method === "POST" ? { "Idempotency-Key": crypto.randomUUID() } : {}), ...headers },
   });
   const text = await answer.text();
   heard.push(`${JSON.stringify([...answer.headers])} ${text}`);
@@ -124,7 +124,7 @@ async function run({ way, tag, at, api, other }) {
   await check(say("$events starts with what is there, and says what is wrong with a request"), async () => {
     wants(await write("n1", NED), 200);
     const first = wants(await go("/tdata/$events?set=Note", { token: NED }), 200);
-    assert.deepEqual(first.rows.map((r) => [r.id, r.position, r.fields.title]), [["n1", 1, "one"]]);
+    assert.deepEqual(first.rows.map((r) => [r.id, r.position, r.fields.title]), [["n1", 0, "one"]]);
     assert.equal(first.several_actors, true);
     tip = first.after;
     wants(await go("/tdata/$events", { token: NED }), 400, "missing_query_option");
@@ -204,7 +204,7 @@ async function run({ way, tag, at, api, other }) {
       { set: "Note", id: "n1", action: "write", input: written }, { set: "Kite", id: "n1", action: "fly" },
     ];
     const said = wants(await ask(`${api}/authorize`, { method: "POST", token: NED, body: { app, moves } }), 200);
-    assert.deepEqual(said.answers.map((a) => [a.id, a.allowed, a.position, a.refusal?.code ?? ""]), [["n1", true, 1, ""], ["z1", true, 0, ""], ["n2", false, 2, "PlaceRefused"], ["n1", false, 1, "PlaceRefused"], ["n1", false, 0, "NotFound"]]);
+    assert.deepEqual(said.answers.map((a) => [a.id, a.allowed, a.position, a.refusal?.code ?? ""]), [["n1", true, 0, ""], ["z1", true, null, ""], ["n2", false, 1, "wrong_status"], ["n1", false, 0, "record_exists"], ["n1", false, null, "undeclared_set"]]);
     const eve = wants(await ask(`${api}/authorize`, { method: "POST", token: KIM, body: { app, moves } }), 200);
     assert.ok(eve.answers.every((a) => a.allowed === false));
     assert.equal((await go(`${note("n1")}/$history`, { token: NED })).text, before);

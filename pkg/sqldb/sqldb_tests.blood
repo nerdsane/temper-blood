@@ -262,8 +262,8 @@ test "a refused move leaves every table as it was" {
         assert outcome(try s.apply_move("Wave", "w1", "begin", [words_in("why", "x")], owner(2_000), .Some("k"))) == "InputRefused why"
         assert outcome(try s.apply_move("Wave", "w2", "plan", [words_in("title", "x")], owner(2_000), .Some("k"))) == "InputRefused wave_order"
         assert outcome(try s.apply_move("Wave", "w2", "begin", [], owner(2_000), .Some("k"))) == "NotFound begin"
-        assert outcome(try s.apply_move("Wave", "w1", "fly", [], owner(2_000), .Some("k"))) == "NotFound fly"
-        assert outcome(try s.apply_move("Ship", "w1", "begin", [], owner(2_000), .Some("k"))) == "NotFound Ship"
+        assert outcome(try s.apply_move("Wave", "w1", "fly", [], owner(2_000), .Some("k"))) == "NoSuchMove fly"
+        assert outcome(try s.apply_move("Ship", "w1", "begin", [], owner(2_000), .Some("k"))) == "NoSuchType Ship"
         // Neither someone without the role nor nobody may, and the reason isn't about the record.
         assert outcome(try s.apply_move("Wave", "w1", "begin", [], person("joel", 2_000, []), .Some("k"))) == "PolicyDenied begin"
         assert outcome(try s.apply_move("Wave", "w1", "begin", [], temper_ir.Ctx { principal: .Anonymous, ..person("", 2_000, []) }, .Some("k"))) == "PolicyDenied begin"

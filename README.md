@@ -66,6 +66,7 @@ With `--smt-on-admit` a node asks that solver about each automaton and each new 
 | `--postgres-url postgres://<user>[:<password>]@<host>[:<port>]/<database>[?sslmode=disable]`, or `TEMPER_PG_URL` | Postgres, for nodes anywhere. Each automaton is a schema `app_<name>`, and the registry is `public.__temper_automatons` |
 | `--sql-dir <dir>` | SQLite, for nodes on one machine. Each automaton is a file `<dir>/<name>.db`, and the registry is `<dir>/_registry.db` |
 | `--data <dir>` | The same as `--sql-dir <dir>/sql` |
+| `--store <dir>` | An older name of `--data`. It counts for nothing where another flag names the database |
 
 A node takes one of these. A flag comes before `TEMPER_PG_URL`. Others on the machine can read a flag, so a URL with a password is better in the variable.
 
@@ -204,6 +205,7 @@ A rule counts as proved only if it was checked on something. If no input that wa
 | Request | Answer |
 | --- | --- |
 | `GET /status` | `{"ok","node","backend","automatons"}`. `backend` is `postgres` or `sqlite`, and each automaton has its `version` and `surface_version` |
+| `GET /healthz` and `GET /readyz` | 200 while the node answers, and while it can reach its database. For anyone |
 | `GET /health` | This node and the automatons in the database, as `automatons` and once more as `apps` |
 | `POST /automatons` | The automaton as text, in Blood or Quint, or `{"source","modules"}`, where `modules` is `{"<name>.blood":"<source>"}` and may be left out. 200 with the proofs, 422 with the counterexample, 409 if another automaton has the name |
 | `POST /automatons/<name>/evolve` | `{"base_version","source","modules"}`. A module's source that is not sent again stays. 200, 409 for a stale base, 422, or 403 unless the caller may both propose and deploy |
@@ -224,18 +226,20 @@ A rule counts as proved only if it was checked on something. If no input that wa
 | `POST /automatons/<name>/vault/<key>` and `DELETE` | The key as it is, with `x-temper-vault-version`. 200 with its new `version`, 403, or 409 with the `current` version |
 | `POST /api/authorize` | `{"app","moves":[{"set","id","action","input"}]}`. What would come of each move, and none is made |
 | `DELETE /automatons/<name>` or `/tenants/<tenant>/automatons/<name>` | Retire the automaton for good. 403 unless the caller may delete it. After it, every request for the automaton is a 410 |
-| `POST /automatons/<name>/<record>/<id>/<move>` | The move's inputs, with an optional `req_id`. 200, 400 with the automaton's own refusal, 403, 404, or 503 while the database can't be reached |
+| `POST /automatons/<name>/<record>/<id>/<move>` | The move's inputs, with an optional `req_id`. 200, 409 for a record in another status, 422 with the automaton's own refusal, 400, 403, 404, or 503 while the database can't be reached |
 | `GET /automatons/<name>/<record>/<id>` | The fields this caller may read |
 | `GET /automatons/<name>/<record>/<id>/events` | The log, and whether its hash chain holds |
-| `GET /automatons/<name>/<Record>` | `{"rows":[{"id","fields"}],"next","count"}`, of what this caller may read |
-| `GET /automatons/<name>/<Record>('<id>')` | `{"id","fields"}`. The fields have `created` and `updated` among them, in milliseconds |
-| `POST /automatons/<name>/<Record>('<id>')/App.<move>` | The move's inputs. An `Idempotency-Key` header does what `req_id` does, and comes before it |
+| `GET /automatons/<name>/<Record>` | `{"rows":[{"id","position","fields"}],"next","count"}`, of what this caller may read |
+| `GET /automatons/<name>/<Record>('<id>')` | `{"id","fields","position","event_seq"}`. The fields have `created` and `updated` among them, in milliseconds. Beside them `first_event_` and `last_event_` with `via`, `by`, `for` and `agent_type` say who made the record and who moved it last |
+| `POST /automatons/<name>/<Record>('<id>')/App.<move>` | The move's inputs. An `Idempotency-Key` header does what `req_id` does, and comes before it. After `tdata/` it has to be there |
+| `POST /automatons/<name>/tdata/<Record>/App.<move>` | A move that makes a record, under a new id, which is the answer's `id` |
 | `PUT /automatons/<name>/<Record>('<id>')/$value` | The bytes of the record's file, as they are. It makes the one move that takes a file |
+| `POST /automatons/<name>/<Record>('<id>')/$value` | `{"origin","input"}`, both of which may be left out. An address that the file can be sent to without a token, below |
 | `GET /automatons/<name>/<Record>('<id>')/$value` | Those bytes, for a caller who may read the field. With `Range: bytes=<from>-<to>` a part of them, as a 206 |
 | `GET /automatons/<name>/tdata/$events?set=<Record>&after=<n>` | `{"rows":[{"id","position","fields"}],"after","several_actors"}`, the records that changed after position `n` |
 | `POST /automatons/<name>/webhooks` | `{"url","secret_key","records"}`. Have an address hear of the automaton's moves |
 | `GET /automatons/<name>/webhooks`, `DELETE /automatons/<name>/webhooks/<id>` | The addresses, and an end to one |
-| `POST /hooks/<name>/<route>` | Make the move of a `RouteDoor`, for a request whose signature holds |
+| `POST /hooks/<name>/<route>` | Make the move of a `RouteDoor`, for a request whose signature holds. `/tenants/<tenant>/apps/<name>/hooks/<route>` is the same |
 
 `/apps` is the same as `/automatons` in every path. Clients that know the older word go on working, and answers still call the automaton's name `app`.
 
@@ -243,12 +247,25 @@ Each path that starts with `/automatons` also works after `/tenants/<tenant>`. A
 
 The `<Record>` paths are UniKon's, and also work with `tdata/` before the record type. Without it, a list needs a record type that starts with a capital.
 
-A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"}`. `why` and `reason` are the same sentence. `names` is the move, field or rule it is about. The code is `PlaceRefused` (with the statuses that would do in `would_pass`), `GuardRefused`, `RuleRefused`, `InputRefused`, `PolicyDenied`, `Unauthorized`, `NotFound`, `Conflict`, `Gone` or `Unavailable`. The paths for grants, keys, versions, `$events` and `/api/authorize` have some codes of their own, in small letters, such as `not_allowed`, `malformed_body`, `bad_grant` or `stale_version`.
+A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"}`. `why` and `reason` are the same sentence. `names` is the move, field or rule it is about. These are the codes of moves and reads. Other paths have some of their own, such as `malformed_body`, `bad_grant` or `stale_version`.
+
+| Status | Codes |
+| --- | --- |
+| 400 | `bad_input`, `unknown_property`, `top_past_its_limit`, `no_idempotency_key`, `reserved_idempotency_key` (one that starts with `hook/`), `also_authorize_read_only` |
+| 401 | `no_credential`, `malformed`, `bad_signature`, `expired`, `unknown_issuer`, and `not_verified` for a hook |
+| 403 | `not_allowed`, by the policy. `would_pass` is `{"kind":"callers"}` |
+| 404 | `no_such_record`, `undeclared_action`, `undeclared_set` |
+| 409 | `wrong_status` with the statuses that would do in `would_pass`, `record_exists`, `key_conflict` for a key that was used for something else, `conflict` |
+| 410 | `gone` |
+| 422 | `guard` and `rule`, in the automaton's own words |
+| 503 | `unavailable`. Send it again with the same key |
+
+A record's `position` is 0 with its first move and one more with each after it. `event_seq` is the same counted from 1. The answer to a move also has the `actor` (the record's id), its `chain_head`, the `bundle` that made it, and `mark`, which is `recorded`, or `replayed` if the key was used for this move before. Every answer about an automaton names its bundle in `x-temper-bundle`, and `openapi.json` in `info.version`.
 
 ### Lists
 
-- `$top` is 1 to 200, and 50 if it is left out.
-- `$filter` compares a plain field with a value, as `field eq 'text'` or `spent gt 10`, or with `null` by `eq` and `ne`. It takes `eq`, `ne`, `gt`, `ge`, `lt` and `le`, and `and`, `or` and brackets. `status` stands for the status field, and `id`, `created` and `updated` work too. A quote in a text is written twice. A value of another type than the field's is a 400. A field the caller may not read matches nothing.
+- `$top` is 1 to 1,000, and 50 if it is left out.
+- `$filter` compares a plain field with a value, as `field eq 'text'` or `spent gt 10`, or with `null` by `eq` and `ne`. It takes `eq`, `ne`, `gt`, `ge`, `lt` and `le`, and `and`, `or` and brackets. `status` stands for the status field, and `id`, `created` and `updated` work too. A quote in a text is written twice. A value of another type than the field's is a 400. `contains(title,'text')` finds a text in a field in small letters or capitals, and `contains(*,'text')` in any field that holds a text. A field the caller may not read matches nothing.
 - `$orderby` is any of these fields, with `asc` (as it is without) or `desc`, and commas between several. Without it a list is in the order the records were made.
 - An optional field can be compared by `eq` and `ne` alone, and a list can't be sorted by it.
 - `$skip` leaves out so many records.
@@ -257,7 +274,7 @@ A refusal is `{"ok":false,"code","names","why","reason","retryable","would_pass"
 
 ### Changes
 
-`$events` tells a client which records of one type have changed, and none is missed between two requests. Without `after` it answers at once with the records that changed last. Each answer has the `after` to ask with next. If nothing the caller may read has changed since, the request is kept until something does, on whichever node that is, and after 60 seconds, or `timeout_ms` if that is less, it is a 200 with no rows and the same `after`. A record that changed several times is there once, as it is now. `$top` is 1 to 200, and 100 if it is left out. A record that a caller may no longer read is not in the answer, and nothing says so.
+`$events` tells a client which records of one type have changed, and none is missed between two requests. Without `after` it answers at once with the records that changed last. Each answer has the `after` to ask with next. If nothing the caller may read has changed since, the request is kept until something does, on whichever node that is, and after 60 seconds, or `timeout_ms` if that is less, it is a 200 with no rows and the same `after`. A record that changed several times is there once, as it is now. `$top` is at most 1,000, and 100 if it is left out. A record that a caller may no longer read is not in the answer, and nothing says so.
 
 ### Asking first
 
@@ -275,6 +292,23 @@ Without either the caller is named by `X-Caller-Role` and `X-Caller-Group` (seve
 
 `TEMPER_AUTH_TOKEN` is one bearer token for the whole node. Every request but a `GET` has to bring it, or a caller's token if there is a key to check those with.
 
+### Tenants
+
+With `--platform-issuer <file>` a node is run for tenants. The file has four lines: the issuer of whoever runs the node, the id of their P-256 key, and its `x` and its `y` in hex. Callers are then nobody without a token, and a token counts only by what its `iss` and `aud` are bound to together. The platform's own tokens are for the audience `platform`.
+
+| Request | Answer |
+| --- | --- |
+| `POST /tenants` | `{"tenant"}`, a new one. The platform only |
+| `POST /tenants/<tenant>/issuers` | `{"issuer","audience","keys":[{"kid","crv","x","y"}],"signs_people_in","manages_apps","agent_kinds","app"}`. Take that issuer's tokens for the tenant's automatons, or for `app` alone. 200 with its `position`, 409 `already_recorded`, or 409 `pair_claimed` if another tenant has the pair. The platform only |
+| `POST /apps` | `{"readable_name"}` with an `Idempotency-Key`. `{"app"}`, an automaton with no version yet, for a caller whose issuer `manages_apps`. 409 `name_taken` |
+| `POST /apps/<name>/bundles` | The next version as a bundle, below |
+| `GET /status/<name>?after=<version>` | `{"version","app","tenant","readable_name","state","bundle","adopted_through","next_due_ms","nodes"}`. With the `version` of the last answer it is held until something else is there to say, for a minute at most. The platform only |
+| `POST /tenants/<tenant>/apps/<name>/hold` and `/serve` | Stop the automaton's timers and calls, and let them go on. Requests are answered meanwhile. The platform only |
+
+A person is known to an automaton by the SHA-256 of their issuer and their `sub`, which is `caller` in the answer to `/api/authorize` and what `User` fields hold. A token's roles count for nothing on such a node: roles come from grants. With `client_id` the caller is that agent, acting for `sub`, and its `agent_kind` counts if the binding lists it. A token for another tenant's automaton is a 403 `names_another_tenant`, and one that is bound to one automaton is `bound_to_another_app` at any other.
+
+**Bundles.** A bundle is the source alone, or several files, each as `<length in bytes> <path>`, a line break, the text and a line break. `.blood` files that are not the source are modules, and files that nothing here reads are `skipped` in the answer. Every version after the first has a file `parent` with the hash of the one that is served. The hash is the SHA-256 of 21 and of the bundle's length, each as 8 bytes with the highest first, and then of the whole bundle. `x-temper-claimed-bundle` is what the sender thinks it is, and another one is a 422 `claimed_hash_differs`. The automaton's maker sends the first version, and from then on its policy says who may propose and deploy. A bundle that is not admitted is a 422 `refused_by_admission` with `why`, and the version before it stays. `?check_only=true` says what would come of it and deploys nothing.
+
 ### Grants
 
 A grant gives a caller something on top of what their token says, from their next request on. The body has a `subject`, which is a token's `sub`, and one of these:
@@ -282,7 +316,7 @@ A grant gives a caller something on top of what their token says, from their nex
 - `role` and `approver` give a role of the automaton, and `group` and `class` one of its groups. The policy speaks of roles and groups only.
 - `ownership`, with `"owner"` or a role that may deploy the automaton, gives every role that may.
 
-`expiry` is in milliseconds since 1970. After it the grant counts no more, with no request to end it. `issuer` is the `iss` of the tokens it is for, and the giver's own if it is left out. The policy says who may give and take, by `AppGiveGrant` and `AppTakeGrant`. In an automaton whose policy names neither, whoever may deploy it may. Grants are kept with the automaton's records and are in its log of changes.
+`expiry` is in milliseconds since 1970. After it the grant counts no more, with no request to end it. `issuer` is the `iss` of the tokens it is for, and the giver's own if it is left out. Whoever runs a node for tenants has to name it. The policy says who may give and take, by `AppGiveGrant` and `AppTakeGrant`. In an automaton whose policy names neither, whoever may deploy it may. Grants are kept with the automaton's records and are in its log of changes.
 
 ### Keys
 
@@ -302,7 +336,9 @@ The record is the body's `id`, or else the `X-Event-Id` header. With that header
 
 ### Files
 
-A file is at most 8 MiB, and is kept in the automaton's own table `__blobs`. The record's field holds its SHA-256 in hex. A `PUT` with `Repr-Digest: sha-256=:<base64>:` is a 400 if the bytes are others, and nothing is kept of it. The answer to a `GET` has the same header. Earlier files of a record stay in the database. A record type with no `Blob` field, or with more than one, has no such path.
+A file is at most 8 MiB, and is kept in the automaton's own table `__blobs`. The record's field holds its SHA-256, and is shown as `{"hash","size"}`. `limits: [BlobSizeLimit({ record, field, bytes })]` in the automaton allows less, and a longer file is a 413. A `PUT` with `Repr-Digest: sha-256=:<base64>:` is a 400 if the bytes are others, and nothing is kept of it. The answer to a `GET` has the same header. Its `ETag` is the record's position. Earlier files of a record stay in the database. A record type with no `Blob` field, or with more than one, has no such path.
+
+A page or a script can send a file without a token. `POST .../$value` gives a caller an `upload_path`, the `headers` to `PUT` the bytes there with, and `most_bytes`. That address is for this one file of this one record, in the caller's name and under one key, and ends after five minutes. With the `origin` of a page, a browser may send it from there and from nowhere else. `input` is what else the move takes. Whether the caller may make the move is asked when the file comes. The address is sealed with `TEMPER_VAULT_MASTER_KEY`, so every node has to have the same one.
 
 ### Webhooks
 
@@ -351,7 +387,7 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | Moves and reads of another automaton on the same node while that one is judged | median 0.86 and 0.59 ms, at most 62 ms |
 | A read that waits on one node for a move on another, in Postgres | 1.1 and 2.1 ms after the mover has its answer in two runs of 200, at most 11 ms |
 | New records of one type, 16 clients on two nodes, in Postgres | 2,500 and 4,000 moves a second in two runs of 1,600. It was 5,200 before changes were counted |
-| All packages | 548 tests pass, 0 lint findings, no `unsafe` |
+| All packages | 554 tests pass, 0 lint findings, no `unsafe` |
 
 How long one request takes over HTTP, for a `GameRoom` of the Castle Siege automaton, in milliseconds as median / 95th percentile. Each row is 100 to 1,000 requests of one run. Other runs of the same rows came out up to three times faster or slower, but for the moves in SQLite.
 
@@ -371,7 +407,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - `GET /health`, the sheet and `openapi.json` ask for no caller. They show the types, the policy and the names of keys, and no record. The page at `/` names its caller in headers, so where tokens are asked for it shows no record either.
 - Any valid token can deploy a new automaton. Whoever can check an HS256 token can make one, which is not so for ES256. A token can't be taken back before its `exp`.
 - `X-Event-Id` is not signed. Someone who holds a signed request can send it again under another event id, so a hook's move should be one that does no harm twice, or take its `id` from the body.
-- Tenants share the names of automatons and the keys of the node. A token does not say whose tenant its caller is: the policy of each automaton has to.
+- Tenants share the names of automatons and the keys of the node. Unless a node is run for tenants, a token does not say whose tenant its caller is, and the policy of each automaton has to.
 - **A node does one thing at a time.** It talks to its database on the thread that serves requests, so a slow query holds up every request of that node. More nodes on one Postgres share the work.
 - A statement in Postgres is given up after `--pg-timeout-ms`, 5 seconds if it is not given, and the request is a 503. A server that has vanished without closing its connection is given up a second later. Until then that node answers nobody.
 - Postgres commits transactions that notify one after the other, so the moves of all automatons in one database queue for a moment at their commit.

@@ -8,7 +8,12 @@ namespace temper_sqldb
 
 /// Why a list can't be asked for like this, in words for whoever asked.
 @derive(Eq, Show)
-pub struct QueryError { pub reason: str, pub names: str }
+pub struct QueryError {
+    pub reason: str,
+    pub names: str,
+    /// Whether `names` is a field that the record type doesn't have.
+    pub no_field: bool = false,
+}
 
 @derive(Copy, Eq, Show)
 priv enum Compare { Same, Differs, Over, AtLeast, Under, AtMost }
@@ -25,6 +30,8 @@ priv enum Filter {
     Test { on: Named, op: Compare, value: SqlParam },
     StrCall { on: Named, func: StringFn, pattern: str },
     In { on: Named, values: Vec<SqlParam> },
+    /// `contains(*, ..)`: one of these fields, each looked at only where its test holds, has the text in it.
+    AnyText { fields: Vec<(Named, temper_policy.RowTest)>, pattern: str },
     Not(Filter),
     And(Vec<Filter>),
     Or(Vec<Filter>),
@@ -101,7 +108,7 @@ priv fn named(rec: temper_ir.RecordIr, name: str) -> Named fails { QueryError } 
     if name == rec.status_field || name == "status" {
         return Named { name: rec.status_field.clone(), column: column_name(rec.status_field), ty: .TStatus }
     }
-    fail wrong("${rec.name} has no field `$name`", name)
+    fail QueryError { no_field: true, ..wrong("${rec.name} has no field `$name`", name) }
 }
 
 priv fn read_order(rec: temper_ir.RecordIr, text: str) -> Vec<Order> fails { QueryError } {
@@ -191,6 +198,14 @@ priv fn read_test(rec: temper_ir.RecordIr, mut w: Words, depth: u64) -> Filter f
         }
         let target = w.next()
         if target.is_empty() { fail wrong("`$field(...)` needs a field name", "$$filter") }
+        if target == "*" && func is .Contains {
+            if !w.pass(',') { fail wrong("`$field(...)` needs a comma before the text to match", "$$filter") }
+            let pattern = read_quoted(mut w)?
+            if !w.pass(')') { fail wrong("`$field(...)` is missing its closing `)`", "$$filter") }
+            let fields: Vec<(Named, temper_policy.RowTest)> = []
+            for f in rec.fields { if f.ty is .TStr | .TOpt(.TStr) { fields.push((named(rec, f.name)?, .Yes)) } }
+            return .AnyText { fields, pattern }
+        }
         let on = named(rec, target)?
         if !(held(on.ty) is .Words) { fail wrong("`$field(...)` only works on text fields, not `${on.name}`", on.name) }
         if !w.pass(',') { fail wrong("`$field(...)` needs a comma before the text to match", "$$filter") }
@@ -304,8 +319,55 @@ fn Ask.names(a: Ask) -> Vec<str> {
 priv fn filter_names(f: Filter, mut names: Vec<str>) {
     match f {
         .Test { on, .. } | .StrCall { on, .. } | .In { on, .. } => names.push(on.name.clone()),
+        // Each of those has a test of its own.
+        .AnyText { .. } => {},
         .Not(inner) => filter_names(inner, mut names),
         .And(sides) | .Or(sides) => for side in sides { filter_names(side, mut names) },
+    }
+}
+
+/// What `contains(*, ..)` looks for, each time the filter has it.
+fn Ask.texts(a: Ask) -> Vec<Filter> {
+    let all: Vec<Filter> = []
+    if a.filter is .Some(f) { each_text(f, mut all) }
+    all
+}
+
+priv fn each_text(f: Filter, mut all: Vec<Filter>) {
+    match f {
+        .AnyText { .. } => all.push(f.clone()),
+        .Not(inner) => each_text(inner, mut all),
+        .And(sides) | .Or(sides) => for side in sides { each_text(side, mut all) },
+        _ => {},
+    }
+}
+
+/// Whether this row passes for its readers as it passes for the database, which may look at fields that they may not
+/// read. One that does not would tell them of those.
+priv fn reads_alike(f: Filter, rec: temper_ir.RecordIr, row: temper_ir.Row, allowed: Vec<str>) -> bool {
+    let .AnyText { fields, pattern } = f else { return true }
+    let wanted = std.text.ascii_lower_str(pattern)
+    fields.any({ f => has_text(row, f.0.name, wanted) }) == fields.any({ f => allowed.contains(f.0.name) && has_text(row, f.0.name, wanted) })
+}
+
+/// Whether the text in this field has `wanted` in it, which is in small letters.
+priv fn has_text(row: temper_ir.Row, name: str, wanted: str) -> bool {
+    let text: str = match row.get(name) { .Some(.VStr(s)) | .Some(.VSome(.VStr(s))) => s.clone(), _ => return false }
+    std.text.ascii_lower_str(text).contains(wanted)
+}
+
+/// The same list, whose `contains(*, ..)` looks at a field only where the readers may.
+fn Ask.within(a: Ask, rec: temper_ir.RecordIr, sight: temper_policy.ReadPlan) -> Ask {
+    Ask { filter: if a.filter is .Some(f) { .Some(text_within(f, sight)) } else { .None }, ..a.clone() }
+}
+
+priv fn text_within(f: Filter, sight: temper_policy.ReadPlan) -> Filter {
+    match f {
+        .AnyText { fields, pattern } => .AnyText { fields: [(on.clone(), sight.shows(on.name)) for (on, _) in fields], pattern: pattern.clone() },
+        .Not(inner) => .Not(text_within(inner, sight)),
+        .And(sides) => .And([text_within(s, sight) for s in sides]),
+        .Or(sides) => .Or([text_within(s, sight) for s in sides]),
+        _ => f.clone(),
     }
 }
 
@@ -357,7 +419,7 @@ priv fn column_list(names: Vec<str>, dialect: Dialect) -> str { std.text.join([q
 priv fn page_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, list: Ask, top: u64, skip: u64 = 0) -> SqlQuery {
     let w = Writer { dialect }
     w.push("SELECT ${column_list(stored_columns(rec), dialect)} FROM ${table_name(app_name, rec.name, dialect)}")
-    if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, f) }
+    if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, rec, f) }
     if list.after is .Some(at) {
         w.push(if list.filter.is_some() { " AND " } else { " WHERE " })
         write_after(mut w, list.order, at)
@@ -377,7 +439,7 @@ priv fn page_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, lis
 priv fn count_query(app_name: str, rec: temper_ir.RecordIr, dialect: Dialect, list: Ask) -> SqlQuery {
     let w = Writer { dialect }
     w.push("SELECT COUNT(*) FROM ${table_name(app_name, rec.name, dialect)}")
-    if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, f) }
+    if list.filter is .Some(f) { w.push(" WHERE "); write_filter(mut w, rec, f) }
     w.done()
 }
 
@@ -385,13 +447,18 @@ priv fn escape_like(text: str) -> str {
     text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 }
 
-priv fn write_filter(mut w: Writer, f: Filter) {
+priv fn write_filter(mut w: Writer, rec: temper_ir.RecordIr, f: Filter) {
     match f {
-        .And(sides) => write_sides(mut w, sides, " AND "),
-        .Or(sides) => write_sides(mut w, sides, " OR "),
+        .And(sides) => write_sides(mut w, rec, sides, " AND "),
+        .Or(sides) => write_sides(mut w, rec, sides, " OR "),
+        .AnyText { fields, pattern } => {
+            let sides: Vec<Filter> = []
+            for (on, test_) in fields { if !(test_ is .No) { sides.push(.And([filter_from(rec, test_), .StrCall { on: on.clone(), func: .Contains, pattern: pattern.clone() }])) } }
+            write_sides(mut w, rec, sides, " OR ")
+        },
         .Not(inner) => {
             w.push("(NOT ")
-            write_filter(mut w, inner)
+            write_filter(mut w, rec, inner)
             w.push(")")
         },
         .StrCall { on, func, pattern } => {
@@ -403,7 +470,8 @@ priv fn write_filter(mut w: Writer, f: Filter) {
             }
             w.push("(")
             w.push(quoted(on.column, w.dialect))
-            w.push(" LIKE ")
+            // In SQLite `LIKE` takes no notice of case. In Postgres only this one does not.
+            w.push(if func is .Contains && w.dialect is .Postgres { " ILIKE " } else { " LIKE " })
             w.bind(.Text(like_pat))
             w.push(" ESCAPE '\\')")
         },
@@ -431,12 +499,12 @@ priv fn write_filter(mut w: Writer, f: Filter) {
     }
 }
 
-priv fn write_sides(mut w: Writer, sides: Vec<Filter>, between: str) {
+priv fn write_sides(mut w: Writer, rec: temper_ir.RecordIr, sides: Vec<Filter>, between: str) {
     if sides.is_empty() { w.push(if between == " AND " { "1 = 1" } else { "1 = 0" }); return }
     w.push("(")
     for i in 0..sides.len() {
         if i > 0 { w.push(between) }
-        write_filter(mut w, sides[i])
+        write_filter(mut w, rec, sides[i])
     }
     w.push(")")
 }

@@ -59,23 +59,23 @@ test "a record's file goes in by one move, and comes out as it went in" {
         for i in 0..200_000 { picture.push((i % 256).to_u8()) }
         let at = picture_of("p/1".replace("/", "%2F"))
         assert has(swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.0, ["HTTP/1.1 404 "])
-        assert has(swap(mut server, jobs, done, client, sending("PUT $at", STAFF, picture))?.0, ["HTTP/1.1 400 "])
-        assert has(swap(mut server, jobs, done, client, sending("POST /apps/album/tdata/Photo('p%2F1')/App.open", STAFF, bytes("{\"title\":\"sea\"}")))?.0, ["HTTP/1.1 200 "])
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k0", picture))?.0, ["HTTP/1.1 409 "])
+        assert has(swap(mut server, jobs, done, client, sending("POST /apps/album/tdata/Photo('p%2F1')/App.open", "$STAFF\r\nIdempotency-Key: k0", bytes("{\"title\":\"sea\"}")))?.0, ["HTTP/1.1 200 "])
         assert has(swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.0, ["HTTP/1.1 404 "])
 
         // What is not as it says, or comes from someone who may not send it, leaves nothing behind.
-        let (head, body) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\n${digest_of([1])}", picture))?
+        let (head, body) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1\r\n${digest_of([1])}", picture))?
         assert has(head, ["HTTP/1.1 400 "]) && has(std.text.from_utf8_lossy(body), ["\"code\":\"digest_mismatch\""])
         for said in ["sha-256=nonsense", "sha-256=:AAAA:", "md5=:AAAA:"] {
-            assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nRepr-Digest: $said", picture))?.0, ["HTTP/1.1 400 "])
+            assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1\r\nRepr-Digest: $said", picture))?.0, ["HTTP/1.1 400 "])
         }
-        assert has(swap(mut server, jobs, done, client, sending("PUT $at", GUEST, picture))?.0, ["HTTP/1.1 403 "])
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$GUEST\r\nIdempotency-Key: k1", picture))?.0, ["HTTP/1.1 403 "])
         assert has(swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.0, ["HTTP/1.1 404 "])
 
         let (stored, row) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\n${digest_of(picture)}\r\nIdempotency-Key: k1", picture))?
-        assert has(stored, ["HTTP/1.1 200 "]) && has(std.text.from_utf8_lossy(row), ["\"place\":\"Shown\"", "\"picture\":\"${hex_sha256(picture)}\"", "\"position\":2"])
+        assert has(stored, ["HTTP/1.1 200 "]) && has(std.text.from_utf8_lossy(row), ["\"place\":\"Shown\"", "\"picture\":{\"hash\":\"${hex_sha256(picture)}\",\"size\":200000}", "\"position\":1,"])
         let (read, same) = swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?
-        assert has(read, ["HTTP/1.1 200 OK\r\n", "\r\nContent-Type: application/octet-stream\r\n", "\r\nX-Content-Type-Options: nosniff\r\n", "\r\n${digest_of(picture)}\r\n"])
+        assert has(read, ["HTTP/1.1 200 OK\r\n", "\r\nContent-Type: application/octet-stream\r\n", "\r\nX-Content-Type-Options: nosniff\r\n", "\r\n${digest_of(picture)}\r\n", "\r\nETag: \"1\"\r\n", "\r\nx-temper-bundle: "])
         assert same == picture
 
         // Part of it, for a client that asks for part.
@@ -88,7 +88,7 @@ test "a record's file goes in by one move, and comes out as it went in" {
         ] {
             let (head, part) = swap(mut server, jobs, done, client, sending("GET $at", "$STAFF\r\nRange: $range", []))?
             assert has(head, ["HTTP/1.1 $line\r\n", "\r\nContent-Range: bytes $bounds/200000\r\n", "\r\nAccept-Ranges: bytes\r\n", "\r\n${digest_of(picture)}\r\n"])
-            assert part == std.slice.to_vec(picture[from..to])
+            if to == 0 { assert has(std.text.from_utf8_lossy(part), ["\"code\":\"range_not_satisfiable\""]) } else { assert part == std.slice.to_vec(picture[from..to]) }
         }
         for more in ["Range: bytes=0-1,4-5", "Range: lines=1-2", "Range: bytes=5-2", "Range: bytes=0-1\r\nIf-Range: \"x\""] {
             let (head, whole) = swap(mut server, jobs, done, client, sending("GET $at", "$STAFF\r\n$more", []))?
@@ -96,20 +96,20 @@ test "a record's file goes in by one move, and comes out as it went in" {
         }
         // The same request again is the same move, and the same key with other bytes is not.
         let (_, twice) = swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1", picture))?
-        assert has(std.text.from_utf8_lossy(twice), ["\"duplicate\":true", "\"position\":2"])
-        assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1", [7]))?.0, ["HTTP/1.1 400 "])
+        assert has(std.text.from_utf8_lossy(twice), ["\"duplicate\":true", "\"mark\":\"replayed\"", "\"position\":1,"])
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k1", [7]))?.0, ["HTTP/1.1 409 "])
 
         // Nobody has the bytes who may not read the field, alone or along with another.
         assert has(swap(mut server, jobs, done, client, sending("GET $at", GUEST, []))?.0, ["HTTP/1.1 403 "])
         assert has(swap(mut server, jobs, done, client, sending("GET $at", "$STAFF\r\nX-Temper-Also-Authorize: {\"person\":\"ann\",\"groups\":[\"guests\"]}", []))?.0, ["HTTP/1.1 403 "])
 
         // Another file takes its place.
-        assert has(swap(mut server, jobs, done, client, sending("PUT $at", STAFF, [0]))?.0, ["HTTP/1.1 200 "])
+        assert has(swap(mut server, jobs, done, client, sending("PUT $at", "$STAFF\r\nIdempotency-Key: k2", [0]))?.0, ["HTTP/1.1 200 "])
         assert swap(mut server, jobs, done, client, sending("GET $at", STAFF, []))?.1 == [0]
 
         // A record type without a file has no such path.
-        for verb in ["GET", "PUT"] { assert has(swap(mut server, jobs, done, client, sending("$verb /apps/album/tdata/Memo('m')/$$value", STAFF, [1]))?.0, ["HTTP/1.1 404 "]) }
-        assert has(swap(mut server, jobs, done, client, sending("POST $at", STAFF, [1]))?.0, ["HTTP/1.1 405 "])
+        for verb in ["GET", "PUT"] { assert has(swap(mut server, jobs, done, client, sending("$verb /apps/album/tdata/Memo('m')/$$value", "$STAFF\r\nIdempotency-Key: k3", [1]))?.0, ["HTTP/1.1 404 "]) }
+        assert has(swap(mut server, jobs, done, client, sending("DELETE $at", STAFF, [1]))?.0, ["HTTP/1.1 405 "])
         assert server.take_troubles().is_empty()
     }
 }

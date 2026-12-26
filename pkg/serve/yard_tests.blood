@@ -114,7 +114,7 @@ test "a route picks its move by what a request says, checks it as its params say
         // One that no move is for is heard, and changes nothing.
         let other = "{\"kind\":\"weather\"}"
         let ignored = web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(other, "e4"), other))
-        assert ignored.status == 200 && ignored.body.contains("\"ignored\":true")
+        assert ignored.status == 200 && has(ignored.body, ["\"outcome\":\"ignored\"", "\"route\":\"visits\""])
         let nowhere = "{\"kind\":\"visit\",\"data\":[{\"open\":true}]}"
         assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(nowhere, "e5"), nowhere)).status == 400
         assert web(mut e, Gate {}, sent("POST /hooks/yard/visits", theirs(visit, ""), visit)).status == 400

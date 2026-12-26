@@ -67,7 +67,7 @@ test "a file is kept with the move that takes it, and only under its own record"
         assert look(mut s, "SELECT record_id, length(body) FROM __blobs ORDER BY rowid")? == ["p|300000", "p|0"]
         // Bytes that something else put in their place are nobody's file.
         let _ = s.db.exec("DELETE FROM __blobs")?
-        assert outcome(try s.read_file("Photo", "p", staff(9_000))) == "NotFound picture"
+        assert outcome(try s.read_file("Photo", "p", staff(9_000))) == "NoFile picture"
     }
 }
 
@@ -87,15 +87,16 @@ priv fn files_story(mut s: SqliteAppStore) -> Vec<str> needs { std.sys.Fs } fail
     let again = s.upload("Photo", "p", big, staff(3_000), .Some("k"))?
     said.push("${first.event_seq} ${first.duplicate} ${again.event_seq} ${again.duplicate}")
     said.push(outcome(try s.upload("Photo", "p", [7], staff(3_000), .Some("k"))))
-    said.push("${s.read_file("Photo", "p", staff(9_000))? == StoredFile { digest: file_digest(big), body: big }}")
+    said.push("${s.read_file("Photo", "p", staff(9_000))? == StoredFile { digest: file_digest(big), body: big.clone(), event_seq: 2 }}")
     said.push(outcome(try s.read_file("Photo", "p", in_group("ann", "guests"))))
     said.push(outcome(try s.read_file("Photo", "p", staff(9_000), [in_group("ann", "guests")])))
     let _ = s.upload("Photo", "p", [], staff(4_000), .None)?
     said.push("${s.read_file("Photo", "p", staff(9_000))?.body.len()}")
+    said.push(std.text.join(["${z.id} ${z.digest == file_digest(big)} ${z.bytes}" for z in s.file_sizes("Photo", ["p", "none"])?], ", "))
     said
 }
 
-priv const FILES_TOLD: str = "NotFound show\nNotFound picture\nInputRefused picture\nPolicyDenied show\nNotFound Memo\n2 false 2 true\nConflict k\ntrue\nPolicyDenied picture\nPolicyDenied picture\n0"
+priv const FILES_TOLD: str = "NotFound show\nNoFile picture\nInputRefused picture\nPolicyDenied show\nNoFilePath Memo\n2 false 2 true\nConflict k\ntrue\nPolicyDenied picture\nPolicyDenied picture\n0\np true 300000, p false 0"
 
 priv fn hook(id: str, records: Vec<str>) -> Webhook { Webhook { id: id.clone(), url: "https://$id.test/", secret_key: "k", records: records.clone(), asked_by: "{\"who\":\"$id\"}" } }
 
@@ -254,6 +255,7 @@ test "a real Postgres keeps schedules, files, notices and surfaces as a file doe
             let _ = s.apply_move("Photo", "p", "open", [words_in("title", "sea")], staff(1_000), .None)?
             let _ = s.upload("Photo", "p", big_file(), staff(2_000), .None)?
             assert s.read_file("Photo", "p", staff(9_000))?.body == big_file()
+            assert s.file_sizes("Photo", ["p", "none"])? == [FileSize { id: "p", digest: file_digest(big_file()), bytes: 300_000 }]
             let _ = s.upload("Photo", "p", [], staff(2_000), .None)?
             assert s.read_file("Photo", "p", staff(9_000))?.body.is_empty()
             for id in ["n", "o"] { let _ = s.apply_move("Memo", id, "keep", [words_in("text", "x")], staff(2_000), .None)? }

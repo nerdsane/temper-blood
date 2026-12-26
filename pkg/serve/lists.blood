@@ -3,7 +3,7 @@
 namespace temper_serve
 
 /// The most rows one answer holds, and how many it holds if nobody says.
-priv const TOP_MAX: u64 = 200
+priv const TOP_MAX: u64 = 1_000
 priv const TOP_USUAL: u64 = 50
 
 @derive(Eq, Show)
@@ -34,7 +34,8 @@ pub fn ListAsk.parse(query: str) -> Result<ListAsk, Answer> {
         match name {
             "$$top" => {
                 let n = (try std.num.parse_u64(value)).ok() ?? 0
-                if n == 0 || n > TOP_MAX { return .Err(bad_option("$$top", "`$$top` should be a number from 1 to $TOP_MAX")) }
+                if n > TOP_MAX { return .Err(Refusal { status: 400, code: "top_past_its_limit", reason: "`$$top` is $TOP_MAX at most", names: "$$top", more: [("limit", "$TOP_MAX")] }.answer()) }
+                if n == 0 { return .Err(bad_option("$$top", "`$$top` should be a number from 1 to $TOP_MAX")) }
                 ask.top = n
             },
             "$$filter" => { ask.filter = value },
@@ -66,7 +67,7 @@ priv fn query_text(sent: str) -> Option<str> {
 priv fn bad_option(name: str, reason: str) -> Answer { bad_input(reason, name).answer() }
 
 @derive(std.Json)
-priv struct Page { @std.Json(raw) rows: str, next: Option<str>, count: u64 }
+priv struct Page { @std.Json(raw) rows: str, next: Option<str>, count: u64, several_actors: bool = true }
 
 /// The first field that a `$select` names and the record type doesn't have.
 priv fn unknown_field(rec: temper_ir.RecordIr, select: Vec<str>) -> Option<str> {
@@ -74,14 +75,16 @@ priv fn unknown_field(rec: temper_ir.RecordIr, select: Vec<str>) -> Option<str> 
     .None
 }
 
-priv fn page_json(rec: temper_ir.RecordIr, page: temper_sqldb.ListPage, select: Vec<str>) -> str {
+priv fn page_json(rec: temper_ir.RecordIr, page: temper_sqldb.ListPage, select: Vec<str>, sizes: Vec<temper_sqldb.FileSize>) -> str {
     // `status` stands for the status field of every record type that has no field of that name.
     let names = [if name == "status" && rec.find_field(name).is_none() { rec.status_field.clone() } else { name.clone() } for name in select]
     let rows: Vec<str> = []
     for r in page.rows {
-        let members = with_times(row_members(rec, r.status, r.fields), r.created, r.updated)
+        let members = with_times(with_files(rec, row_members(rec, r.status, r.fields), r.id, sizes), r.created, r.updated)
         if !names.is_empty() { members.retain { m => m.0 is "created" | "updated" || names.contains(m.0) } }
-        rows.push(object([("id", std.json.encode(r.id)), ("fields", object(members))]))
+        let row: Vec<(str, str)> = [("id", std.json.encode(r.id)), ("position", "${wire_position(r.event_seq)}"), ("fields", object(members))]
+        row.append_cloned(both_credits(credit_of(rec, r.first), credit_of(rec, r.last)))
+        rows.push(object(row))
     }
     let next: Option<str> = if page.next is .Some(cursor) { .Some("$NEXT$cursor") } else { .None }
     std.json.encode(Page { rows: array(rows), next, count: page.count })

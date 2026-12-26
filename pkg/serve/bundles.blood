@@ -1,0 +1,218 @@
+/// A version of an automaton as a bundle: the bytes of its files, and the one hash that names it everywhere.
+///
+/// One file is its own text. Several stand one after the other, each as `<byte length> <path>`, a line break, its
+/// text and a line break. A version that comes after another names that one's hash in a file called `parent`.
+namespace temper_serve
+
+/// The version of the encoding that a bundle's hash is of.
+priv const BUNDLE_FORM: u64 = 21
+
+@derive(Eq, Show)
+pub struct BundleFile { pub path: str, pub text: str }
+
+/// What a bundle holds for this node. `skipped` are its files that nothing here reads.
+@derive(Eq, Show)
+pub struct Bundle {
+    pub digest: str,
+    pub parent: Option<str> = .None,
+    pub source: str,
+    pub modules: Vec<temper_admit.ModuleSource> = [],
+    pub skipped: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct BadBundle { pub why: str }
+
+/// SHA-256 of the encoding's version, of how long the bytes are, and of the bytes.
+pub fn bundle_digest(bytes: Vec<u8>) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_u64_be(BUNDLE_FORM)
+    all.push_u64_be(bytes.len())
+    all.push_bytes(bytes.view_of())
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+
+/// The bytes of a version that came as a source and modules: its source alone, or each file in its frame.
+priv fn framed(source: str, modules: Vec<temper_admit.ModuleSource>) -> Vec<u8> {
+    if modules.is_empty() { return std.bytes.of_str(source) }
+    let all = std.bytes.Bytes.new()
+    all.push_str("${source.len()} spec.qnt\n$source\n")
+    for m in modules { all.push_str("${m.source.len()} ${m.file}\n${m.source}\n") }
+    std.slice.to_vec(all.view_of())
+}
+
+/// The files that `bytes` hold. Bytes that do not start as a file's frame are one file's own text.
+pub fn files_of(bytes: Vec<u8>) -> Vec<BundleFile> fails { BadBundle } {
+    if frame_at(bytes, 0) is .None { return [BundleFile { path: "spec.qnt", text: file_text(bytes, "the bundle")? }] }
+    let files: Vec<BundleFile> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some((path, from, to)) = frame_at(bytes, at) else { fail BadBundle { why: "the bundle has no `<byte length> <path>` line at byte $at" } }
+        if to >= bytes.len() || bytes[to] != '\n' { fail BadBundle { why: "`$path` is not as long as the bundle says" } }
+        if files.any({ f => f.path == path }) { fail BadBundle { why: "`$path` is in the bundle twice" } }
+        files.push(BundleFile { text: file_text(bytes.slice(from, to), path)?, path })
+        at = to + 1
+    }
+    files
+}
+
+/// The path that a frame at `at` names, and where its text starts and ends.
+priv fn frame_at(bytes: Vec<u8>, at: u64) -> Option<(str, u64, u64)> {
+    let digits: u64 = at
+    while digits < bytes.len() && digits < at + 10 && bytes[digits] >= '0' && bytes[digits] <= '9' { digits += 1 }
+    if digits == at || digits >= bytes.len() || bytes[digits] != ' ' { return .None }
+    let end = digits + 1
+    while end < bytes.len() && end < digits + 1_024 && bytes[end] != '\n' { end += 1 }
+    if end == digits + 1 || end >= bytes.len() || bytes[end] != '\n' { return .None }
+    let size = (try std.num.parse_u64((try std.Vec.to_str(bytes.slice(at, digits))).ok()?)).ok()?
+    .Some(((try std.Vec.to_str(bytes.slice(digits + 1, end))).ok()?, end + 1, end + 1 + size))
+}
+
+priv fn file_text(bytes: Vec<u8>, path: str) -> str fails { BadBundle } {
+    std.Vec.to_str(bytes) catch { std.Malformed { .. } => fail BadBundle { why: "`$path` is not UTF-8" } }
+}
+
+/// Read a bundle: the source of an automaton, the modules that come with it as Blood source, and its `parent`.
+pub fn Bundle.read(bytes: Vec<u8>) -> Bundle fails { BadBundle } {
+    let its = Bundle { digest: bundle_digest(bytes), source: "" }
+    for f in files_of(bytes)? {
+        let name = f.path.split("/")[f.path.split("/").len() - 1].clone()
+        if f.path == "parent" { its.parent = .Some(f.text.clone()); continue }
+        let is_source = !f.path.contains("/") && (name.ends_with(".qnt") || temper_parse.is_blood_spec(f.text))
+        if is_source {
+            if !its.source.is_empty() { fail BadBundle { why: "`${f.path}` is a second spec" } }
+            its.source = f.text.clone()
+        } else if name.ends_with(".blood") {
+            if its.modules.any({ m => m.file == name }) { fail BadBundle { why: "`$name` is in the bundle twice" } }
+            its.modules.push(temper_admit.ModuleSource { file: name, source: f.text.clone() })
+        } else {
+            its.skipped.push(f.path.clone())
+        }
+    }
+    if its.source.trim().is_empty() { fail BadBundle { why: "the bundle has no spec" } }
+    its
+}
+
+// ---- Deploying a bundle
+
+/// How a version came: as a source, or as a bundle.
+@derive(Eq, Show)
+pub enum Came { AsSource, AsBundle { app: str, digest: str, check_only: bool, skipped: Vec<str> } }
+
+/// Someone sends a version of an automaton that was made for them. `claimed` is the digest they say it has, and with
+/// `check_only` they want to hear what would come of it.
+@derive(Eq, Show)
+pub struct BundleAsk { pub bytes: Vec<u8>, pub claimed: Option<str> = .None, pub check_only: bool = false }
+
+/// Propose a bundle as the next version of `app`, if this caller may. The automaton's maker sends the first one, and from
+/// then on its own policy says who may.
+pub fn Engine.propose_bundle(mut e: Engine, app: str, ask: BundleAsk, caller: Caller) -> Result<Proposal, Answer> needs { Outside } {
+    for _ in 0..TURNS {
+        return .Ok(e.propose_bundle_once(app, ask, caller) catch {
+            Turned { answer } => return .Err(answer),
+            temper_sqldb.StoreError.Stale { .. } => { e.drop(app); continue },
+            why => return .Err(e.answer_new(app, why)),
+        })
+    }
+    .Err(Answer.retry("the automaton $app is being changed"))
+}
+
+priv fn Engine.propose_bundle_once(mut e: Engine, app: str, ask: BundleAsk, caller: Caller) -> Proposal needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let .Some(row) = e.stores.find(app)? else { fail Turned { answer: no_automaton(app) } }
+    if row.deleted { fail Turned { answer: retired(app) } }
+    let digest = bundle_digest(ask.bytes)
+    let came = Came.AsBundle { app: app.clone(), digest: digest.clone(), check_only: ask.check_only, skipped: [] }
+    let is_first = row.version == 0
+    let served: str = ""
+    if is_first {
+        if !caller.is_platform && (row.maker.is_empty() || caller.principal().acting_for() != .Some(row.maker.clone())) { fail Turned { answer: coded(403, "not_allowed", "only who made $app may send its first version") } }
+    } else {
+        let i = e.load(app)?
+        if e.kept_from(i, if ask.check_only { [.AppPropose] } else { [.AppPropose, .AppDeploy] }, caller)? is .Some(answer) { fail Turned { answer } }
+        served = e.loaded[i].digest.clone()
+    }
+    if ask.claimed is .Some(said) && said != digest { fail Turned { answer: coded(422, "claimed_hash_differs", "the bundle's hash is $digest, not $said", "x-temper-claimed-bundle") } }
+    let bundle = Bundle.read(ask.bytes) catch { BadBundle { why } => fail Turned { answer: came.refused(422, why, []) } }
+    // Sent again after it was deployed, it is what it was then.
+    if digest == served && !ask.check_only { fail Turned { answer: e.bundle_deployed(app, bundle.skipped)? } }
+    let over = bundle.parent ?? ""
+    if over != served {
+        let why = if is_first { "$app has no version yet, so its first one has no `parent`" } else { "`parent` should be the version of $app that is served, $served" }
+        fail Turned { answer: coded(422, "new_version_not_checked_yet", why, "parent") }
+    }
+    // An automaton is called by its id, whatever its source calls it. A source that can't be read is refused with the rest.
+    let source = match temper_parse.renamed(bundle.source, app) { .Ok(text) => text.clone(), .Err(_) => bundle.source.clone() }
+    let p = Proposal { came: came.with_skipped(bundle.skipped), by: caller.clone(), ..e.propose(source, bundle.modules, row.tenant) }
+    if is_first { return p }
+    let i = e.load(app)?
+    // What it does not bring again is what it had.
+    let modules = bundle.modules.clone()
+    for m in modules_of(row) { if !modules.any({ s => s.file == m.file }) && source.contains("\"@${m.file}\"") { modules.push(m.clone()) } }
+    Proposal { modules, old: .Some(e.loaded[i].admitted.app.clone()), base: row.version, ..p }
+}
+
+priv fn Came.with_skipped(c: Came, skipped: Vec<str>) -> Came {
+    match c { .AsSource => .AsSource, .AsBundle { app, digest, check_only, .. } => .AsBundle { app: app.clone(), digest: digest.clone(), check_only, skipped: skipped.clone() } }
+}
+
+/// The answer to a bundle that is not admitted. Who only asked is told so, and nothing went wrong then.
+fn Came.refused(c: Came, status: u64, why: str, more: Vec<(str, str)>) -> Answer {
+    let .AsBundle { digest, check_only, skipped, .. } = c else { return Answer.refuse(status, why) }
+    if check_only {
+        let members: Vec<(str, str)> = [
+            ("bundle", std.json.encode(digest)), ("admitted", "false"), ("rules", "[]"), ("steps_not_run", "[]"),
+            ("refused_at", object([("why", std.json.encode(why))])),
+        ]
+        members.append_cloned(skipped_members(skipped))
+        return Answer { status: 200, body: object(members) }
+    }
+    let said: Vec<(str, str)> = [("bundle", std.json.encode(digest))]
+    said.append_cloned(more)
+    Refusal { status: 422, code: "refused_by_admission", reason: why.clone(), more: said }.answer()
+}
+
+/// The answer that admission gave, as whoever sent a bundle hears it.
+fn Came.told(c: Came, answer: Answer) -> Answer {
+    if c is .AsSource || answer.status != 422 { return answer.clone() }
+    let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return answer.clone() }
+    let root = doc.root()
+    let why: str = if root.get("error") is .Some(n) { n.as_str() ?? "" } else if root.get("why") is .Some(n) { n.as_str() ?? "" } else { "" }
+    let more = [(name.clone(), value.clone()) for (name, value) in members_of(root) if name is "issues" | "counterexample" | "smt_counterexample"]
+    if root.get("code") is .Some(n) { more.push(("refused_at", n.encode())) }
+    c.refused(422, why, more)
+}
+
+priv fn skipped_members(skipped: Vec<str>) -> Vec<(str, str)> { [("skipped_count", "${skipped.len()}"), ("skipped", std.json.encode(skipped))] }
+
+/// The rules of an automaton with what the runs over it showed.
+priv fn rules_shown(a: temper_admit.AdmittedApp) -> Vec<(str, Option<str>)> {
+    let all: Vec<(str, Option<str>)> = []
+    for p in a.proofs { for r in p.rules { all.push((r.name.clone(), outcome_of(r))) } }
+    all
+}
+
+/// What would come of a bundle that is admitted.
+fn Candidate.checked(c: Candidate) -> Answer {
+    let .AsBundle { digest, skipped, .. } = c.came else { return Answer.refuse(400, "this is no bundle") }
+    let members: Vec<(str, str)> = [
+        ("bundle", std.json.encode(digest)), ("admitted", "true"),
+        ("rules", array([object([("rule", std.json.encode(name)), ("outcome", std.json.encode(outcome))]) for (name, outcome) in rules_shown(c.admitted)])),
+        ("steps_not_run", std.json.encode(steps_not_run(c.admitted.app, c.proofs.is_some()))),
+    ]
+    members.append_cloned(skipped_members(skipped))
+    Answer { status: 200, body: object(members) }
+}
+
+/// The answer to a bundle that is served now. Every node asks the registry before each request, so all of them serve it.
+fn Engine.bundle_deployed(mut e: Engine, app: str, skipped: Vec<str>) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let i = e.load(app)?
+    let at = e.standing_of(app)?
+    let not_shown = [name.clone() for (name, outcome) in rules_shown(e.loaded[i].admitted) if outcome != .Some("shown")]
+    let digest: str = e.loaded[i].digest.clone()
+    let members: Vec<(str, str)> = [
+        ("bundle", std.json.encode(digest)), ("position", "${at.position}"), ("nodes_confirmed", "true"), ("proposal", "${at.position}"),
+        ("chain_head", std.json.encode(at.chain_head)), ("not_shown_count", "${not_shown.len()}"), ("not_shown", std.json.encode(not_shown)),
+    ]
+    members.append_cloned(skipped_members(skipped))
+    Answer { status: 200, body: object(members), bundle: digest }
+}

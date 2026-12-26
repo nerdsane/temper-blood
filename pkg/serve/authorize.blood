@@ -92,15 +92,16 @@ priv fn Engine.authorize_once(mut e: Engine, asked: MovesAsk, caller: Caller) ->
     let answers: Vec<str> = []
     for n in 0..asked.moves.len() {
         let m = asked.moves[n]
-        let position: u64 = 0
+        // A record that is not there, or not for this caller to know of, is at none.
+        let position: str = "null"
         let refusal = wrong[n].clone()
         if at[n] is .Some(t) {
-            position = judged[t].position
+            if judged[t].position > 0 { position = "${wire_position(judged[t].position)}" }
             if judged[t].refusal is .Some(why) { refusal = .Some(refusal_of(why).answer()) }
         }
         let said: Vec<(str, str)> = [
             ("set", std.json.encode(m.record)), ("id", std.json.encode(m.id)), ("action", std.json.encode(m.action)),
-            ("allowed", "${refusal.is_none()}"), ("position", "$position"),
+            ("allowed", "${refusal.is_none()}"), ("position", position),
         ]
         if refusal is .Some(why) { said.push(("refusal", why.body.clone())) }
         answers.push(object(said))

@@ -16,8 +16,9 @@ priv struct GrantsNow { ok: bool = true, grants: Vec<ShownGrant> }
 priv struct GrantNow { ok: bool = true, position: u64 }
 
 /// Read `{"subject", "role" | "group" | "class" | "ownership" | "approver", "expiry"?, "issuer"?}`. Whoever names no
-/// issuer means their own.
-priv fn grant_in(body: Vec<u8>, caller: Caller) -> Result<temper_sqldb.GrantAsk, Answer> {
+/// issuer means their own. Someone of a tenant always means theirs, so they name none, and whoever runs the node has none
+/// to mean, so they name one.
+priv fn grant_in(body: Vec<u8>, caller: Caller, of_tenant: bool) -> Result<temper_sqldb.GrantAsk, Answer> {
     let wrong = "the body should be a JSON object with a subject, one of role, group, class, ownership and approver, and if need be an expiry in milliseconds and an issuer"
     let bad = coded(400, "malformed_body", wrong)
     let text = std.Vec.to_str(body) catch { std.Malformed { .. } => return .Err(bad) }
@@ -45,14 +46,14 @@ priv fn grant_in(body: Vec<u8>, caller: Caller) -> Result<temper_sqldb.GrantAsk,
         let .Some(said) = member.value.as_str() else { return .Err(bad) }
         if said.len() > ID_MAX || std.bytes.of_str(said).contains(0) { return .Err(bad) }
         if name == "subject" { subject = said; continue }
-        if name == "issuer" { issuer = said; continue }
+        if name == "issuer" { if of_tenant { return .Err(bad) }; issuer = said; continue }
         let of = temper_sqldb.GrantKind.of(name)
         if of.is_none() || kind.is_some() { return .Err(bad) }
         kind = of
         value = said
     }
     let .Some(given) = kind else { return .Err(bad) }
-    if subject.is_empty() { return .Err(bad) }
+    if subject.is_empty() || caller.is_platform && issuer.is_empty() { return .Err(bad) }
     .Ok(temper_sqldb.GrantAsk { subject, issuer, kind: given, value, expiry_ms })
 }
 

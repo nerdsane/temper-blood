@@ -1,0 +1,146 @@
+/// Files that a page or a script sends straight to this node, without the token of whoever they send it for.
+///
+/// The caller asks for an address. It takes one file of one record for five minutes, in the caller's name and under
+/// one key, so sending it twice is one move. What it stands for is sealed with the node's vault master key, and nothing
+/// is kept of it. Whether the caller may make the move is asked when the file comes.
+namespace temper_serve
+
+/// How long an address for a file holds.
+priv const PASS_MS: u64 = 300_000
+
+/// How the two sealed texts start: what lets a file in, and which page may send it.
+priv const PASS: str = "tup1."
+priv const PAGE: str = "tog1."
+
+/// The longest a pass may be. It goes in a header.
+priv const PASS_MAX: u64 = 8_192
+
+/// What an address for a file stands for.
+@derive(Eq, std.Json)
+priv struct UploadPass { app: str, record: str, id: str, caller: Caller, key: str, inputs: str, until_ms: u64 }
+
+/// The one page, by its origin, that may send a file to this record from a browser.
+@derive(Eq, std.Json)
+priv struct PageGrant { app: str, record: str, id: str, origin: str, until_ms: u64 }
+
+@derive(std.Json)
+priv struct AddressBody { origin: Option<str> = .None, @std.Json(raw) input: str = "null" }
+
+priv fn no_file_here(record: str) -> Answer { coded(404, "no_upload_route", "a $record holds no file", record) }
+
+priv fn past_file_limit(most: u64) -> Answer {
+    Refusal { status: 413, code: "blob_past_its_limit", reason: "the file is longer than $most bytes", more: [("limit", "$most")] }.answer()
+}
+
+/// What the move that takes the file `digest` takes besides it. `taker` is the move and the input that is the file.
+priv fn file_inputs(rec: temper_ir.RecordIr, taker: (str, str), inputs: str, digest: str) -> Vec<temper_ir.FieldVal> fails { Refusal } {
+    let (called, input) = taker
+    let doc = std.json.Doc.parse(inputs) catch { std.json.Bad { .. } => fail Refusal { status: 400, reason: "the input is not JSON" } }
+    if !doc.root().is_object() { fail Refusal { status: 400, reason: "the input should be a JSON object" } }
+    let members = members_of(doc.root())
+    if members.any({ m => m.0 == input }) { fail Refusal { status: 400, reason: "`$input` is the file itself, and is not said besides", names: input.clone() } }
+    members.push((input.clone(), std.json.encode(digest)))
+    wire_inputs(rec, called, object(members), true)?.filter { f => f.name != input }
+}
+
+/// An id as it stands in a path between two quotes. A quote in it is doubled.
+priv fn id_in_path(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) {
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else if b == '\'' { out.push_str("%27%27") } else { out.push_str("%${std.enc.hex_str([b])}") }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether this is a page's origin, such as `https://app.example`, and safe in a header.
+priv fn is_origin(text: str) -> bool { std.bytes.of_str(text).all({ b => b > ' ' && b < 127 }) && !text.ends_with("/") && Origin.parse(text).is_some() }
+
+/// Read `{"origin"?, "input"?}`: the page that will send the file, and what else its move takes.
+priv fn address_in(body: Vec<u8>) -> Result<(Option<str>, str), Answer> {
+    if body.is_empty() { return .Ok((.None, "{}")) }
+    let bad = malformed("a JSON object that may have the origin of the page that sends the file and, as input, what else its move takes")
+    let its: AddressBody = std.json.decode_bytes(body) catch { std.json.Bad { .. } => return .Err(bad) }
+    if its.origin is .Some(origin) && !is_origin(origin) { return .Err(bad) }
+    .Ok((its.origin.clone(), if its.input == "null" { "{}" } else { its.input.clone() }))
+}
+
+/// Give an address for the file of `place` that this caller, and nobody else, may have sent to it.
+pub fn Engine.upload_address(mut e: Engine, place: Place, caller: Caller, origin: Option<str>, inputs: str) -> Answer needs { Outside } {
+    e.upload_address_once(place, caller, origin, inputs) catch { Turned { answer } => answer }
+}
+
+priv fn Engine.upload_address_once(mut e: Engine, place: Place, caller: Caller, origin: Option<str>, inputs: str) -> Answer needs { Outside } fails { Turned } {
+    let i = e.record_type(place)?
+    let .Some(rec) = e.loaded[i].admitted.app.find_record(place.record) else { return no_record_type(place) }
+    let .Some(taker) = rec.file_move() else { return no_file_here(place.record) }
+    let called = taker.0
+    let _ = file_inputs(rec, taker, inputs, temper_sqldb.file_digest([])) catch { why => return why.answer() }
+    let most = std.num.min(FILE_MAX, (rec.file_limit() ?? FILE_MAX.to_i64()).to_u64())
+    let action: str = if rec.find_move(called) is .Some(mv) { mv.wire().to_owned() } else { called.clone() }
+    let until_ms = e.now() + PASS_MS
+    let key = new_id()?
+    let pass = std.json.encode(UploadPass { app: place.app.clone(), record: place.record.clone(), id: place.id.clone(), caller: caller.clone(), key: key.clone(), inputs: inputs.clone(), until_ms })
+    let .Some(sealed) = seal(e.edges.master_key, PASS, std.bytes.of_str(pass)) else { return Answer.retry("this node can't seal an address now") }
+    if sealed.len() > PASS_MAX { return coded(413, "too_long", "the input is too long to go with an address", "input") }
+    let path = "/apps/${place.app}/tdata/${place.record}('${id_in_path(place.id)}')/$$value"
+    if origin is .Some(page) {
+        let grant = std.json.encode(PageGrant { app: place.app.clone(), record: place.record.clone(), id: place.id.clone(), origin: page.clone(), until_ms })
+        let .Some(shown) = seal(e.edges.master_key, PAGE, std.bytes.of_str(grant)) else { return Answer.retry("this node can't seal an address now") }
+        path = "$path?origin_grant=$PAGE$shown"
+    }
+    let headers = object([("authorization", std.json.encode("Bearer $PASS$sealed")), ("idempotency-key", std.json.encode(key))])
+    Answer { status: 200, body: object([
+        ("upload_path", std.json.encode(path)), ("headers", headers), ("action", std.json.encode(action)), ("expires_at_ms", "$until_ms"), ("most_bytes", "$most"),
+    ]) }
+}
+
+/// What a pass stands for, if this node sealed it and it still holds.
+fn Engine.open_pass(e: Engine, token: str, now_ms: u64) -> Result<UploadPass, Answer> {
+    let bad = coded(401, "malformed", "this is no pass for a file that this node gave")
+    let .Some(text) = unseal(e.edges.master_key, PASS, token[PASS.len()..token.len()].clone()) else { return .Err(bad) }
+    let its: UploadPass = std.json.decode(text) catch { std.json.Bad { .. } => return .Err(bad) }
+    if now_ms >= its.until_ms { return .Err(coded(401, "expired", "the address for this file has expired")) }
+    .Ok(its)
+}
+
+/// The upload that the pass is for, with all it says, or the answer to anything else that is asked with it.
+priv fn only_upload(p: UploadPass, call: Call) -> Result<Call, Answer> {
+    let its = Place { app: p.app.clone(), record: p.record.clone(), id: p.id.clone() }
+    if call is .Tell { place, command: .Upload { req_id, body, .. }, .. } && place == its && req_id == .Some(p.key.clone()) {
+        return .Ok(.Tell { place: its, command: .Upload { caller: p.caller.clone(), req_id: .Some(p.key.clone()), body: body.clone(), inputs: p.inputs.clone() }, unikon: true })
+    }
+    .Err(coded(403, "not_allowed", "this pass is for one file of one record, under its own key"))
+}
+
+/// The page that a browser may show this node's answer to: the one that the address was given for, if this request is
+/// for that address and comes from that page.
+fn Engine.page_let_in(e: Engine, r: Request, query: str, now_ms: u64) -> Option<str> {
+    if !(r.method is "PUT" | "OPTIONS") { return .None }
+    let origin = r.header("Origin")?
+    let grant = query_part(query, "origin_grant")?
+    if !grant.starts_with(PAGE) { return .None }
+    let text = unseal(e.edges.master_key, PAGE, grant[PAGE.len()..grant.len()].clone())?
+    let its: PageGrant = (try std.json.decode<PageGrant>(text)).ok()?
+    // The path is read as it is for any other request.
+    let asked = Request { method: "GET", path: r.path.clone(), headers: [], body: [], keep_alive: true }
+    let .Ok(.GetFile { place, .. }) = route_as(asked, "", Caller {}) else { return .None }
+    if its.origin == origin && now_ms < its.until_ms && place == (Place { app: its.app, record: its.record, id: its.id }) { .Some(origin) } else { .None }
+}
+
+/// The answer to a browser that asks before it sends a page's file. `page` is who may.
+priv fn preflight(page: Option<str>) -> Answer {
+    if page.is_none() { return coded(403, "origin_not_allowed", "no page of this origin may send a file here") }
+    Answer { status: 204, body: "", headers: [
+        ("Access-Control-Allow-Methods", "PUT"), ("Access-Control-Allow-Headers", "authorization, content-type, idempotency-key, repr-digest"), ("Access-Control-Max-Age", "${PASS_MS / 1_000}"),
+    ] }
+}
+
+/// What the query says of `name`.
+priv fn query_part(query: str, name: str) -> Option<str> {
+    for part in query.split("&") {
+        let at = std.text.find(part, "=") catch { std.NotFound => continue }
+        if percent_decode(part[0..at]) == .Some(name.clone()) { return percent_decode(part[at + 1..part.len()]) }
+    }
+    .None
+}

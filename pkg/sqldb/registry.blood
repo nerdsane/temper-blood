@@ -23,7 +23,19 @@ pub struct Automaton {
     /// What was proved when this version was admitted, as `temper_admit.evidence_json` writes it, or "" if nobody wrote
     /// it down. Only `find` reads it.
     pub admitted_json: str = "",
+    /// The digest of the bundle it was deployed from, or "" if that came before digests were kept.
+    pub digest: str = "",
+    /// What people call it, which is one automaton's in each tenant, and who made it.
+    pub readable_name: str = "",
+    pub maker: str = "",
+    /// Whether it does no work by itself until it is served again. Requests go on as ever.
+    pub held: bool = false,
 }
+
+/// Where an automaton's own log stands: how many changes of the automaton itself there were, from 0, and the hash of the
+/// last one, which covers all those before it.
+@derive(Eq, Show)
+pub struct Standing { pub position: u64, pub chain_head: str }
 
 /// The page an automaton shows. Each one that is put there has the next `version`.
 @derive(Eq, Show)
@@ -56,7 +68,7 @@ priv fn create_versions(dialect: Dialect) -> str {
 priv fn keep_versions(dialect: Dialect, only: Option<str>) -> SqlQuery {
     let w = Writer { dialect }
     w.push("INSERT INTO ${versions_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"source\", \"modules\", \"admitted_at\", \"surface_version\")")
-    w.push(" SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"modules\", \"admitted_at\", \"surface_version\" FROM ${registry_table(dialect)} WHERE NOT \"deleted\"")
+    w.push(" SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"modules\", \"admitted_at\", \"surface_version\" FROM ${registry_table(dialect)} WHERE NOT \"deleted\" AND \"version\" > 0")
     if only is .Some(name) {
         w.push(" AND \"name\" = ")
         w.bind(.Text(name.clone()))
@@ -96,6 +108,13 @@ priv fn later_columns(dialect: Dialect) -> Vec<(str, str)> {
         ("surface_version", "BIGINT NOT NULL DEFAULT 0"),
         ("surface_at", "BIGINT NOT NULL DEFAULT 0"),
         ("admitted_json", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("digest", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("readable_name", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("maker", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("made_key", "${words(dialect, " NOT NULL DEFAULT ''")}"),
+        ("held", "${column_type(.TBool, dialect)} NOT NULL DEFAULT ${if dialect is .Sqlite { "0" } else { "false" }}"),
+        ("position", "BIGINT NOT NULL DEFAULT 0"),
+        ("chain_head", "${words(dialect, " NOT NULL DEFAULT ''")}"),
     ]
 }
 
@@ -109,14 +128,18 @@ priv fn run_registry<E>(dialect: Dialect, ask: |SqlQuery| -> Vec<Vec<SqlParam>> 
         let _ = ask(bare("ALTER TABLE ${registry_table(dialect)} ADD COLUMN ${if dialect is .Postgres { "IF NOT EXISTS " } else { "" }}\"$name\" $kind"))?
     }
     let _ = ask(bare(create_versions(dialect)))?
+    for sql in create_platform(dialect) { let _ = ask(bare(sql))? }
     // A registry from before versions were kept has only the ones that stand.
     let _ = ask(keep_versions(dialect, .None))?
 }
 
+/// The columns of an automaton's life from its making on, which every query for one reads last.
+priv const LIFE_COLUMNS: str = "\"digest\", \"readable_name\", \"maker\", \"held\""
+
 /// Every automaton, or the one of this name, without its source, by name.
 priv fn list_query(dialect: Dialect, only: Option<str>) -> SqlQuery {
     let w = Writer { dialect }
-    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", '{}' AS \"modules\", \"surface_version\", '' AS \"admitted_json\" FROM ${registry_table(dialect)}")
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", '' AS \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", '{}' AS \"modules\", \"surface_version\", '' AS \"admitted_json\", $LIFE_COLUMNS FROM ${registry_table(dialect)}")
     if only is .Some(name) {
         w.push(" WHERE \"name\" = ")
         w.bind(.Text(name.clone()))
@@ -132,7 +155,7 @@ priv fn first_automaton(rows: Vec<Vec<SqlParam>>) -> Option<Automaton> fails { S
 
 priv fn find_query(name: str, dialect: Dialect, lock: bool) -> SqlQuery {
     let w = Writer { dialect }
-    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"surface_version\", \"admitted_json\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
+    w.push("SELECT \"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"surface_version\", \"admitted_json\", $LIFE_COLUMNS FROM ${registry_table(dialect)} WHERE \"name\" = ")
     w.bind(.Text(name.clone()))
     if lock && dialect is .Postgres { w.push(" FOR UPDATE") }
     w.done()
@@ -142,37 +165,63 @@ priv fn read_automatons(rows: Vec<Vec<SqlParam>>) -> Vec<Automaton> fails { Stor
     let out: Vec<Automaton> = []
     for c in rows {
         let .Some(.VBool(deleted)) = from_param(c[5], .TBool) else { fail .Corrupt { what: "the registry" } }
+        let .Some(.VBool(held)) = from_param(c[13], .TBool) else { fail .Corrupt { what: "the registry" } }
         out.push(Automaton {
             name: cell_text(c, 0)?, version: cell_int(c, 1)?.to_u64(), bundle_hash: cell_text(c, 2)?, quint_source: cell_text(c, 3)?, admitted_at: cell_int(c, 4)?, deleted,
             tenant: cell_text(c, 6)?, modules: cell_text(c, 7)?, surface_version: cell_int(c, 8)?.to_u64(), admitted_json: cell_text(c, 9)?,
+            digest: cell_text(c, 10)?, readable_name: cell_text(c, 11)?, maker: cell_text(c, 12)?, held,
         })
     }
     out
 }
 
 /// Store `a` in place of version `was`, or as a new automaton. False if something else stands there, which stays.
-/// The tenant of one that is there stays too, and so does its surface until the automaton is deleted. With a `surface`
-/// it shows that one from now on.
+/// The tenant, the maker and the readable name of one that is there stay too, and so does its surface until the
+/// automaton is deleted. With a `surface` it shows that one from now on.
 priv fn run_put<E>(dialect: Dialect, a: Automaton, was: Option<u64>, surface: Option<Surface>, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> bool fails { StoreError, E } {
     let there = read_automatons(ask(find_query(a.name, dialect, true))?)?
     let free = if there.is_empty() { was.is_none() } else { !there[0].deleted && was == .Some(there[0].version) && there[0].tenant == a.tenant }
     if !free { return false }
+    // Whoever deploys the next version may not know that it is held.
+    let held = if !there.is_empty() && there[0].version != a.version { there[0].held } else { a.held }
     let w = Writer { dialect }
-    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"admitted_json\") VALUES (")
+    w.push("INSERT INTO ${registry_table(dialect)} (\"name\", \"version\", \"bundle_hash\", \"quint_source\", \"admitted_at\", \"deleted\", \"tenant\", \"modules\", \"admitted_json\", \"digest\", \"readable_name\", \"maker\", \"held\", \"position\", \"chain_head\") VALUES (")
+    let at = next_standing(first_standing(ask(standing_query(a.name, dialect))?)?, Automaton { held, ..a.clone() })
     let values: Vec<SqlParam> = [
         .Text(a.name.clone()), .Int(a.version.to_i64()), .Text(a.bundle_hash.clone()), .Text(a.quint_source.clone()), .Int(a.admitted_at), .Bool(a.deleted),
         .Text(a.tenant.clone()), .Text(a.modules.clone()), .Text(a.admitted_json.clone()),
+        .Text(a.digest.clone()), .Text(a.readable_name.clone()), .Text(a.maker.clone()), .Bool(held), .Int(at.position.to_i64()), .Text(at.chain_head.clone()),
     ]
     for i in 0..values.len() {
         if i > 0 { w.push(", ") }
         w.bind(values[i].clone())
     }
-    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\", \"admitted_json\" = excluded.\"admitted_json\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
+    w.push(") ON CONFLICT (\"name\") DO UPDATE SET \"version\" = excluded.\"version\", \"bundle_hash\" = excluded.\"bundle_hash\", \"quint_source\" = excluded.\"quint_source\", \"admitted_at\" = excluded.\"admitted_at\", \"deleted\" = excluded.\"deleted\", \"modules\" = excluded.\"modules\", \"admitted_json\" = excluded.\"admitted_json\", \"digest\" = excluded.\"digest\", \"held\" = excluded.\"held\", \"position\" = excluded.\"position\", \"chain_head\" = excluded.\"chain_head\"${if a.deleted { ", \"surface\" = NULL" } else { "" }}")
     let _ = ask(w.done())?
     if surface is .Some(page) { let _ = run_put_surface<E>(dialect, a.name, page.body, page.content_type, a.admitted_at, { q => ask(q)? })? }
     let _ = ask(keep_versions(dialect, .Some(a.name.clone())))?
     if dialect is .Postgres { let _ = ask(announce(EVOLVED, "${a.name}:${a.version}:${if there.is_empty() { 0 } else { there[0].surface_version }}"))? }
     true
+}
+
+/// Where the automaton's own log stands once it is as `a` says.
+priv fn next_standing(was: Option<Standing>, a: Automaton) -> Standing {
+    let head: str = if was is .Some(s) { s.chain_head.clone() } else { "" }
+    let position: u64 = if was is .Some(s) { s.position + 1 } else { 0 }
+    let what = array([std.json.encode(head), "$position", std.json.encode(a.name), "${a.version}", std.json.encode(a.digest), "${a.deleted}", "${a.held}"])
+    Standing { position, chain_head: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(what))) }
+}
+
+priv fn standing_query(name: str, dialect: Dialect) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT \"position\", \"chain_head\" FROM ${registry_table(dialect)} WHERE \"name\" = ")
+    w.bind(.Text(name.clone()))
+    w.done()
+}
+
+priv fn first_standing(rows: Vec<Vec<SqlParam>>) -> Option<Standing> fails { StoreError } {
+    if rows.is_empty() { return .None }
+    .Some(Standing { position: cell_int(rows[0], 0)?.to_u64(), chain_head: cell_text(rows[0], 1)? })
 }
 
 /// Write down what was proved of the version with this digest, if nobody has.
@@ -260,6 +309,26 @@ pub fn SqliteRegistry.surface(mut r: SqliteRegistry, name: str) -> Option<Surfac
 /// The versions of an automaton that were admitted, first to last, or only one of them.
 pub fn SqliteRegistry.versions(mut r: SqliteRegistry, name: str, only: Option<u64> = .None) -> Vec<Version> needs { std.sys.Fs } fails { StoreError } { read_versions(ask_file(mut r.db, versions_query(.Sqlite, name, only))?)? }
 
+/// Where the automaton's own log stands, or `.None` if it isn't there.
+pub fn SqliteRegistry.standing_at(mut r: SqliteRegistry, name: str) -> Option<Standing> needs { std.sys.Fs } fails { StoreError } { first_standing(ask_file(mut r.db, standing_query(name, .Sqlite))?)? }
+
+/// Make an automaton with no version yet, once for each `key` of its maker.
+pub fn SqliteRegistry.create_app(mut r: SqliteRegistry, a: Automaton, key: str) -> MadeApp needs { std.sys.Fs } fails { StoreError } {
+    file_run<MadeApp>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_make<StoreError>(.Sqlite, a, key, { q => ask_file(mut c, q)? }) })?
+}
+
+pub fn SqliteRegistry.add_tenant(mut r: SqliteRegistry, id: str, now_ms: i64) needs { std.sys.Fs } fails { StoreError } { let _ = ask_file(mut r.db, tenant_insert(.Sqlite, id, now_ms))? }
+
+pub fn SqliteRegistry.has_tenant(mut r: SqliteRegistry, id: str) -> bool needs { std.sys.Fs } fails { StoreError } { !ask_file(mut r.db, tenant_query(.Sqlite, id))?.is_empty() }
+
+/// Bind an issuer and an audience to a tenant, for good.
+pub fn SqliteRegistry.bind(mut r: SqliteRegistry, b: Binding) -> Bound needs { std.sys.Fs } fails { StoreError } {
+    file_run<Bound>(mut r.db, "BEGIN IMMEDIATE", { mut c => try run_bind<StoreError>(.Sqlite, b, { q => ask_file(mut c, q)? }) })?
+}
+
+/// What an issuer and an audience are bound to together.
+pub fn SqliteRegistry.binding(mut r: SqliteRegistry, issuer: str, audience: str) -> Option<Binding> needs { std.sys.Fs } fails { StoreError } { first_binding(ask_file(mut r.db, binding_query(.Sqlite, issuer, audience))?)? }
+
 // ---- On a server
 
 /// Use `conn` for the registry, and make its table if there is none.
@@ -311,3 +380,23 @@ pub fn PgRegistry.surface(mut r: PgRegistry, name: str) -> Option<Surface> needs
 
 /// The versions of an automaton that were admitted, first to last, or only one of them.
 pub fn PgRegistry.versions(mut r: PgRegistry, name: str, only: Option<u64> = .None) -> Vec<Version> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { read_versions(ask_server(mut r.conn, versions_query(.Postgres, name, only))?)? }
+
+/// Where the automaton's own log stands, or `.None` if it isn't there.
+pub fn PgRegistry.standing_at(mut r: PgRegistry, name: str) -> Option<Standing> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_standing(ask_server(mut r.conn, standing_query(name, .Postgres))?)? }
+
+/// Make an automaton with no version yet, once for each `key` of its maker.
+pub fn PgRegistry.create_app(mut r: PgRegistry, a: Automaton, key: str) -> MadeApp needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_run<MadeApp>(mut r.conn, "BEGIN", { mut c => try run_make<StoreError>(.Postgres, a, key, { q => ask_server(mut c, q)? }) })?
+}
+
+pub fn PgRegistry.add_tenant(mut r: PgRegistry, id: str, now_ms: i64) needs { std.sys.Net, std.sys.Poll } fails { StoreError } { let _ = ask_server(mut r.conn, tenant_insert(.Postgres, id, now_ms))? }
+
+pub fn PgRegistry.has_tenant(mut r: PgRegistry, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { StoreError } { !ask_server(mut r.conn, tenant_query(.Postgres, id))?.is_empty() }
+
+/// Bind an issuer and an audience to a tenant, for good.
+pub fn PgRegistry.bind(mut r: PgRegistry, b: Binding) -> Bound needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    server_run<Bound>(mut r.conn, "BEGIN", { mut c => try run_bind<StoreError>(.Postgres, b, { q => ask_server(mut c, q)? }) })?
+}
+
+/// What an issuer and an audience are bound to together.
+pub fn PgRegistry.binding(mut r: PgRegistry, issuer: str, audience: str) -> Option<Binding> needs { std.sys.Net, std.sys.Poll } fails { StoreError } { first_binding(ask_server(mut r.conn, binding_query(.Postgres, issuer, audience))?)? }

@@ -1,0 +1,67 @@
+/// What was checked of an automaton before it was deployed, as JSON for a page that explains it. It says what was not
+/// checked too, so that nobody takes a run over samples for more than that.
+namespace temper_serve
+
+/// `solver` is whether this node has one look at each version.
+priv fn proof_receipt(its: temper_admit.AdmittedApp, solver: bool) -> str {
+    let app = its.app
+    let rules: Vec<str> = []
+    let bounds: Vec<str> = []
+    let not_yet: Vec<str> = []
+    for p in its.proofs {
+        bounds.push("${p.record_name}: ${p.states_explored} states and ${p.transitions_explored} moves, with sample callers, times and inputs")
+        if !p.exhaustive && !p.unreached() { not_yet.push("${p.record_name}: the run stopped before every state it could reach was checked") }
+        if !p.unreachable_moves.is_empty() { not_yet.push("${p.record_name}: no run made ${std.text.join(p.unreachable_moves, ", ")}") }
+        for r in p.rules {
+            rules.push(object([
+                ("name", std.json.encode(r.name)), ("sentence", std.json.encode(r.sentence)),
+                ("form", std.json.encode(rule_form(r.kind))), ("outcome", std.json.encode(outcome_of(r))),
+            ]))
+            if !r.is_checked() { not_yet.push("${r.name}: no run got to it") }
+        }
+    }
+    let fields: Vec<str> = []
+    for r in app.records {
+        for name in every_field(r) {
+            // Whoever may read it, somebody can.
+            let read = app.statements.any { s => s.decide is .Permit && s.what is .ReadsOf { record, all_fields, fields: named } && record == r.name && (all_fields || named.contains(name)) }
+            let changed = r.moves.any { m => m.updates.any({ u => u.field == name }) || name == r.status_field && m.next_status.is_some() }
+            fields.push(object([("record", std.json.encode(r.name)), ("field", std.json.encode(name)), ("read", "$read"), ("changed", "$changed")]))
+        }
+    }
+    let modules = [object([("name", std.json.encode(m.name)), ("form", std.json.encode(module_word(m.form))), ("admitted", "true")]) for m in app.modules]
+    let steps = steps_not_run(app, solver)
+    object([
+        ("rules", array(rules)), ("fields", array(fields)), ("modules", array(modules)),
+        ("bounds", std.json.encode(bounds)), ("not_yet_proven", std.json.encode(not_yet)), ("steps_not_run", std.json.encode(steps)),
+        ("trusted_base", array([std.json.encode(part) for part in ["the reader of the source", "the step function, which also makes every move that is served", "the database's transactions"]])),
+        ("kernel_facts", array([std.json.encode(fact) for fact in ["A move is one transaction with its log entry", "Each log entry names the hash of the one before it", "Every rule is checked again at each move that is served"]])),
+    ])
+}
+
+/// What was not looked at. `solver` is whether one was asked about the rules.
+priv fn steps_not_run(app: temper_ir.AppIr, solver: bool) -> Vec<str> {
+    let steps: Vec<str> = if solver { [] } else { ["No solver was asked whether the rules hold for every value there is"] }
+    if !app.modules.is_empty() { steps.push("What the modules answer was not checked: a run takes any answer of the declared type") }
+    steps
+}
+
+/// The record's status field and the others.
+priv fn every_field(r: temper_ir.RecordIr) -> Vec<str> {
+    let names: Vec<str> = [r.status_field.clone()]
+    for f in r.fields { names.push(f.name.clone()) }
+    names
+}
+
+priv fn rule_form(k: temper_ir.RuleKind) -> str { match k { .Invariant => "invariant", .StepRule => "step_rule" } }
+
+/// What came of a rule: `shown` if every state the samples lead to was checked, `held` if it was only some of them, and
+/// nothing if no run got to it.
+priv fn outcome_of(r: temper_admit.RuleVerdict) -> Option<str> {
+    if !r.is_checked() { return .None }
+    .Some(if r.exhaustive { "shown" } else { "held" })
+}
+
+priv fn module_word(f: temper_ir.ModuleForm) -> str {
+    match f { .Pure => "pure", .Calling(_) => "calling", .Signing => "signing", .Verifying => "verifying" }
+}

@@ -69,9 +69,9 @@ pub fn PgAppStore.read_record(mut s: PgAppStore, record_name: str, id: str, ctx:
 }
 
 /// Make the one move of record `id` that takes a file, with these bytes. The file is kept if the move is made.
-pub fn PgAppStore.upload(mut s: PgAppStore, record_name: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, idempotency_key: Option<str>) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+pub fn PgAppStore.upload(mut s: PgAppStore, record_name: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, idempotency_key: Option<str>, beside: Vec<temper_ir.FieldVal> = []) -> MoveReceipt needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
-    let call = here.upload_call(record_name, id, body, ctx, idempotency_key)?
+    let call = here.upload_call(record_name, id, body, ctx, idempotency_key, beside)?
     server_run<MoveReceipt>(mut s.conn, "BEGIN", { mut c => try run_move<StoreError>(here, call, { q => ask_server(mut c, q)? }) })?
 }
 
@@ -79,6 +79,12 @@ pub fn PgAppStore.upload(mut s: PgAppStore, record_name: str, id: str, body: Vec
 pub fn PgAppStore.read_file(mut s: PgAppStore, record_name: str, id: str, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> StoredFile needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
     server_run<StoredFile>(mut s.conn, BEGIN_READING, { mut c => try run_file<StoreError>(here, record_name, id, readers(ctx, also), { q => ask_server(mut c, q)? }) })?
+}
+
+/// How large the files are that these records have or had.
+pub fn PgAppStore.file_sizes(mut s: PgAppStore, record_name: str, ids: Vec<str>) -> Vec<FileSize> needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
+    server_run<Vec<FileSize>>(mut s.conn, BEGIN_READING, { mut c => try run_sizes<StoreError>(here, record_name, ids, { q => ask_server(mut c, q)? }) })?
 }
 
 /// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`. Without a cursor

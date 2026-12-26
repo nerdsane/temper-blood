@@ -164,6 +164,38 @@ pub fn Stores.versions(mut s: Stores, name: str, only: Option<u64>) -> Vec<tempe
     if s.backend is .Files { .. } { s.book[0].versions(name, only)? } else { s.line_book[0].versions(name, only)? }
 }
 
+/// Where the automaton's own log stands.
+pub fn Stores.standing_at(mut s: Stores, name: str) -> Option<temper_sqldb.Standing> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].standing_at(name)? } else { s.line_book[0].standing_at(name)? }
+}
+
+/// Make an automaton that has no version yet, once for each `key` of its maker.
+pub fn Stores.create_app(mut s: Stores, a: temper_sqldb.Automaton, key: str) -> temper_sqldb.MadeApp needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].create_app(a, key)? } else { s.line_book[0].create_app(a, key)? }
+}
+
+pub fn Stores.add_tenant(mut s: Stores, id: str, now_ms: i64) needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].add_tenant(id, now_ms)? } else { s.line_book[0].add_tenant(id, now_ms)? }
+}
+
+pub fn Stores.has_tenant(mut s: Stores, id: str) -> bool needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].has_tenant(id)? } else { s.line_book[0].has_tenant(id)? }
+}
+
+pub fn Stores.bind(mut s: Stores, b: temper_sqldb.Binding) -> temper_sqldb.Bound needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].bind(b)? } else { s.line_book[0].bind(b)? }
+}
+
+pub fn Stores.binding(mut s: Stores, issuer: str, audience: str) -> Option<temper_sqldb.Binding> needs { Outside } fails { temper_sqldb.StoreError } {
+    s.open_book()?
+    if s.backend is .Files { .. } { s.book[0].binding(issuer, audience)? } else { s.line_book[0].binding(issuer, audience)? }
+}
+
 // ---- One automaton
 
 /// Have the automaton's tables at hand, at the version `a`: made if they are not there, and brought to it if
@@ -240,11 +272,15 @@ pub fn Stores.read_history(mut s: Stores, a: temper_admit.AdmittedApp, place: Pl
 }
 
 /// Make the move that takes a record's file, with these bytes.
-pub fn Stores.upload(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, body: Vec<u8>, ctx: temper_ir.Ctx, key: Option<str>) -> temper_sqldb.MoveReceipt needs { Outside } fails { temper_sqldb.StoreError } {
+pub fn Stores.upload(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, body: Vec<u8>, ctx: temper_ir.Ctx, key: Option<str>, beside: Vec<temper_ir.FieldVal> = []) -> temper_sqldb.MoveReceipt needs { Outside } fails { temper_sqldb.StoreError } {
     match s.turn(a)? {
-        .Some(i) => s.files[i].store.upload(place.record, place.id, body, ctx, key)?,
-        .None => s.lines[0].upload(place.record, place.id, body, ctx, key)?,
+        .Some(i) => s.files[i].store.upload(place.record, place.id, body, ctx, key, beside)?,
+        .None => s.lines[0].upload(place.record, place.id, body, ctx, key, beside)?,
     }
+}
+
+pub fn Stores.file_sizes(mut s: Stores, a: temper_admit.AdmittedApp, record: str, ids: Vec<str>) -> Vec<temper_sqldb.FileSize> needs { Outside } fails { temper_sqldb.StoreError } {
+    match s.turn(a)? { .Some(i) => s.files[i].store.file_sizes(record, ids)?, .None => s.lines[0].file_sizes(record, ids)? }
 }
 
 pub fn Stores.read_file(mut s: Stores, a: temper_admit.AdmittedApp, place: Place, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx>) -> temper_sqldb.StoredFile needs { Outside } fails { temper_sqldb.StoreError } {

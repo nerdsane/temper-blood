@@ -69,9 +69,9 @@ pub fn SqliteAppStore.read_record(mut s: SqliteAppStore, record_name: str, id: s
 }
 
 /// Make the one move of record `id` that takes a file, with these bytes. The file is kept if the move is made.
-pub fn SqliteAppStore.upload(mut s: SqliteAppStore, record_name: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, idempotency_key: Option<str>) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
+pub fn SqliteAppStore.upload(mut s: SqliteAppStore, record_name: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, idempotency_key: Option<str>, beside: Vec<temper_ir.FieldVal> = []) -> MoveReceipt needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
-    let call = here.upload_call(record_name, id, body, ctx, idempotency_key)?
+    let call = here.upload_call(record_name, id, body, ctx, idempotency_key, beside)?
     file_run<MoveReceipt>(mut s.db, "BEGIN IMMEDIATE", { mut db => try run_move<StoreError>(here, call, { q => ask_file(mut db, q)? }) })?
 }
 
@@ -79,6 +79,12 @@ pub fn SqliteAppStore.upload(mut s: SqliteAppStore, record_name: str, id: str, b
 pub fn SqliteAppStore.read_file(mut s: SqliteAppStore, record_name: str, id: str, ctx: temper_ir.Ctx, also: Vec<temper_ir.Ctx> = []) -> StoredFile needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
     file_run<StoredFile>(mut s.db, "BEGIN", { mut db => try run_file<StoreError>(here, record_name, id, readers(ctx, also), { q => ask_file(mut db, q)? }) })?
+}
+
+/// How large the files are that these records have or had.
+pub fn SqliteAppStore.file_sizes(mut s: SqliteAppStore, record_name: str, ids: Vec<str>) -> Vec<FileSize> needs { std.sys.Fs } fails { StoreError } {
+    let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
+    file_run<Vec<FileSize>>(mut s.db, "BEGIN", { mut db => try run_sizes<StoreError>(here, record_name, ids, { q => ask_file(mut db, q)? }) })?
 }
 
 /// The page of `top` records that `filter` takes, in the order of `orderby`, after `cursor`. Without a cursor

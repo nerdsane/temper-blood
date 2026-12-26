@@ -62,6 +62,8 @@ pub struct Edges {
     pub compiler: Option<temper_modules.Compiler> = .None,
     /// The cvc5 or z3 that has to look at a version before it is deployed, if one has to.
     pub solver: Option<str> = .None,
+    /// The commit that this node was built from, as whoever built it says.
+    pub commit: str = "",
 }
 
 pub fn Edges.none() -> Edges { Edges { overrides: Map.new(), vault: Map.new() } }

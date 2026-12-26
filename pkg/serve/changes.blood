@@ -73,10 +73,11 @@ priv fn Engine.changes_once(mut e: Engine, app: str, ask: ChangesAsk, seen: u64,
     let .Some(rec) = its.app.find_record(ask.record) else { return Changed { answer: coded(404, "undeclared_set", "$app has no record type `${ask.record}`", ask.record) } }
     let who = e.stores.granted(its, caller, now)?
     let found = e.stores.changes(its, ask.record, ask.after, seen, ask.top, who.ctx(now, ""), who.others(now, ""))?
+    let sizes = e.sizes_of(i, rec, [r.id.clone() for r in found.rows])?
     let rows = [object([
         ("id", std.json.encode(r.id)),
-        ("position", "${r.event_seq}"),
-        ("fields", object(with_times(row_members(rec, r.status, r.fields), r.created, r.updated))),
+        ("position", "${wire_position(r.event_seq)}"),
+        ("fields", object(with_times(with_files(rec, row_members(rec, r.status, r.fields), r.id, sizes), r.created, r.updated))),
     ]) for r in found.rows]
     Changed {
         waits: rows.is_empty() && ask.after.is_some(),

@@ -80,13 +80,13 @@ fn Here.move_needs(here: Here, live: Vec<temper_ir.PolicyStmt>, rec: temper_ir.R
 ///
 /// With `evolves` a new version is about to stand in place of this one, and if it may, that goes into the log in
 /// the same transaction. Whoever asks next finds it there, so a cap on new versions holds for them too. It counts
-/// even if the version then loses to another one.
+/// even if the version then loses to another one. Whoever runs the node is not held to an automaton's policy.
 priv fn run_change<E>(here: Here, changes: Vec<temper_ir.AppChangeKind>, ctx: temper_ir.Ctx, evolves: bool, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> temper_policy.Decision fails { StoreError, E } {
     let rows = ask(here.version())?
     here.check_version(rows)?
     let live = live_statements(rows)?
     let in_turn = false
-    for change in changes {
+    for change in if ctx.principal is .Platform { [] } else { changes.clone() } {
         let past = look_back<E>(here, temper_policy.change_needs(here.app, live, change, ctx), mut in_turn, { q => ask(q)? })?
         let decided = temper_policy.decide_app_change_with_history(here.app, live, change, ctx, past)
         if !decided.is_allowed() { return decided }
@@ -125,13 +125,14 @@ priv fn asked_about(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, chang
     (out, also_said_of(live, change))
 }
 
-/// Go on only if `ctx` may make one of these changes now. Whoever goes on has its turn, so two such changes of one
+/// Go on only if `ctx` may make one of these changes now, or runs the node. Whoever goes on has its turn, so two such changes of one
 /// automaton come one after the other.
 priv fn run_allowed<E>(here: Here, changes: Vec<temper_ir.AppChangeKind>, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) fails { StoreError, E } {
     if here.dialect is .Postgres { let _ = ask(here.turn())? }
     let in_turn = true
     let rows = ask(here.version())?
     here.check_version(rows)?
+    if ctx.principal is .Platform { return }
     let live = live_statements(rows)?
     let refused: str = ""
     for change in changes {

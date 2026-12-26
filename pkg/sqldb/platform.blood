@@ -1,0 +1,133 @@
+/// The tenants that automatons belong to, and whose tokens each of them takes. All nodes of one database share them.
+namespace temper_sqldb
+
+/// An issuer and an audience, and what a token of both says here. The pair belongs to one tenant for good.
+@derive(Eq, Show)
+pub struct Binding {
+    pub issuer: str,
+    pub audience: str,
+    pub tenant: str,
+    /// The only automaton it is for, or "" for all of the tenant's.
+    pub app: str = "",
+    pub keys: Vec<IssuerKey>,
+    /// Whether it says who a person is. If not, it speaks for agents only.
+    pub signs_people_in: bool = true,
+    /// Whether whoever comes with one may make automatons.
+    pub manages_apps: bool = false,
+    /// The kinds that an agent may say it is of.
+    pub agent_kinds: Vec<str> = [],
+}
+
+/// A P-256 public key by its id: the two halves of its point in hex.
+@derive(Eq, Show, std.Json)
+pub struct IssuerKey { pub kid: str, pub crv: str = "P-256", pub x: str, pub y: str }
+
+/// What came of a binding: where it is among the tenant's, or whose the pair is already.
+@derive(Copy, Eq, Show)
+pub enum Bound { At { position: u64 }, Recorded, Claimed }
+
+/// What came of making an automaton: its name, which is the one it got before if its maker used the key before.
+@derive(Eq, Show)
+pub enum MadeApp { Made { name: str }, NameTaken }
+
+priv fn platform_table(dialect: Dialect, name: str) -> str { if dialect is .Sqlite { "\"$name\"" } else { "\"public\".\"$name\"" } }
+
+priv fn create_platform(dialect: Dialect) -> Vec<str> {
+    let text = words(dialect, " NOT NULL")
+    let apps = registry_table(dialect)
+    [
+        "CREATE TABLE IF NOT EXISTS ${platform_table(dialect, "__temper_tenants")} (\n  \"id\" ${words(dialect, " PRIMARY KEY")},\n  \"created\" BIGINT NOT NULL\n)",
+        "CREATE TABLE IF NOT EXISTS ${platform_table(dialect, "__temper_issuers")} (\n  \"issuer\" $text,\n  \"audience\" $text,\n  \"tenant\" $text,\n  \"app\" $text,\n  \"keys\" $text,\n  \"signs_people_in\" ${column_type(.TBool, dialect)} NOT NULL,\n  \"manages_apps\" ${column_type(.TBool, dialect)} NOT NULL,\n  \"agent_kinds\" $text,\n  PRIMARY KEY (\"issuer\", \"audience\")\n)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS \"__temper_automatons.readable_name\" ON $apps (\"tenant\", \"readable_name\") WHERE \"readable_name\" <> '' AND NOT \"deleted\"",
+        "CREATE UNIQUE INDEX IF NOT EXISTS \"__temper_automatons.made_key\" ON $apps (\"tenant\", \"maker\", \"made_key\") WHERE \"made_key\" <> ''",
+    ]
+}
+
+priv fn tenant_insert(dialect: Dialect, id: str, now_ms: i64) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("INSERT INTO ${platform_table(dialect, "__temper_tenants")} (\"id\", \"created\") VALUES (")
+    w.bind(.Text(id.clone()))
+    w.push(", ")
+    w.bind(.Int(now_ms))
+    w.push(") ON CONFLICT (\"id\") DO NOTHING")
+    w.done()
+}
+
+priv fn tenant_query(dialect: Dialect, id: str) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT \"id\" FROM ${platform_table(dialect, "__temper_tenants")} WHERE \"id\" = ")
+    w.bind(.Text(id.clone()))
+    w.done()
+}
+
+priv const BINDING_COLUMNS: str = "\"issuer\", \"audience\", \"tenant\", \"app\", \"keys\", \"agent_kinds\", \"signs_people_in\", \"manages_apps\""
+
+priv fn binding_query(dialect: Dialect, issuer: str, audience: str) -> SqlQuery {
+    let w = Writer { dialect }
+    w.push("SELECT $BINDING_COLUMNS FROM ${platform_table(dialect, "__temper_issuers")} WHERE \"issuer\" = ")
+    w.bind(.Text(issuer.clone()))
+    w.push(" AND \"audience\" = ")
+    w.bind(.Text(audience.clone()))
+    w.done()
+}
+
+priv fn first_binding(rows: Vec<Vec<SqlParam>>) -> Option<Binding> fails { StoreError } {
+    if rows.is_empty() { return .None }
+    let c = rows[0]
+    let what = "an issuer"
+    let (.Some(.VBool(signs_people_in)), .Some(.VBool(manages_apps))) = (from_param(c[6], .TBool), from_param(c[7], .TBool)) else { fail .Corrupt { what } }
+    let (keys_text, kinds_text) = (cell_text(c, 4)?, cell_text(c, 5)?)
+    let keys: Vec<IssuerKey> = std.json.decode(keys_text) catch { std.json.Bad { .. } => fail .Corrupt { what } }
+    let agent_kinds: Vec<str> = std.json.decode(kinds_text) catch { std.json.Bad { .. } => fail .Corrupt { what } }
+    .Some(Binding { issuer: cell_text(c, 0)?, audience: cell_text(c, 1)?, tenant: cell_text(c, 2)?, app: cell_text(c, 3)?, keys, signs_people_in, manages_apps, agent_kinds })
+}
+
+priv fn run_bind<E>(dialect: Dialect, b: Binding, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Bound fails { StoreError, E } {
+    if first_binding(ask(binding_query(dialect, b.issuer, b.audience))?)? is .Some(there) { return if there.tenant == b.tenant { .Recorded } else { .Claimed } }
+    let count = Writer { dialect }
+    count.push("SELECT COUNT(*) FROM ${platform_table(dialect, "__temper_issuers")} WHERE \"tenant\" = ")
+    count.bind(.Text(b.tenant.clone()))
+    let position = cell_int(ask(count.done())?[0], 0)?.to_u64()
+    let w = Writer { dialect }
+    w.push("INSERT INTO ${platform_table(dialect, "__temper_issuers")} ($BINDING_COLUMNS) VALUES (")
+    let values: Vec<SqlParam> = [
+        .Text(b.issuer.clone()), .Text(b.audience.clone()), .Text(b.tenant.clone()), .Text(b.app.clone()),
+        .Text(std.json.encode(b.keys)), .Text(std.json.encode(b.agent_kinds)), .Bool(b.signs_people_in), .Bool(b.manages_apps),
+    ]
+    for i in 0..values.len() {
+        if i > 0 { w.push(", ") }
+        w.bind(values[i].clone())
+    }
+    w.push(")")
+    let _ = ask(w.done())?
+    .At { position }
+}
+
+/// The start of a query for the automaton of the same tenant whose `column` has this value.
+priv fn made_query(dialect: Dialect, a: Automaton, column: str, value: str) -> Writer {
+    let w = Writer { dialect }
+    w.push("SELECT \"name\" FROM ${registry_table(dialect)} WHERE \"tenant\" = ")
+    w.bind(.Text(a.tenant.clone()))
+    w.push(" AND \"$column\" = ")
+    w.bind(.Text(value.clone()))
+    w
+}
+
+priv fn run_make<E>(dialect: Dialect, a: Automaton, key: str, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> MadeApp fails { StoreError, E } {
+    let by_key = made_query(dialect, a, "made_key", key)
+    by_key.push(" AND \"maker\" = ")
+    by_key.bind(.Text(a.maker.clone()))
+    let before = ask(by_key.done())?
+    if !before.is_empty() { return .Made { name: cell_text(before[0], 0)? } }
+    let by_name = made_query(dialect, a, "readable_name", a.readable_name)
+    by_name.push(" AND NOT \"deleted\"")
+    if !ask(by_name.done())?.is_empty() { return .NameTaken }
+    if !run_put<E>(dialect, a, .None, .None, { q => ask(q)? })? { return .NameTaken }
+    let w = Writer { dialect }
+    w.push("UPDATE ${registry_table(dialect)} SET \"made_key\" = ")
+    w.bind(.Text(key.clone()))
+    w.push(" WHERE \"name\" = ")
+    w.bind(.Text(a.name.clone()))
+    let _ = ask(w.done())?
+    .Made { name: a.name.clone() }
+}

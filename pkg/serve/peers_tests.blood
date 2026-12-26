@@ -225,7 +225,7 @@ test "a move on one node wakes who waits for it on another at once" {
                         assert until_hears(mut server, jobs, done, false)? && until_hears(mut server, jobs, done, true)?
                     }
                     let place = Place { app: WOKEN, record: "Refund", id: "r$i" }
-                    send_text(reader, sent("GET /apps/$WOKEN/tdata/Refund('r$i')", "$OWNER\r\nx-temper-min-position: 1", ""))?
+                    send_text(reader, sent("GET /apps/$WOKEN/tdata/Refund('r$i')", "$OWNER\r\nx-temper-min-position: 0", ""))?
                     let wait = elapsed_ms() + 30
                     while elapsed_ms() < wait { server.turn(jobs, done, 5)? }
                     let start = std.sys.Clock.now()
@@ -233,7 +233,7 @@ test "a move on one node wakes who waits for it on another at once" {
                     let made = ms_since(start)
                     let answer = hear(mut server, jobs, done, reader, "}\n")?
                     read_ms.push(ms_since(start) - made)
-                    assert has(answer, ["HTTP/1.1 200 OK", "\"position\":1,"])
+                    assert has(answer, ["HTTP/1.1 200 OK", "\"position\":0,"])
                     if !hear_until(mut server, jobs, done, watcher, "\"id\":\"r$i\"")? { std.test.fail_msg("the watcher did not hear of r$i") }
                     told_ms.push(ms_since(start) - made)
                 }

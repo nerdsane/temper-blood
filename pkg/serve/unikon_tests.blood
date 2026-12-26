@@ -24,9 +24,13 @@ test "a record's history is its last moves, newest first, with what the caller m
         file(mut a, "p", "tea", 1)
         assert a.ask(parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let all = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')/$$history", STAFF, ""))
-        assert has(all.body, ["{\"moves\":[{\"position\":2,\"action\":\"arrived\",\"time\":${START_S}", "\"by\":\"van\"", "{\"position\":1,\"action\":\"file\",\"time\":${START_S}", "\"place\":\"Waiting\"", "\"secret\":\"s-p\""])
-        assert past(mut a, STAFF, "") == "2 1" && past(mut a, STAFF, "?$$top=1") == "2" && past(mut a, STAFF, "?%24top=500") == "2 1"
-        for odd in ["$$top=0", "$$top=x", "$$top", "$$skip=1", "limit=2"] { assert past(mut a, STAFF, "?$odd") == "400" }
+        assert has(all.body, ["{\"moves\":[{\"position\":1,\"action\":\"arrived\",\"time\":${START_S}", "\"by\":\"van\"", "{\"position\":0,\"action\":\"file\",\"time\":${START_S}", "\"place\":\"Waiting\"", "\"secret\":\"s-p\""])
+        assert past(mut a, STAFF, "") == "1 0" && past(mut a, STAFF, "?$$top=1") == "1" && past(mut a, STAFF, "?%24top=500") == "1 0"
+        // The rest starts where `next` says, and there is no `next` where there is no rest.
+        assert member(all.body, "next") == "null"
+        let next = member(web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')/$$history?$$top=1", STAFF, "")).body, "next")
+        assert past(mut a, STAFF, next) == "0" && past(mut a, STAFF, "?$$skiptoken=0") == ""
+        for odd in ["$$top=0", "$$top=x", "$$top", "$$skiptoken=x", "$$skip=1", "limit=2"] { assert past(mut a, STAFF, "?$odd") == "400" }
 
         let person = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('p')/$$history", "X-Caller-Person: ada", ""))
         assert has(person.body, ["\"fields\":{\"place\":\"Held\",\"label\":\"tea\",\"weight\":1}", "\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1}"]) && !person.body.contains("secret")
@@ -49,7 +53,7 @@ test "a history never holds more than it says it can" {
         for query in ["", "?$$top=500"] {
             let seqs = past(mut a, STAFF, query).split(" ")
             let newest = std.num.parse_u64(seqs[0])?
-            assert newest > MOVES_MAX && seqs.len() == MOVES_MAX && std.num.parse_u64(seqs[seqs.len() - 1])? == newest - MOVES_MAX + 1
+            assert newest >= MOVES_MAX && seqs.len() == MOVES_MAX && std.num.parse_u64(seqs[seqs.len() - 1])? == newest - MOVES_MAX + 1
         }
     }
 }
@@ -63,9 +67,9 @@ test "a read and a move say which position the record is at" {
         let body = "{\"label\":\"tea\",\"weight\":1,\"tags\":[],\"secret\":\"s\"}"
         for duplicate in ["false", "true"] {
             let made = web(mut a, Gate {}, sent("POST /apps/inbox/tdata/Parcel('p')/App.file", "$STAFF\r\nIdempotency-Key: k", body))
-            assert has(made.body, ["\"position\":1,\"event_seq\":1,", "\"duplicate\":$duplicate"]) && made.body.split("\"event_seq\"").len() == 2
+            assert has(made.body, ["\"position\":0,\"event_seq\":1,", "\"duplicate\":$duplicate"]) && made.body.split("\"event_seq\"").len() == 2
         }
-        assert has(web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')", STAFF, "")).body, ["\"position\":1,\"event_seq\":1}"])
+        assert has(web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel('p')", STAFF, "")).body, ["\"position\":0,\"event_seq\":1,"])
     }
     let place = Place { app: "w", record: "Probe", id: "p" }
     assert meaning("GET", "/apps/w/tdata/Probe('p')", [("X-Temper-Min-Position", "7")], "") == .Ok(.Await { place, caller: Caller {}, min_position: 7 })
@@ -111,26 +115,24 @@ test "a read waits for the position it names, and nobody waits for it" {
         defer std.sys.Net.close_quiet(move client)
         std.sys.Net.set_nonblocking(client, true)?
 
-        // No parcel yet: the first position is worth waiting for, and position 0 is there already.
-        send_text(client, reads("p", 0, STAFF))?
-        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 404 "])
-        send_text(waits, reads("p", 1, STAFF))?
+        // No parcel yet: its first position is worth waiting for.
+        send_text(waits, reads("p", 0, STAFF))?
         assert is_quiet(mut server, jobs, done, waits)?
         send_text(client, sent("POST /apps/inbox/Parcel('p')/App.file", STAFF, FILED))?
-        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":1,"])
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":0,"])
         let start = elapsed_ms()
-        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":1,"]) && elapsed_ms() < start + 1_000
+        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":0,"]) && elapsed_ms() < start + 1_000
 
         // The position a move has just given is there: this is how UniKon reads what it wrote.
-        send_text(waits, reads("p", 1, STAFF))?
-        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["\"position\":1,"]) && elapsed_ms() < start + 2_000
+        send_text(waits, reads("p", 0, STAFF))?
+        assert has(hear(mut server, jobs, done, waits, "}\n")?, ["\"position\":0,"]) && elapsed_ms() < start + 2_000
         // The next one is not, and another parcel's move does not count. A request behind it keeps its turn.
-        send_text(waits, "${reads("p", 2, STAFF)}${sent("GET /apps/inbox/Parcel('q')", STAFF, "")}")?
+        send_text(waits, "${reads("p", 1, STAFF)}${sent("GET /apps/inbox/Parcel('q')", STAFF, "")}")?
         send_text(client, sent("POST /apps/inbox/Parcel('q')/App.file", STAFF, FILED))?
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK"]) && is_quiet(mut server, jobs, done, waits)?
         assert server.engine.ask(parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let both = hear(mut server, jobs, done, waits, "\"id\":\"q\"")?
-        assert has(both, ["\"id\":\"p\",\"fields\":{\"place\":\"Held\"", "\"position\":2,"]) && both.split("HTTP/1.1 200 OK").len() == 3
+        assert has(both, ["\"id\":\"p\",\"fields\":{\"place\":\"Held\"", "\"position\":1,"]) && both.split("HTTP/1.1 200 OK").len() == 3
 
         // Whoever may not read is told so at once, and an automaton that goes takes its readers with it.
         send_text(client, reads("p", 9, "X-Request: 1"))?
@@ -160,9 +162,9 @@ test "a read hears of what another node does to its record" {
         std.sys.Net.set_nonblocking(client, true)?
         // The other node is in a thread of its own, as in a process of its own.
         let file_it: Command = .Move { caller: Caller { groups: ["staff"] }, move_name: "file", req_id: .None, inputs: FILED }
-        for (command, wants) in [(Option.Some(file_it), "\"position\":1,"), (Option.None, "HTTP/1.1 410 Gone")] {
+        for (command, wants) in [(Option.Some(file_it), "\"position\":0,"), (Option.None, "HTTP/1.1 410 Gone")] {
             let start = elapsed_ms()
-            let position: u64 = if command.is_some() { 1 } else { 2 }
+            let position: u64 = if command.is_some() { 0 } else { 1 }
             let (told, status) = scope {
                 let other = fork { do_later(sql, command, 300) }
                 let _ = (try send_text(client, reads("p", position, STAFF))).is_ok()
@@ -205,12 +207,12 @@ test "a read that waits for nothing is answered when its time is up, or its toke
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK"])
 
         let start = elapsed_ms()
-        send_text(client, reads("p", 2, long))?
-        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":1,"])
+        send_text(client, reads("p", 1, long))?
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 200 OK", "\"position\":0,"])
         assert elapsed_ms() >= start + HOLD_MS && elapsed_ms() < start + HOLD_MS + 1_000
         let short = "Authorization: Bearer ${token(HS256, "{\"sub\":\"kim\",\"exp\":${wall_ms() / 1_000 + 2}}", "k")}"
         let again = elapsed_ms()
-        send_text(client, reads("none", 1, short))?
+        send_text(client, reads("none", 0, short))?
         assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 404 "]) && elapsed_ms() < again + 3_000
 
         // A client that hangs up is let go of.
@@ -225,7 +227,7 @@ priv fn give_up(mut s: Server, jobs: std.sync.Channel<Order>, done: std.sync.Cha
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()?), .None)?
     defer std.sys.Net.close_quiet(move client)
     std.sys.Net.set_nonblocking(client, true)?
-    send_text(client, reads("p", 2, headers))?
+    send_text(client, reads("p", 1, headers))?
     assert is_quiet(mut s, jobs, done, client)? && s.conns.len_linear() == 2
 }
 
@@ -246,7 +248,7 @@ priv fn why_not(gate: Gate, token: str) -> str { if (try gate.read_token(token, 
 test "an ES256 token is read as others sign it, whatever its signature starts with" {
     let rfc = Gate { es256_key: read_es256_key(RFC_POINT) }
     assert rfc.read_token(RFC_TOKEN, 0)? == Admitted { caller: Caller { issuer: .Some("joe") }, until_ms: .Some(1_300_819_380_000) }
-    assert (try rfc.read_token(RFC_TOKEN, 1_300_819_380_000)) == .Err(BadToken { why: "the token has expired" })
+    assert (try rfc.read_token(RFC_TOKEN, 1_300_819_380_000)) == .Err(BadToken { why: "the token has expired", code: "expired" })
 
     let gate = Gate { es256_key: read_es256_key(PEM), audience: .Some("inbox") }
     // `r` or `s` starts with a zero byte, with a zero and then a high bit, with a high bit, or with neither.

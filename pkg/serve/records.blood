@@ -32,6 +32,10 @@ pub struct Caller {
     pub also: Vec<Caller> = [],
     /// Who says that `person` is who they are, if a token does.
     pub issuer: Option<str> = .None,
+    /// What records call `person`, if that is not their own word for themselves.
+    pub known_as: Option<str> = .None,
+    /// Whether it is whoever runs this node.
+    pub is_platform: bool = false,
 }
 
 /// Those this caller reads for besides themselves.
@@ -45,10 +49,12 @@ pub fn Caller.readers(c: Caller, now_ms: u64, id: str) -> Vec<temper_ir.Ctx> {
 }
 
 pub fn Caller.principal(c: Caller) -> temper_ir.Principal {
+    if c.is_platform { return .Platform }
+    let person: Option<str> = if c.known_as.is_some() { c.known_as.clone() } else { c.person.clone() }
     if c.agent.is_some() || c.agent_kind.is_some() {
-        return .Agent { actor: (c.agent ?? "").clone(), acting_for: (c.person ?? "").clone(), kind: (c.agent_kind ?? "").clone() }
+        return .Agent { actor: (c.agent ?? "").clone(), acting_for: (person ?? "").clone(), kind: (c.agent_kind ?? "").clone() }
     }
-    if c.person is .Some(name) { return .Person(name.clone()) }
+    if person is .Some(name) { return .Person(name.clone()) }
     // Someone who only says which role they hold is a person known by that role.
     if c.roles.is_empty() { .Anonymous } else { .Person(c.roles[0].clone()) }
 }
@@ -65,7 +71,7 @@ pub enum Command {
     /// `inputs` is a JSON object, here and below.
     Move { caller: Caller, move_name: str, req_id: Option<str>, inputs: str },
     /// Make the move that takes the record's file, with these bytes.
-    Upload { caller: Caller, req_id: Option<str>, body: Vec<u8> },
+    Upload { caller: Caller, req_id: Option<str>, body: Vec<u8>, inputs: str = "{}" },
     /// Make the move that the `RouteDoor` `route` leads to, for a request whose signature held.
     Hook { route: str, move_name: str, req_id: Option<str>, inputs: str },
     /// Make the move that record `sender` of the automaton `from_app` asks for. `key` is the message's own.
@@ -74,37 +80,40 @@ pub enum Command {
     Read { caller: Caller, brief: bool = false },
     /// The whole log, oldest first.
     Events { caller: Caller },
-    /// The last `top` moves, newest first.
-    History { caller: Caller, top: u64 },
+    /// The last `top` moves, newest first, or with `before` the last ones before that position.
+    History { caller: Caller, top: u64, before: Option<u64> = .None },
 }
 
 /// An answer to a client: an HTTP status and a JSON body, or with `plain`/`html`/`xml` a text. `bundle` is the
 /// digest of the automaton it describes, if it describes one.
 @derive(Eq, Show)
-pub struct Answer { pub status: u64, pub body: str, pub plain: bool = false, pub html: bool = false, pub xml: bool = false, pub bundle: str = "" }
-
-/// `reason` and `why` are the same sentence, `names` is the move, field or rule it is about, and
-/// `would_pass` says from where a move that was refused for the record's place can be made.
-@derive(std.Json)
-priv struct Problem {
-    ok: bool = false,
-    retryable: bool,
-    reason: str,
-    code: str,
-    names: str,
-    why: str,
-    would_pass: Option<WouldPass> = .None,
+pub struct Answer {
+    pub status: u64,
+    pub body: str,
+    pub plain: bool = false,
+    pub html: bool = false,
+    pub xml: bool = false,
+    pub bundle: str = "",
+    /// Headers of its own, beside those that every answer has.
+    pub headers: Vec<(str, str)> = [],
 }
 
-@derive(std.Json)
-priv struct WouldPass { kind: str, statuses: Vec<str> }
+/// Why something is not done. `reason` and `why` are the same sentence, and `names` is the move, field or rule it is
+/// about. `more` is what this kind of refusal says besides.
+priv fn problem(retryable: bool, code: str, reason: str, names: str, more: Vec<(str, str)> = []) -> str {
+    let members: Vec<(str, str)> = [
+        ("ok", "false"), ("retryable", "$retryable"), ("reason", std.json.encode(reason)), ("code", std.json.encode(code)), ("names", std.json.encode(names)), ("why", std.json.encode(reason)),
+    ]
+    members.append_cloned(more)
+    object(members)
+}
 
 /// The request was understood and cannot be done. Asking again will not help.
 pub fn Answer.refuse(status: u64, reason: str) -> Answer { Refusal { status, reason: reason.clone() }.answer() }
 
 /// Not now. Asking again is safe if the request has a `req_id`.
 pub fn Answer.retry(reason: str) -> Answer {
-    Answer { status: 503, body: std.json.encode(Problem { retryable: true, reason: reason.clone(), code: "Unavailable", names: "", why: reason.clone() }) }
+    Answer { status: 503, body: problem(true, "unavailable", reason, "") }
 }
 
 /// Why a request is not done. Whatever it was about stays as it was. Without a `code` it gets the one
@@ -118,25 +127,34 @@ pub struct Refusal {
     names: str = "",
     /// The statuses the move can be made from, if this record's is the wrong one.
     would_pass: Vec<str> = [],
+    /// What else its body says, as JSON.
+    more: Vec<(str, str)> = [],
 }
 
 pub fn Refusal.answer(r: Refusal) -> Answer {
     let code: str = if r.code.is_empty() { status_code(r.status) } else { r.code.clone() }
-    let would_pass: Option<WouldPass> = if r.would_pass.is_empty() { .None } else { .Some(WouldPass { kind: "earlier_state", statuses: r.would_pass.clone() }) }
-    let problem = Problem { retryable: false, reason: r.reason.clone(), code, names: r.names.clone(), why: r.reason.clone(), would_pass }
-    Answer { status: r.status, body: std.json.encode(problem) }
+    let more = r.more.clone()
+    if code == "not_allowed" {
+        // Someone else may.
+        more.push(("refused_by", object([("kind", std.json.encode("policy"))])))
+        more.push(("would_pass", object([("kind", std.json.encode("callers"))])))
+    } else if !r.would_pass.is_empty() {
+        more.push(("would_pass", object([("kind", std.json.encode("earlier_state")), ("statuses", std.json.encode(r.would_pass))])))
+    }
+    Answer { status: r.status, body: problem(false, code, r.reason, r.names, more) }
 }
 
 priv fn status_code(status: u64) -> str {
     match status {
-        401 => "Unauthorized",
-        403 => "PolicyDenied",
-        404 => "NotFound",
-        405 => "MethodNotAllowed",
-        409 => "Conflict",
-        410 => "Gone",
-        502 => "BadGateway",
-        _ => "InputRefused",
+        401 => "malformed",
+        403 => "not_allowed",
+        404 => "no_such",
+        405 => "method_not_allowed",
+        409 => "conflict",
+        410 => "gone",
+        413 => "too_long",
+        502 => "bad_gateway",
+        _ => "bad_input",
     }
 }
 
@@ -147,18 +165,26 @@ priv const CLIENT_KEY: str = "req/"
 /// What the database's refusal is to a client.
 priv fn refusal_of(r: temper_sqldb.Refusal) -> Refusal {
     let out = Refusal { status: 400, reason: r.reason.clone(), names: r.names.clone(), would_pass: r.would_pass.clone() }
-    match r.code {
+    let (status, code): (u64, str) = match r.code {
         // A move from a status asks for a record in that status, whether it is in another or not there.
-        .NotFound => if r.would_pass.is_empty() { out.status = 404 } else { out.code = "PlaceRefused" },
-        .PlaceRefused => { out.code = "PlaceRefused" },
-        .GuardRefused => { out.code = "GuardRefused" },
-        .RuleRefused => { out.code = "RuleRefused" },
-        .InputRefused => {},
-        .PolicyDenied => { out.status = 403 },
-        .Conflict => {
-            out.names = if r.names.starts_with(CLIENT_KEY) { r.names[CLIENT_KEY.len()..r.names.len()].clone() } else { r.names.clone() }
-            out.reason = "req_id ${out.names} was already used for a different request"
-        },
+        .NotFound => if r.would_pass.is_empty() { (404, "no_such_record") } else { (409, "wrong_status") },
+        .PlaceRefused => (409, if r.would_pass.is_empty() { "record_exists" } else { "wrong_status" }),
+        .GuardRefused => (422, "guard"),
+        .RuleRefused => (422, "rule"),
+        .NoSuchType => (404, "undeclared_set"),
+        .NoSuchMove => (404, "undeclared_action"),
+        .NoFilePath => (404, "no_upload_route"),
+        .NoFile => (404, "no_file"),
+        .NoSuchField => (400, "unknown_property"),
+        .InputRefused => (400, "bad_input"),
+        .PolicyDenied => (403, "not_allowed"),
+        .Conflict => (409, "key_conflict"),
+    }
+    out.status = status
+    out.code = code
+    if r.code is .Conflict {
+        out.names = if r.names.starts_with(CLIENT_KEY) { r.names[CLIENT_KEY.len()..r.names.len()].clone() } else { r.names.clone() }
+        out.reason = "the key ${out.names} was already used for a different request"
     }
     out
 }
@@ -206,6 +232,47 @@ priv struct Shown {
     timers: Vec<PendingTimer>,
     /// Effects that wait for their answers.
     pending_effects: u64,
+    first_event: Credit,
+    last_event: Credit,
+}
+
+/// How a move came about, and in whose name: `via` is `request`, `timer`, `reaction` or `import`, `by` is a person or an
+/// agent, and an agent acts `for` a person.
+@derive(Eq, Show, std.Json)
+priv struct Credit {
+    via: str,
+    by: Option<str> = .None,
+    @std.Json(rename: "for")
+    acting_for: Option<str> = .None,
+    agent_type: Option<str> = .None,
+}
+
+priv fn credit_of(rec: temper_ir.RecordIr, m: temper_sqldb.Mover) -> Credit {
+    let brought_in = m.principal.starts_with("hook:") || rec.find_move(m.move_name) is .Some(mv) && mv.from is .Imported
+    let its = Credit { via: match m.cause { "request" => if brought_in { "import" } else { "request" }, "timer" => "timer", _ => "reaction" } }
+    if m.principal.starts_with("person:") { its.by = some_text(m.principal[7..m.principal.len()].clone()); return its }
+    if !m.principal.starts_with("agent:") { return its }
+    // As `temper_policy.caller_id` writes it. An agent's name may have a space in it.
+    let ends = m.principal[6..m.principal.len()].clone().split(" for:")
+    let front = std.text.join(ends.slice(0, ends.len() - 1), " for:").split(" kind:")
+    its.acting_for = some_text(ends[ends.len() - 1])
+    its.agent_type = some_text(front[front.len() - 1])
+    its.by = some_text(std.text.join(front.slice(0, front.len() - 1), " kind:"))
+    its
+}
+
+priv fn some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// The members of a credit, each with `before` in front of its name.
+priv fn credit_members(before: str, its: Credit) -> Vec<(str, str)> {
+    [("${before}via", std.json.encode(its.via)), ("${before}by", std.json.encode(its.by)), ("${before}for", std.json.encode(its.acting_for)), ("${before}agent_type", std.json.encode(its.agent_type))]
+}
+
+/// Who made a record and who moved it last, as a list and a read say it beside the fields.
+priv fn both_credits(first: Credit, last: Credit) -> Vec<(str, str)> {
+    let all = credit_members("last_event_", last)
+    all.append_cloned(credit_members("first_event_", first))
+    all
 }
 
 @derive(std.Json)
@@ -230,12 +297,19 @@ priv struct ShownEvent {
     row: str,
 }
 
-@derive(std.Json)
-priv struct Moves { moves: Vec<PastMove> }
+/// The number of a record's move as clients count them, from 0. The log counts from 1.
+priv fn wire_position(seq: u64) -> u64 { std.u64.saturating_sub(seq, 1) }
 
-/// A move as UniKon reads it, with the record as it left it.
-@derive(std.Json)
-priv struct PastMove { position: u64, action: str, time: i64, @std.Json(raw) fields: str }
+/// The members of a row with how large each file is, as `{"hash", "size"}`. `sizes` are those of the record's files.
+priv fn with_files(rec: temper_ir.RecordIr, members: Vec<(str, str)>, id: str, sizes: Vec<temper_sqldb.FileSize>) -> Vec<(str, str)> {
+    [if m.1.starts_with("\"") && rec.find_field(m.0) is .Some(f) && f.ty.is_file() { (m.0.clone(), file_shown(m.1, id, sizes)) } else { m.clone() } for m in members]
+}
+
+priv fn file_shown(hash: str, id: str, sizes: Vec<temper_sqldb.FileSize>) -> str {
+    let size: str = "null"
+    for s in sizes { if s.id == id && std.json.encode(s.digest) == hash { size = "${s.bytes}" } }
+    object([("hash", hash.clone()), ("size", size)])
+}
 
 /// The members of a row as the automaton declares them: its status, if it shows, under the name of the
 /// status field, and the others under their own.
@@ -263,26 +337,35 @@ priv fn with_times(row: Vec<(str, str)>, created: i64, updated: i64) -> Vec<(str
 }
 
 /// An answer about a record as UniKon reads it: its id, its fields with its times among them, and which move
-/// it is at, as `position` and by this server's own name for it. A move's answer keeps the rest of what it says.
-priv fn for_unikon(a: Answer) -> Answer {
+/// it is at. `position` counts from 0, and `event_seq` is this server's own count. A move's answer keeps the rest of
+/// what it says. `bundle` is what the automaton was deployed from.
+priv fn for_unikon(a: Answer, bundle: str) -> Answer {
     if a.status != 200 { return a.clone() }
     let doc = std.json.Doc.parse(a.body) catch { std.json.Bad { .. } => return a.clone() }
     let root = doc.root()
     let row: Vec<(str, str)> = if root.get("row") is .Some(n) { members_of(n) } else { [] }
     let id: str = if root.get("id") is .Some(n) { n.encode() } else { "null" }
-    let seq = "${number_in(root, "event_seq")}"
+    let seq = number_in(root, "event_seq")
     let members: Vec<(str, str)> = [
         ("id", id),
         ("fields", object(with_times(row, number_in(root, "created"), number_in(root, "updated")))),
-        ("position", seq.clone()),
-        ("event_seq", seq),
+        ("position", "${seq - 1}"),
+        ("event_seq", "$seq"),
     ]
+    for (name, before) in [("last_event", "last_event_"), ("first_event", "first_event_")] {
+        if root.get(name) is .Some(credit) { for (part, value) in members_of(credit) { members.push(("$before$part", value.clone())) } }
+    }
     if root.get("move").is_some() {
+        let is_replay = root.get("duplicate") is .Some(n) && n.as_bool() == .Some(true)
+        members.push(("actor", if root.get("id") is .Some(n) { n.encode() } else { "null" }))
+        members.push(("chain_head", if root.get("event_hash") is .Some(n) { n.encode() } else { "null" }))
+        members.push(("bundle", std.json.encode(bundle)))
+        members.push(("mark", std.json.encode(if is_replay { "replayed" } else { "recorded" })))
         for (name, value) in members_of(root) {
             if !(name is "id" | "row" | "created" | "updated" | "event_seq") { members.push((name.clone(), value.clone())) }
         }
     }
-    Answer { body: object(members), ..a.clone() }
+    Answer { body: object(members), bundle: bundle.clone(), ..a.clone() }
 }
 
 priv fn members_of(n: std.json.DocNode) -> Vec<(str, str)> {

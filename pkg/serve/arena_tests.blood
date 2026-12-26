@@ -25,14 +25,14 @@ test "a match opens the hall by telling it, is played by its people, and goes on
         // Nobody made the hall. The match's message did, and it knows which match spoke.
         assert has(look(mut a, hall()), ["\"status\":\"Counting\"", "\"stages\":{\"g\":\"Waiting\"}", "\"told\":1"])
 
-        assert play(mut a, game("g"), "kim", "join", "{}").status == 400
+        assert play(mut a, game("g"), "kim", "join", "{}").status == 422
         assert play(mut a, game("g"), "lee", "join", "{}").status == 200
-        assert play(mut a, game("g"), "lee", "start", "{}").status == 400
+        assert play(mut a, game("g"), "lee", "start", "{}").status == 422
         let started = play(mut a, game("g"), "kim", "start", "{}")
         assert has(started.body, ["\"turn\":{\"Human\":\"kim\"}", "\"opened_by\":\"kim\""])
 
         // Callers call this move `Fire`. The answer to a shot that misses goes past `win` to `pass_turn`.
-        assert play(mut a, game("g"), "lee", "Fire", "{\"power\":9}").status == 400
+        assert play(mut a, game("g"), "lee", "Fire", "{\"power\":9}").status == 422
         assert has(play(mut a, game("g"), "kim", "Fire", "{\"power\":3}").body, ["\"move\":\"Fire\""])
         pass(mut a, 500)
         assert has(look(mut a, game("g")), ["\"turn\":\"Bot\"", "\"shots\":[3]", "\"winner\":null"])
@@ -63,14 +63,14 @@ test "a record copied in keeps its times, its status and its case, and is made o
         let made = play(mut a, game("old"), "kim", "Import", old)
         assert made.status == 200 && has(made.body, ["\"status\":\"Live\"", "\"created\":1000,\"updated\":5000", "\"turn\":{\"Human\":\"ann\"}"])
         let again = play(mut a, game("old"), "kim", "Import", old)
-        assert again.status == 400 && has(again.body, ["exists already", "PlaceRefused"])
+        assert again.status == 409 && has(again.body, ["exists already", "record_exists"])
         // What it does next is of now.
         assert play(mut a, game("old"), "ann", "Fire", "{\"power\":1}").status == 200
         assert has(look(mut a, game("old")), ["\"created\":1000,"]) && !look(mut a, game("old")).contains("\"updated\":5000")
 
         for bad in ["\"Human\"", "{\"Human\":1}", "{\"Bot\":null}", "\"Ghost\"", "{\"Human\":\"a\",\"Bot\":\"b\"}", "7"] {
             let answer = play(mut a, game("new"), "kim", "Import", old.replace("{\"Human\":\"ann\"}", bad))
-            assert answer.status == 400 && has(answer.body, ["`turn` should be one of", "InputRefused"])
+            assert answer.status == 400 && has(answer.body, ["`turn` should be one of", "bad_input"])
         }
     }
 }
@@ -113,7 +113,7 @@ test "the stream is for those an automaton names, if it names any" {
 test "an automaton's document has the names callers use and a schema for each case" {
     let source = provide { std.sys.Host } { arena()? }
     let .Ok(app) = temper_parse.parse_quint(source, 1) else { std.test.fail_msg("refused"); return }
-    let text = api_document(app)
+    let text = api_document(app, "d1")
     assert has(text, ["/apps/arena/Match('{id}')/App.Fire\"", "/tdata/Match('{id}')/App.Import\"", "/App.open\""])
     assert !text.contains("App.shoot") && !text.contains("App.copy_in")
     assert has(text, [

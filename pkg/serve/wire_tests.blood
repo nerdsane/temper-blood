@@ -80,10 +80,12 @@ priv fn sent(line: str, headers: str, body: str) -> str {
 priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std.test.Asserts } {
     let bytes = bytes(text)
     let .Whole { request, .. } = parse_request(bytes) else { std.test.fail_msg("not a request: $text"); return Answer.refuse(500, "") }
-    let admitted = match gate.check(request, wall_ms()) { .Ok(a) => a.clone(), .Err(answer) => return answer.clone() }
-    let call = match route_as(request, query_of(bytes), admitted.caller) { .Ok(c) => c.clone(), .Err(answer) => return answer.clone() }
-    if tenant_and_app(request.path) is .Some((tenant, app)) && e.not_of(tenant, app) is .Some(answer) { return answer }
-    match call {
+    let entry = e.let_in(gate, request, query_of(bytes), wall_ms()) catch { NoEntry { answer, .. } => return answer }
+    match entry.call {
+        .Platform { work, caller } => e.look_after(work, caller),
+        .Standing { app, .. } => e.app_status(app).answer,
+        .Bundle { app, ask, caller } => match e.propose_bundle(app, ask, caller) { .Ok(p) => e.deploy(p.judge()), .Err(answer) => answer.clone() },
+        .Address { place, caller, origin, inputs } => e.upload_address(place, caller, origin, inputs),
         .Admit { source, modules, tenant } => e.admit(source, modules, tenant),
         .Evolve { app, base, source, caller, modules } => e.evolve(app, base, source, caller, modules),
         .Webhooks { app, caller, work } => e.webhooks(app, caller, work),
@@ -108,7 +110,7 @@ priv fn web(mut e: Engine, gate: Gate, text: str) -> Answer needs { Outside, std
         },
         .Tell { place, command, unikon } => {
             let answer = e.ask(place, command)
-            if unikon { for_unikon(answer) } else { answer }
+            if unikon { for_unikon(answer, e.bundle_of(place.app)) } else { answer }
         },
         other => { std.test.fail_msg("not one of these: $other"); Answer.refuse(500, "") },
     }
@@ -161,7 +163,7 @@ test "openapi.json describes every record, move and key in the shape UniKon read
         assert answer.status == 200 && !answer.bundle.is_empty()
         let api: str = answer.body.clone()
         assert under(api, ["openapi"]) == "\"3.1.0\"" && under(api, ["x-temper-bundle"]) == "\"${answer.bundle}\""
-        assert under(api, ["info", "title"]) == "\"inbox\"" && under(api, ["info", "version"]) == "\"1\""
+        assert under(api, ["info", "title"]) == "\"inbox\"" && under(api, ["info", "version"]) == "\"${answer.bundle}\""
         assert under(api, ["x-temper-vault"]) == "[{\"handle\":\"probe_token\",\"route\":\"carrier\",\"path\":\"/carrier/v1\"},{\"handle\":\"spare\",\"route\":\"keyless\",\"path\":\"/keyless\"}]"
 
         let schema = under(api, ["components", "schemas", "Parcel"])
@@ -223,13 +225,13 @@ test "a list is a page of the rows, in the order and with the fields that were a
         assert ids_of(mut a, STAFF, next) == ["400"]
         assert member(web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", STAFF, "")).body, "next") == "null"
         let chosen = web(mut a, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$$top=1&$$select=label,status&$$count=true", STAFF, ""))
-        assert has(chosen.body, ["{\"id\":\"c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"created\":"]) && !chosen.body.contains("weight")
+        assert has(chosen.body, ["{\"id\":\"c\",\"position\":0,\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"created\":"]) && !chosen.body.contains("weight")
 
-        for wrong in ["$$top=0", "$$top=201", "$$top=x", "$$filter=label%20nt%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or", "$$orderby=nope", "$$orderby=label%20down", "$$skip=-1", "$$skip=x", "$$orderby=tags", "$$orderby=label,,id", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
+        for wrong in ["$$top=0", "$$top=1001", "$$top=x", "$$filter=label%20nt%20'x'", "$$filter=label%20eq%20tea", "$$filter=nope%20eq%201", "$$filter=label%20eq%20'x'%20or", "$$orderby=nope", "$$orderby=label%20down", "$$skip=-1", "$$skip=x", "$$orderby=tags", "$$orderby=label,,id", "$$cursor=zz", "$$select=nope", "$$top=%zz"] {
             assert ids_of(mut a, STAFF, "?$wrong") == ["400"]
         }
         assert web(mut a, Gate {}, sent("GET /apps/inbox/Nope", STAFF, "")).status == 404
-        assert ids_of(mut a, STAFF, "?$$top=200").len() == 4
+        assert ids_of(mut a, STAFF, "?$$top=1000").len() == 4
     }
 }
 
@@ -291,7 +293,7 @@ test "a list shows what its caller may read, and a filter tells them no more" {
         assert ids_of(mut a, "X-Caller-Agent: j", "").is_empty()
         assert a.ask(parcel("y"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let agent = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel", "X-Caller-Agent: j", ""))
-        assert has(agent.body, ["{\"id\":\"y\",\"fields\":{\"label\":\"two\",\"created\":", "\"count\":1"])
+        assert has(agent.body, ["{\"id\":\"y\",\"position\":1,\"fields\":{\"label\":\"two\",\"created\":", "\"count\":1"])
     }
 }
 
@@ -326,20 +328,20 @@ test "a record and its moves by UniKon's paths" {
         // The header is the key, whatever the body says. Under the body's own key it is a new request.
         assert has(web(mut a, Gate {}, sent("POST /apps/inbox/tdata/Parcel('a%2Fb%20c')/App.file", "$STAFF\r\nIdempotency-Key: k1", body)).body, ["\"duplicate\":true", "\"event_seq\":1"])
         let again = web(mut a, Gate {}, sent("POST /apps/inbox/Parcel('a%2Fb%20c')/App.file", STAFF, body))
-        assert again.status == 400 && has(again.body, ["\"ok\":false", "\"code\":\"PlaceRefused\"", "\"names\":\"file\"", "exists already"])
+        assert again.status == 409 && has(again.body, ["\"ok\":false", "\"code\":\"record_exists\"", "\"names\":\"file\"", "exists already"])
         // The other path takes its key from the body alone, as before.
-        assert web(mut a, Gate {}, sent("POST /apps/inbox/Parcel/a%2Fb%20c/file", "$STAFF\r\nIdempotency-Key: k1", body)).status == 400
+        assert web(mut a, Gate {}, sent("POST /apps/inbox/Parcel/a%2Fb%20c/file", "$STAFF\r\nIdempotency-Key: k1", body)).status == 409
 
         let read = web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('a%2Fb%20c')", "X-Caller-Person: ada", ""))
         assert read.status == 200 && has(read.body, ["{\"id\":\"a/b c\",\"fields\":{\"place\":\"Waiting\",\"label\":\"tea\",\"weight\":1,\"created\":"]) && !read.body.contains("secret")
         assert web(mut a, Gate {}, sent("GET /apps/inbox/Parcel('none')", STAFF, "")).status == 404
 
         for (path, headers, given, status, parts) in [
-            ("Parcel('a%2Fb%20c')/App.release", STAFF, "{}", 400u64, texts(["\"code\":\"PlaceRefused\"", "\"would_pass\":{\"kind\":\"earlier_state\",\"statuses\":[\"Held\"]}", "\"names\":\"release\""]))
-            ("Parcel('n')/App.file", STAFF, "{\"label\":\"\",\"weight\":1,\"tags\":[],\"secret\":\"\"}", 400, texts(["\"code\":\"GuardRefused\"", "\"why\":\"A parcel needs a label.\"", "\"reason\":\"A parcel needs a label.\""]))
-            ("Parcel('n')/App.file", STAFF, "{\"label\":1}", 400, texts(["\"code\":\"InputRefused\"", "\"names\":\"label\""]))
-            ("Parcel('n')/App.file", "X-Caller-Person: ada", body, 403, texts(["\"code\":\"PolicyDenied\"", "\"ok\":false"]))
-            ("Parcel('n')/App.fly", STAFF, "{}", 404, texts(["\"code\":\"NotFound\""]))
+            ("Parcel('a%2Fb%20c')/App.release", STAFF, "{}", 409u64, texts(["\"code\":\"wrong_status\"", "\"would_pass\":{\"kind\":\"earlier_state\",\"statuses\":[\"Held\"]}", "\"names\":\"release\""]))
+            ("Parcel('n')/App.file", STAFF, "{\"label\":\"\",\"weight\":1,\"tags\":[],\"secret\":\"\"}", 422, texts(["\"code\":\"guard\"", "\"why\":\"A parcel needs a label.\"", "\"reason\":\"A parcel needs a label.\""]))
+            ("Parcel('n')/App.file", STAFF, "{\"label\":1}", 400, texts(["\"code\":\"bad_input\"", "\"names\":\"label\""]))
+            ("Parcel('n')/App.file", "X-Caller-Person: ada", body, 403, texts(["\"code\":\"not_allowed\"", "\"would_pass\":{\"kind\":\"callers\"}", "\"ok\":false"]))
+            ("Parcel('n')/App.fly", STAFF, "{}", 404, texts(["\"code\":\"undeclared_action\""]))
         ] {
             let refused = web(mut a, Gate {}, sent("POST /apps/inbox/$path", headers, given))
             assert refused.status == status && has(refused.body, parts)
@@ -387,7 +389,7 @@ test "a token is read as others write it, and holds up to its last second" {
     let read = gate_of("a shared secret").read_token(other, 99_999)?
     assert read == Admitted { caller: Caller { person: .Some("kim"), agent: .Some("a1"), agent_kind: .Some("judge"), roles: ["owner"], groups: ["staff", "ops"] }, until_ms: .Some(100_000) }
     let late = try gate_of("a shared secret").read_token(other, 100_000)
-    assert late == .Err(BadToken { why: "the token has expired" })
+    assert late == .Err(BadToken { why: "the token has expired", code: "expired" })
 }
 
 test "a token that says or proves anything less is refused" {
@@ -427,7 +429,7 @@ test "with a token secret, the headers say nothing and the token says it all" {
         assert web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", staff, "")).body.contains("\"secret\":\"s\"")
         assert web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", STAFF, "")).status == 403
         let bad = web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", "${staff}x", ""))
-        assert bad.status == 401 && has(bad.body, ["\"code\":\"Unauthorized\""])
+        assert bad.status == 401 && has(bad.body, ["\"code\":\"bad_signature\""])
         pass(mut a, 61_000)
         assert web(mut a, gate, sent("GET /apps/inbox/Parcel('p')", staff, "")).status == 401
     }
@@ -516,7 +518,7 @@ test "a signed hook makes its door's move, and no other does" {
             ("inbox/keyless", signed("", body), body.clone())
         ] {
             let refused = web(mut a, gate, sent("POST /hooks/$path", headers, given))
-            assert refused.status == 401 && has(refused.body, ["\"ok\":false", "\"code\":\"Unauthorized\""])
+            assert refused.status == 401 && has(refused.body, ["\"ok\":false", "\"code\":\"not_verified\""])
         }
         let troubles = a.take_troubles()
         assert troubles.len() == 2 && has(troubles[0], ["keyless", "spare"])
@@ -537,7 +539,7 @@ test "a signed hook makes its door's move, and no other does" {
         // A module that finds no object in the body does not vouch for it.
         for (odd, status) in [("[]", 401u64), ("{", 401), ("{\"id\":[]}", 400)] { assert web(mut a, gate, sent("POST /hooks/inbox/carrier", signed("s3cret", odd), odd)).status == status }
         // The sender is told why the automaton turned it down.
-        assert has(web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).body, ["\"code\":\"PlaceRefused\"", "\"statuses\":[\"Waiting\"]"])
+        assert has(web(mut a, gate, sent("POST /hooks/inbox/carrier", good, body)).body, ["\"code\":\"wrong_status\"", "\"statuses\":[\"Waiting\"]"])
     }
 }
 
@@ -569,7 +571,7 @@ test "a retired automaton is gone on every node, and its timers end" {
             assert web(mut a, Gate {}, sent(line, OWNER, "")).status == status && web(mut b, Gate {}, sent(line, OWNER, "")).status == status
         }
         let late = web(mut b, Gate {}, sent("POST /apps/inbox/Parcel('on-b')/App.release", OWNER, "{}"))
-        assert late.status == 410 && has(late.body, ["\"code\":\"Gone\"", "\"retryable\":false"])
+        assert late.status == 410 && has(late.body, ["\"code\":\"gone\"", "\"retryable\":false"])
         // The name is not free again, and the automaton beside it goes on.
         assert web(mut b, Gate {}, sent("POST /apps", OWNER, INBOX)).status == 410
         assert make(mut a, note("n"), "open", "", "{\"secret\":\"s\"}").status == 200 && b.health().apps == ["notes"]
@@ -663,7 +665,7 @@ test "a stream tells each watcher the moves they may hear of, from this node and
 
         // An agent hears of a parcel once it is held, and is not told a status they may not read.
         send_text(client, sent("POST /apps/inbox/Parcel('p')/App.release", STAFF, "{}"))?
-        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 400 "])
+        assert has(hear(mut server, jobs, done, client, "}\n")?, ["HTTP/1.1 409 "])
         assert server.engine.ask(parcel("p"), .Hook { route: "carrier", move_name: "arrived", req_id: .None, inputs: "{\"by\":\"van\"}" }).status == 200
         let heard = hear(mut server, jobs, done, agent, "\n\n")?
         assert has(heard, ["\"id\":\"p\",\"move\":\"arrived\",\"status\":null"]) && heard.split("event: move").len() == 2

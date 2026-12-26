@@ -87,8 +87,8 @@ priv const THIEFS_KEY: [u8; 32] = [9; 32]
 priv fn unpadded(raw: Vec<u8>) -> str { std.enc.base64_str(raw, .UrlNoPad) }
 
 /// A token as `token` makes them, but signed with a P-256 key.
-priv fn es_token(claims: str, key: [u8; 32]) -> str {
-    let signed = "${unpadded(bytes(ES256))}.${unpadded(bytes(claims))}"
+priv fn es_token(claims: str, key: [u8; 32], head: str = ES256) -> str {
+    let signed = "${unpadded(bytes(head))}.${unpadded(bytes(claims))}"
     let der = tls.ecdsa_p256_sign(key, std.crypto.sha256(bytes(signed)))
     // Two numbers, each with its length before it, and with a zero in front or without those it starts with.
     let tag: Vec<u8> = []
@@ -192,8 +192,9 @@ priv fn path_of(p: Path) -> str {
 
 /// Whether the automaton is there for this path, as the server finds out before it does anything for a request.
 priv fn Gates.is_there(m: Gates, p: Path) -> bool {
-    let .Some((tenant, app)) = tenant_and_app(path_of(p)) else { return true }
-    m.slip is .AnyTenant || (app == "album" && belongs(.Some(m.rows[if p is .Nobodys { 1u64 } else { 0 }].clone()), tenant))
+    let named = named_in(path_of(p))
+    let .Some(tenant) = named.tenant else { return true }
+    m.slip is .AnyTenant || (named.app == .Some("album") && belongs(.Some(m.rows[if p is .Nobodys { 1u64 } else { 0 }].clone()), tenant))
 }
 
 @derive(Copy, Eq, Hash, Show)

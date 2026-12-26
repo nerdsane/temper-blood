@@ -15,7 +15,8 @@ temper-blood: runs automatons written in Blood or Quint
                      [--egress-override <destination>=http[s]://<host>:<port>]
                      [--vault-key <key>=<value>] [--vault-file <path>] [--vault-master-key <64 hex digits>]
                      [--wasm-dir <dir>] [--module-runner-cmd <path>] [--module-runner-url <url>]
-                     [--blood-bin <path>] [--jwt-issuer <url>] [--smt-on-admit] [--pg-timeout-ms <ms>]
+                     [--blood-bin <path>] [--jwt-issuer <url>] [--platform-issuer <file>]
+                     [--smt-on-admit] [--pg-timeout-ms <ms>]
       Run one node, serving HTTP. Its automatons and their records are in a SQL database, a table for each
       record type. Any number of nodes may share one: each answers any request, and when one dies the others
       do the work it left. Each node needs a name of its own, and all of them the same overrides, keys,
@@ -27,7 +28,8 @@ temper-blood: runs automatons written in Blood or Quint
       No statement there takes longer than --pg-timeout-ms, or 5000 ms: the request gets a 503 then, and so
       it does soon after that from a server that has vanished.
       --sql-dir keeps them in SQLite, in a file <dir>/<name>.db for each automaton. Nodes that share a
-      directory have to be on one machine. --data <dir> is the same as --sql-dir <dir>/sql.
+      directory have to be on one machine. --data <dir> is the same as --sql-dir <dir>/sql, and so is
+      --store <dir>, which counts only where no other flag names a database.
 
       Without a module runner this node signs and checks requests by itself, and runs no other module.
       --wasm-dir runs the modules in <dir>/<name>.wasm, each call in a new process:
@@ -51,6 +53,12 @@ temper-blood: runs automatons written in Blood or Quint
       to be for, and --jwt-issuer (or TEMPER_JWT_ISSUER) who has to have issued them. Without either key the
       X-Caller-* headers are believed. TEMPER_AUTH_TOKEN is a bearer token that every write has to bring.
 
+      --platform-issuer names a file with the key of whoever runs this node for its tenants, a line each: the
+      issuer, the key's id, and the x and y of a P-256 key in hex. Its tokens, for the audience "platform",
+      make tenants (POST /tenants) and bind issuers to them (POST /tenants/<tenant>/issuers). No other token
+      counts then but those of a bound issuer, for the audience it is bound with, and every request needs one
+      but those of hooks. TEMPER_KERNEL_COMMIT is the commit that GET /status/<automaton> says the node is of.
+
   temper-blood --help
 """
 
@@ -68,6 +76,7 @@ priv struct Serve {
     runner_url: Option<temper_modules.RunnerConfig> = .None,
     blood_bin: str = "",
     jwt_issuer: str = "",
+    platform_issuer: str = "",
     smt_on_admit: bool = false,
     pg_timeout_ms: u64 = temper_sqldb.PG_TIMEOUT_MS,
 }
@@ -81,6 +90,7 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
     let s = Serve {}
     let has_port = false
     let data: str = ""
+    let store: str = ""
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
@@ -96,6 +106,8 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
             "--postgres-url" => { s.postgres_url = value },
             "--sql-dir" => { s.sql_dir = value },
             "--data" => { data = value },
+            "--store" => { store = value },
+            "--platform-issuer" => { s.platform_issuer = value },
             "--wasm-dir" => { s.wasm_dir = value },
             "--module-runner-cmd" => { s.runner_cmd = value },
             "--blood-bin" => { s.blood_bin = value },
@@ -134,6 +146,7 @@ priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
         i += 2
     }
     if s.node.is_empty() || !has_port { fail BadArgs { why: "serve needs --node and --port" } }
+    if data.is_empty() && s.postgres_url.is_empty() { data = store }
     if s.sql_dir.is_empty() && !data.is_empty() { s.sql_dir = "$data/sql" }
     if !s.postgres_url.is_empty() && !s.sql_dir.is_empty() { fail BadArgs { why: "serve takes one database: --postgres-url, or a directory" } }
     if s.runner_url.is_some() && !(s.wasm_dir.is_empty() && s.runner_cmd.is_empty()) { fail BadArgs { why: "--module-runner-url takes no --wasm-dir and no --module-runner-cmd" } }
@@ -299,7 +312,14 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
         // Going on without it would believe the headers.
         if es256_key.is_none() { return complain("TEMPER_JWT_ES256_PUBLIC_KEY should be a P-256 public key: a PEM one, or its 65-byte uncompressed point in hex") }
     }
+    let platform: Option<PlatformKey> = .None
+    if !s.platform_issuer.is_empty() {
+        let text = std.sys.Fs.read_text(s.platform_issuer) catch { std.sys.IoError { .. } | std.Malformed { .. } => return complain("cannot read the platform's key ${s.platform_issuer}") }
+        platform = read_platform_key(text)
+        if platform.is_none() { return complain("${s.platform_issuer} should have four lines: an issuer, a key's id, and the x and y of a P-256 key in hex") }
+    }
     let gate = Gate {
+        platform,
         token: std.sys.Env.var_non_empty("TEMPER_AUTH_TOKEN"),
         jwt_secret: std.sys.Env.var_non_empty("TEMPER_JWT_SECRET"),
         es256_key,
@@ -317,6 +337,7 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
     edges.wasm_dir = wasm_dir
     edges.compiler = compiler
     edges.solver = solver
+    edges.commit = std.sys.Env.var_non_empty("TEMPER_KERNEL_COMMIT") ?? ""
     for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
     if edges.master_key.is_empty() && std.sys.Env.var_non_empty("TEMPER_VAULT_MASTER_KEY") is .Some(hex) {
         let .Some(key) = master_key(hex) else { return complain("TEMPER_VAULT_MASTER_KEY should be 64 hex digits") }

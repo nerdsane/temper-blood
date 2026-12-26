@@ -235,7 +235,7 @@ test "a stopped agent and one without a permit are told of the rule and not of a
         defer Engine.close(move a)
         assert a.admit(source).status == 200 && make(mut a, probe("p"), "create", "", CREATE).status == 200
         let answers: Vec<str> = []
-        for (path, headers, status) in [("Probe/p/halt", "", 403u64), ("Probe/p/halt", "X-Caller-Person: eve", 403), ("Probe/p/resume", OWNER, 400), ("Probe/p/nope", OWNER, 404)] {
+        for (path, headers, status) in [("Probe/p/halt", "", 403u64), ("Probe/p/halt", "X-Caller-Person: eve", 403), ("Probe/p/resume", OWNER, 409), ("Probe/p/nope", OWNER, 404)] {
             let refused = web(mut a, Gate {}, sent("POST /apps/watchloop/$path", headers, "{}"))
             std.test.assert_eq("$path: ${refused.body}", refused.status, status)
             answers.push(refused.body.clone())

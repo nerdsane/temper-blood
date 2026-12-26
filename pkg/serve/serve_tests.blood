@@ -231,12 +231,12 @@ test "a refused move says why in the automaton's words and leaves nothing behind
         assert a.ask(p, .Read { caller: owner() }).status == 404
         assert has(make(mut a, p, "resume", "", "{}").body, ["there is no such Probe yet"])
         let untitled = make(mut a, p, "create", "r1", "{\"title\":\"\",\"budget\":10,\"max_retries\":2}")
-        assert untitled.status == 400 && has(untitled.body, ["\"reason\":\"A watchdog needs a title.\""])
+        assert untitled.status == 422 && has(untitled.body, ["\"reason\":\"A watchdog needs a title.\""])
 
         // The refused request's id is free, and the one that took effect is not.
         assert make(mut a, p, "create", "r1", CREATE).status == 200
         assert make(mut a, p, "create", "r1", CREATE).body.contains("\"duplicate\":true")
-        assert make(mut a, p, "halt", "r1", "{}").status == 400
+        assert make(mut a, p, "halt", "r1", "{}").status == 409
         assert has(make(mut a, p, "create", "r2", CREATE).body, ["exists already"])
         assert has(make(mut a, p, "tick_check", "", "{}").body, ["Only the durable poll timer starts a check."])
         assert make(mut a, p, "fly", "", "{}").status == 404
@@ -530,7 +530,7 @@ test "serve's flags" {
     let s = read_flags(given)?
     assert s.node == "n1" && s.port == 18_001 && s.sql_dir == "/s" && s.postgres_url.is_empty()
     assert s.edges.overrides.lookup("t") == .Some(Origin { scheme: "http", host: "127.0.0.1", port: 1 }) && s.edges.vault.lookup("k") == .Some("a=b")
-    let all_wrong: Vec<Vec<str>> = [["--port", "x"], ["--port", "65536"], ["--lease-ms", "1500"], ["--store", "/s"], ["--nod", "n"], ["--node", ""], ["--door-override", "t"], ["--door-override", "t=h:1"], ["--vault-key", "k=se\r\ncret"], ["--vault-key", "secret"], ["--s3-bucket", "b"], ["--postgres-url", "postgres://h/d"], ["--module-runner-url", "http://10.0.0.1:9/run"], ["--module-runner-url", "https://127.0.0.1:9/run"], ["--module-runner-url", "http://127.0.0.1:9"], ["--egress-override", "t=ftp://h"]]
+    let all_wrong: Vec<Vec<str>> = [["--port", "x"], ["--port", "65536"], ["--lease-ms", "1500"], ["--nod", "n"], ["--node", ""], ["--door-override", "t"], ["--door-override", "t=h:1"], ["--vault-key", "k=se\r\ncret"], ["--vault-key", "secret"], ["--s3-bucket", "b"], ["--postgres-url", "postgres://h/d"], ["--module-runner-url", "http://10.0.0.1:9/run"], ["--module-runner-url", "https://127.0.0.1:9/run"], ["--module-runner-url", "http://127.0.0.1:9"], ["--egress-override", "t=ftp://h"]]
     for wrong in all_wrong {
         let read = try read_flags(more_args(given, wrong))
         match read {
@@ -551,6 +551,11 @@ test "a node has one database, one runner, and an egress by either name" {
     let s = read_flags(more_args(base, ["--data", "/d", "--egress-override", "t=https://a.example"]))?
     assert s.sql_dir == "/d/sql" && s.edges.overrides.lookup("t") == .Some(Origin { scheme: "https", host: "a.example", port: 443 })
     assert read_flags(more_args(base, ["--data", "/d", "--sql-dir", "/s"]))?.sql_dir == "/s"
+    // --store is another name for --data, and says nothing where the database has one already.
+    for (args, dir) in [("--store /o", "/o/sql"), ("--data /d --store /o", "/d/sql"), ("--store /o --sql-dir /s", "/s"), ("--store /o --postgres-url postgres://h/d", "")] {
+        assert read_flags(more_args(base, args.split(" ")))?.sql_dir == dir
+    }
+    assert read_flags(more_args(base, ["--data", "/d", "--platform-issuer", "/p"]))?.platform_issuer == "/p"
     assert read_flags(more_args(base, ["--sql-dir", "/s", "--module-runner-url", "http://localhost:8099/run"]))?.runner_url is .Some(.Http { port, path, .. }) && port == 8_099 && path == "/run"
     let all_wrong: Vec<Vec<str>> = [["--data", "/d", "--postgres-url", "postgres://h/d"], ["--sql-dir", "/s", "--module-runner-url", "http://127.0.0.1:1/run", "--wasm-dir", "/w"]]
     for wrong in all_wrong {

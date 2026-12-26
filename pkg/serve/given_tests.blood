@@ -53,7 +53,7 @@ test "the paths for what an automaton is given mean one thing each, however they
     let ask = temper_sqldb.GrantAsk { subject: "lee", issuer: "", kind: .Group, value: "staff", expiry_ms: .Some(5) }
     let given: str = "{\"subject\":\"lee\",\"group\":\"staff\",\"expiry\":5}"
     let all: Vec<(str, str, str, Call)> = [
-        ("GET", "tdata/$$events?set=Probe&after=4&$$top=900&timeout_ms=90000", "", .Changes { app: "w", ask: ChangesAsk { record: "Probe", after: .Some(4), top: TOP_MAX, hold_ms: 60_000 }, caller: caller.clone() })
+        ("GET", "tdata/$$events?set=Probe&after=4&$$top=9000&timeout_ms=90000", "", .Changes { app: "w", ask: ChangesAsk { record: "Probe", after: .Some(4), top: TOP_MAX, hold_ms: 60_000 }, caller: caller.clone() })
         ("GET", "grants", "", .Grants { app: "w", caller: caller.clone(), work: .List })
         ("POST", "grants", given.clone(), .Grants { app: "w", caller: caller.clone(), work: .Give { ask: ask.clone() } })
         ("POST", "grants/take", given.clone(), .Grants { app: "w", caller: caller.clone(), work: .Take { ask: ask.clone() } })
@@ -180,12 +180,12 @@ priv fn verdicts_hold(mut a: Engine) needs { Outside, std.test.Asserts } {
         got.push("${if one.get("id") is .Some(n) { n.as_str() ?? "" } else { "" }} ${if one.get("allowed") is .Some(n) { n.encode() } else { "" }} ${if one.get("position") is .Some(n) { n.encode() } else { "" }} $code")
     }
     std.test.assert_eq("the verdicts: $said", got.len(), 7)
-    std.test.assert_eq("what may be sealed", got[0], "v1 true 1 ")
-    std.test.assert_eq("what may be written", got[1], "v9 true 0 ")
+    std.test.assert_eq("what may be sealed", got[0], "v1 true 0 ")
+    std.test.assert_eq("what may be written", got[1], "v9 true null ")
     for i in 2..7u64 { assert got[i].contains(" false ") && !got[i].ends_with(" ") }
-    assert has(got[3], ["v1 false 1 "]) && has(member(said, "caller"), ["ned"])
+    assert has(got[3], ["v1 false 0 "]) && has(member(said, "caller"), ["ned"])
     // The refusal is the one the move would get.
-    let real = ask_as(mut a, 400, "POST /apps/$app/Note('v1')/App.write", scribe, "{\"title\":\"x\",\"mark\":3}")
+    let real = ask_as(mut a, 409, "POST /apps/$app/Note('v1')/App.write", scribe, "{\"title\":\"x\",\"mark\":3}")
     assert has(said, [real])
 
     // A stranger may do none of it, nothing was written, and nothing waits to be done.
@@ -297,7 +297,7 @@ test "a client that asks from where it was hears of every change once it is ther
         let (first, tip) = heard_ids(ask_plain(mut a, 200, "$at?set=Note", SCRIBE))
         assert first == "a b" && tip > 0
         let shown = ask_plain(mut a, 200, "$at?set=Note", SCRIBE)
-        assert has(shown, ["\"several_actors\":true", "\"id\":\"b\",\"position\":2,\"fields\":{", "\"place\":\"Sealed\""])
+        assert has(shown, ["\"several_actors\":true", "\"id\":\"b\",\"position\":1,\"fields\":{", "\"place\":\"Sealed\""])
         // From the start, in pages: `b` moved twice and is there once, as it is now.
         let (one, then) = heard_ids(ask_plain(mut a, 200, "$at?set=Note&after=0&$$top=1", SCRIBE))
         let (two, last) = heard_ids(ask_plain(mut a, 200, "$at?set=Note&after=$then&$$top=1", SCRIBE))

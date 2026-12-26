@@ -115,7 +115,7 @@ fn Here.these(here: Here, rec: temper_ir.RecordIr, visible: temper_policy.RowTes
     w.push(")")
     if !(visible is .Yes) {
         w.push(" AND ")
-        write_filter(mut w, filter_from(rec, visible))
+        write_filter(mut w, rec, filter_from(rec, visible))
     }
     w.done()
 }

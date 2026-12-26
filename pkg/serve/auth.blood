@@ -16,29 +16,43 @@ pub struct Gate {
     pub audience: Option<str> = .None,
     /// Who those tokens have to be from.
     pub issuer: Option<str> = .None,
+    /// Whoever runs this node for its tenants. With one, only tokens count, and each by what its issuer is bound to.
+    pub platform: Option<PlatformKey> = .None,
 }
 
 /// A caller the gate lets in, and when their token ends.
 @derive(Eq, Show)
-pub struct Admitted { pub caller: Caller, pub until_ms: Option<u64> = .None }
+pub struct Admitted {
+    pub caller: Caller,
+    pub until_ms: Option<u64> = .None,
+    /// What a tenant's token reaches. Nobody else is held to one.
+    pub reach: Option<Reach> = .None,
+    /// Whether nobody was asked who they are, though this node asks everyone.
+    pub is_open: bool = false,
+}
 
 /// Why a token is no good. It never says more than its holder can see.
 @derive(Eq, Show)
-pub struct BadToken { why: str }
+pub struct BadToken { why: str, code: str = "malformed" }
 
 /// The header that names who else has to be allowed what a read shows, one or more of them.
 priv const ALSO: str = "X-Temper-Also-Authorize"
 
-/// Let a request in, or say why not.
-pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> {
+/// Let a request in, or say why not. `known` is what the issuers that its tokens name are bound to.
+pub fn Gate.check(g: Gate, r: Request, now_ms: u64, known: Vec<temper_sqldb.Binding> = []) -> Result<Admitted, Answer> {
     let asked = [value.trim().clone() for (name, value) in r.headers if is_header(name, ALSO)]
-    if asked.is_empty() { return g.check_caller(r, now_ms) }
+    if asked.is_empty() { return g.check_caller(r, now_ms, known) }
     // Passed over, it would let through more than was asked for.
     if r.method != "GET" { return .Err(Refusal { status: 400, reason: "only a read takes `$ALSO`", code: "also_authorize_read_only", names: ALSO.clone() }.answer()) }
-    let admitted = match g.check_caller(r, now_ms) { .Ok(a) => a.clone(), .Err(answer) => return .Err(answer.clone()) }
+    let admitted = match g.check_caller(r, now_ms, known) { .Ok(a) => a.clone(), .Err(answer) => return .Err(answer.clone()) }
     for text in asked {
-        let others = g.others_in(text, now_ms) catch { BadToken { why } => return .Err(Refusal { status: 401, reason: "`$ALSO`: $why", names: ALSO.clone() }.answer()) }
+        let others = g.others_in(text, now_ms, known) catch { BadToken { why, code } => return .Err(coded(401, code, "`$ALSO`: $why", ALSO)) }
         for other in others {
+            if admitted.reach.clone() is .Some(mine) && other.reach is .Some(its) {
+                // All of them read the same automaton, so each has to reach it.
+                if its.tenant != mine.tenant { return .Err(coded(403, "names_another_tenant", "`$ALSO` holds a token for another tenant's automatons", ALSO)) }
+                if mine.app.is_empty() { admitted.reach = .Some(Reach { app: its.app.clone(), ..mine.clone() }) } else if !its.app.is_empty() && its.app != mine.app { return .Err(coded(403, "bound_to_another_app", "`$ALSO` holds a token for another automaton", ALSO)) }
+            }
             // An answer may keep coming, and it ends with the first of the tokens.
             if other.until_ms is .Some(end) { admitted.until_ms = .Some(std.num.min(end, admitted.until_ms ?? end)) }
             admitted.caller.also.push(other.caller.clone())
@@ -50,13 +64,13 @@ pub fn Gate.check(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> 
 /// Those one `X-Temper-Also-Authorize` header names. Where callers prove themselves with tokens it holds
 /// tokens, with commas between them. Elsewhere it holds a JSON object with a token's claims, or a list of
 /// those, or `person=kim; group=staff` with the names of the `X-Caller-*` headers.
-priv fn Gate.others_in(g: Gate, text: str, now_ms: u64) -> Vec<Admitted> fails { BadToken } {
+priv fn Gate.others_in(g: Gate, text: str, now_ms: u64, known: Vec<temper_sqldb.Binding>) -> Vec<Admitted> fails { BadToken } {
     let all: Vec<Admitted> = []
-    if g.jwt_secret.is_some() || g.es256_key.is_some() {
+    if g.takes_tokens() {
         for part in text.split(",") {
             let words = [w.clone() for w in part.split(" ") if !w.is_empty()]
             if words.is_empty() || words.len() > 2 || words.len() == 2 && !std.text.eq_ignore_ascii_case(words[0], "Bearer") { fail BadToken { why: "it should hold a token" } }
-            all.push(g.read_token(words[words.len() - 1], now_ms)?)
+            all.push(g.read_token(words[words.len() - 1], now_ms, known)?)
         }
     } else if text.starts_with("{") || text.starts_with("[") {
         let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail BadToken { why: "it is not JSON" } }
@@ -94,23 +108,27 @@ priv fn described(claims: std.json.DocNode) -> Caller fails { BadToken } {
     c
 }
 
-priv fn Gate.check_caller(g: Gate, r: Request, now_ms: u64) -> Result<Admitted, Answer> {
+/// Whether callers prove who they are with tokens.
+priv fn Gate.takes_tokens(g: Gate) -> bool { g.jwt_secret.is_some() || g.es256_key.is_some() || g.platform.is_some() }
+
+priv fn Gate.check_caller(g: Gate, r: Request, now_ms: u64, known: Vec<temper_sqldb.Binding>) -> Result<Admitted, Answer> {
+    if g.platform.is_some() { return g.check_bound(r, now_ms, known) }
     // A door's sender signs the body instead.
-    if r.path.starts_with("/hooks/") { return .Ok(Admitted { caller: Caller {} }) }
+    if named_in(r.path).is_hook { return .Ok(Admitted { caller: Caller {} }) }
     let bearer = bearer_of(r)
     let has_token = g.token is .Some(token) && bearer is .Some(given) && std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token))
-    let writes = r.method != "GET"
-    if g.jwt_secret.is_none() && g.es256_key.is_none() {
-        if g.token.is_some() && writes && !has_token { return .Err(Answer.refuse(401, "missing or invalid Authorization Bearer token")) }
+    let writes = !(r.method is "GET" | "HEAD")
+    if !g.takes_tokens() {
+        if g.token.is_some() && writes && !has_token { return .Err(coded(401, "no_credential", "missing or invalid Authorization Bearer token")) }
         return .Ok(Admitted { caller: caller_of(r) })
     }
     if has_token { return .Ok(Admitted { caller: Caller {} }) }
     let .Some(given) = bearer else {
         // Nothing but the node's own rule guards a new automaton, because it has no policy to ask yet.
         let needs_token = writes && (g.token.is_some() || deploys_new(r.path))
-        return if needs_token { .Err(Answer.refuse(401, "this needs an Authorization Bearer token")) } else { .Ok(Admitted { caller: Caller {} }) }
+        return if needs_token { .Err(coded(401, "no_credential", "this needs an Authorization Bearer token")) } else { .Ok(Admitted { caller: Caller {} }) }
     }
-    .Ok(g.read_token(given, now_ms) catch { BadToken { why } => return .Err(Answer.refuse(401, why)) })
+    .Ok(g.read_token(given, now_ms) catch { BadToken { why, code } => return .Err(coded(401, code, why)) })
 }
 
 /// Whether a POST to this path deploys a new automaton. The path is read as `route` reads it, so that no
@@ -173,7 +191,9 @@ priv fn es256_holds(point: Vec<u8>, signed: Vec<u8>, sig: Vec<u8>) -> bool {
 
 /// Who a token speaks for. Of what it says, only its header is read before its signature is checked, to know
 /// which key that is for. Each key is used with its own algorithm alone, whatever the header asks for.
-pub fn Gate.read_token(g: Gate, token: str, now_ms: u64) -> Admitted fails { BadToken } {
+///
+/// With a platform, whom it says it is from and for is read before too, because that is whose key it needs.
+pub fn Gate.read_token(g: Gate, token: str, now_ms: u64, known: Vec<temper_sqldb.Binding> = []) -> Admitted fails { BadToken } {
     let parts = token.split(".")
     if parts.len() != 3 { fail BadToken { why: "the token is not a JWT" } }
     let tag = unwrapped(parts[2])?
@@ -181,15 +201,22 @@ pub fn Gate.read_token(g: Gate, token: str, now_ms: u64) -> Admitted fails { Bad
     let head = text_in(parts[0])?
     let header = object_in(head)?
     let alg = text_claim(header.root(), "alg")?
-    let holds = if alg == .Some("HS256") && g.jwt_secret is .Some(secret) {
+    let binding: Option<temper_sqldb.Binding> = .None
+    let holds = if g.platform is .Some(platform) {
+        if alg != .Some("ES256") { fail BadToken { why: "the token should be signed with ES256" } }
+        let said = text_in(parts[1])?
+        let claims = object_in(said)?
+        binding = bound_to(platform, known, text_claim(header.root(), "kid")?, claims.root(), signed, tag)?
+        true
+    } else if alg == .Some("HS256") && g.jwt_secret is .Some(secret) {
         std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), signed, tag)
     } else if alg == .Some("ES256") && g.es256_key is .Some(point) {
         es256_holds(point, signed, tag)
     } else {
-        let known = if g.es256_key.is_none() { "HS256" } else if g.jwt_secret.is_none() { "ES256" } else { "HS256 or ES256" }
-        fail BadToken { why: "the token should be signed with $known" }
+        let taken = if g.es256_key.is_none() { "HS256" } else if g.jwt_secret.is_none() { "ES256" } else { "HS256 or ES256" }
+        fail BadToken { why: "the token should be signed with $taken" }
     }
-    if !holds { fail BadToken { why: "the token's signature does not hold" } }
+    if !holds { fail BadToken { why: "the token's signature does not hold", code: "bad_signature" } }
     if header.root().get("crit").is_some() { fail BadToken { why: "the token needs an extension this server does not know" } }
 
     let body = text_in(parts[1])?
@@ -197,13 +224,17 @@ pub fn Gate.read_token(g: Gate, token: str, now_ms: u64) -> Admitted fails { Bad
     let claims = doc.root()
     let now = now_ms.to_f64()
     let .Some(exp) = time_claim(claims, "exp")? else { fail BadToken { why: "the token has no exp" } }
-    if now >= exp { fail BadToken { why: "the token has expired" } }
+    if now >= exp { fail BadToken { why: "the token has expired", code: "expired" } }
     if time_claim(claims, "nbf")? is .Some(from) && now < from { fail BadToken { why: "the token is not valid yet" } }
-    if g.audience is .Some(wanted) && !is_for(claims, wanted) { fail BadToken { why: "the token is for another audience" } }
-    if g.issuer.is_some() && text_claim(claims, "iss")? != g.issuer { fail BadToken { why: "the token is from another issuer" } }
-    let caller = claimed(claims)?
     // A time past the year 9999 is no end at all.
-    Admitted { caller, until_ms: if exp < 253_402_300_800_000.0 { .Some(exp.to_u64()) } else { .None } }
+    let until_ms: Option<u64> = if exp < 253_402_300_800_000.0 { .Some(exp.to_u64()) } else { .None }
+    if g.platform.is_some() {
+        let .Some(b) = binding else { return Admitted { caller: Caller { is_platform: true }, until_ms } }
+        return Admitted { caller: bound_caller(claims, b)?, until_ms, reach: .Some(Reach { tenant: b.tenant.clone(), app: b.app.clone(), manages_apps: b.manages_apps }) }
+    }
+    if g.audience is .Some(wanted) && !is_for(claims, wanted) { fail BadToken { why: "the token is for another audience", code: "unknown_issuer" } }
+    if g.issuer.is_some() && text_claim(claims, "iss")? != g.issuer { fail BadToken { why: "the token is from another issuer", code: "unknown_issuer" } }
+    Admitted { caller: claimed(claims)?, until_ms }
 }
 
 /// The caller that `claims` speak of.
@@ -337,11 +368,14 @@ pub struct Check {
     pub moves: Vec<temper_ir.RouteMove>,
 }
 
+/// How the keys start that make a delivery that comes twice one move.
+priv const HOOK_PREFIX: str = "hook/"
+
 /// What it takes to check a request to one of the automaton's routes. Nothing in the body is read before.
 pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Result<Check, Unheard> {
     for d in app.doors {
         let .RouteDoor { name, path, middleware, keys, target_record, target_move, params, event_id, moves } = d else { continue }
-        if name != k.route && path != "/${k.route}" { continue }
+        if name != k.route && path != "/${k.route}" && path != "/hooks/${k.route}" { continue }
         if keys.is_empty() { return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` names no key") }) }
         let its = keys_for(vault, keys) catch { NoSuchKey { key } =>
             return .Err(Unheard { answer: unsigned(), trouble: .Some("${app.name}: the route `$name` needs the key `$key`, which this node does not have") })
@@ -365,7 +399,7 @@ pub fn hear_knock(app: temper_ir.AppIr, vault: Map<str, str>, k: Knock) -> Resul
             moves: moves.clone(),
         })
     }
-    .Err(Unheard { answer: Answer.refuse(404, "${app.name} has no route `${k.route}`") })
+    .Err(Unheard { answer: coded(404, "undeclared_route", "${app.name} has no route `${k.route}`", k.route) })
 }
 
 /// The move that a request leads to and the record it is on, by what the route's module says of it.
@@ -382,9 +416,9 @@ pub fn believe(c: Check, verdict: Result<temper_modules.VerifyOutcome, temper_mo
     let doc = std.json.Doc.parse(said.inputs_json) catch { std.json.Bad { .. } => return .Err(Unheard { answer: unchecked(502) }) }
     if !c.moves.is_empty() { return pick_move(c, doc.root()) }
     let .Some(id) = knock_id(doc.root(), c.event) else {
-        return .Err(Unheard { answer: Answer.refuse(400, "the body's `id` or an X-Event-Id header should say which record this is for") })
+        return .Err(Unheard { answer: coded(400, "no_record_id", "the body's `id` or an X-Event-Id header should say which record this is for") })
     }
-    let req_id: Option<str> = if c.event is .Some(event) { .Some("hook:${c.route}:$event") } else { .None }
+    let req_id: Option<str> = if c.event is .Some(event) { .Some("$HOOK_PREFIX${c.route}/$event") } else { .None }
     let place = Place { app: c.app.clone(), record: c.record.clone(), id }
     .Ok((place, .Hook { route: c.route.clone(), move_name: c.move_name.clone(), req_id, inputs: said.inputs_json.clone() }))
 }
@@ -395,20 +429,20 @@ priv fn pick_move(c: Check, body: std.json.DocNode) -> Result<(Place, Command), 
     for m in c.moves {
         if !m.when.all({ w => part_text_of(c, body, w.0) == .Some(w.1.clone()) }) { continue }
         let id = part_text_of(c, body, m.id) ?? ""
-        if id.is_empty() { return .Err(Unheard { answer: Answer.refuse(400, "the request does not say which ${m.record} it is for") }) }
+        if id.is_empty() { return .Err(Unheard { answer: coded(400, "no_record_id", "the request does not say which ${m.record} it is for") }) }
         let inputs: Vec<(str, str)> = []
         for (field, part) in m.inputs { if part_json(c, body, part) is .Some(value) { inputs.push((field.clone(), value)) } }
         let event: str = match c.event_part {
             .Some(part) => match part_text_of(c, body, part) {
                 .Some(text) if !text.is_empty() => text,
-                _ => return .Err(Unheard { answer: Answer.refuse(400, "the request does not say which event it is") }),
+                _ => return .Err(Unheard { answer: coded(400, "no_event_id", "the request does not say which event it is") }),
             },
             .None => std.enc.hex_str(std.hash.blake3(std.bytes.of_str(c.request.body))[0..16]),
         }
         let place = Place { app: c.app.clone(), record: m.record.clone(), id }
-        return .Ok((place, .Hook { route: c.route.clone(), move_name: m.move_name.clone(), req_id: .Some("hook:${c.route}:$event"), inputs: object(inputs) }))
+        return .Ok((place, .Hook { route: c.route.clone(), move_name: m.move_name.clone(), req_id: .Some("$HOOK_PREFIX${c.route}/$event"), inputs: object(inputs) }))
     }
-    .Err(Unheard { answer: Answer { status: 200, body: "{\"ok\":true,\"ignored\":true}" } })
+    .Err(Unheard { answer: Answer { status: 200, body: object([("ok", "true"), ("outcome", std.json.encode("ignored")), ("route", std.json.encode(c.route))]) } })
 }
 
 /// The part of a request as JSON, if it has that part. A null says nothing.
@@ -438,7 +472,7 @@ priv fn part_text_of(c: Check, body: std.json.DocNode, part: temper_ir.RequestPa
     if (try std.json.decode<str>(value)) is .Ok(text) { .Some(text) } else { .Some(value) }
 }
 
-priv fn unsigned() -> Answer { Answer.refuse(401, "the request's signature is missing or does not hold") }
+priv fn unsigned() -> Answer { coded(401, "not_verified", "the request's signature is missing or does not hold") }
 
 /// Nobody could say whether the request is to be believed. A sender that tries again may be heard.
 priv fn unchecked(status: u64) -> Answer {

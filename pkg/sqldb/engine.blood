@@ -7,6 +7,14 @@ namespace temper_sqldb
 @derive(Copy, Eq, Show)
 pub enum RefusalCode {
     NotFound,
+    /// The automaton has no such type of record, or the type no such move.
+    NoSuchType,
+    NoSuchMove,
+    /// The type of record holds no file that a path could mean, or this record has none yet.
+    NoFilePath,
+    NoFile,
+    /// The type of record has no such field.
+    NoSuchField,
     /// The record isn't in a status the move can be made from.
     PlaceRefused,
     GuardRefused,
@@ -160,7 +168,7 @@ priv struct Made { priv move_name: str, priv outcome: temper_step.StepOutcome, p
 priv fn make(
     app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, past: Vec<temper_policy.HistoryFact>, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx,
 ) -> Made fails { Refusal } {
-    let .Some(mv) = rec.find_wire_move(called) else { fail refusal(.NotFound, "${rec.name} has no move `$called`", called) }
+    let .Some(mv) = rec.find_wire_move(called) else { fail refusal(.NoSuchMove, "${rec.name} has no move `$called`", called) }
     let row: Option<temper_ir.Row> = if stored is .Some(s) { .Some(s.row.clone()) } else { .None }
     // An `Opening` move finds a record that isn't there as its type's `initial`.
     let before: Option<temper_ir.Row> = if row.is_none() && mv.from is .Opening(_) { rec.initial_row.clone() } else { row.clone() }
@@ -274,7 +282,7 @@ priv fn read_first(rec: temper_ir.RecordIr, rows: Vec<Vec<SqlParam>>) -> Option<
 }
 
 fn Here.record(here: Here, name: str) -> view temper_ir.RecordIr from { here } fails { StoreError } {
-    here.app.find_record(name) ?? fail StoreError.Refused(refusal(.NotFound, "there is no record type `$name`", name))
+    here.app.find_record(name) ?? fail StoreError.Refused(refusal(.NoSuchType, "there is no record type `$name`", name))
 }
 
 // ---- Writing what a move left
@@ -499,13 +507,12 @@ priv fn next_moves(rec: temper_ir.RecordIr, names: Vec<str>) -> Vec<(str, Vec<te
     out
 }
 
-/// What `apply_move` was asked, so its key can't stand for another request.
+/// What `apply_move` was asked, so its key can't stand for another request. The roles are left out: whoever is given
+/// one, or loses one, and sends the same request again gets the same answer.
 priv fn asked_hash(call: Call) -> str {
     let parts: Vec<str> = [
         std.json.encode(call.move_name), fields_json(call.inputs), std.json.encode(temper_policy.caller_id(call.ctx.principal)),
-        std.json.encode(call.ctx.roles), std.json.encode(call.ctx.groups),
     ]
-    if call.ctx.only_roles is .Some(hired) { parts.push(std.json.encode(hired)) }
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(array(parts)).view_of()))
 }
 
@@ -569,13 +576,15 @@ priv fn run_move<E>(here: Here, call: Call, ask: |SqlQuery| -> Vec<Vec<SqlParam>
     done
 }
 
-/// The move that puts a file on a record: the one move of its type that takes one.
-fn Here.upload_call(here: Here, record: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, key: Option<str>) -> Call fails { StoreError } {
+/// The move that puts a file on a record: the one move of its type that takes one. `beside` is what else it takes.
+fn Here.upload_call(here: Here, record: str, id: str, body: Vec<u8>, ctx: temper_ir.Ctx, key: Option<str>, beside: Vec<temper_ir.FieldVal>) -> Call fails { StoreError } {
     let rec = here.record(record)?
-    let .Some((move_name, input)) = rec.file_move() else { fail .Refused(refusal(.NotFound, "a $record has no one file that this path could mean", record)) }
+    let .Some((move_name, input)) = rec.file_move() else { fail .Refused(refusal(.NoFilePath, "a $record has no one file that this path could mean", record)) }
     let named = temper_ir.Value.VStr(file_digest(body))
     let value = if rec.find_move(move_name) is .Some(mv) && mv.inputs.any({ d => d.name == input && d.ty is .TOpt(_) }) { temper_ir.Value.VSome(named) } else { named }
-    Call { record: record.clone(), id: id.clone(), move_name, inputs: [temper_ir.FieldVal { name: input, value }], ctx: ctx.clone(), key: key.clone(), file: .Some(body.clone()) }
+    let inputs: Vec<temper_ir.FieldVal> = [temper_ir.FieldVal { name: input, value }]
+    inputs.append_cloned(beside)
+    Call { record: record.clone(), id: id.clone(), move_name, inputs, ctx: ctx.clone(), key: key.clone(), file: .Some(body.clone()) }
 }
 
 /// The name of a file: the SHA-256 of its bytes, in hex.

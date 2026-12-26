@@ -110,9 +110,9 @@ priv fn judge(runner: temper_modules.RunnerConfig, proposal: Proposal, solver: O
             // Nobody knows then.
             .Err(why) => return .Err(Answer.retry("$name could not be asked: $why")),
         }
-        if first_break(candidate.proofs ?? []) is .Some(refused) { return .Err(refused) }
+        if first_break(candidate.proofs ?? []) is .Some(refused) { return .Err(proposal.came.told(refused)) }
     }
-    if build_all(runner, proposal.sent) is .Some(why) { return .Err(not_built(why)) }
+    if build_all(runner, proposal.sent) is .Some(why) { return .Err(proposal.came.told(not_built(why))) }
     .Ok(candidate)
 }
 

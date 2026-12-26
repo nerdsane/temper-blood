@@ -73,20 +73,25 @@ priv fn door_nodes(file: File, module: Module) -> Vec<NodeId> fails { ParseError
     listed(file, module, "integrations")?
 }
 
+/// Each kind of door also has a shorter name, which the automatons that declare `integrations` use.
+priv fn door_kind(name: str) -> str {
+    match name { "Secret" => "KeyDoor", "Destination" => "DestinationDoor", "Route" => "RouteDoor", _ => name.clone() }
+}
+
 priv fn lower_doors(file: File, module: Module, app: temper_ir.AppIr) -> Vec<temper_ir.DoorDecl> fails { ParseError } {
     let nodes = door_nodes(file, module)?
     let taken: Vec<str> = []
     let doors: Vec<temper_ir.DoorDecl> = []
     let key_doors: Vec<str> = []
     for id in nodes {
-        if arg_of(file, id, "KeyDoor") is .Some(at) {
-            key_doors.push(text_at(file, need(file, at, settings(file, at, "`KeyDoor`", ["name"])?, "name")?)?)
-        }
+        let built = built_at(file, id, "a door")?
+        if door_kind(built.name) != "KeyDoor" { continue }
+        key_doors.push(text_at(file, need(file, built.arg, settings(file, built.arg, "`${built.name}`", ["name"])?, "name")?)?)
     }
     for id in nodes {
         let built = built_at(file, id, "a door")?
         let at = built.arg
-        let door = match built.name {
+        let door = match door_kind(built.name) {
             "KeyDoor" => key_door(file, at)?,
             "DestinationDoor" => destination_door(file, at, key_doors)?,
             "RouteDoor" => route_door(file, at, key_doors, app)?,

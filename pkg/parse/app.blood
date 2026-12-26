@@ -2,7 +2,7 @@ namespace temper_parse
 
 /// The values an automaton's module declares by name, all read by `lower_app`.
 priv fn is_app_value(name: str) -> bool {
-    name is "roles" | "groups" | "agent_kinds" | "imports" | "modules" | "doors" | "integrations" | "statements"
+    name is "roles" | "groups" | "agent_kinds" | "imports" | "modules" | "doors" | "integrations" | "statements" | "limits"
 }
 
 /// The values a record's module declares by name, all read by `declare_record`.
@@ -28,6 +28,7 @@ priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseErro
         app.records.push(record)
         extras.push(extra)
     }
+    for id in listed(file, module, "limits")? { lower_limit(file, mut app, id)? }
     app.doors = lower_doors(file, module, app)?
     // Every expression is read against the automaton as declared, and goes into a pool of its own until
     // the end.

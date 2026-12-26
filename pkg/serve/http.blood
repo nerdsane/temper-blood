@@ -70,7 +70,7 @@ pub fn parse_request(sent: [u8]) -> Parsed {
     let size = length ?? 0
     let path = first[1].split("?")[0].clone()
     let plain = percent_decode(path) ?? ""
-    let is_file = first[0] == "PUT" && plain.ends_with("/$$value") || first[0] == "POST" && plain.ends_with("/surface")
+    let is_file = first[0] == "PUT" && plain.ends_with("/$$value") || first[0] == "POST" && (plain.ends_with("/surface") || plain.ends_with("/bundles"))
     let most = if is_file { FILE_MAX } else { BODY_MAX }
     if size > most { return bad(413, "the body is longer than $most bytes") }
     let used = end + 4 + size
@@ -103,8 +103,12 @@ priv fn is_header(text: str, name: str) -> bool { std.text.eq_ignore_ascii_case(
 
 priv fn bad(status: u64, reason: str) -> Parsed { .Bad { answer: Answer.refuse(status, reason) } }
 
+/// How much of an answer is sent: all of it, or for a `HEAD` what is said of it, without its body.
+@derive(Copy, Eq, Show)
+pub enum Extent { Full, HeadOnly }
+
 /// The answer as bytes to send. Every body ends in a newline, which is kind to a terminal.
-pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool) {
+pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool, extent: Extent = .Full) {
     let kind = if answer.html {
         "text/html; charset=utf-8"
     } else if answer.xml {
@@ -114,35 +118,39 @@ pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool
     } else {
         "application/json"
     }
-    out.push_str("HTTP/1.1 ${answer.status} ${phrase(answer.status)}\r\nContent-Type: $kind\r\nContent-Length: ${answer.body.len() + 1}\r\n")
+    let has_body = answer.status != 204
+    out.push_str("HTTP/1.1 ${answer.status} ${phrase(answer.status)}\r\n")
+    if has_body { out.push_str("Content-Type: $kind\r\nContent-Length: ${answer.body.len() + 1}\r\n") }
+    for (name, value) in answer.headers { out.push_str("$name: $value\r\n") }
     if !answer.bundle.is_empty() { out.push_str("x-temper-bundle: ${answer.bundle}\r\n") }
     if !keep_alive { out.push_str("Connection: close\r\n") }
-    out.push_str("\r\n${answer.body}\n")
+    out.push_str("\r\n")
+    if has_body && extent == .Full { out.push_str("${answer.body}\n") }
 }
 
-/// A file as an answer, or the part of it that `range` asks for. It is never said to be a page or a script,
+/// A file as an answer, or `part` of it. It is never said to be a page or a script,
 /// because anyone may have sent it.
-pub fn write_file(mut out: std.bytes.Bytes, file: [u8], digest: str, range: Option<str>, keep_alive: bool) {
-    let headers = "Content-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\nRepr-Digest: $digest\r\n"
+pub fn write_file(mut out: std.bytes.Bytes, file: [u8], more: Vec<(str, str)>, part: PartAsked, extent: Extent, keep_alive: bool) {
+    let headers: str = "Content-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\n"
+    for (name, value) in more { if !value.is_empty() { headers.push("$name: $value\r\n") } }
     let whole = file.len()
-    match part_asked(range ?? "", whole) {
-        .Whole => write_bytes(mut out, 200, headers, file, keep_alive),
-        .Part { from, to } => write_bytes(mut out, 206, "${headers}Content-Range: bytes $from-${to - 1}/$whole\r\n", file[from..to], keep_alive),
-        .Nothing => write_bytes(mut out, 416, "${headers}Content-Range: bytes */$whole\r\n", file[0..0], keep_alive),
+    match part {
+        .Whole | .Nothing => write_bytes(mut out, 200, headers, file, keep_alive, extent),
+        .Part { from, to } => write_bytes(mut out, 206, "${headers}Content-Range: bytes $from-${to - 1}/$whole\r\n", file[from..to], keep_alive, extent),
     }
 }
 
 /// The page an automaton shows, as it was put there.
-pub fn write_surface(mut out: std.bytes.Bytes, page: str, content_type: str, version: u64, keep_alive: bool) {
-    write_bytes(mut out, 200, "Content-Type: $content_type\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nX-Temper-Surface-Version: $version\r\n", std.bytes.of_str(page), keep_alive)
+pub fn write_surface(mut out: std.bytes.Bytes, page: str, content_type: str, version: u64, bundle: str, keep_alive: bool) {
+    write_bytes(mut out, 200, "Content-Type: $content_type\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nX-Temper-Surface-Version: $version\r\nx-temper-bundle: $bundle\r\n", std.bytes.of_str(page), keep_alive)
 }
 
 /// An answer whose body is just these bytes. Each of `headers` ends in a line break.
-priv fn write_bytes(mut out: std.bytes.Bytes, status: u64, headers: str, body: [u8], keep_alive: bool) {
+priv fn write_bytes(mut out: std.bytes.Bytes, status: u64, headers: str, body: [u8], keep_alive: bool, extent: Extent = .Full) {
     out.push_str("HTTP/1.1 $status ${phrase(status)}\r\n${headers}Content-Length: ${body.len()}\r\n")
     if !keep_alive { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
-    out.push_bytes(body)
+    if extent == .Full { out.push_bytes(body) }
 }
 
 /// What a `Range` header asks of a file: bytes `from` up to `to`, or some that are not there.
@@ -174,6 +182,8 @@ pub fn write_stream_head(mut out: std.bytes.Bytes) {
 priv fn phrase(status: u64) -> str {
     match status {
         200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",

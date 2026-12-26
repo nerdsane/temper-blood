@@ -1,0 +1,307 @@
+/// Tenants, whose tokens they take, and the automatons that are made for them: what a node answers whoever runs it.
+///
+/// A node that is started with a platform's key takes no other word. A token counts only if its issuer and its audience
+/// are bound together to a tenant, and nobody comes without one. Roles are what an automaton granted, never what a
+/// token says.
+namespace temper_serve
+
+/// Whose tokens make tenants and look after every automaton. `point` is a P-256 key.
+@derive(Eq, Show)
+pub struct PlatformKey { pub issuer: str, pub kid: str, pub point: Vec<u8> }
+
+/// How far a token reaches: one tenant's automatons, or with `app` that one alone.
+@derive(Eq, Show)
+pub struct Reach { pub tenant: str, pub app: str = "", pub manages_apps: bool = false }
+
+/// What a node says that nobody told which commit it was built from.
+priv const NO_COMMIT: str = "0000000000000000000000000000000000000000"
+
+/// The audience of a platform's own tokens.
+priv const PLATFORM: str = "platform"
+
+/// Read a platform's key: a line each for the issuer, the key's id, and the two halves of its point in hex.
+pub fn read_platform_key(text: str) -> Option<PlatformKey> {
+    let lines = [line.trim().clone() for line in text.lines() if !line.trim().is_empty()]
+    if lines.len() != 4 { return .None }
+    .Some(PlatformKey { issuer: lines[0].clone(), kid: lines[1].clone(), point: key_point(lines[2], lines[3])? })
+}
+
+/// A point of P-256 from its two halves in hex, uncompressed.
+priv fn key_point(x: str, y: str) -> Option<Vec<u8>> { if x.len() == 64 && y.len() == 64 { read_es256_key("04$x$y") } else { .None } }
+
+/// Who a person is on every automaton: SHA-256 of who says so and of what they call them.
+priv fn person_hash(issuer: str, subject: str) -> str {
+    let all = std.bytes.Bytes.new()
+    for part in [issuer.clone(), subject.clone()] {
+        all.push_u64_be(part.len())
+        all.push_str(part)
+    }
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+
+// ---- Tokens
+
+/// Whether a request needs no token. What it may do is then decided by what it brings: a door's sender signs the body.
+priv fn needs_no_token(r: Request) -> bool {
+    r.path is "/" | "/healthz" | "/readyz" || named_in(r.path).is_hook
+}
+
+/// The issuers and audiences that a request's tokens name together, before anything is believed. The server looks up
+/// what they are bound to.
+fn Gate.pairs_in(g: Gate, r: Request) -> Vec<(str, str)> {
+    if g.platform.is_none() { return [] }
+    let tokens: Vec<str> = []
+    if bearer_of(r) is .Some(own) { tokens.push(own) }
+    for (name, value) in r.headers { if is_header(name, ALSO) { for part in value.split(",") { let words = part.trim().split(" "); tokens.push(words[words.len() - 1].clone()) } } }
+    let pairs: Vec<(str, str)> = []
+    for token in tokens {
+        let parts = token.split(".")
+        if parts.len() != 3 { continue }
+        let said = try {
+            let body = text_in(parts[1])?
+            let doc = object_in(body)?
+            (text_claim(doc.root(), "iss")?, text_claim(doc.root(), "aud")?)
+        }
+        let .Ok((.Some(issuer), .Some(audience))) = said else { continue }
+        let pair = (issuer.clone(), audience.clone())
+        if is_id(pair.0) && is_id(pair.1) && !pairs.contains(pair) { pairs.push(pair) }
+    }
+    pairs
+}
+
+/// Let in whoever has a token of the platform or of a tenant's issuer. `known` is what the pairs of `pairs_in` are
+/// bound to.
+fn Gate.check_bound(g: Gate, r: Request, now_ms: u64, known: Vec<temper_sqldb.Binding>) -> Result<Admitted, Answer> {
+    if needs_no_token(r) { return .Ok(Admitted { caller: Caller {}, is_open: true }) }
+    let .Some(given) = bearer_of(r) else { return .Err(coded(401, "no_credential", "this needs an Authorization Bearer token")) }
+    .Ok(g.read_token(given, now_ms, known) catch { BadToken { why, code } => return .Err(coded(401, code, why)) })
+}
+
+/// Whether some key of the platform or of the binding that the claims are for signed this. Gives the binding then, or
+/// `.None` for the platform's own word.
+priv fn bound_to(platform: PlatformKey, known: Vec<temper_sqldb.Binding>, kid: Option<str>, claims: std.json.DocNode, signed: Vec<u8>, tag: Vec<u8>) -> Option<temper_sqldb.Binding> fails { BadToken } {
+    let forged = BadToken { why: "the token's signature does not hold", code: "bad_signature" }
+    let issuer = text_claim(claims, "iss")? ?? ""
+    let audience = text_claim(claims, "aud")? ?? ""
+    if issuer == platform.issuer && audience == PLATFORM {
+        if kid != .Some(platform.kid.clone()) || !es256_holds(platform.point, signed, tag) { fail forged }
+        return .None
+    }
+    for b in known {
+        if b.issuer != issuer || b.audience != audience { continue }
+        for key in b.keys {
+            // A token need not say which key it was signed with.
+            if (kid ?? key.kid) == key.kid && key_point(key.x, key.y) is .Some(point) && es256_holds(point, signed, tag) { return .Some(b.clone()) }
+        }
+        fail forged
+    }
+    fail BadToken { why: "nobody here takes tokens from this issuer for this audience", code: "unknown_issuer" }
+}
+
+/// The caller that a bound token speaks of. It says who they are, and never what they may do.
+priv fn bound_caller(claims: std.json.DocNode, b: temper_sqldb.Binding) -> Caller fails { BadToken } {
+    let said = claimed(claims)?
+    let .Some(subject) = said.person else { fail BadToken { why: "the token names nobody in `sub`" } }
+    let agent = text_claim(claims, "client_id")?
+    if agent.is_none() && !b.signs_people_in { fail BadToken { why: "this issuer signs no people in", code: "unknown_issuer" } }
+    Caller {
+        // A kind counts for an agent only, and only if the tenant's binding knows it.
+        agent_kind: if agent.is_some() { text_claim(claims, "agent_kind")?.filter { k => b.agent_kinds.contains(k) } } else { .None },
+        agent,
+        known_as: .Some(person_hash(b.issuer, subject)),
+        issuer: .Some(b.issuer.clone()),
+        only_roles: said.only_roles.clone(),
+        person: .Some(subject),
+    }
+}
+
+// ---- What a path names
+
+/// The tenant and the automaton that a path names, if it names either.
+@derive(Eq, Show)
+priv struct Named { tenant: Option<str> = .None, app: Option<str> = .None, is_hook: bool = false }
+
+priv fn named_in(path: str) -> Named {
+    let parts = [percent_decode(part) ?? "" for part in path.split("/")]
+    if parts.len() > 2 && parts[1] == "tenants" {
+        let app: Option<str> = if parts.len() > 4 && is_automatons(parts[3]) { .Some(parts[4].clone()) } else { .None }
+        return Named { tenant: .Some(parts[2].clone()), app, is_hook: app.is_some() && parts.len() > 6 && parts[5] == "hooks" }
+    }
+    if parts.len() > 2 && (is_automatons(parts[1]) || parts[1] == "status") { return Named { app: .Some(parts[2].clone()) } }
+    if parts.len() > 2 && parts[1] == "hooks" { return Named { app: .Some(parts[2].clone()), is_hook: true } }
+    Named {}
+}
+
+/// The answer to a request about `app` from someone whose token does not reach it, or whose path says that it is a
+/// tenant's that it isn't. The second is the same as if it were not here at all.
+fn Engine.out_of_reach(mut e: Engine, who: Admitted, named: Named, app: str) -> Option<Answer> needs { Outside } {
+    // What can't be the name of anything is nowhere, and does not get to the database.
+    if !is_name(app) || named.tenant is .Some(tenant) && !is_id(tenant) { return .Some(no_automaton(app)) }
+    let row = e.stores.standing(app) catch { why => return .Some(e.answer_for(app, why)) }
+    if named.tenant is .Some(tenant) {
+        if named.is_hook && !(e.stores.has_tenant(tenant) catch { why => return .Some(e.answer_for(app, why)) }) && !belongs(row, tenant) { return .Some(coded(404, "no_such_tenant", "there is no tenant `$tenant`", tenant)) }
+        if !belongs(row, tenant) { return .Some(no_automaton(app)) }
+    }
+    let .Some(reach) = who.reach else { return .None }
+    let .Some(its) = row else { return .Some(no_automaton(app)) }
+    if its.tenant != reach.tenant { return .Some(coded(403, "names_another_tenant", "this token is for another tenant's automatons")) }
+    if !reach.app.is_empty() && reach.app != app { return .Some(coded(403, "bound_to_another_app", "this token is for another automaton")) }
+    .None
+}
+
+/// What the pairs that a request's tokens name are bound to.
+fn Engine.bindings(mut e: Engine, pairs: Vec<(str, str)>) -> Result<Vec<temper_sqldb.Binding>, Answer> needs { Outside } {
+    let found: Vec<temper_sqldb.Binding> = []
+    for (issuer, audience) in pairs {
+        let b = e.stores.binding(issuer, audience) catch { why => return .Err(e.answer_for("the registry", why)) }
+        if b is .Some(its) { found.push(its.clone()) }
+    }
+    .Ok(found)
+}
+
+// ---- Tenants
+
+/// What is asked of a node by whoever runs it, or by someone who makes an automaton.
+@derive(Eq, Show)
+pub enum PlatformWork {
+    AddTenant { key: Option<str> },
+    Bind { binding: temper_sqldb.Binding },
+    /// Make an automaton with no version yet.
+    Make { tenant: str, readable_name: str, key: str },
+    /// Stop an automaton's own work, or let it go on.
+    Hold { app: str, held: bool },
+}
+
+/// Whether a tenant or an automaton can have this for its id.
+priv fn is_hex_id(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    text == "0" || !text.is_empty() && text.len() <= 32 && bytes[0] != '0' && bytes.all { b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+}
+
+/// A new id. It starts with a letter, so that it can name a module and a table too.
+priv fn new_id() -> str needs { std.sys.Random } fails { Turned } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail Turned { answer: Answer.retry("this node can't make an id now") } }
+    lettered(bytes)
+}
+
+priv fn lettered(bytes: Vec<u8>) -> str {
+    let id = std.enc.hex_str(bytes.slice(0, 16))
+    let first: [str; 6] = ["a", "b", "c", "d", "e", "f"]
+    "${first[bytes[0].to_u64() % 6]}${id[1..32]}"
+}
+
+@derive(std.Json)
+priv struct BindBody {
+    issuer: str,
+    audience: str,
+    keys: Vec<temper_sqldb.IssuerKey>,
+    signs_people_in: bool = true,
+    manages_apps: bool = false,
+    agent_kinds: Vec<str> = [],
+    app: Option<str> = .None,
+}
+
+/// Read what binds an issuer and an audience to a tenant.
+priv fn binding_in(body: Vec<u8>, tenant: str) -> Result<temper_sqldb.Binding, Answer> {
+    let b: BindBody = std.json.decode_bytes(body) catch { std.json.Bad { .. } => return .Err(malformed("a JSON object with an issuer, an audience and its keys, each with a kid, a crv, an x and a y")) }
+    let named = is_id(b.issuer) && is_id(b.audience) && b.agent_kinds.all { k => is_id(k) }
+    if !named || b.keys.is_empty() { return .Err(malformed("a JSON object that names an issuer, an audience and at least one key")) }
+    for k in b.keys { if k.crv != "P-256" || key_point(k.x, k.y).is_none() { return .Err(coded(400, "malformed_body", "the key `${k.kid}` is no point of P-256", "keys")) } }
+    .Ok(temper_sqldb.Binding { issuer: b.issuer, audience: b.audience, tenant: tenant.clone(), app: b.app ?? "", keys: b.keys, signs_people_in: b.signs_people_in, manages_apps: b.manages_apps, agent_kinds: b.agent_kinds })
+}
+
+priv fn malformed(what: str) -> Answer { coded(400, "malformed_body", "the body should be $what") }
+
+@derive(std.Json)
+priv struct MakeBody { readable_name: str }
+
+/// Do what whoever runs this node asks, or make an automaton for `caller`.
+pub fn Engine.look_after(mut e: Engine, work: PlatformWork, caller: Caller) -> Answer needs { Outside } {
+    e.look_after_once(work, caller) catch { Turned { answer } => answer, why => e.answer_new("the registry", why) }
+}
+
+priv fn Engine.look_after_once(mut e: Engine, work: PlatformWork, caller: Caller) -> Answer needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    match work {
+        .AddTenant { key } => {
+            // The same key names the same tenant, however often it is sent.
+            let id = if key is .Some(k) { lettered(std.slice.to_vec(std.crypto.sha256(std.bytes.of_str("tenant/$k")))) } else { new_id()? }
+            e.stores.add_tenant(id, e.now().to_i64())?
+            Answer { status: 200, body: object([("tenant", std.json.encode(id))]) }
+        },
+        .Bind { binding } => {
+            if !e.stores.has_tenant(binding.tenant)? { return coded(404, "no_such_tenant", "there is no tenant `${binding.tenant}`", binding.tenant) }
+            if !binding.app.is_empty() && !belongs(e.stores.standing(binding.app)?, binding.tenant) { return no_automaton(binding.app) }
+            match e.stores.bind(binding)? {
+                .At { position } => at_position(position),
+                .Recorded => coded(409, "already_recorded", "this issuer and this audience are bound to the tenant already"),
+                .Claimed => coded(409, "pair_claimed", "this issuer and this audience are bound to another tenant"),
+            }
+        },
+        .Make { tenant, readable_name, key } => {
+            let row = temper_sqldb.Automaton { name: new_id()?, version: 0, bundle_hash: "", quint_source: "", admitted_at: e.now().to_i64(), tenant: tenant.clone(), readable_name: readable_name.clone(), maker: caller.principal().acting_for() ?? "" }
+            match e.stores.create_app(row, key)? {
+                .Made { name } => Answer { status: 200, body: object([("app", std.json.encode(name))]) },
+                .NameTaken => coded(409, "name_taken", "the name `$readable_name` is taken", readable_name),
+            }
+        },
+        .Hold { app, held } => {
+            for _ in 0..TURNS {
+                let .Some(row) = e.stores.find(app)? else { return no_automaton(app) }
+                if row.deleted { return retired(app) }
+                row.held = held
+                if !e.stores.put(row, .Some(row.version))? { continue }
+                if e.place_of(app) is .Some(i) {
+                    e.loaded[i].held = held
+                    e.loaded[i].look_ms = 0
+                }
+                return at_position(e.standing_of(app)?.position)
+            }
+            Answer.retry("the automaton $app is being changed")
+        },
+    }
+}
+
+priv fn at_position(position: u64) -> Answer { Answer { status: 200, body: object([("position", "$position")]) } }
+
+/// Where the automaton's own log stands.
+fn Engine.standing_of(mut e: Engine, app: str) -> temper_sqldb.Standing needs { Outside } fails { temper_sqldb.StoreError } {
+    e.stores.standing_at(app)? ?? temper_sqldb.Standing { position: 0, chain_head: "" }
+}
+
+// ---- What an automaton is at
+
+/// What there is to tell of an automaton. `version` names what it says, but for the time of its next work.
+@derive(Eq, Show)
+pub struct AppStatus { pub answer: Answer, pub version: str = "" }
+
+/// Whether an automaton serves, which version and since which of its own changes.
+pub fn Engine.app_status(mut e: Engine, app: str) -> AppStatus needs { Outside } {
+    e.app_status_once(app) catch { Turned { answer } => AppStatus { answer }, why => AppStatus { answer: e.answer_for(app, why) } }
+}
+
+priv fn Engine.app_status_once(mut e: Engine, app: str) -> AppStatus needs { Outside } fails { temper_sqldb.StoreError, Turned } {
+    let .Some(row) = e.stores.standing(app)? else { return AppStatus { answer: no_automaton(app) } }
+    if row.deleted { return AppStatus { answer: retired(app) } }
+    let at = e.standing_of(app)?
+    let bundle: str = "null"
+    let next: str = "null"
+    let ready = row.version > 0
+    if ready {
+        let i = e.load(app)?
+        bundle = std.json.encode(e.loaded[i].digest)
+        let agenda = e.stores.agenda(e.loaded[i].admitted.clone(), 1)?
+        if !agenda.timers.is_empty() { next = "${agenda.timers[0].due_ms}" }
+    }
+    let node = object([("node", std.json.encode(e.name)), ("kernel_commit", std.json.encode(if e.edges.commit.is_empty() { NO_COMMIT } else { e.edges.commit }))])
+    let said: Vec<(str, str)> = [
+        ("app", std.json.encode(app)), ("tenant", std.json.encode(row.tenant)), ("readable_name", std.json.encode(row.readable_name)),
+        ("state", std.json.encode(if ready { "ready" } else { "not_ready" })), ("held", "${row.held}"),
+        ("bundle", bundle), ("adopted_through", "${at.position}"),
+        ("missed_actors", "0"), ("failed_actors", "0"), ("nodes", array([node])),
+    ]
+    let version = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(object(said))))
+    let members: Vec<(str, str)> = [("version", std.json.encode(version))]
+    members.append_cloned(said)
+    members.push(("next_due_ms", next))
+    AppStatus { answer: Answer { status: 200, body: object(members) }, version }
+}

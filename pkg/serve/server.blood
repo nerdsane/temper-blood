@@ -11,6 +11,9 @@ priv const ANSWER_MS: u64 = 10_000
 /// How long a read waits for its record to reach the position it names. A client that wants more asks again.
 priv const HOLD_MS: u64 = 5_000
 
+/// The longest that a request waits for an automaton's standing to change.
+priv const STANDING_MS: u64 = 60_000
+
 /// How often a waiting read looks for the moves of other nodes. Those of its own node wake it at once.
 priv const PEEK_MS: u64 = 25
 
@@ -95,8 +98,17 @@ setInterval(refresh, 5000);
 @derive(Eq, Show)
 pub enum Call {
     Index,
+    /// Whether the node is up, and whether its database answers.
+    Alive,
+    Ready,
     Health,
     Status,
+    /// What whoever runs this node asks, or who makes an automaton.
+    Platform { work: PlatformWork, caller: Caller },
+    /// What an automaton is at, once that is no longer what `after` names.
+    Standing { app: str, after: Option<str> = .None },
+    /// Deploy a bundle as the next version of `app`.
+    Bundle { app: str, ask: BundleAsk, caller: Caller },
     /// Deploy this source as a new automaton of `tenant`, with the modules that come as source.
     Admit { source: str, modules: Vec<temper_admit.ModuleSource> = [], tenant: str = "" },
     /// Deploy it as the version of `app` after `base`.
@@ -134,6 +146,8 @@ pub enum Call {
     Tell { place: Place, command: Command, unikon: bool = false },
     /// Send the record's file, or the part of it that `range` asks for.
     GetFile { place: Place, caller: Caller, range: Option<str> = .None },
+    /// Give an address that the record's file can be sent to.
+    Address { place: Place, caller: Caller, origin: Option<str>, inputs: str },
     /// Read a record for UniKon once it has reached move `min_position`.
     Await { place: Place, caller: Caller, min_position: u64 },
 }
@@ -147,24 +161,28 @@ priv struct EvolveBody { base_version: u64, source: str, modules: Option<Map<str
 /// What this request asks for, by what its headers say of its caller.
 pub fn route(r: Request) -> Result<Call, Answer> { route_as(r, "", caller_of(r)) }
 
-/// What this request asks for, or the answer that turns it away. `query` is what its path ended in.
-pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> {
+/// What this request asks for, or the answer that turns it away. `query` is what its path ended in, and `reach` what the
+/// caller's token reaches, if a tenant's issuer gave it.
+pub fn route_as(r: Request, query: str, caller: Caller, reach: Option<Reach> = .None) -> Result<Call, Answer> {
     if r.path == "/" { return if r.method == "GET" { .Ok(.Index) } else { .Err(wrong_method("GET")) } }
     let parts: Vec<str> = []
     for part in r.path.split("/") {
         let .Some(text) = percent_decode(part) else { return .Err(Answer.refuse(400, "the path has a broken % in it")) }
         parts.push(text)
     }
+    if parts.len() == 2 && parts[1] is "healthz" | "readyz" { return if r.method is "GET" | "HEAD" { .Ok(if parts[1] == "healthz" { .Alive } else { .Ready }) } else { .Err(wrong_method("GET")) } }
+    if platform_in(r, query, parts, caller) is .Some(found) { return found }
     // `parts[0]` is what comes before the first slash, which is nothing. Whether the automaton is that
     // tenant's is for the engine to say.
     let tenant: str = ""
     if parts.len() >= 4 && parts[1] == "tenants" && is_automatons(parts[3]) {
         tenant = parts[2].clone()
         parts = parts.slice(2, parts.len())
+        if reach is .Some(its) && its.tenant != tenant { return .Err(coded(403, "names_another_tenant", "this token is for another tenant's automatons")) }
     }
     if parts.len() == 2 && parts[1] == "health" { return if r.method == "GET" { .Ok(.Health) } else { .Err(wrong_method("GET")) } }
     if parts.len() == 2 && parts[1] == "status" { return if r.method == "GET" { .Ok(.Status) } else { .Err(wrong_method("GET")) } }
-    if parts.len() >= 4 && parts[1] == "hooks" { return knock_in(r, parts) }
+    if parts.len() >= 4 && parts[1] == "hooks" { return knock_in(r, parts[2], parts.slice(3, parts.len())) }
     if parts.len() == 3 && parts[1] == "api" && parts[2] == "authorize" {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
         let asked = match asked_in(r.body) { .Ok(a) => a.clone(), .Err(a) => return .Err(a.clone()) }
@@ -174,6 +192,7 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
     if parts.len() < 2 || !is_automatons(parts[1]) { return .Err(no_path()) }
     if parts.len() == 2 {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
+        if reach is .Some(its) { return make_in(r, its, caller) }
         return match source_in(r.body) { .Ok(b) => .Ok(.Admit { source: b.source.clone(), modules: modules_in(b.modules), tenant }), .Err(a) => .Err(a.clone()) }
     }
     // An automaton and a record type are named by identifiers. Anything else can't be in the database, and
@@ -207,8 +226,10 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
         return match ChangesAsk.parse(query) { .Ok(ask) => .Ok(.Changes { app, ask, caller: caller.clone() }), .Err(a) => .Err(a.clone()) }
     }
     if parts.len() == 4 && parts[3] is "versions" | "rewind" | "replicate" { return versions_in(r, app, parts[3], caller) }
-    if parts[3] == "grants" && (parts.len() == 4 || (parts.len() == 5 && parts[4] == "take")) { return grants_in(r, app, parts.len() == 5, caller) }
+    if parts[3] == "grants" && (parts.len() == 4 || (parts.len() == 5 && parts[4] == "take")) { return grants_in(r, app, parts.len() == 5, caller, reach.is_some()) }
     if parts[3] == "vault" && parts.len() <= 5 { return vault_in(r, app, parts, caller) }
+    if parts.len() == 4 && parts[3] == "bundles" { return bundle_in(r, query, app, caller) }
+    if !tenant.is_empty() && parts.len() >= 5 && parts[3] == "hooks" { return knock_in(r, app, parts.slice(4, parts.len())) }
     if parts.len() == 4 && parts[3] == "evolve" {
         if r.method != "POST" { return .Err(wrong_method("POST")) }
         let body: EvolveBody = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } =>
@@ -235,13 +256,55 @@ pub fn route_as(r: Request, query: str, caller: Caller) -> Result<Call, Answer> 
 /// Whether this part of a path stands for the automatons. `apps` is what clients from before that name say.
 priv fn is_automatons(part: str) -> bool { part is "automatons" | "apps" }
 
-/// The tenant and the automaton that a path names together: `/tenants/<tenant>/automatons/<automaton>`, and
-/// all there is under it.
-priv fn tenant_and_app(path: str) -> Option<(str, str)> {
-    let parts = path.split("/")
-    if parts.len() < 5 || percent_decode(parts[1]) != .Some("tenants") || !is_automatons(percent_decode(parts[3])?) { return .None }
-    .Some((percent_decode(parts[2])?, percent_decode(parts[4])?))
+/// What only whoever runs the node may ask: `/tenants`, `/tenants/<tenant>/issuers`, `/status/<automaton>`, and `hold` and
+/// `serve` under a tenant's automaton. `.None` for any other path.
+priv fn platform_in(r: Request, query: str, parts: Vec<str>, caller: Caller) -> Option<Result<Call, Answer>> {
+    let asks_status = parts.len() == 3 && parts[1] == "status"
+    let of_tenants = parts.len() > 1 && parts[1] == "tenants"
+    let holds = of_tenants && parts.len() == 6 && is_automatons(parts[3]) && parts[5] is "hold" | "serve"
+    if !(asks_status || holds || of_tenants && (parts.len() == 2 || parts.len() == 4 && parts[3] == "issuers")) { return .None }
+    if !caller.is_platform { return .Some(.Err(only_platform())) }
+    let right = if asks_status { "GET" } else { "POST" }
+    if r.method != right { return .Some(.Err(wrong_method(right))) }
+    if asks_status { return .Some(if is_name(parts[2]) { .Ok(.Standing { app: parts[2].clone(), after: query_part(query, "after") }) } else { .Err(no_automaton(parts[2])) }) }
+    if parts.len() == 2 { return .Some(.Ok(.Platform { work: .AddTenant { key: r.header("Idempotency-Key") }, caller: caller.clone() })) }
+    if holds { return .Some(if is_name(parts[4]) { .Ok(.Platform { work: .Hold { app: parts[4].clone(), held: parts[5] == "hold" }, caller: caller.clone() }) } else { .Err(no_automaton(parts[4])) }) }
+    if !is_id(parts[2]) { return .Some(.Err(coded(404, "no_such_tenant", "there is no such tenant", parts[2]))) }
+    .Some(match binding_in(r.body, parts[2]) { .Ok(binding) => .Ok(.Platform { work: .Bind { binding: binding.clone() }, caller: caller.clone() }), .Err(a) => .Err(a.clone()) })
 }
+
+/// `POST /automatons` from someone that a tenant's issuer signed in: an automaton with a name and no version yet.
+priv fn make_in(r: Request, reach: Reach, caller: Caller) -> Result<Call, Answer> {
+    if !reach.manages_apps { return .Err(coded(403, "not_allowed", "this token makes no automatons")) }
+    let key = match key_in(r) { .Ok(key) => key.clone(), .Err(a) => return .Err(a.clone()) }
+    let bad = malformed("a JSON object with a readable_name")
+    let body: MakeBody = std.json.decode_bytes(r.body) catch { std.json.Bad { .. } => return .Err(bad) }
+    if !is_id(body.readable_name) { return .Err(bad) }
+    .Ok(.Platform { work: .Make { tenant: reach.tenant.clone(), readable_name: body.readable_name, key }, caller: caller.clone() })
+}
+
+/// The digest that whoever sends a bundle says it has.
+priv const CLAIMED: str = "x-temper-claimed-bundle"
+
+/// `/automatons/<automaton>/bundles`.
+priv fn bundle_in(r: Request, query: str, app: str, caller: Caller) -> Result<Call, Answer> {
+    if r.method != "POST" { return .Err(wrong_method("POST")) }
+    // A bundle that is sent twice is the same version, so its key is asked for and not kept.
+    if key_in(r) is .Err(a) { return .Err(a.clone()) }
+    .Ok(.Bundle { app: app.clone(), ask: BundleAsk { bytes: r.body.clone(), claimed: r.header(CLAIMED), check_only: query_part(query, "check_only") == .Some("true") }, caller: caller.clone() })
+}
+
+/// The key that makes a request that is sent twice one request.
+priv fn key_in(r: Request) -> Result<str, Answer> {
+    let .Some(key) = r.header("Idempotency-Key") else { return .Err(coded(400, "no_idempotency_key", "this needs an `Idempotency-Key` header", "Idempotency-Key")) }
+    if is_reserved(key) { return .Err(reserved_key()) }
+    .Ok(key)
+}
+
+/// Whether a key is one that this node gives to the requests of hooks. A client that used one up would keep a delivery out.
+priv fn is_reserved(key: str) -> bool { key.starts_with(HOOK_PREFIX) }
+
+priv fn reserved_key() -> Answer { coded(400, "reserved_idempotency_key", "a key that starts with `$HOOK_PREFIX` is a hook's own", "Idempotency-Key") }
 
 /// `/automatons/<automaton>/webhooks`, and one of them under it by its id.
 priv fn webhooks_in(r: Request, app: str, parts: Vec<str>, caller: Caller) -> Result<Call, Answer> {
@@ -278,11 +341,12 @@ priv fn versions_in(r: Request, app: str, what: str, caller: Caller) -> Result<C
     .Ok(.Replicate { app: app.clone(), new_name: body.new_name, caller: caller.clone() })
 }
 
-/// `/automatons/<automaton>/grants`, and with `take` the same path with `/take` at its end.
-priv fn grants_in(r: Request, app: str, take: bool, caller: Caller) -> Result<Call, Answer> {
+/// `/automatons/<automaton>/grants`, and with `take` the same path with `/take` at its end. `of_tenant` is whether a
+/// tenant's issuer signed the caller in.
+priv fn grants_in(r: Request, app: str, take: bool, caller: Caller, of_tenant: bool) -> Result<Call, Answer> {
     if !take && r.method == "GET" { return .Ok(.Grants { app: app.clone(), caller: caller.clone(), work: .List }) }
     if r.method != "POST" { return .Err(wrong_method(if take { "POST" } else { "GET or POST" })) }
-    let ask = match grant_in(r.body, caller) { .Ok(ask) => ask.clone(), .Err(a) => return .Err(a.clone()) }
+    let ask = match grant_in(r.body, caller, of_tenant) { .Ok(ask) => ask.clone(), .Err(a) => return .Err(a.clone()) }
     .Ok(.Grants { app: app.clone(), caller: caller.clone(), work: if take { .Take { ask } } else { .Give { ask } } })
 }
 
@@ -290,7 +354,7 @@ priv fn grants_in(r: Request, app: str, take: bool, caller: Caller) -> Result<Ca
 priv fn vault_in(r: Request, app: str, parts: Vec<str>, caller: Caller) -> Result<Call, Answer> {
     if parts.len() == 4 { return if r.method == "GET" { .Ok(.Vault { app: app.clone(), caller: caller.clone(), work: .List }) } else { .Err(wrong_method("GET")) } }
     // No such number is a version, so one that can't be read is as good as none.
-    let version: Option<u64> = if r.header(VAULT_VERSION) is .Some(said) { (try std.num.parse_u64(said)).ok().filter({ n => n < WHOLE_MAX }) } else { .None }
+    let version: Option<u64> = if r.header(VAULT_VERSION) is .Some(said) { (try std.num.parse_u64(said)).ok().filter({ n => n <= WHOLE_MAX }) } else { .None }
     let handle: str = parts[4].clone()
     match r.method {
         "POST" => .Ok(.Vault { app: app.clone(), caller: caller.clone(), work: .Write { handle, version, secret: Secret { bytes: r.body.clone() } } }),
@@ -299,22 +363,32 @@ priv fn vault_in(r: Request, app: str, parts: Vec<str>, caller: Caller) -> Resul
     }
 }
 
-/// `/hooks/<automaton>/<route>`. A route may be named by its path, which can have slashes in it.
-priv fn knock_in(r: Request, parts: Vec<str>) -> Result<Call, Answer> {
+/// `/hooks/<automaton>/<route>`, or `hooks/<route>` under a tenant's automaton. A route may be named by its path, which can
+/// have slashes in it.
+priv fn knock_in(r: Request, app: str, route: Vec<str>) -> Result<Call, Answer> {
     if r.method != "POST" { return .Err(wrong_method("POST")) }
-    if !is_name(parts[2]) { return .Err(Answer.refuse(404, "there is no automaton `${parts[2]}`")) }
-    let route = std.text.join(parts.slice(3, parts.len()), "/")
-    .Ok(.Knock { knock: Knock { app: parts[2].clone(), route, path: r.path.clone(), headers: r.headers.clone(), body: r.body.clone() } })
+    if !is_name(app) { return .Err(no_automaton(app)) }
+    .Ok(.Knock { knock: Knock { app: app.clone(), route: std.text.join(route, "/"), path: r.path.clone(), headers: r.headers.clone(), body: r.body.clone() } })
 }
 
 /// The paths UniKon calls: `<Record>`, `<Record>('<id>')`, `<Record>('<id>')/App.<move>` and those that end in
-/// `$$history` and `$$value`, under the automaton or under its `tdata`. `.None` for any other. Without `tdata` only a name with a capital is a
+/// `$$history` and `$$value`, under the automaton or under its `tdata`. Under `tdata` a move that makes a record needs no
+/// id. `.None` for any other. Without `tdata` only a name with a capital is a
 /// list's, because the small ones under an automaton are this server's own.
 priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<str>) -> Option<Result<Call, Answer>> {
     let under = parts[3] == "tdata"
     let rest = parts.slice(if under { 4 } else { 3 }, parts.len())
     if rest.is_empty() || rest.len() > 2 { return .None }
+    let before: str = "App."
     let .Some((record, id)) = keyed(rest[0]) else {
+        if under && rest.len() == 2 && is_name(rest[0]) && rest[1].starts_with(before) {
+            if r.method != "POST" { return .Some(.Err(wrong_method("POST"))) }
+            return .Some(match key_in(r) {
+                // The same request again is about the same record.
+                .Ok(key) => told_in(r, Place { app: app.clone(), record: rest[0].clone(), id: made_id(app, rest[0], caller, key) }, rest[1][before.len()..rest[1].len()].clone(), .Some(key.clone()), caller),
+                .Err(a) => .Err(a.clone()),
+            })
+        }
         let capital = !rest[0].is_empty() && rest[0].byte(0) >= 'A' && rest[0].byte(0) <= 'Z'
         if rest.len() != 1 || !is_name(rest[0]) || !(under || capital) { return .None }
         if r.method != "GET" { return .Some(.Err(wrong_method("GET"))) }
@@ -334,26 +408,37 @@ priv fn unikon_in(r: Request, query: str, caller: Caller, app: str, parts: Vec<s
     }
     if rest[1] == "$$history" {
         if r.method != "GET" { return .Some(.Err(wrong_method("GET"))) }
-        return .Some(match moves_asked(query) { .Ok(top) => .Ok(.Tell { place, command: .History { caller: caller.clone(), top } }), .Err(a) => .Err(a.clone()) })
+        return .Some(match moves_asked(query) { .Ok((top, before)) => .Ok(.Tell { place, command: .History { caller: caller.clone(), top, before } }), .Err(a) => .Err(a.clone()) })
     }
     if rest[1] == "$$value" {
         // Which version `If-Range` means is not for this server to tell, so the whole file is sent.
         let range: Option<str> = if r.header("If-Range").is_some() { .None } else { r.header("Range") }
-        if r.method == "GET" { return .Some(.Ok(.GetFile { place, caller: caller.clone(), range })) }
-        if r.method != "PUT" { return .Some(.Err(wrong_method("GET or PUT"))) }
+        if r.method is "GET" | "HEAD" { return .Some(.Ok(.GetFile { place, caller: caller.clone(), range })) }
+        if r.method == "POST" { return .Some(match address_in(r.body) { .Ok((origin, inputs)) => .Ok(.Address { place, caller: caller.clone(), origin: origin.clone(), inputs: inputs.clone() }), .Err(a) => .Err(a.clone()) }) }
+        if r.method != "PUT" { return .Some(.Err(wrong_method("GET, PUT or POST"))) }
+        let key = r.header("Idempotency-Key")
+        if (under || key is .Some(said) && is_reserved(said)) && key_in(r) is .Err(a) { return .Some(.Err(a.clone())) }
         return .Some(put_in(r, place, caller))
     }
-    let before: str = "App."
     if !rest[1].starts_with(before) { return .None }
     if r.method != "POST" { return .Some(.Err(wrong_method("POST"))) }
-    .Some(match move_in(r.body) {
-        .Ok((in_body, inputs)) => {
-            let key = r.header("Idempotency-Key")
-            let req_id: Option<str> = if key.is_some() { key } else { in_body.clone() }
-            .Ok(.Tell { place, command: .Move { caller: caller.clone(), move_name: rest[1][before.len()..rest[1].len()].clone(), req_id, inputs: inputs.clone() }, unikon: true })
-        },
+    let key = r.header("Idempotency-Key")
+    if (under || key is .Some(said) && is_reserved(said)) && key_in(r) is .Err(a) { return .Some(.Err(a.clone())) }
+    .Some(told_in(r, place, rest[1][before.len()..rest[1].len()].clone(), key, caller))
+}
+
+/// A move with the inputs in the body, under `key` or else the `req_id` among them.
+priv fn told_in(r: Request, place: Place, move_name: str, key: Option<str>, caller: Caller) -> Result<Call, Answer> {
+    match move_in(r.body) {
+        .Ok((in_body, inputs)) => .Ok(.Tell { place: place.clone(), command: .Move { caller: caller.clone(), move_name: move_name.clone(), req_id: if key.is_some() { key.clone() } else { in_body.clone() }, inputs: inputs.clone() }, unikon: true }),
         .Err(a) => .Err(a.clone()),
-    })
+    }
+}
+
+/// The id of the record that this caller makes with this key.
+priv fn made_id(app: str, record: str, caller: Caller, key: str) -> str {
+    let all = array([std.json.encode(part) for part in [app.clone(), record.clone(), temper_policy.caller_id(caller.principal()), key.clone()]])
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(all))[0..16])
 }
 
 /// The header that says what a file's bytes come to (RFC 9530).
@@ -388,26 +473,37 @@ priv const MIN_POSITION: str = "x-temper-min-position"
 /// The most moves one answer holds, as UniKon asks for them. Each is a whole row.
 priv const MOVES_MAX: u64 = 128
 
-/// How many moves the query of a `$history` asks for.
-priv fn moves_asked(query: str) -> Result<u64, Answer> {
+/// How many moves the query of a `$history` asks for, and before which position.
+priv fn moves_asked(query: str) -> Result<(u64, Option<u64>), Answer> {
     let top = MOVES_MAX
+    let before: Option<u64> = .None
     for part in query.split("&") {
         if part.is_empty() { continue }
         let at = std.text.find(part, "=") catch { std.NotFound => part.len() }
-        if percent_decode(part[0..at]) != .Some("$$top") { return .Err(bad_option(part[0..at], "`$$history` takes only `$$top`")) }
-        let n = (try std.num.parse_u64(part[std.num.min(at + 1, part.len())..part.len()])).ok() ?? 0
+        let name = percent_decode(part[0..at]) ?? ""
+        let said = percent_decode(part[std.num.min(at + 1, part.len())..part.len()]) ?? ""
+        if name == "$$skiptoken" {
+            // The whole of `next` is as good as what is in it.
+            let token = said.split("=")[said.split("=").len() - 1].clone()
+            before = (try std.num.parse_u64(token)).ok()
+            if before.is_none() { return .Err(bad_option("$$skiptoken", "`$$skiptoken` should be the `next` of an answer")) }
+            continue
+        }
+        if name != "$$top" { return .Err(bad_option(name, "`$$history` takes only `$$top` and `$$skiptoken`")) }
+        let n = (try std.num.parse_u64(said)).ok() ?? 0
         if n == 0 { return .Err(bad_option("$$top", "`$$top` should be a number from 1")) }
         top = std.num.min(n, MOVES_MAX)
     }
-    .Ok(top)
+    .Ok((top, before))
 }
 
-/// The two parts of `<Record>('<id>')`. An id may have a quote in it, because it ends at the last one.
+/// The two parts of `<Record>('<id>')`. An id may have a quote in it, doubled or not, because it ends at the last one.
 priv fn keyed(part: str) -> Option<(str, str)> {
     if !part.ends_with("')") { return .None }
     let at = (try std.text.find(part, "('")).ok()?
     if at + 4 > part.len() { return .None }
-    .Some((part[0..at].clone(), part[at + 2..part.len() - 2].clone()))
+    let id: str = part[at + 2..part.len() - 2].clone()
+    .Some((part[0..at].clone(), id.replace("''", "'")))
 }
 
 priv fn no_path() -> Answer { Answer.refuse(404, "no such path") }
@@ -439,6 +535,7 @@ priv fn move_in(body: Vec<u8>) -> Result<(Option<str>, str), Answer> {
         if name != "req_id" { inputs.push((name, member.value.encode())); continue }
         let .Some(req) = member.value.as_str() else { return .Err(Answer.refuse(400, "`req_id` should be a string")) }
         if req.is_empty() { return .Err(Answer.refuse(400, "`req_id` is empty")) }
+        if is_reserved(req) { return .Err(reserved_key()) }
         req_id = .Some(req)
     }
     .Ok((req_id, object(inputs)))
@@ -456,17 +553,18 @@ priv enum Wait {
     Position { place: Place, caller: Caller, min_position: u64, until_ms: u64, keep_alive: bool },
     /// A record of the type that `ask` names to change, or the time to be up. Up to `seen` nothing is for the caller.
     Changes { app: str, ask: ChangesAsk, seen: u64, caller: Caller, until_ms: u64, keep_alive: bool },
+    /// An automaton to be at something else than what `after` names, or the time to be up.
+    Standing { app: str, after: str, until_ms: u64, keep_alive: bool },
     /// A worker to judge what it would deploy.
     Deploy { id: u64, until_ms: u64, keep_alive: bool },
 }
 
-/// Whether a read that waits for `min_position` got this answer too early. A record that is not there yet is
-/// at position 0.
+/// Whether a read that waits for `min_position`, which counts from 0, got this answer too early.
 priv fn is_early(engine: Engine, place: Place, answer: Answer, min_position: u64) -> bool {
-    if answer.status == 404 { return min_position > 0 && engine.has_type(place) }
+    if answer.status == 404 { return engine.has_type(place) }
     if answer.status != 200 { return false }
     let doc = std.json.Doc.parse(answer.body) catch { std.json.Bad { .. } => return false }
-    number_in(doc.root(), "event_seq") < min_position.to_i64()
+    wire_position(number_in(doc.root(), "event_seq").to_u64()) < min_position
 }
 
 /// A connection that hears of an automaton's moves.
@@ -499,6 +597,10 @@ priv linear struct Conn {
     sent: u64,
     waiting: Option<Wait>,
     watcher: Option<Watcher>,
+    /// The automaton its request is about, whether it wants no body back, and the page that may read the answer.
+    about: str,
+    extent: Extent,
+    page: Option<str>,
     /// When it last did something.
     active_ms: u64,
     /// Close it once everything is sent.
@@ -622,6 +724,9 @@ priv fn Server.accept(mut s: Server) needs { std.sys.Clock, std.sys.Net, std.sys
             sent: 0,
             waiting: .None,
             watcher: .None,
+            about: "",
+            extent: .Full,
+            page: .None,
             active_ms: elapsed_ms(),
             last: false,
             watches_room: false,
@@ -655,27 +760,42 @@ priv fn Server.answer_requests(mut s: Server, i: u64) needs { Outside } {
     while s.conns[i].waiting.is_none() && s.conns[i].watcher.is_none() && !s.conns[i].last && !s.conns[i].broken {
         match parse_request(s.conns[i].received.view_of()) {
             .Partial => return,
-            .Bad { answer } => s.conns[i].answer(answer, false),
+            .Bad { answer } => s.reply(i, answer, false),
             .Whole { request, used } => {
                 let query = query_of(s.conns[i].received.view_of())
                 s.conns[i].received.consume(used)
-                match s.gate.check(request, wall_ms()) {
-                    .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
-                    .Ok(admitted) => match route_as(request, query, admitted.caller) {
-                        .Err(answer) => s.conns[i].answer(answer, request.keep_alive),
-                        .Ok(call) => {
-                            if tenant_and_app(request.path) is .Some((tenant, app)) && s.engine.not_of(tenant, app) is .Some(answer) {
-                                s.conns[i].answer(answer, request.keep_alive)
-                            } else {
-                                s.start_on(i, call, request.keep_alive, admitted.until_ms)
-                            }
-                        },
-                    },
-                }
+                s.take_in(i, request, query)
             },
         }
     }
 }
+
+/// Let a request in and start on it, or turn it away.
+priv fn Server.take_in(mut s: Server, i: u64, r: Request, query: str) needs { Outside } {
+    let now = wall_ms()
+    s.conns[i].about = ""
+    s.conns[i].extent = if r.method == "HEAD" { .HeadOnly } else { .Full }
+    s.conns[i].page = s.engine.page_let_in(r, query, now)
+    if r.method == "OPTIONS" { return s.reply(i, preflight(s.conns[i].page), r.keep_alive) }
+    let entry = s.engine.let_in(s.gate, r, query, now) catch { NoEntry { answer, app } => {
+        s.conns[i].about = app
+        return s.reply(i, answer, r.keep_alive)
+    } }
+    s.conns[i].about = entry.app.clone()
+    s.start_on(i, entry.call, r.keep_alive, entry.until_ms)
+}
+
+/// Answer the request of connection `i`. What is said about an automaton says from which bundle it runs, a refusal too.
+priv fn Server.reply(mut s: Server, i: u64, answer: Answer, keep_alive: bool) {
+    let its = answer.clone()
+    if its.bundle.is_empty() { its.bundle = s.engine.bundle_of(s.conns[i].about) }
+    its.headers.append_cloned(s.conns[i].shared())
+    write_response(mut s.conns[i].sending, its, keep_alive, s.conns[i].extent)
+    if !keep_alive { s.conns[i].last = true }
+}
+
+/// What tells a browser that the page may read the answer.
+priv fn Conn.shared(c: Conn) -> Vec<(str, str)> { if c.page is .Some(origin) { [("Access-Control-Allow-Origin", origin.clone()), ("Vary", "Origin")] } else { [] } }
 
 /// Milliseconds since 1970.
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
@@ -684,6 +804,22 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wal
 priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, until_ms: Option<u64>) needs { Outside } {
     let answer = match call {
         .Index => Answer { status: 200, body: INDEX_HTML.clone(), html: true },
+        .Alive => Answer { status: 200, body: "{\"ok\":true}" },
+        .Ready => s.engine.ready(),
+        .Platform { work, caller } => s.engine.look_after(work, caller),
+        .Standing { app, after } => {
+            let its = s.engine.app_status(app)
+            if its.answer.status == 200 && after == .Some(its.version.clone()) {
+                s.conns[i].waiting = .Some(.Standing { app: app.clone(), after: its.version, until_ms: elapsed_ms() + held_for(STANDING_MS, until_ms), keep_alive })
+                return
+            }
+            its.answer
+        },
+        .Bundle { app, ask, caller } => match move s.engine.propose_bundle(app, ask, caller) {
+            .Ok(proposal) => return s.have_judged(i, proposal, keep_alive),
+            .Err(answer) => answer,
+        },
+        .Address { place, caller, origin, inputs } => s.engine.upload_address(place, caller, origin, inputs),
         .Health => Answer { status: 200, body: std.json.encode(s.engine.health()) },
         .Status => s.engine.status(),
         .Admit { source, modules, tenant } => return s.have_judged(i, s.engine.propose(source, modules, tenant), keep_alive),
@@ -717,7 +853,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         .Retire { app, caller } => s.retire(app, caller),
         .GetSurface { app } => match s.engine.surface(app) {
             .Ok(page) => {
-                write_surface(mut s.conns[i].sending, page.body, page.content_type, page.version, keep_alive)
+                write_surface(mut s.conns[i].sending, page.body, page.content_type, page.version, s.engine.bundle_of(app), keep_alive)
                 if !keep_alive { s.conns[i].last = true }
                 return
             },
@@ -746,11 +882,19 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
         },
         .Tell { place, command, unikon } => {
             let answer = s.engine.ask(place, command)
-            if unikon { for_unikon(answer) } else { answer }
+            if unikon { for_unikon(answer, s.engine.bundle_of(place.app)) } else { answer }
         },
         .GetFile { place, caller, range } => match s.engine.file(place, caller) {
             .Ok(file) => {
-                write_file(mut s.conns[i].sending, file.body, digest_header(file.digest), range, keep_alive)
+                let part = part_asked(range ?? "", file.body.len())
+                if part is .Nothing {
+                    let why = Refusal { status: 416, code: "range_not_satisfiable", reason: "the file has ${file.body.len()} bytes", names: "Range" }.answer()
+                    why.headers = [("Content-Range", "bytes */${file.body.len()}"), ("Accept-Ranges", "bytes"), ("Repr-Digest", digest_header(file.digest))]
+                    return s.reply(i, why, keep_alive)
+                }
+                let headers: Vec<(str, str)> = [("Repr-Digest", digest_header(file.digest)), ("ETag", "\"${wire_position(file.event_seq)}\""), ("x-temper-bundle", s.engine.bundle_of(place.app))]
+                let extent: Extent = s.conns[i].extent
+                write_file(mut s.conns[i].sending, file.body, headers, part, extent, keep_alive)
                 if !keep_alive { s.conns[i].last = true }
                 return
             },
@@ -762,10 +906,10 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
                 s.conns[i].waiting = .Some(.Position { place: place.clone(), caller: caller.clone(), min_position, until_ms: elapsed_ms() + held_for(HOLD_MS, until_ms), keep_alive })
                 return
             }
-            for_unikon(answer)
+            for_unikon(answer, s.engine.bundle_of(place.app))
         },
     }
-    s.conns[i].answer(answer, keep_alive)
+    s.reply(i, answer, keep_alive)
 }
 
 /// How long a request may be held for `most_ms` that came with a token that ends at `until_ms` by the wall clock. What
@@ -792,11 +936,6 @@ priv fn Server.retire(mut s: Server, app: str, caller: Caller) -> Answer needs {
     answer
 }
 
-priv fn Conn.answer(mut c: Conn, answer: Answer, keep_alive: bool) {
-    write_response(mut c.sending, answer, keep_alive)
-    if !keep_alive { c.last = true }
-}
-
 /// Read again for each connection that waits for a record to move, or whose time is up. What it reads
 /// then is what it may see now.
 priv fn Server.read_again(mut s: Server, moved: Vec<str>) needs { Outside } {
@@ -807,15 +946,19 @@ priv fn Server.read_again(mut s: Server, moved: Vec<str>) needs { Outside } {
         if wait is .Position { place, caller, min_position, until_ms, keep_alive } && (peeks || start >= until_ms || moved.contains(place.app)) {
             let answer = s.engine.ask(place, .Read { caller: caller.clone(), brief: true })
             if start >= until_ms || !is_early(s.engine, place, answer, min_position) {
-                s.conns[i].answer(for_unikon(answer), keep_alive)
+                s.reply(i, for_unikon(answer, s.engine.bundle_of(place.app)), keep_alive)
                 continue
             }
         }
         if wait is .Changes { app, ask, seen, caller, until_ms, keep_alive } && (peeks || start >= until_ms || moved.contains(app)) {
             let got = s.engine.changes(app, ask, seen, caller)
-            if start >= until_ms || !got.waits { s.conns[i].answer(got.answer, keep_alive); continue }
+            if start >= until_ms || !got.waits { s.reply(i, got.answer, keep_alive); continue }
             s.conns[i].waiting = .Some(.Changes { app: app.clone(), ask: ask.clone(), seen: got.seen, caller: caller.clone(), until_ms, keep_alive })
             continue
+        }
+        if wait is .Standing { app, after, until_ms, keep_alive } && (peeks || start >= until_ms || moved.contains(app)) {
+            let its = s.engine.app_status(app)
+            if start >= until_ms || its.version != after { s.reply(i, its.answer, keep_alive); continue }
         }
         s.conns[i].waiting = .Some(wait)
     }
@@ -892,13 +1035,13 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Clock, std.sys.Net } {
         if s.conns[i].waiting is .Some(.Verdict { since_ms, keep_alive, .. }) && now >= since_ms + ANSWER_MS {
             s.conns[i].waiting = .None
             // The next turn sends it, and only then may the connection be called quiet.
-            s.conns[i].answer(Answer.retry("the request's signature was not checked in time"), keep_alive)
+            s.reply(i, Answer.retry("the request's signature was not checked in time"), keep_alive)
             i += 1
             continue
         }
         if s.conns[i].waiting is .Some(.Deploy { until_ms, keep_alive, .. }) && now >= until_ms {
             s.conns[i].waiting = .None
-            s.conns[i].answer(Answer.retry("it was not judged in time, and nothing was deployed"), keep_alive)
+            s.reply(i, Answer.retry("it was not judged in time, and nothing was deployed"), keep_alive)
             i += 1
             continue
         }
@@ -947,7 +1090,8 @@ priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
             // A client that has gone away is not heard.
             let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(.Verdict { id: its, .. }) && its == id }) else { return }
             let .Some(.Verdict { keep_alive, .. }) = s.conns[i].waiting.take() else { return }
-            s.conns[i].answer(s.engine.heard(check, verdict), keep_alive)
+            let answer = s.engine.heard(check, verdict)
+            s.reply(i, answer, keep_alive)
         },
         .Told { telling, why } => s.engine.told(telling, why),
         .Heard { words } => s.engine.overhear(words),
@@ -967,7 +1111,8 @@ priv fn Server.finish(mut s: Server, done: Finished) needs { Outside } {
         .Judged { id, judged } => {
             let .Some(i) = s.conns.find_index({ c => c.waiting is .Some(.Deploy { id: its, .. }) && its == id }) else { return }
             let .Some(.Deploy { keep_alive, .. }) = s.conns[i].waiting.take() else { return }
-            s.conns[i].answer(s.engine.deploy(judged), keep_alive)
+            let answer = s.engine.deploy(judged)
+            s.reply(i, answer, keep_alive)
         },
     }
 }

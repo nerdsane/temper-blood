@@ -1,0 +1,43 @@
+/// Which requests get in: who sent one, whether their token reaches the automaton it names, and what it asks for then.
+namespace temper_serve
+
+/// A request that goes on. `app` is the automaton it is about, if it is about one, and `until_ms` when the token it came
+/// with ends.
+pub struct Entry { pub call: Call, pub app: str, pub until_ms: Option<u64> }
+
+/// The answer to a request that does not.
+@derive(Eq, Show)
+pub struct NoEntry { pub answer: Answer, pub app: str = "" }
+
+/// Let a request in, or say why not. Nothing is done for it yet.
+pub fn Engine.let_in(mut e: Engine, gate: Gate, r: Request, query: str, now_ms: u64) -> Entry needs { Outside } fails { NoEntry } {
+    let pass: Option<UploadPass> = .None
+    let who = Admitted { caller: Caller {} }
+    if bearer_of(r) is .Some(token) && token.starts_with(PASS) {
+        match e.open_pass(token, now_ms) {
+            .Ok(its) => {
+                who = Admitted { caller: its.caller.clone(), until_ms: .Some(its.until_ms) }
+                pass = .Some(its.clone())
+            },
+            .Err(answer) => fail NoEntry { answer: answer.clone() },
+        }
+    } else {
+        let known = match e.bindings(gate.pairs_in(r)) { .Ok(all) => all.clone(), .Err(answer) => fail NoEntry { answer: answer.clone() } }
+        who = match gate.check(r, now_ms, known) { .Ok(its) => its.clone(), .Err(answer) => fail NoEntry { answer: answer.clone() } }
+    }
+    let named = named_in(r.path)
+    let app: str = named.app.clone() ?? ""
+    if named.app.is_some() && e.out_of_reach(who, named, app) is .Some(answer) { fail NoEntry { answer } }
+    let call = match route_as(r, query, who.caller, who.reach) { .Ok(its) => its.clone(), .Err(answer) => fail NoEntry { answer: answer.clone(), app } }
+    if call is .Authorize { asked, .. } {
+        // This path names no automaton. The body does.
+        app = asked.app.clone()
+        if e.out_of_reach(who, Named {}, app) is .Some(answer) { fail NoEntry { answer } }
+    }
+    // They tell of every tenant's automatons.
+    if gate.platform.is_some() && !who.caller.is_platform && call is .Health | .Status { fail NoEntry { answer: only_platform() } }
+    if pass is .Some(its) { call = match only_upload(its, call) { .Ok(only) => only.clone(), .Err(answer) => fail NoEntry { answer: answer.clone(), app } } }
+    Entry { call, app, until_ms: who.until_ms }
+}
+
+priv fn only_platform() -> Answer { coded(403, "not_allowed", "only whoever runs this node may ask for this") }

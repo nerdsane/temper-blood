@@ -1,0 +1,309 @@
+/// A node that is run for tenants: whose tokens it takes and how far they reach, how an automaton is made, gets its
+/// versions as bundles, is stopped and goes, and how a page sends a file straight to a record. What a node keeps runs on
+/// two nodes over SQLite, and over Postgres if `TEMPER_PG_URL` names one.
+namespace temper_serve
+
+priv const OPERATOR_AT: str = "https://platform.example"
+priv const RUNNERS_KEY: [u8; 32] = [7; 32]
+priv const TENANTS_KEY: [u8; 32] = [9; 32]
+
+priv fn run_gate() -> Gate { Gate { platform: .Some(PlatformKey { issuer: OPERATOR_AT, kid: "p1", point: point_of(RUNNERS_KEY) }) } }
+
+/// A token of `iss` for `aud`, which ends `lasts` seconds from now.
+priv fn word_of(iss: str, aud: str, claims: str, key: [u8; 32], kid: str, lasts: i64 = 60) -> str needs { std.sys.Clock } {
+    let head = "{\"alg\":\"ES256\",\"kid\":\"$kid\"}"
+    let until = wall_ms().to_i64() / 1_000 + lasts
+    "Authorization: Bearer ${es_token("{\"iss\":\"$iss\",\"aud\":\"$aud\",\"exp\":$until,$claims}", key, head)}"
+}
+
+priv fn runners_word() -> str needs { std.sys.Clock } { word_of(OPERATOR_AT, "platform", "\"sub\":\"operator\"", RUNNERS_KEY, "p1") }
+
+/// The word of a tenant's issuer for `sub`. `name` is the issuer's, and each run of a test has its own.
+priv fn tenants_word(name: str, sub: str, more: str = "") -> str needs { std.sys.Clock } { word_of("https://$name.example", "apps", "\"sub\":\"$sub\"$more", TENANTS_KEY, "k1") }
+
+/// What binds the issuer `name`, with the tenants' key.
+priv fn bind_body(name: str, more: str = "") -> str {
+    let point = std.enc.hex_str(point_of(TENANTS_KEY))
+    "{\"issuer\":\"https://$name.example\",\"audience\":\"apps\",\"keys\":[{\"kid\":\"k1\",\"crv\":\"P-256\",\"x\":\"${point[2..66]}\",\"y\":\"${point[66..130]}\"}]$more}"
+}
+
+/// Ask a node that is run for tenants, and fail the test at another status than `status` or without `code`.
+priv fn ask_run(mut e: Engine, status: u64, code: str, line: str, headers: str, body: str = "") -> Answer needs { Outside, std.test.Asserts } {
+    let got = web(mut e, run_gate(), sent(line, headers, body))
+    std.test.assert_eq("${got.status} ${got.body} to $line $body", got.status, status)
+    if !code.is_empty() { std.test.assert_eq("${got.body} to $line", member(got.body, "code"), code) }
+    got
+}
+
+/// `album` for a tenant, whose people are all its staff and owners.
+priv fn tenants_album() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    fixture("album")?.replace("InGroup(\"staff\")", "CallerPerson").replace("HasRole(\"owner\")", "CallerPerson")
+}
+
+priv fn with_key(word: str, key: str) -> str { "$word\r\nIdempotency-Key: $key" }
+
+test "tenants, whose tokens they take and what is made for them hold on every node of either database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-tenants")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = tenants_album()?
+        for at in stores_there()? {
+            let a = node("a", at, dir.join("sql")?)?
+            defer Engine.close(move a)
+            let b = node("b", at, dir.join("sql")?)?
+            defer Engine.close(move b)
+            let made = tenants_hold(mut a, mut b, source)
+            forget(at, [made])?
+        }
+    }
+}
+
+/// Gives the name of the automaton it made.
+priv fn tenants_hold(mut a: Engine, mut b: Engine, source: str) -> str needs { Outside, std.test.Asserts } {
+    let run = std.enc.hex_str(std.sys.Random.bytes(4) ?? [0, 0, 0, 0])
+    let (ours, theirs) = ("ours$run", "theirs$run")
+
+    // ---- Tenants and issuers, which whoever runs the node makes and nobody else.
+    let _ = ask_run(mut a, 401, "no_credential", "POST /tenants", "", "{}")
+    let us = member(ask_run(mut a, 200, "", "POST /tenants", with_key(runners_word(), "us$run"), "{}").body, "tenant")
+    let them = member(ask_run(mut a, 200, "", "POST /tenants", runners_word(), "{}").body, "tenant")
+    assert is_hex_id(us) && is_hex_id(them) && us != them
+    assert member(ask_run(mut b, 200, "", "POST /tenants", with_key(runners_word(), "us$run"), "{}").body, "tenant") == us
+    let rights = ",\"manages_apps\":true,\"agent_kinds\":[\"writer\"]"
+    let _ = ask_run(mut a, 401, "unknown_issuer", "GET /apps/none/tdata/Memo('m')", tenants_word(ours, "ada"))
+    assert ask_run(mut a, 200, "", "POST /tenants/$us/issuers", runners_word(), bind_body(ours, rights)).body == "{\"position\":0}"
+    let _ = ask_run(mut b, 409, "already_recorded", "POST /tenants/$us/issuers", runners_word(), bind_body(ours, rights))
+    let _ = ask_run(mut b, 409, "pair_claimed", "POST /tenants/$them/issuers", runners_word(), bind_body(ours, rights))
+    let _ = ask_run(mut b, 200, "", "POST /tenants/$them/issuers", runners_word(), bind_body(theirs, rights))
+    let _ = ask_run(mut b, 404, "no_such_tenant", "POST /tenants/f00d/issuers", runners_word(), bind_body("new$run"))
+    for odd in ["", "{}", "[]", bind_body("new$run").replace("P-256", "P-384"), bind_body("new$run").replace("\"kid\":\"k1\"", "\"kid\":1")] {
+        let _ = ask_run(mut a, 400, "malformed_body", "POST /tenants/$us/issuers", runners_word(), odd)
+    }
+    let ada = tenants_word(ours, "ada")
+    for line in ["POST /tenants", "POST /tenants/$us/issuers"] { let _ = ask_run(mut a, 403, "not_allowed", line, ada, bind_body("new$run")) }
+    for line in ["GET /health", "GET /status"] { let _ = ask_run(mut a, 403, "not_allowed", line, ada) }
+    let _ = ask_run(mut a, 200, "", "GET /status", runners_word())
+
+    // ---- A token counts by what its issuer is bound to.
+    for (word, code) in [
+        (word_of("https://$ours.example", "other", "\"sub\":\"ada\"", TENANTS_KEY, "k1"), "unknown_issuer")
+        (word_of("https://$ours.example", "apps", "\"sub\":\"ada\"", RUNNERS_KEY, "k1"), "bad_signature")
+        (word_of("https://$ours.example", "apps", "\"sub\":\"ada\"", TENANTS_KEY, "k2"), "bad_signature")
+        (word_of("https://$ours.example", "apps", "\"sub\":\"ada\"", TENANTS_KEY, "k1", -1), "expired")
+        (word_of(OPERATOR_AT, "platform", "\"sub\":\"operator\"", TENANTS_KEY, "p1"), "bad_signature")
+        (word_of(OPERATOR_AT, "platform", "\"sub\":\"operator\"", RUNNERS_KEY, "p2"), "bad_signature")
+        ("Authorization: Bearer x.y", "malformed")
+        ("X-Caller-Person: ada\r\nX-Caller-Role: owner", "no_credential")
+    ] { let _ = ask_run(mut b, 401, code, "POST /apps", word, "{\"readable_name\":\"n\"}") }
+
+    // ---- An automaton is made once for a key, and a name is one automaton's in a tenant.
+    let _ = ask_run(mut a, 400, "no_idempotency_key", "POST /apps", ada, "{\"readable_name\":\"Album\"}")
+    let app = member(ask_run(mut a, 200, "", "POST /apps", with_key(ada, "make"), "{\"readable_name\":\"Album\"}").body, "app")
+    assert is_hex_id(app) && member(ask_run(mut b, 200, "", "POST /apps", with_key(ada, "make"), "{\"readable_name\":\"Album\"}").body, "app") == app
+    let _ = ask_run(mut b, 409, "name_taken", "POST /apps", with_key(ada, "again"), "{\"readable_name\":\"Album\"}")
+    let _ = ask_run(mut b, 404, "no_bundle", "GET /apps/$app/openapi.json", ada)
+    assert has(ask_run(mut b, 200, "", "GET /status/$app", runners_word()).body, ["\"state\":\"not_ready\"", "\"tenant\":\"$us\"", "\"readable_name\":\"Album\"", "\"bundle\":null"])
+
+    // ---- Its versions come as bundles.
+    let digest = bundle_digest(bytes(source))
+    let bundles = "POST /apps/$app/bundles"
+    let _ = ask_run(mut a, 403, "not_allowed", bundles, with_key(tenants_word(ours, "bob"), "v1"), source)
+    let _ = ask_run(mut a, 422, "claimed_hash_differs", bundles, "${with_key(ada, "v1")}\r\nx-temper-claimed-bundle: ${bundle_digest([1])}", source)
+    let asked = ask_run(mut a, 200, "", "$bundles?check_only=true", with_key(ada, "v0"), source)
+    assert has(asked.body, ["\"bundle\":\"$digest\"", "\"admitted\":true", "\"steps_not_run\":["])
+    let _ = ask_run(mut b, 404, "no_bundle", "GET /apps/$app/openapi.json", ada)
+    let bad = ask_run(mut a, 422, "refused_by_admission", bundles, with_key(ada, "v1"), source.replace("title: str", "title: nonsense"))
+    assert !member(bad.body, "why").is_empty()
+    let first = ask_run(mut a, 200, "", bundles, "${with_key(ada, "v1")}\r\nx-temper-claimed-bundle: $digest", source)
+    assert has(first.body, ["\"bundle\":\"$digest\"", "\"nodes_confirmed\":true", "\"skipped\":[]"]) && first.bundle == digest
+    let api = ask_run(mut b, 200, "", "GET /apps/$app/openapi.json", ada).body
+    assert under(api, ["info", "version"]) == "\"$digest\""
+    // The next one says which it comes after, and a version that is refused leaves the one that is served.
+    let next = source.replace("title: i.title,", "title: i.title, ")
+    let _ = ask_run(mut b, 422, "new_version_not_checked_yet", bundles, with_key(ada, "v2"), next)
+    let _ = ask_run(mut b, 422, "new_version_not_checked_yet", bundles, with_key(ada, "v2"), "64 parent\n${bundle_digest([1])}\n${next.len()} spec.qnt\n$next\n")
+    let whole = "64 parent\n$digest\n${next.len()} spec.qnt\n$next\n5 notes.md\nhello\n"
+    let second = ask_run(mut b, 200, "", bundles, with_key(tenants_word(ours, "bob"), "v2"), whole)
+    assert has(second.body, ["\"bundle\":\"${bundle_digest(bytes(whole))}\"", "\"skipped_count\":1,\"skipped\":[\"notes.md\"]"])
+    assert under(ask_run(mut a, 200, "", "GET /apps/$app/openapi.json", ada).body, ["info", "version"]) == "\"${bundle_digest(bytes(whole))}\""
+
+    // ---- A token reaches one tenant's automatons, or one of them.
+    let memo = "POST /apps/$app/tdata/Memo('m')/App.keep"
+    let _ = ask_run(mut a, 200, "", memo, with_key(ada, "m"), "{\"text\":\"x\"}")
+    let read = ask_run(mut b, 200, "", "GET /apps/$app/tdata/Memo('m')", ada)
+    assert has(read.body, ["\"position\":0,", "\"first_event_via\":\"request\"", "\"first_event_by\":\"${person_hash("https://$ours.example", "ada")}\""])
+    let _ = ask_run(mut b, 403, "names_another_tenant", "GET /apps/$app/tdata/Memo('m')", tenants_word(theirs, "ada"))
+    let _ = ask_run(mut b, 403, "names_another_tenant", "POST /api/authorize", tenants_word(theirs, "ada"), "{\"app\":\"$app\",\"moves\":[]}")
+    let _ = ask_run(mut b, 404, "", "GET /tenants/$them/apps/$app/tdata/Memo('m')", ada)
+    let _ = ask_run(mut b, 200, "", "GET /tenants/$us/apps/$app/tdata/Memo('m')", ada)
+    let other = member(ask_run(mut a, 200, "", "POST /apps", with_key(ada, "other"), "{\"readable_name\":\"Other\"}").body, "app")
+    let _ = ask_run(mut a, 200, "", "POST /tenants/$us/issuers", runners_word(), bind_body("one$run", ",\"app\":\"$app\""))
+    let _ = ask_run(mut b, 200, "", "GET /apps/$app/tdata/Memo('m')", tenants_word("one$run", "ada"))
+    let _ = ask_run(mut b, 403, "bound_to_another_app", "GET /apps/$other/tdata/Memo('m')", tenants_word("one$run", "ada"))
+    // The same name from two issuers is two people.
+    assert member(ask_run(mut a, 200, "", "POST /api/authorize", ada, "{\"app\":\"$app\",\"moves\":[]}").body, "caller") == person_hash("https://$ours.example", "ada")
+    assert member(ask_run(mut a, 200, "", "POST /api/authorize", tenants_word("one$run", "ada"), "{\"app\":\"$app\",\"moves\":[]}").body, "caller") == person_hash("https://one$run.example", "ada")
+
+    // ---- It is stopped, served again, and gone.
+    let _ = ask_run(mut a, 403, "not_allowed", "POST /tenants/$us/apps/$app/hold", ada, "{}")
+    assert has(ask_run(mut a, 200, "", "POST /tenants/$us/apps/$app/hold", runners_word(), "{}").body, ["\"position\":"])
+    assert has(ask_run(mut b, 200, "", "GET /status/$app", runners_word()).body, ["\"state\":\"ready\"", "\"held\":true"])
+    let _ = ask_run(mut b, 200, "", "GET /apps/$app/tdata/Memo('m')", ada)
+    let _ = ask_run(mut b, 200, "", "POST /tenants/$us/apps/$app/serve", runners_word(), "{}")
+    assert has(ask_run(mut a, 200, "", "GET /status/$app", runners_word()).body, ["\"held\":false"])
+    assert has(ask_run(mut a, 200, "", "DELETE /tenants/$us/apps/$app", ada).body, ["\"position\":", "\"chain_head\":\""])
+    for line in ["GET /apps/$app/openapi.json", "GET /apps/$app/tdata/Memo('m')", "DELETE /tenants/$us/apps/$app"] { let _ = ask_run(mut b, 410, "gone", line, ada) }
+    app
+}
+
+test "a token says what an agent is only where its tenant knows of the kind" {
+    let b = temper_sqldb.Binding { issuer: "i", audience: "a", tenant: "t", keys: [], agent_kinds: ["writer"] }
+    for (claims, agent, kind) in [
+        ("{\"sub\":\"ada\"}", "", "")
+        ("{\"sub\":\"ada\",\"agent_kind\":\"writer\"}", "", "")
+        ("{\"sub\":\"ada\",\"client_id\":\"desk\"}", "desk", "")
+        ("{\"sub\":\"ada\",\"client_id\":\"desk\",\"agent_kind\":\"writer\"}", "desk", "writer")
+        ("{\"sub\":\"ada\",\"client_id\":\"desk\",\"agent_kind\":\"owner\"}", "desk", "")
+    ] {
+        let doc = std.json.Doc.parse(claims)?
+        let who = bound_caller(doc.root(), b)?
+        assert who.person == .Some("ada") && (who.agent ?? "") == agent && (who.agent_kind ?? "") == kind
+        // It has no role of its own, whatever it says.
+        assert who.roles.is_empty() && who.groups.is_empty()
+    }
+    let doc = std.json.Doc.parse("{\"sub\":\"ada\"}")?
+    assert (try bound_caller(doc.root(), temper_sqldb.Binding { signs_people_in: false, ..b })).is_err()
+}
+
+test "a platform's key is four lines, and an id is hex" {
+    let point = std.enc.hex_str(point_of(RUNNERS_KEY))
+    let (x, y) = (point[2..66].clone(), point[66..130].clone())
+    assert read_platform_key("$OPERATOR_AT\np1\n$x\n$y\n") == .Some(PlatformKey { issuer: OPERATOR_AT, kid: "p1", point: point_of(RUNNERS_KEY) })
+    for bad in ["", "$OPERATOR_AT\np1\n$x\n", "$OPERATOR_AT\np1\n$x\n$y\nmore\n", "$OPERATOR_AT\np1\n$y\n$x\n", "$OPERATOR_AT\np1\n${x[1..64]}\n$y\n"] { assert read_platform_key(bad).is_none() }
+    for good in ["0", "a", "f00d", "abcdefabcdefabcdefabcdefabcdef12"] { assert is_hex_id(good) }
+    for bad in ["", "00", "0a", "A", "xyz", "abcdefabcdefabcdefabcdefabcdef123"] { assert !is_hex_id(bad) }
+    for first in 0u64..256 { assert is_hex_id(lettered([first.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])) }
+}
+
+test "a bundle is one file or many in frames, and its hash is of every byte" {
+    // The number is what `sha256` gives for the encoding's version, the length and these bytes.
+    assert bundle_digest(bytes("abc")) == std.enc.hex_str(std.crypto.sha256(bytes("\0\0\0\0\0\0\0\u{15}\0\0\0\0\0\0\0\u{3}abc")))
+    let one = Bundle.read(bytes("module a {}"))?
+    assert one.source == "module a {}" && one.parent.is_none() && one.digest == bundle_digest(bytes("module a {}"))
+    let many = Bundle.read(bytes("3 a.md\nx\ny\n64 parent\n${bundle_digest([1])}\n11 app.qnt\nmodule a {}\n2 wasm/m.blood\nfn\n"))?
+    assert many.source == "module a {}" && many.parent == .Some(bundle_digest([1])) && many.skipped == ["a.md"]
+    assert many.modules == [temper_admit.ModuleSource { file: "m.blood", source: "fn" }]
+    for (bad, why) in [
+        ("4 a.qnt\nabc\n", "`a.qnt` is not as long"), ("3 a.qnt\nabc", "`a.qnt` is not as long"), ("3 a.qnt\nabc\nrest", "no `<byte length> <path>` line at byte 12"),
+        ("1 a.md\nx\n1 a.md\ny\n", "`a.md` is in the bundle twice"), ("1 a.qnt\nx\n1 b.qnt\ny\n", "`b.qnt` is a second spec"), ("1 a.md\nx\n", "no spec"), ("  ", "no spec"),
+        ("99999999999 a.qnt\nabc\n", ""),
+    ] {
+        let read = try Bundle.read(bytes(bad))
+        if why.is_empty() { assert read is .Ok(b) && b.source == bad } else { assert read is .Err(e) && e.why.contains(why) }
+    }
+}
+
+// ---- Files that a page sends
+
+/// Whether a page of `origin` that asks first may send a file to `at`.
+priv fn may_send(e: Engine, origin: str, at: str) -> bool needs { std.sys.Clock } {
+    let asked = bytes(sent("OPTIONS $at", "Origin: $origin\r\nAccess-Control-Request-Method: PUT", ""))
+    parse_request(asked) is .Whole { request, .. } && e.page_let_in(request, query_of(asked), wall_ms()) == .Some(origin.clone())
+}
+
+/// The headers that an address says to send its file with.
+priv fn headers_of(address: Answer) -> (str, str) {
+    let all = member(address.body, "headers")
+    (member(all, "authorization"), member(all, "idempotency-key"))
+}
+
+test "an address takes one file of one record for five minutes, from the page it was asked for" {
+    let source = provide { std.sys.Host } { fixture("album")?.replace("  pure val statements", "  pure val limits: List[LimitDecl] = [BlobSizeLimit({ record: \"Photo\", field: \"picture\", bytes: 10 })]\n  pure val statements") }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Idle } {
+        set_clock()
+        let e = Engine.open("a", .Files { dir: SQL_DIR.clone() }, sealed_edges())?
+        defer Engine.close(move e)
+        let admitted = e.admit(source)
+        std.test.assert_eq("${admitted.body}", admitted.status, 200)
+        for id in ["p", "q"] { assert web(mut e, Gate {}, sent("POST /apps/album/Photo('$id')/App.open", STAFF, "{\"title\":\"sea\"}")).status == 200 }
+
+        let page = "https://page.example"
+        let given = web(mut e, Gate {}, sent("POST ${picture_of("p")}", STAFF, "{\"origin\":\"$page\"}"))
+        assert given.status == 200 && has(given.body, ["\"action\":\"show\"", "\"most_bytes\":10", "\"authorization\":\"Bearer tup1.", "\"expires_at_ms\":${wall_ms() + PASS_MS}"])
+        let path = member(given.body, "upload_path")
+        let (bearer, key) = headers_of(given)
+        let pass = "Authorization: $bearer\r\nIdempotency-Key: $key"
+
+        // It is for this file and nothing else.
+        for (line, with) in [
+            ("PUT ${picture_of("q")}", pass.clone()), ("GET ${picture_of("p")}", pass.clone()), ("GET /apps/album/tdata/Photo('p')", pass.clone()),
+            ("PUT ${picture_of("p")}", "Authorization: $bearer\r\nIdempotency-Key: other"), ("POST /apps/album/tdata/Photo('p')/App.shut", pass.clone()),
+        ] {
+            let got = web(mut e, Gate {}, sent(line, with, "{}"))
+            std.test.assert_eq("${got.body} to $line", got.status, 403)
+        }
+        let bent = "Authorization: ${bearer[0..bearer.len() - 2]}xx\r\nIdempotency-Key: $key"
+        let forged = web(mut e, Gate {}, sent("PUT ${picture_of("p")}", bent, "x"))
+        assert forged.status == 401 && has(forged.body, ["\"code\":\"malformed\""])
+
+        // The page it was asked for may send it, by a browser that asks first.
+        assert may_send(e, page, path)
+        for (origin, at) in [("https://other.example", path.clone()), (page.clone(), picture_of("p")), (page.clone(), path.replace("Photo('p')", "Photo('q')")), (page.clone(), path[0..path.len() - 2].clone())] {
+            assert !may_send(e, origin, at)
+        }
+        assert preflight(.None).status == 403 && preflight(.Some(page.clone())).status == 204
+
+        // Its bytes go in once, and no more than the field may hold.
+        let long = web(mut e, Gate {}, sent("PUT $path", pass, "elevenbytes"))
+        assert long.status == 413 && has(long.body, ["\"code\":\"blob_past_its_limit\"", "\"limit\":10"])
+        assert has(web(mut e, Gate {}, sent("PUT $path", pass, "sunset")).body, ["\"mark\":\"recorded\"", "\"size\":6"])
+        assert has(web(mut e, Gate {}, sent("PUT $path", pass, "sunset")).body, ["\"mark\":\"replayed\""])
+        let changed = web(mut e, Gate {}, sent("PUT $path", pass, "dawn"))
+        assert changed.status == 409 && has(changed.body, ["\"code\":\"key_conflict\""])
+
+        // Nobody gets one for what holds no file, or with an input that is the file. The move is judged when the file comes.
+        let memo = web(mut e, Gate {}, sent("POST /apps/album/tdata/Memo('m')/$$value", STAFF, "{}"))
+        assert memo.status == 404 && has(memo.body, ["\"code\":\"no_upload_route\""])
+        for odd in ["[]", "{\"origin\":\"page\"}", "{\"origin\":\"https://page.example/\"}", "{\"input\":[]}", "{\"input\":{\"picture\":\"x\"}}"] {
+            let got = web(mut e, Gate {}, sent("POST ${picture_of("p")}", STAFF, odd))
+            std.test.assert_eq("${got.body} to $odd", got.status, 400)
+        }
+        let (guests, their_key) = headers_of(web(mut e, Gate {}, sent("POST ${picture_of("p")}", GUEST, "")))
+        assert web(mut e, Gate {}, sent("PUT ${picture_of("p")}", "Authorization: $guests\r\nIdempotency-Key: $their_key", "x")).status == 403
+
+        std.sys.Clock.Test.advance(std.time.millis(PASS_MS.to_i64()))
+        let late = web(mut e, Gate {}, sent("PUT $path", pass, "sunset"))
+        assert late.status == 401 && has(late.body, ["\"code\":\"expired\""]) && !may_send(e, page, path)
+    }
+}
+
+// ---- What a list may tell
+
+test "a search of every field finds nothing in one that its reader may not read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-search")?
+        defer std.r#test.TempDir.close(move dir)?
+        for at in stores_there()? {
+            let e = node("a", at, dir.join("sql")?)?
+            defer Engine.close(move e)
+            forget(at, ["inbox"])?
+            let admitted = e.admit(INBOX)
+            std.test.assert_eq("${admitted.body}", admitted.status, 200)
+            for (id, label) in [("a", "Red Kite"), ("b", "blue")] {
+                assert web(mut e, Gate {}, sent("POST /apps/inbox/Parcel('$id')/App.file", STAFF, "{\"label\":\"$label\",\"weight\":1,\"tags\":[],\"secret\":\"s-$id\"}")).status == 200
+            }
+            let person = "X-Caller-Person: ann"
+            for (who, text, found) in [(STAFF.clone(), "S-B", "b"), (person.clone(), "S-B", ""), (person.clone(), "red k", "a"), (STAFF.clone(), "E", "a b"), (person.clone(), "%", "")] {
+                let query = "$$filter=contains(*,'${text.replace("%", "%25").replace(" ", "%20")}')&$$orderby=label%20desc"
+                let got = web(mut e, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$query", who, ""))
+                std.test.assert_eq("${got.body}", got.status, 200)
+                let ids = [id.clone() for id in ["a", "b"] if got.body.contains("\"id\":\"$id\"")]
+                std.test.assert_eq("$text for $who", std.text.join(ids, " "), found)
+            }
+            // One field is searched whatever its case too, and to someone who may not read it no search says anything of it.
+            assert has(web(mut e, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$$filter=contains(label,'KITE')", person, "")).body, ["\"id\":\"a\""])
+            assert has(web(mut e, Gate {}, sent("GET /apps/inbox/tdata/Parcel?$$filter=contains(secret,'s-')", person, "")).body, ["\"count\":0", "\"rows\":[]"])
+            forget(at, ["inbox"])?
+        }
+    }
+}

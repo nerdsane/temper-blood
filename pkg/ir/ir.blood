@@ -129,6 +129,12 @@ pub enum MarkIr {
     StatusSays { status: str, says: str },
     MoveSays { move_name: str, says: str },
     FieldSays { field: str, says: str },
+    /// The node fills this field from the bytes it keeps: a caller never says what is in it.
+    ServerDerived(str),
+    /// `move_name` is the move that puts a file on the record, and takes it in its input `key`.
+    KeyStoredBytes { move_name: str, key: str },
+    /// The most bytes a file in `field` may have.
+    FileLimit { field: str, bytes: i64 },
 }
 
 /// A timer a move arms by name with `ArmTimer`.
@@ -196,9 +202,11 @@ pub fn RecordIr.file_field(r: RecordIr) -> Option<view str> {
     .Some(r.fields[found?].name)
 }
 
-/// The names of the one move that takes a file, and of the input it takes it in.
+/// The names of the one move that takes a file, and of the input it takes it in. A mark says which one where
+/// several do.
 pub fn RecordIr.file_move(r: RecordIr) -> Option<(str, str)> {
     let found: Option<(str, str)> = .None
+    for m in r.marks { if m is .KeyStoredBytes { move_name, key } { return .Some((move_name.clone(), key.clone())) } }
     for m in r.moves {
         for d in m.inputs {
             if !d.ty.is_file() { continue }
@@ -207,6 +215,13 @@ pub fn RecordIr.file_move(r: RecordIr) -> Option<(str, str)> {
         }
     }
     found
+}
+
+/// The most bytes that a file on this record may have, where its marks set a limit.
+pub fn RecordIr.file_limit(r: RecordIr) -> Option<i64> {
+    let least: Option<i64> = .None
+    for m in r.marks { if m is .FileLimit { bytes, .. } && (least is .None || least is .Some(so_far) && bytes < so_far) { least = .Some(bytes) } }
+    least
 }
 
 pub fn RecordIr.find_predicate(r: RecordIr, name: str) -> Option<view PredicateIr> {
