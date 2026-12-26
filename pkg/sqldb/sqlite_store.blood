@@ -215,10 +215,10 @@ pub fn SqliteAppStore.judge(mut s: SqliteAppStore, trials: Vec<Trial>, ctx: temp
     file_run<Vec<Judged>>(mut s.db, "BEGIN", { mut db => try run_trials<StoreError>(here, trials, ctx, { q => ask_file(mut db, q)? }) })?
 }
 
-/// What this subject of this issuer holds by its grants at `now_ms`.
-pub fn SqliteAppStore.holding(mut s: SqliteAppStore, subject: str, issuer: str, now_ms: i64) -> Holding needs { std.sys.Fs } fails { StoreError } {
+/// What this subject of this issuer, whom the automaton knows as `user`, holds by its grants at `now_ms`.
+pub fn SqliteAppStore.holding(mut s: SqliteAppStore, subject: str, issuer: str, user: str, now_ms: i64) -> Holding needs { std.sys.Fs } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Sqlite }
-    holding_of(s.app, ask_file(mut s.db, here.held_by(subject, issuer, now_ms))?)?
+    holding_of(s.app, ask_file(mut s.db, here.held_by(subject, issuer, user, now_ms))?)?
 }
 
 /// The grants that count now, if `ctx` may see them.

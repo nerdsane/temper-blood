@@ -1,0 +1,248 @@
+/// A record with others kept under it, and a move that gives a role, in a file and on a server: both have to say the same.
+namespace temper_sqldb
+
+/// One thing done to the club, or asked of it.
+@derive(Show)
+priv enum Act {
+    Make { record: str, id: str, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx },
+    Read { record: str, id: str, ctx: temper_ir.Ctx },
+    List { ctx: temper_ir.Ctx },
+    Past { record: str, id: str },
+    Judge { called: str, inputs: Vec<temper_ir.FieldVal> },
+    Holds { issuer: str, now_ms: i64 },
+    Give { asked: GrantAsk },
+    Rule { statement: str },
+    Lift,
+    Timers,
+    Fire,
+    Run { sql: str },
+}
+
+priv fn read_word(got: Result<RecordView, StoreError>) -> str { match got { .Ok(r) => "${r.status ?? "?"} ${r.json()}", .Err(why) => trouble_word(why) } }
+
+priv fn made_word(got: Result<MoveReceipt, StoreError>) -> str { match got { .Ok(r) => "ok ${r.event_seq}${std.text.join(["; $n" for n in r.notes], "")}", .Err(why) => trouble_word(why) } }
+
+priv fn listed_word(got: Result<ListPage, StoreError>) -> str { match got { .Ok(page) => ids(page), .Err(why) => trouble_word(why) } }
+
+priv fn past_word(got: Result<History, StoreError>) -> str { match got { .Ok(h) => "${h.chain_valid} ${std.text.join([m.move_name.clone() for m in h.moves], " ")}", .Err(why) => trouble_word(why) } }
+
+priv fn timers_word(got: Result<Agenda, StoreError>) -> str { match got { .Ok(a) => std.text.join(["${t.record} ${t.id} ${t.fires} ${t.due_ms}" for t in a.timers], ", "), .Err(why) => trouble_word(why) } }
+
+priv fn worked_word(got: Result<Option<Worked>, StoreError>) -> str { match got { .Ok(.Some(w)) => "${w.made} ${w.notes}", .Ok(.None) => "nothing", .Err(why) => trouble_word(why) } }
+
+/// A day after the club's first note.
+priv const NEXT_DAY: i64 = 86_400_005
+
+priv fn club_in_file(mut s: SqliteAppStore, turn: Act) -> str needs { std.sys.Fs } {
+    match turn {
+        .Make { record, id, called, inputs, ctx } => made_word(try s.apply_move(record, id, called, inputs, ctx, .None)),
+        .Read { record, id, ctx } => read_word(try s.read_record(record, id, ctx)),
+        .List { ctx } => listed_word(try s.list_records("Note", "", "id asc", 9, .None, ctx)),
+        .Past { record, id } => past_word(try s.read_history(record, id, 9, owner(9))),
+        .Judge { called, inputs } => judged_word(try s.judge([Trial { record: "Room", id: "r1", move_name: called.clone(), inputs: .Some(inputs.clone()) }], owner(9))),
+        .Holds { issuer, now_ms } => holding_word(try s.holding("ada", issuer, "ada", now_ms)),
+        .Give { asked } => done_word(try s.grant(asked, false, owner(9))),
+        .Rule { statement } => rule_word(try s.put_guardrail(.Some("r"), statement, owner(9))),
+        .Lift => gone_word(try s.drop_guardrail("r", owner(9))),
+        .Timers => timers_word(try s.agenda(9)),
+        .Fire => {
+            let .Ok(soon) = try s.agenda(1) else { return "no agenda" }
+            worked_word(try s.fire_timer(soon.timers[0], NEXT_DAY))
+        },
+        .Run { sql } => { match (try s.db.exec(sql.replace("@", ""))) { .Ok(_) => "ran", .Err(_) => "did not run" } },
+    }
+}
+
+priv fn club_on_server(mut s: PgAppStore, turn: Act) -> str needs { std.sys.Net, std.sys.Poll } {
+    match turn {
+        .Make { record, id, called, inputs, ctx } => made_word(try s.apply_move(record, id, called, inputs, ctx, .None)),
+        .Read { record, id, ctx } => read_word(try s.read_record(record, id, ctx)),
+        .List { ctx } => listed_word(try s.list_records("Note", "", "id asc", 9, .None, ctx)),
+        .Past { record, id } => past_word(try s.read_history(record, id, 9, owner(9))),
+        .Judge { called, inputs } => judged_word(try s.judge([Trial { record: "Room", id: "r1", move_name: called.clone(), inputs: .Some(inputs.clone()) }], owner(9))),
+        .Holds { issuer, now_ms } => holding_word(try s.holding("ada", issuer, "ada", now_ms)),
+        .Give { asked } => done_word(try s.grant(asked, false, owner(9))),
+        .Rule { statement } => rule_word(try s.put_guardrail(.Some("r"), statement, owner(9))),
+        .Lift => gone_word(try s.drop_guardrail("r", owner(9))),
+        .Timers => timers_word(try s.agenda(9)),
+        .Fire => {
+            let .Ok(soon) = try s.agenda(1) else { return "no agenda" }
+            worked_word(try s.fire_timer(soon.timers[0], NEXT_DAY))
+        },
+        .Run { sql } => { match (try ask_server(mut s.conn, bare(sql.replace("@", "\"app_club_story\".")))) { .Ok(_) => "ran", .Err(_) => "did not run" } },
+    }
+}
+
+priv fn make_it(record: str, id: str, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx) -> Act { .Make { record: record.clone(), id: id.clone(), called: called.clone(), inputs: inputs.clone(), ctx: ctx.clone() } }
+
+priv fn said_by(who: str, first: str, last: str) -> Vec<temper_ir.FieldVal> { [words_in("by", who), input("words", .VList([.VStr(first.clone()), .VStr(last.clone())]))] }
+
+priv fn edits(key: str, text: str) -> Vec<temper_ir.FieldVal> { [words_in("key", key), words_in("text", text)] }
+
+priv fn joins(until: Option<i64>) -> Vec<temper_ir.FieldVal> {
+    [input("user", .VUser("ada")), input("until", if until is .Some(at) { .VSome(.VTime(at)) } else { .VNone })]
+}
+
+/// What is done in the club, and what comes of each turn.
+priv fn club_acts() -> Vec<(Act, str)> {
+    let who = owner(5)
+    let reader = person("ada", 5, ["reader"])
+    let nobody = person("cleo", 5, [])
+    [
+        (make_it("Room", "r1", "start", [], who), "ok 1"),
+        (.List { ctx: who.clone() }, ""),
+        (.Judge { called: "say", inputs: said_by("ada", "one", "two") }, "1 yes"),
+        (.List { ctx: who.clone() }, ""),
+        // The room and the note under it change together.
+        (make_it("Room", "r1", "say", said_by("ada", "one", "two"), who), "ok 2"),
+        (.Read { record: "Room", id: "r1", ctx: who.clone() }, "Open {\"notes\":1,\"last\":\"two\"}"),
+        (.Read { record: "Note", id: "r1.n-1", ctx: who.clone() }, "Written {\"by\":\"ada\",\"text\":\"one\",\"edits\":0}"),
+        (make_it("Room", "r1", "say", said_by("staff", "hush", "now"), who), "ok 3"),
+        (.List { ctx: who.clone() }, "r1.n-1 r1.n-2"),
+        // A note has a policy of its own.
+        (.List { ctx: reader.clone() }, "r1.n-1"),
+        (.Read { record: "Note", id: "r1.n-1", ctx: reader.clone() }, "Written {\"text\":\"one\"}"),
+        (.Read { record: "Note", id: "r1.n-2", ctx: reader.clone() }, "PolicyDenied "),
+        (.List { ctx: nobody.clone() }, "PolicyDenied "),
+        (make_it("Room", "r1", "say", said_by("ada", "no", "no"), nobody), "PolicyDenied say"),
+        // Another room's notes are its own, though its id begins the same.
+        (make_it("Room", "r1x", "start", [], who), "ok 1"), (make_it("Room", "r1x", "say", said_by("ada", "far", "off"), who), "ok 2"),
+        (make_it("Room", "r1", "edit", edits("n-1", "uno"), who), "ok 4"),
+        (.Read { record: "Room", id: "r1", ctx: who.clone() }, "Open {\"notes\":2,\"last\":\"one\"}"),
+        (.Read { record: "Note", id: "r1.n-1", ctx: who.clone() }, "Written {\"by\":\"ada\",\"text\":\"uno\",\"edits\":1}"),
+        (make_it("Room", "r1", "edit", edits("n-9", "x"), who), "GuardRefused edit"),
+        (make_it("Room", "r1", "edit", edits("n.1", "x"), who), "InputRefused edit"),
+        (.Judge { called: "edit", inputs: edits("n-9", "x") }, "4 GuardRefused"),
+        (.Judge { called: "edit", inputs: edits("n-1", "x") }, "4 yes"),
+        (make_it("Room", "r1", "edit", edits("n-1", "eins"), who), "ok 5"),
+        (make_it("Room", "r1", "edit", edits("n-1", "un"), who), "GuardRefused edit"),
+        // Each note has its own log, which names the moves that wrote it.
+        (.Past { record: "Note", id: "r1.n-1" }, "true edit edit say"), (.Past { record: "Room", id: "r1" }, "true edit edit say say start"),
+        // A note that is there can't be made again, and then the room stays as it was too.
+        (.Run { sql: "UPDATE @\"Room\" SET \"notes\" = 1 WHERE \"id\" = 'r1'" }, "ran"),
+        (make_it("Room", "r1", "say", said_by("ada", "again", "again"), who), "PlaceRefused say"),
+        (.Judge { called: "say", inputs: said_by("ada", "again", "again") }, "5 PlaceRefused"),
+        (.Read { record: "Room", id: "r1", ctx: who.clone() }, "Open {\"notes\":1,\"last\":\"uno\"}"),
+        (.Read { record: "Note", id: "r1.n-2", ctx: who.clone() }, "Written {\"by\":\"staff\",\"text\":\"hush\",\"edits\":0}"),
+        // The timers of a note are its own, and so is its move.
+        (.Timers, "Note r1.n-1 strike 86400005, Note r1.n-2 strike 86400005, Note r1x.n-1 strike 86400005"),
+        (.Fire, "true []"), (.Read { record: "Note", id: "r1.n-1", ctx: who.clone() }, "Struck {\"by\":\"ada\",\"text\":\"eins\",\"edits\":2}"),
+        (make_it("Note", "r1.n-2", "strike", [], who), "ok 2"), (.Timers, "Note r1x.n-1 strike 86400005"),
+        // A member holds the role from the next request on, by whatever name a token has for them.
+        (.Holds { issuer: "https://id", now_ms: 9 }, "[] []"),
+        (make_it("Member", "m1", "join", joins(.None), who), "ok 1"),
+        (.Holds { issuer: "https://id", now_ms: 9 }, "[reader] []"), (.Holds { issuer: "", now_ms: 9 }, "[reader] []"),
+        // What the grant was to be followed by has happened.
+        (.Read { record: "Member", id: "m1", ctx: who.clone() }, "In {\"user\":\"ada\",\"told\":true}"), (.Past { record: "Member", id: "m1" }, "true tell join"),
+        (make_it("Member", "m2", "join", joins(.None), who), "ok 1"), (.Past { record: "Member", id: "m2" }, "true tell join"),
+        (.Give { asked: GrantAsk { subject: "ada", issuer: "https://id", kind: .Role, value: "reader" } }, "at 2"),
+        // Leaving takes the role away however it was given.
+        (make_it("Member", "m1", "leave", [], who), "ok 3"), (.Holds { issuer: "https://id", now_ms: 9 }, "[] []"),
+        (make_it("Member", "m2", "leave", [], who), "ok 3"),
+        // One with an end is over then, and one that would be over already is not given.
+        (make_it("Member", "m3", "join", joins(.Some(50)), who), "ok 1"), (.Holds { issuer: "", now_ms: 49 }, "[reader] []"), (.Holds { issuer: "", now_ms: 50 }, "[] []"),
+        (make_it("Member", "m4", "join", joins(.Some(2)), who), "ok 1; Member m4: `join` left the role `reader` of ada as it was: the grant would end before it begins"),
+        (.Read { record: "Member", id: "m4", ctx: who.clone() }, "In {\"user\":\"ada\",\"told\":false}"),
+        (make_it("Member", "m5", "join", joins(.None), nobody), "PolicyDenied join"),
+        // A rule against giving grants holds for a move too.
+        (.Rule { statement: "forbid person on app give_grant when temporal count(Member.join, within 5m) >= 1" }, "r by person:mira"),
+        (make_it("Member", "m6", "join", joins(.Some(90)), who), "ok 1; Member m6: `join` left the role `reader` of ada as it was: ExplicitForbid: this caller is kept from doing this."),
+        (.Holds { issuer: "", now_ms: 60 }, "[] []"), (.Lift, "r by person:mira"),
+        (make_it("Member", "m7", "join", joins(.Some(90)), who), "ok 1"), (.Holds { issuer: "", now_ms: 60 }, "[reader] []"),
+    ]
+}
+
+/// The club as `name`, with nothing in it that needs a module.
+priv fn club_app(name: str) -> temper_ir.AppIr needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    parsed(source("pkg/parse/testdata/club.qnt")?.replace("module club {", "module $name {"))
+}
+
+test "a move writes the records under its own with it or not at all, and gives grants, in a file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), club_app("club")?)?
+        defer s.close()
+        s.put_webhook(hook("notes", ["Note"]))?
+        for (turn, want) in club_acts() {
+            let said = club_in_file(mut s, turn)
+            if said != want { std.test.fail_msg("$said, and not $want: ${std.text.show(turn)}") }
+        }
+        // Whoever asked for word of notes gets it of those that a room wrote.
+        let told = s.claim_notices(NEXT_DAY, 1)?
+        assert look(mut s, "SELECT COUNT(*) FROM __notices")? == ["7"]
+        assert told[0].about.record == "Note" && told[0].about.id == "r1.n-1" && told[0].about.move_name == "say"
+        assert look(mut s, "SELECT seq, move_name, principal, row FROM __events WHERE record = '__app' ORDER BY seq LIMIT 1")? == ["1|give_grant|person:mira|{\"issuer\":\"app:user\",\"kind\":\"role\",\"subject\":\"ada\",\"value\":\"reader\"}"]
+    }
+}
+
+test "a person's other names don't get them another's grants" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-sqldb")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = SqliteAppStore.open(dir.path(), club_app("club")?)?
+        defer s.close()
+        let known = person_hash("https://id", "ada")
+        let user: Vec<temper_ir.FieldVal> = [input("user", .VUser(known.clone())), input("until", .VNone)]
+        let _ = s.apply_move("Member", "m1", "join", user, owner(5), .None)?
+        assert holding_word(try s.holding("ada", "https://id", known, 9)) == "[reader] []"
+        // A token that says so itself, by the issuer's name or by the user's, is no better.
+        for (subject, issuer) in [("ada", "https://other"), (known.clone(), "https://other"), (known.clone(), AS_USER)] {
+            assert holding_word(try s.holding(subject, issuer, person_hash(issuer, subject), 9)) == "[] []"
+        }
+        // One that was given to them by their token's name goes with the move that takes it.
+        assert done_word(try s.grant(GrantAsk { subject: "ada", issuer: "https://id", kind: .Role, value: "reader" }, false, owner(6))) == "at 2"
+        assert done_word(try s.grant(GrantAsk { subject: "ada", issuer: "https://other", kind: .Role, value: "reader" }, false, owner(6))) == "at 3"
+        let _ = s.apply_move("Member", "m1", "leave", [], owner(7), .None)?
+        assert holding_word(try s.holding("ada", "https://id", known, 9)) == "[] []"
+        assert holding_word(try s.holding("ada", "https://other", person_hash("https://other", "ada"), 9)) == "[reader] []"
+    }
+}
+
+test "a real Postgres keeps the records under another one as SQLite does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        clear(config, "club_story")?
+        {
+            let s = dial(config, club_app("club_story")?)?
+            defer s.close()
+            for (turn, want) in club_acts() {
+                let said = club_on_server(mut s, turn)
+                if said != want { std.test.fail_msg("$said, and not $want: ${std.text.show(turn)}") }
+            }
+        }
+        clear(config, "club_story")?
+    }
+}
+
+/// Say `turns` things in one room, and give how many of them were taken.
+priv fn say_many_there(config: pg.Config, app: temper_ir.AppIr, who: str, turns: u64) -> u64 needs { Dial } {
+    let done: u64 = 0
+    let opened = try dial(config, app)
+    if move opened is .Ok(s) {
+        defer s.close()
+        for _ in 0..turns { if (try s.apply_move("Room", "r1", "say", said_by(who, "a", "b"), owner(5), .None)) is .Ok(_) { done += 1 } }
+    }
+    done
+}
+
+test "several that write under one record at once in Postgres never write the same one" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(config) = real_postgres() else { assert std.sys.Env.var("TEMPER_PG_URL").is_none(); return }
+        clear(config, "club_race")?
+        let app = parsed(source("pkg/parse/testdata/club.qnt")?.replace("module club {", "module club_race {").replace("v.self.notes < 3", "v.self.notes < 99"))
+        let s = dial(config, app)?
+        defer s.close()
+        let _ = s.apply_move("Room", "r1", "start", [], owner(1), .None)?
+        let done = scope {
+            let a = fork { say_many_there(config, app, "a", 30) }
+            let b = fork { say_many_there(config, app, "b", 30) }
+            let c = fork { say_many_there(config, app, "c", 30) }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c)
+        }
+        assert done == 90
+        assert read_word(try s.read_record("Room", "r1", owner(9))) == "Open {\"notes\":90,\"last\":\"b\"}"
+        assert s.list_records("Note", "", "id asc", 200, .None, owner(9))?.count == 90
+        clear(config, "club_race")?
+    }
+}

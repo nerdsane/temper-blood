@@ -1,0 +1,76 @@
+/// The records that are kept under another one, whose moves read them and write them. Each has a row, a log and timers
+/// of its own, and changes in the transaction of the move that writes it.
+namespace temper_sqldb
+
+/// A record that a move writes under the one it moves, not written yet.
+priv struct Child { priv work: Work, priv made: Made, priv is_new: bool }
+
+/// What each type of record that this move reads has under the record `id`. `lock` is as for `Here.load`.
+priv fn read_children<E>(here: Here, rec: temper_ir.RecordIr, called: str, id: str, lock: bool, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> Vec<temper_step.ChildTable> fails { StoreError, E } {
+    let out: Vec<temper_step.ChildTable> = []
+    let .Some(mv) = rec.find_wire_move(called) else { return out }
+    for i in 0..mv.child_reads.len() {
+        let child = here.record(mv.child_reads[i])?
+        let w = Writer { dialect: here.dialect }
+        w.push("SELECT ${column_list(stored_columns(child), here.dialect)} FROM ${here.table(child.name)} WHERE \"id\" >= ")
+        w.bind(.Text(temper_step.child_id(id, "")))
+        // `/` comes right after `.`, so these are the ids that begin with the record's own and a dot.
+        w.push(" AND \"id\" < ")
+        w.bind(.Text("$id/"))
+        w.push(" ORDER BY \"id\" ASC")
+        if lock && here.dialect is .Postgres { w.push(" FOR UPDATE") }
+        let rows: Vec<(str, temper_ir.Row)> = []
+        for cells in ask(w.done())? {
+            let stored = read_stored(child, cells)?
+            if temper_step.is_child_id(id, stored.id) { rows.push((stored.id.clone(), stored.row.clone())) }
+        }
+        out.push(temper_step.ChildTable.of(child, rows))
+    }
+    out
+}
+
+/// `make`, with the records under this one that the move reads, and those that it writes there. A refusal of any of
+/// them is one of the move.
+priv fn attempt<E>(
+    here: Here, live: Vec<temper_ir.PolicyStmt>, past: Vec<temper_policy.HistoryFact>, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx,
+    lock: bool, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E,
+) -> Result<(Made, Vec<Child>), Refusal> fails { StoreError, E } {
+    let tables = read_children<E>(here, rec, called, id, lock, { q => ask(q)? })?
+    let made = match move (try make(here.app, live, past, rec, id, stored, called, inputs, ctx, tables)) { .Ok(m) => m, .Err(why) => return .Err(why) }
+    let children: Vec<Child> = []
+    for c in made.outcome.children {
+        let child = here.record(c.record)?
+        let before = read_first(child, ask(here.load(child, c.id, lock))?)?
+        match move (try place(here.app, child, c, before, made.move_name, ctx)) { .Ok(placed) => children.push(placed), .Err(why) => return .Err(step_or_rule(rec, made.move_name, why)) }
+    }
+    .Ok((made, children))
+}
+
+/// Why a record under another one can't be written.
+priv enum Unplaced { Step(temper_step.StepRefusal), Rule(Refusal) }
+
+priv fn step_or_rule(rec: temper_ir.RecordIr, move_name: str, why: Unplaced) -> Refusal { match why { .Step(s) => step_refusal(rec, move_name, s), .Rule(r) => r.clone() } }
+
+/// What is to be written for `c`, whose record holds `before`. Its log names the move that writes it.
+priv fn place(app: temper_ir.AppIr, child: temper_ir.RecordIr, c: temper_step.ChildChange, before: Option<Stored>, move_name: str, by: temper_ir.Ctx) -> Child fails { Unplaced } {
+    if c.makes && before.is_some() { fail .Step(.ChildExists { record: c.record.clone(), id: c.id.clone() }) }
+    if !c.makes && before.is_none() { fail .Step(.NoSuchChild { record: c.record.clone(), id: c.id.clone() }) }
+    let ctx = temper_ir.Ctx { own_id: c.id.clone(), ..by.clone() }
+    let was: Option<str> = .None
+    let seq: u64 = 1
+    let head: str = ""
+    let created = by.now_ms
+    hold(temper_step.check_invariants(app, child.name, c.row)) catch { why => fail .Rule(why) }
+    if before is .Some(old) {
+        hold(temper_step.check_step_rules(app, child.name, old.row, c.row, ctx)) catch { why => fail .Rule(why) }
+        was = .Some(old.row.status.clone())
+        seq = old.seq + 1
+        head = old.head.clone()
+        created = old.created
+    }
+    let (arm_status_timers, cancel_status_timers) = temper_step.status_timers(child, was, c.row.status)
+    let outcome = temper_step.StepOutcome { next_row: c.row.clone(), follow: [], arm_status_timers, cancel_status_timers }
+    let entry = temper_step.event_entry(app.name, seq, head, child.name, c.id, was, move_name, ctx, c.row)
+    let work = Work { record: child.name.clone(), id: c.id.clone(), moves: [], ctx, timer_taken: true }
+    Child { work, made: Made { move_name: move_name.clone(), outcome, entry, created, updated: by.now_ms }, is_new: before.is_none() }
+}

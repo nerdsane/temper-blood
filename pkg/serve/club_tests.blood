@@ -1,0 +1,60 @@
+/// `pkg/parse/testdata/club.qnt` over HTTP: rooms with notes under them, written by the room's own moves, and members
+/// whose moves give them a role and take it back. It runs on two nodes over SQLite, and over Postgres if
+/// `TEMPER_PG_URL` names one.
+namespace temper_serve
+
+priv fn club_holds(mut a: Engine, mut b: Engine, app: str) needs { Outside, std.test.Asserts } {
+    let rita = bearer("rita", ",\"roles\":[\"owner\"]")
+    let kim = bearer("kim")
+    let room = "/apps/$app/Room('r1')"
+    let note = "/apps/$app/tdata/Note"
+    let _ = ask_as(mut a, 200, "POST $room/App.start", rita, "{}")
+
+    // One move changes the room and makes the note, which the other node reads at once.
+    let _ = ask_as(mut a, 200, "POST $room/App.say", rita, "{\"by\":\"rita\",\"words\":[\"hello\",\"there\"]}")
+    assert has(ask_as(mut b, 200, "GET $room", rita), ["\"notes\":1", "\"last\":\"there\""])
+    assert has(ask_as(mut b, 200, "GET $note('r1.n-1')", rita), ["\"text\":\"hello\"", "\"edits\":0"])
+    let _ = ask_as(mut b, 200, "POST $room/App.edit", rita, "{\"key\":\"n-1\",\"text\":\"bye\"}")
+    assert has(ask_as(mut a, 200, "GET $note", rita), ["\"id\":\"r1.n-1\"", "\"text\":\"bye\"", "\"edits\":1"])
+
+    // A move that is refused leaves both as they were, and so does asking whether one is allowed.
+    let _ = ask_as(mut a, 422, "POST $room/App.edit", rita, "{\"key\":\"n-7\",\"text\":\"x\"}")
+    let ask: str = "{\"app\":\"$app\",\"moves\":[{\"set\":\"Room\",\"id\":\"r1\",\"action\":\"edit\",\"input\":{\"key\":\"n-1\",\"text\":\"x\"}},{\"set\":\"Room\",\"id\":\"r1\",\"action\":\"edit\",\"input\":{\"key\":\"n-7\",\"text\":\"x\"}}]}"
+    assert has(ask_as(mut a, 200, "POST /api/authorize", rita, ask), ["\"allowed\":true", "\"allowed\":false", "There is no such note."])
+    assert has(ask_as(mut a, 200, "GET $note('r1.n-1')", rita), ["\"text\":\"bye\"", "\"edits\":1"])
+
+    // A member's own move gives them the role that reads notes, by the notes' own rule, and another takes it back.
+    let _ = ask_as(mut a, 200, "POST $room/App.say", rita, "{\"by\":\"staff\",\"words\":[\"between\",\"us\"]}")
+    let _ = ask_as(mut a, 403, "GET $note('r1.n-1')", kim)
+    let _ = ask_as(mut a, 200, "POST /apps/$app/Member('m1')/App.join", rita, "{\"user\":\"kim\"}")
+    let seen = ask_as(mut b, 200, "GET $note", kim)
+    assert has(seen, ["\"r1.n-1\"", "\"text\":\"bye\""]) && !seen.contains("r1.n-2") && !seen.contains("edits")
+    let _ = ask_as(mut b, 403, "GET $note('r1.n-2')", kim)
+    let _ = ask_as(mut b, 403, "GET $room", kim)
+    assert has(ask_as(mut b, 200, "GET /apps/$app/grants", rita), ["\"subject\":\"kim\"", "\"value\":\"reader\""])
+    let _ = ask_as(mut a, 200, "POST /apps/$app/Member('m1')/App.leave", rita, "{}")
+    let _ = ask_as(mut b, 403, "GET $note('r1.n-1')", kim)
+
+    // What the automaton says of itself has the notes and the moves that write them.
+    assert has(ask_as(mut a, 200, "GET /apps/$app/$$sheet", rita), ["State diagram of Note", "Open --> Open: say", "In --> Out: leave"])
+    assert has(ask_as(mut a, 200, "GET /apps/$app/openapi.json", rita), ["/tdata/Room('{id}')/App.edit", "/tdata/Note('{id}')/App.strike"])
+}
+
+test "a room's moves write the notes under it, and a member's moves give a role, on every node" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("temper-club")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = std.sys.Fs.read_text("pkg/parse/testdata/club.qnt")?.replace("module club {", "module club_served {")
+        for at in stores_there()? {
+            forget(at, ["club_served"])?
+            let a = node("a", at, dir.join("sql")?)?
+            defer Engine.close(move a)
+            let b = node("b", at, dir.join("sql")?)?
+            defer Engine.close(move b)
+            let made = a.admit(source)
+            std.test.assert_eq("it is admitted: ${made.body}", made.status, 200)
+            club_holds(mut a, mut b, "club_served")
+            forget(at, ["club_served"])?
+        }
+    }
+}

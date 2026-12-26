@@ -164,9 +164,11 @@ priv fn decide_as(app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, past: V
 priv struct Made { priv move_name: str, priv outcome: temper_step.StepOutcome, priv entry: temper_ir.EventEntry, priv created: i64, priv updated: i64 }
 
 /// Ask the policy, the move's guards and the automaton's rules, and work out what the move leaves. `live` are the
-/// rules put on the automaton while it runs, and `past` is what `Here.move_needs` asks for.
+/// rules put on the automaton while it runs, `past` is what `Here.move_needs` asks for, and `children` what
+/// `read_children` found.
 priv fn make(
     app: temper_ir.AppIr, live: Vec<temper_ir.PolicyStmt>, past: Vec<temper_policy.HistoryFact>, rec: temper_ir.RecordIr, id: str, stored: Option<Stored>, called: str, inputs: Vec<temper_ir.FieldVal>, ctx: temper_ir.Ctx,
+    children: Vec<temper_step.ChildTable>,
 ) -> Made fails { Refusal } {
     let .Some(mv) = rec.find_wire_move(called) else { fail refusal(.NoSuchMove, "${rec.name} has no move `$called`", called) }
     let row: Option<temper_ir.Row> = if stored is .Some(s) { .Some(s.row.clone()) } else { .None }
@@ -175,7 +177,7 @@ priv fn make(
     allow(app, live, past, rec.name, mv.name, before, ctx)?
     let seq: u64 = if stored is .Some(s) { s.seq + 1 } else { 1 }
     let minting = temper_ir.Ctx { mint: "${rec.name}/$id/$seq", ..ctx.clone() }
-    let outcome = match move temper_step.step_move(app, rec.name, row, mv.name, inputs, minting) {
+    let outcome = match move temper_step.step_move(app, rec.name, row, mv.name, inputs, minting, children) {
         .Ok(made) => made,
         .Err(why) => fail step_refusal(rec, mv.name, why),
     }
@@ -231,6 +233,10 @@ priv fn step_refusal(rec: temper_ir.RecordIr, move_name: str, why: temper_step.S
         .Eval(.NoCallerUser) => refusal(.GuardRefused, "`$move_name` needs a person behind the call", move_name),
         .Eval(.NoSender) => refusal(.GuardRefused, "`$move_name` needs a record that sends it", move_name),
         .Eval(.NoValue) => refusal(.GuardRefused, "`$move_name` reads something that isn't there", move_name),
+        .Eval(.BadChildName(name)) => refusal(.InputRefused, "`$move_name` can't name a record `$name`: such a name has something in it, and no dot", move_name),
+        .ChildExists { record, id } => refusal(.PlaceRefused, "there is a $record `$id` already, and `$move_name` makes a new one", move_name),
+        .NoSuchChild { record, id } => refusal(.GuardRefused, "`$move_name` changes the $record `$id`, which isn't there", move_name),
+        .NotItsChild { record, id } => refusal(.GuardRefused, "`$move_name` writes the $record `$id`, which is not under this ${rec.name}", move_name),
         other => refusal(.GuardRefused, "`$move_name` can't be made: ${std.text.show(other)}", move_name),
     }
 }
@@ -444,6 +450,8 @@ fn Here.write(here: Here, rec: temper_ir.RecordIr, work: Work, made: Made, is_ne
             },
             .CallOutside { destination, inputs, paths } => Parcel { kind: "call_outside", target: destination.clone(), inputs: fields_json(inputs), paths: paths.clone() },
             .RunModule { mod_name, inputs, paths } => Parcel { kind: "run_module", target: mod_name.clone(), inputs: fields_json(inputs), paths: paths.clone() },
+            // `run_all` changes the grant itself, with what follows from that.
+            .ChangeGrant { .. } => continue,
         }
         out.push(here.post(made.entry, i, parcel, by))
     }
@@ -549,7 +557,8 @@ priv fn run_move<E>(here: Here, call: Call, ask: |SqlQuery| -> Vec<Vec<SqlParam>
     let ctx = temper_ir.Ctx { own_id: call.id.clone(), ..call.ctx.clone() }
     // The locks come first, so whoever waited for them sees what the one before it left. One that looks back takes
     // its turn before the record, or it and a move that sends this record a message could wait for each other.
-    let in_turn = here.dialect is .Postgres && !here.move_needs([], rec, call.move_name, ctx).is_empty()
+    let may_grant = if rec.find_wire_move(call.move_name) is .Some(mv) { changes_grants(mv.follow) } else { false }
+    let in_turn = here.dialect is .Postgres && (may_grant || !here.move_needs([], rec, call.move_name, ctx).is_empty())
     if in_turn { let _ = ask(here.turn())? }
     let stored = read_first(rec, ask(here.load(rec, call.id, true))?)?
     let standing = ask(here.standing(call))?
@@ -626,13 +635,14 @@ priv fn run_all<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, had_turn: bool, 
         let rec = here.record(work.record)?
         let stored = if at == 1 { held.take() } else { read_first(rec, ask(here.load(rec, work.id, true))?)? }
         let made: Option<Made> = .None
+        let children: Vec<Child> = []
         let refused: Option<Refusal> = .None
         let is_there = work.letter is .Some(l) && l.if_missing && stored.is_some()
         for (name, inputs) in work.moves {
             if is_there { break }
             let past = look_back<E>(here, here.move_needs(live, rec, name, work.ctx), mut in_turn, { q => ask(q)? })?
-            match move (try make(here.app, live, past, rec, work.id, stored, name, inputs, work.ctx)) {
-                .Ok(m) => { made = .Some(m); break },
+            match move (attempt<E>(here, live, past, rec, work.id, stored, name, inputs, work.ctx, true, { q => ask(q)? })?) {
+                .Ok(m) => { let (one, under) = move m; made = .Some(one); children = under; break },
                 .Err(why) => { refused = .Some(why) },
             }
         }
@@ -641,8 +651,27 @@ priv fn run_all<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, had_turn: bool, 
             for q in here.write(rec, work, m, stored.is_none(), mut mail) { let _ = ask(q)? }
             moved.push((rec.name.clone(), work.id.clone()))
             if hooks.is_none() { hooks = .Some(read_hooks(ask(here.hooks())?)?) }
+            for c in children {
+                let under = here.record(c.made.entry.record)?
+                for q in here.write(under, c.work, c.made, c.is_new, mut mail) { let _ = ask(q)? }
+                moved.push((under.name.clone(), c.work.id.clone()))
+            }
             for (hook, records) in hooks ?? [] {
                 if records.is_empty() || records.contains(rec.name) { let _ = ask(here.write_notice(hook, m.entry))? }
+                for c in children {
+                    if records.is_empty() || records.contains(c.made.entry.record) { let _ = ask(here.write_notice(hook, c.made.entry))? }
+                }
+            }
+            for f in m.outcome.follow {
+                let .ChangeGrant { take, holder, what, expiry_ms, paths } = f else { continue }
+                let asked = GrantAsk { subject: holder.clone(), issuer: AS_USER, kind: GrantKind.of(what.kind()) ?? .Role, value: what.value(), expiry_ms }
+                let names = match change_grant<E>(here, live, asked, take, work.ctx, mut in_turn, { q => ask(q)? })? {
+                    .Done => paths.applied.clone(),
+                    .Failed(why) => { ran.notes.push(work.grant_note(asked, why)); paths.failed.clone() },
+                    .Refused(why) => { ran.notes.push(work.grant_note(asked, why)); if paths.refused.is_empty() { paths.failed.clone() } else { paths.refused.clone() } },
+                }
+                let moves = next_moves(rec, names)
+                if !moves.is_empty() { queue.push(Work { record: rec.name.clone(), id: work.id.clone(), moves, ctx: set_off(here.app, work.ctx, .ByEffectAnswer, work.id) }) }
             }
             if at == 1 { ran.made = .Some(m.clone()) }
         } else if refused is .Some(why) {
@@ -680,6 +709,8 @@ fn Here.deliver(here: Here, letter: Letter) -> Work {
 }
 
 fn Work.refused_note(w: Work, why: Refusal) -> str { "${w.record} ${w.id}: `${w.moves[0].0}` by ${cause_text(w.ctx.cause)} was refused: ${why.reason}" }
+
+fn Work.grant_note(w: Work, a: GrantAsk, why: str) -> str { "${w.record} ${w.id}: `${w.moves[0].0}` left the ${a.kind.word()} `${a.value}` of ${a.subject} as it was: $why" }
 
 priv fn receipt_of(app: temper_ir.AppIr, rec: temper_ir.RecordIr, call: Call, m: Made) -> MoveReceipt {
     let row = m.outcome.next_row

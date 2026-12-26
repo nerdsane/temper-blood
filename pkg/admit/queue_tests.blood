@@ -241,6 +241,6 @@ test "an ill-typed automaton is refused before a move of it is made" {
             "Queue, rule `queued_counts_pending`: a rule should be bool, and is a value (int)")
         std.test.assert_eq("compared", type_errors(changed(source, "now(c) >= t.expires_at", "now(c) >= t.capacity")),
             "Queue, guard 3 of `expire`: `>=` takes two ints, two Times or two strs, and gets `now(c)` (Time) and the field `capacity` (int)")
-        assert type_errors(changed(source, "owner: caller_user(c)", "owner: acting_for(c)")).contains("a move can use `caller_user(c)`")
+        assert type_errors(changed(source, "owner: caller_user(c)", "owner: or_else(None, acting_for(c))")).contains("a move can use `caller_user(c)`")
     }
 }

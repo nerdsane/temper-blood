@@ -110,6 +110,11 @@ pub enum ExprNode {
     Format { template: str, parts: Vec<ExprId> },
     /// A number, an id, a user, a status or a time as text.
     AsText(ExprId),
+    /// The records of the type `record` that are kept under the record of the move, by their ids, as they were
+    /// before it. `ty` is what one of them is: its fields, with its status as a case of its status type.
+    ChildRows { record: str, ty: FieldType },
+    /// The id of the record that is kept under the record `parent` by the name `part`.
+    ChildId { parent: ExprId, part: ExprId },
 }
 
 /// Every expression of an automaton, flat. A node's operands are always pushed before it, so an
@@ -142,7 +147,7 @@ pub fn ExprPool.push(mut p: ExprPool, move node: ExprNode) -> ExprId {
 /// The nodes `n` is made of, in the order they are written.
 pub fn ExprNode.operands(n: ExprNode) -> Vec<ExprId> {
     match n {
-        .Lit(_) | .RowField(_) | .RowStatus | .InputField(_) | .OldField(_) | .OldStatus | .NewField(_) | .NewStatus => [],
+        .Lit(_) | .RowField(_) | .RowStatus | .InputField(_) | .OldField(_) | .OldStatus | .NewField(_) | .NewStatus | .ChildRows { .. } => [],
         .CtxActingFor | .CtxUser | .CtxNow | .CtxOwnId | .CtxSender | .CtxMintedId | .CtxCauseIs(_) | .CtxIsPerson | .CtxIsAgent | .CtxAgentKindIs(_) => [],
         // What a parameter stands for is an operand of the node that binds it.
         .Local { .. } => [],
@@ -177,5 +182,6 @@ pub fn ExprNode.operands(n: ExprNode) -> Vec<ExprId> {
         .Each { coll, body, .. } => [coll, body],
         .Fold { coll, init, body, .. } => [coll, init, body],
         .Format { parts, .. } => parts.clone(),
+        .ChildId { parent, part } => [parent, part],
     }
 }

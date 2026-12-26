@@ -6,6 +6,7 @@ priv fn lower_move(
     declared: temper_ir.MoveIr, mut b: Build,
 ) -> temper_ir.MoveIr fails { ParseError } {
     let module = file.modules[home]
+    let before = b.pool.len()
     b.inputs = declared.inputs.clone()
     let site = site_in(file, app, record, home)
     let guard = move_part(module, "${declared.name}_guard", module.pos)?
@@ -13,16 +14,19 @@ priv fn lower_move(
     lower_guard(seeing(site, move_place(site, mut b, declared, guard)), mut b, guard.body, mut guards)?
 
     let apply = move_part(module, "${declared.name}_apply", module.pos)?
-    let Outcome { next, follow } =
-        lower_outcome(seeing(site, move_place(site, mut b, declared, apply)), extra, !declared.from.has_row(), mut b, apply.body)?
-    let Next { status, updates } = move next
-    temper_ir.MoveIr { guards, next_status: status, updates, follow, ..declared.clone() }
+    let leaves: Leaves = if !declared.from.has_row() { .New } else if takes_view(file, apply) { .View } else { .Row }
+    let Outcome { next, follow } = lower_outcome(seeing(site, move_place(site, mut b, declared, apply)), extra, leaves, mut b, apply.body)?
+    let Next { status, updates, children } = move next
+    let child_reads: Vec<str> = []
+    for n in b.pool.nodes_view()[before..] { if n is .ChildRows { record: under, .. } && !child_reads.contains(under) { child_reads.push(under.clone()) } }
+    temper_ir.MoveIr { guards, next_status: status, updates, follow, children, child_reads, ..declared.clone() }
 }
 
 /// What `part`, the guard or the apply of `declared`, can name.
 priv fn move_place(site: Site, mut b: Build, declared: temper_ir.MoveIr, part: Decl) -> Place {
     let params = params_of(part)
-    let roles: Vec<Role> = if declared.from.has_row() { [.Row, .Input, .Ctx] } else { [.Input, .Ctx] }
+    let own: Role = if takes_view(site.file, part) { .View } else { .Row }
+    let roles: Vec<Role> = if declared.from.has_row() { [own, .Input, .Ctx] } else { [.Input, .Ctx] }
     let place = site.place
     for i in 0..roles.len() { place = bind(mut b, place, params[i].name, .Role(roles[i])) }
     place
@@ -101,8 +105,13 @@ priv fn both(mut b: Build, one: Option<temper_ir.ExprId>, other: Option<temper_i
 
 priv struct Outcome { priv next: Next, priv follow: Vec<temper_ir.FollowOn> }
 
+/// What a move's `next` is: a record that wasn't there, the record after the move, or the record with those kept
+/// under it.
+@derive(Copy, Eq)
+priv enum Leaves { New, Row, View }
+
 /// Reads `{ next: .., follow: .. }`, or a choice between two of them.
-priv fn lower_outcome(site: Site, extra: Extra, first: bool, mut b: Build, id: NodeId) -> Outcome fails { ParseError } {
+priv fn lower_outcome(site: Site, extra: Extra, leaves: Leaves, mut b: Build, id: NodeId) -> Outcome fails { ParseError } {
     if site.level > MAX_LEVEL { fail too_far(pos_of(site.file, id)) }
     let spot = resolve(site, mut b, id)?
     let here = Site { place: spot.place, level: site.level + 1, ..site }
@@ -110,24 +119,24 @@ priv fn lower_outcome(site: Site, extra: Extra, first: bool, mut b: Build, id: N
         .If { cond, yes, no } => {
             let whole = lower_expr(here, mut b, cond)?
             let cond_e = once(mut b, whole, here.place.depth)
-            let then_o = lower_outcome(here, extra, first, mut b, yes)?
-            let else_o = lower_outcome(here, extra, first, mut b, no)?
+            let then_o = lower_outcome(here, extra, leaves, mut b, yes)?
+            let else_o = lower_outcome(here, extra, leaves, mut b, no)?
             either_outcome(here.record, mut b, cond_e, then_o, else_o)
         },
         .Match { of, arms } => {
             let taken = match_arms(here, mut b, of, arms, pos_of(here.file, spot.node))?
             let last = taken[taken.len() - 1]
-            let all = lower_outcome(seeing(here, last.spot.place), extra, first, mut b, last.spot.node)?
+            let all = lower_outcome(seeing(here, last.spot.place), extra, leaves, mut b, last.spot.node)?
             for i in 1..taken.len() {
                 let arm = taken[taken.len() - 1 - i]
-                let then_o = lower_outcome(seeing(here, arm.spot.place), extra, first, mut b, arm.spot.node)?
+                let then_o = lower_outcome(seeing(here, arm.spot.place), extra, leaves, mut b, arm.spot.node)?
                 all = either_outcome(here.record, mut b, arm.cond, then_o, all)
             }
             all
         },
         _ => {
             let entries = settings(here.file, spot.node, "what a move does", ["next", "follow"])?
-            let next = lower_next(here, first, mut b, need(here.file, spot.node, entries, "next")?)?
+            let next = lower_next(here, leaves, mut b, need(here.file, spot.node, entries, "next")?)?
             let follow = lower_follow(here, extra, mut b, need(here.file, spot.node, entries, "follow")?)?
             Outcome { next, follow }
         },
@@ -144,49 +153,161 @@ priv fn either_outcome(
 
 // ---- The record after the move
 
-/// What a move changes: `.None` and no updates keep the record as it is.
-priv struct Next { priv status: Option<temper_ir.ExprId>, priv updates: Vec<temper_ir.FieldAssign> }
+/// What a move changes: `.None` and no updates keep the record as it is, and `children` are those it writes under it.
+priv struct Next { priv status: Option<temper_ir.ExprId>, priv updates: Vec<temper_ir.FieldAssign>, priv children: Vec<temper_ir.ChildWrite> = [] }
 
 priv fn update_of(next: Next, field: str) -> Option<temper_ir.ExprId> {
     for u in next.updates { if u.field == field { return .Some(u.expr) } }
     .None
 }
 
-priv fn lower_next(site: Site, first: bool, mut b: Build, id: NodeId) -> Next fails { ParseError } {
+priv fn lower_next(site: Site, leaves: Leaves, mut b: Build, id: NodeId) -> Next fails { ParseError } {
     if site.level > MAX_LEVEL { fail too_far(pos_of(site.file, id)) }
-    if is_role(site, mut b, id, .Row)? { return Next { status: .None, updates: [] } }
+    if is_role(site, mut b, id, if leaves is .View { .View } else { .Row })? { return Next { status: .None, updates: [] } }
     let spot = resolve(site, mut b, id)?
     let here = Site { place: spot.place, level: site.level + 1, ..site }
     let pos = pos_of(here.file, spot.node)
     match shape(here.file, spot.node) {
-        .Record { base, entries } => lower_next_record(here, first, mut b, spot.node, base, entries)?,
+        .Record { base, entries } if leaves is .View => lower_next_view(here, mut b, spot.node, base, entries)?,
+        .Record { base, entries } => lower_next_record(here, leaves, mut b, spot.node, base, entries)?,
         .If { cond, yes, no } => {
             let cond_e = lower_expr(here, mut b, cond)?
-            let then_n = lower_next(here, first, mut b, yes)?
-            let else_n = lower_next(here, first, mut b, no)?
+            let then_n = lower_next(here, leaves, mut b, yes)?
+            let else_n = lower_next(here, leaves, mut b, no)?
             either_next(here.record, mut b, cond_e, then_n, else_n)
         },
         .Match { of, arms } => {
             let taken = match_arms(here, mut b, of, arms, pos)?
             let last = taken[taken.len() - 1]
-            let all = lower_next(seeing(here, last.spot.place), first, mut b, last.spot.node)?
+            let all = lower_next(seeing(here, last.spot.place), leaves, mut b, last.spot.node)?
             for i in 1..taken.len() {
                 let arm = taken[taken.len() - 1 - i]
-                let then_n = lower_next(seeing(here, arm.spot.place), first, mut b, arm.spot.node)?
+                let then_n = lower_next(seeing(here, arm.spot.place), leaves, mut b, arm.spot.node)?
                 all = either_next(here.record, mut b, arm.cond, then_n, all)
             }
             all
         },
-        _ => fail wrong(pos, if first {
-            "the new record is written out, as `{ status: .., .. }`"
-        } else {
-            "the record after a move is written out, as `{ ...t, field: value }`"
+        _ => fail wrong(pos, match leaves {
+            .New => "the new record is written out, as `{ status: .., .. }`",
+            .Row => "the record after a move is written out, as `{ ...t, field: value }`",
+            .View => "the view after a move is written out, as `{ ...v, self: { ...v.self, field: value } }`",
         }),
     }
 }
 
+/// Reads `{ ...v, self: .., turn_rows: v.turn_rows.put(..) }`. A record can't change its id, so one that is written
+/// here says nothing.
+priv fn lower_next_view(site: Site, mut b: Build, id: NodeId, base: Option<NodeId>, entries: Vec<Entry>) -> Next fails { ParseError } {
+    let .Some(from) = base else { fail wrong(pos_of(site.file, id), "the view after a move starts from the one before it, as `{ ...v, self: .. }`") }
+    let next = lower_next(site, .View, mut b, from)?
+    for e in entries {
+        if e.name == "id" { continue }
+        if e.name == "self" {
+            let own = lower_next(site, .Row, mut b, e.value)?
+            next.status = own.status
+            next.updates = own.updates.clone()
+            continue
+        }
+        let child = child_named(site, e.name, e.pos)?
+        next.children.retain { w => w.record != child.name }
+        for w in lower_child_rows(site, mut b, child, e.value)? { next.children.push(w.clone()) }
+    }
+    next
+}
+
+/// What is written to get from the records of type `child` before the move to those at `id`.
+priv fn lower_child_rows(site: Site, mut b: Build, child: temper_ir.RecordIr, id: NodeId) -> Vec<temper_ir.ChildWrite> fails { ParseError } {
+    if site.level > MAX_LEVEL { fail too_far(pos_of(site.file, id)) }
+    let spot = resolve(site, mut b, id)?
+    let here = Site { place: spot.place, level: site.level + 1, ..site }
+    let pos = pos_of(here.file, spot.node)
+    let rows = rows_name(child)
+    match shape(here.file, spot.node) {
+        .Dot { of, field } if field == rows => {
+            if is_role(here, mut b, of, .View)? { return [] }
+            // Of a view that was written out before.
+            let written = resolve(here, mut b, of)?
+            let there = Site { place: written.place, ..here }
+            if shape(here.file, written.node) is .Record { entries, .. } && setting(entries.view_of(), rows) is .Some(value) {
+                return lower_child_rows(there, mut b, child, value)?
+            }
+            [w.clone() for w in lower_next(there, .View, mut b, written.node)?.children if w.record == child.name]
+        },
+        .Call { name, args } if name is "put" | "set" && args.len() == 3 => {
+            let writes = lower_child_rows(here, mut b, child, args[0])?
+            let row_ty = child_type(here.file, child)?
+            let key = lower_expr(here, mut b, args[1])?
+            let row = lower_child_row(here, mut b, child, row_ty, args[2])?
+            writes.push(temper_ir.ChildWrite { record: child.name.clone(), makes: name == "put", key, row, row_ty, cond: .None })
+            writes
+        },
+        .If { cond, yes, no } => {
+            let whole = lower_expr(here, mut b, cond)?
+            let cond_e = once(mut b, whole, here.place.depth)
+            let then_w = lower_child_rows(here, mut b, child, yes)?
+            let else_w = lower_child_rows(here, mut b, child, no)?
+            either_children(mut b, cond_e, then_w, else_w)
+        },
+        .Match { of, arms } => {
+            let taken = match_arms(here, mut b, of, arms, pos)?
+            let last = taken[taken.len() - 1]
+            let all = lower_child_rows(seeing(here, last.spot.place), mut b, child, last.spot.node)?
+            for i in 1..taken.len() {
+                let arm = taken[taken.len() - 1 - i]
+                let then_w = lower_child_rows(seeing(here, arm.spot.place), mut b, child, arm.spot.node)?
+                all = either_children(mut b, arm.cond, then_w, all)
+            }
+            all
+        },
+        _ => fail wrong(pos, "the records under this one are written with `put` and `set`, as `v.$rows.put(child_id(v.id, key), { .. })`"),
+    }
+}
+
+/// The records `yes` writes where `cond` holds, and those `no` writes where it doesn't.
+priv fn either_children(
+    mut b: Build, cond: temper_ir.ExprId, yes: Vec<temper_ir.ChildWrite>, no: Vec<temper_ir.ChildWrite>,
+) -> Vec<temper_ir.ChildWrite> {
+    let all: Vec<temper_ir.ChildWrite> = []
+    for w in yes { all.push(temper_ir.ChildWrite { cond: both(mut b, .Some(cond), w.cond), ..w.clone() }) }
+    if no.is_empty() { return all }
+    let otherwise = b.pool.push(.Unary { op: .Not, arg: cond })
+    for w in no { all.push(temper_ir.ChildWrite { cond: both(mut b, .Some(otherwise), w.cond), ..w.clone() }) }
+    all
+}
+
+/// The record of type `child` at `id`, written out or as a copy of another with some of its fields changed.
+priv fn lower_child_row(
+    site: Site, mut b: Build, child: temper_ir.RecordIr, ty: temper_ir.FieldType, id: NodeId,
+) -> temper_ir.ExprId fails { ParseError } {
+    if site.level > MAX_LEVEL { fail too_far(pos_of(site.file, id)) }
+    let spot = resolve(site, mut b, id)?
+    let here = Site { place: spot.place, level: site.level + 1, ..site }
+    if shape(here.file, spot.node) is .If { cond, yes, no } {
+        let cond_e = lower_expr(here, mut b, cond)?
+        let then_e = lower_child_row(here, mut b, child, ty, yes)?
+        let else_e = lower_child_row(here, mut b, child, ty, no)?
+        return b.pool.push(.If { cond: cond_e, then_e, else_e })
+    }
+    let .Record { base, entries } = shape(here.file, spot.node) else { return lower_expr(site, mut b, id)? }
+    let .TRecord(fields) = ty else { return lower_expr(site, mut b, id)? }
+    if base.is_none() { for f in fields { let _ = need(here.file, spot.node, entries, f.name)? } }
+    let parts: Vec<temper_ir.FieldAssign> = []
+    for e in entries {
+        let .Some(at) = fields.find_index({ f => f.name == e.name }) else { fail wrong(e.pos, "`${child.name}` has no field `${e.name}`") }
+        parts.push(temper_ir.FieldAssign { field: e.name.clone(), expr: lower_expr(wanting(here, want_for(fields[at].ty)), mut b, e.value)? })
+    }
+    let .Some(from) = base else { return b.pool.push(.MakeRecord(parts)) }
+    let base_e = lower_child_row(here, mut b, child, ty, from)?
+    b.pool.push(.RecordWith { base: base_e, parts })
+}
+
+/// What a field or an input of the type `ty` wants of the expression it is given.
+priv fn want_for(ty: temper_ir.FieldType) -> Want {
+    match ty { .TOpt(_) => .Option, .TUser => .User, _ => .Plain }
+}
+
 priv fn lower_next_record(
-    site: Site, first: bool, mut b: Build, id: NodeId, base: Option<NodeId>, entries: Vec<Entry>,
+    site: Site, leaves: Leaves, mut b: Build, id: NodeId, base: Option<NodeId>, entries: Vec<Entry>,
 ) -> Next fails { ParseError } {
     let record = site.record
     let next = Next { status: .None, updates: [] }
@@ -196,7 +317,7 @@ priv fn lower_next_record(
             let copied = resolve(site, mut b, from)?
             let is_written = shape(site.file, copied.node) is .Record { .. } | .If { .. } | .Match { .. }
             if !is_written && !is_role(site, mut b, from, .Row)? { fail wrong(pos_of(site.file, from), "only this move's own record can be copied") }
-            next = lower_next(site, first, mut b, from)?
+            next = lower_next(site, leaves, mut b, from)?
         },
         .None => {
             let _ = need(site.file, id, entries, record.status_field)?
@@ -209,8 +330,8 @@ priv fn lower_next_record(
             continue
         }
         check_field(record, e.name, e.pos)?
-        let optional = record.find_field(e.name) is .Some(f) && f.ty is .TOpt(_)
-        let expr = lower_expr(wanting(site, if optional { .Option } else { .Plain }), mut b, e.value)?
+        let want: Want = if record.find_field(e.name) is .Some(f) { want_for(f.ty) } else { .Plain }
+        let expr = lower_expr(wanting(site, want), mut b, e.value)?
         next.updates.retain { u => u.field != e.name }
         next.updates.push(temper_ir.FieldAssign { field: e.name.clone(), expr })
     }
@@ -220,7 +341,7 @@ priv fn lower_next_record(
 /// `yes` where `cond` holds and `no` where it doesn't, picked field by field. A field only one
 /// side changes keeps its value on the other.
 priv fn either_next(record: temper_ir.RecordIr, mut b: Build, cond: temper_ir.ExprId, yes: Next, no: Next) -> Next {
-    let next = Next { status: .None, updates: [] }
+    let next = Next { status: .None, updates: [], children: either_children(mut b, cond, yes.children, no.children) }
     if yes.status.is_some() || no.status.is_some() {
         let then_e = yes.status ?? b.pool.push(.RowStatus)
         let else_e = no.status ?? b.pool.push(.RowStatus)
@@ -387,8 +508,35 @@ priv fn lower_follow_on(site: Site, extra: Extra, mut b: Build, id: NodeId) -> t
             let inputs = lower_inputs(seeing(s.site, asked.place), mut b, plain)?
             .RunModule { mod_name, inputs, paths: lower_paths(s.site, extra, mut b, s.need("paths")?)? }
         },
+        "GiveGrant" | "TakeGrant" => {
+            let s = settings_at(here, mut b, at, "`${built.name}`", ["holder", "what", "scope", "expiry", "budget", "paths"])?
+            // A grant here counts for the whole automaton and as often as its holder likes.
+            for name in ["scope", "budget"] {
+                let node = s.need(name)?
+                if !is_name(file, resolve(s.site, mut b, node)?.node, "None") { fail wrong(pos_of(file, node), "a grant's `$name` isn't supported: leave it `None`") }
+            }
+            let holder_node = s.need("holder")?
+            let expiry_node = s.need("expiry")?
+            .ChangeGrant {
+                take: built.name == "TakeGrant",
+                holder: lower_expr(wanting(s.site, .User), mut b, holder_node)?,
+                what: grantable(here.app, file, resolve(s.site, mut b, s.need("what")?)?.node)?,
+                expiry: lower_expr(wanting(s.site, .Option), mut b, expiry_node)?,
+                paths: lower_paths(s.site, extra, mut b, s.need("paths")?)?,
+            }
+        },
         _ => fail wrong(pos_of(file, spot.node), "the follow-on `${built.name}` isn't supported"),
     }
+}
+
+/// What the grant at `id` gives, which the automaton has to declare.
+priv fn grantable(app: temper_ir.AppIr, file: File, id: NodeId) -> temper_ir.Grantable fails { ParseError } {
+    if arg_of(file, id, "GrantRole") is .Some(name) { return .GrantRole(listed_text(file, app.roles, name, "roles")?) }
+    if arg_of(file, id, "GrantGroup") is .Some(name) { return .GrantGroup(listed_text(file, app.groups, name, "groups")?) }
+    if arg_of(file, id, "GrantClass") is .Some(name) { return .GrantClass(listed_text(file, app.groups, name, "groups")?) }
+    if is_name(file, id, "GrantOwnership") { return .GrantOwnership }
+    if is_name(file, id, "GrantApprover") { return .GrantApprover }
+    fail wrong(pos_of(file, id), "a grant is `GrantRole(..)`, `GrantGroup(..)`, `GrantClass(..)`, `GrantOwnership` or `GrantApprover`")
 }
 
 priv fn lower_send_to_app(site: Site, extra: Extra, mut b: Build, at: NodeId) -> temper_ir.FollowOn fails { ParseError } {
@@ -508,8 +656,8 @@ priv fn lower_given(
         let expr = match g.from {
             .Copied(role) => b.pool.push(field_node(site, b, role, g.name, g.pos)?),
             .Written(spot) => {
-                let optional = declared.any { f => f.name == g.name && f.ty is .TOpt(_) }
-                lower_expr(wanting(seeing(site, spot.place), if optional { .Option } else { .Plain }), mut b, spot.node)?
+                let want: Want = if declared.find_index({ f => f.name == g.name }) is .Some(at) { want_for(declared[at].ty) } else { .Plain }
+                lower_expr(wanting(seeing(site, spot.place), want), mut b, spot.node)?
             },
         }
         inputs.push(temper_ir.FieldAssign { field: g.name.clone(), expr })

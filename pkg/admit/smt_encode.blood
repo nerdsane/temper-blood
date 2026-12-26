@@ -84,6 +84,8 @@ priv fn obligations(
     rule: temper_ir.RuleIr,
     assumed: Vec<temper_ir.RuleIr>,
 ) -> Vec<SmtObligation> fails { SmtEncodeError } {
+    // Its parent's moves write it, and those are not asked about here.
+    if rec.parent().is_some() { fail .Unsupported("a record that is kept under another") }
     let out: Vec<SmtObligation> = []
     for mv in rec.moves {
         if !mv.from.has_row() && rule.kind is .StepRule { continue }
@@ -587,6 +589,7 @@ priv fn encode_node(
         .MakeRecord(_) | .RecordWith { .. } | .RecordField { .. } => fail .Unsupported("a record in a field"),
         .Local { .. } | .Each { .. } | .Fold { .. } => fail .Unsupported("each item of a collection"),
         .Format { .. } | .AsText(_) => fail .Unsupported("a text made from values"),
+        .ChildRows { .. } | .ChildId { .. } => fail .Unsupported("the records kept under another"),
     }
 }
 

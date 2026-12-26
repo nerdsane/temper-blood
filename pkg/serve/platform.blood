@@ -29,16 +29,6 @@ pub fn read_platform_key(text: str) -> Option<PlatformKey> {
 /// A point of P-256 from its two halves in hex, uncompressed.
 priv fn key_point(x: str, y: str) -> Option<Vec<u8>> { if x.len() == 64 && y.len() == 64 { read_es256_key("04$x$y") } else { .None } }
 
-/// Who a person is on every automaton: SHA-256 of who says so and of what they call them.
-priv fn person_hash(issuer: str, subject: str) -> str {
-    let all = std.bytes.Bytes.new()
-    for part in [issuer.clone(), subject.clone()] {
-        all.push_u64_be(part.len())
-        all.push_str(part)
-    }
-    std.enc.hex_str(std.crypto.sha256(all.view_of()))
-}
-
 // ---- Tokens
 
 /// Whether a request needs no token. What it may do is then decided by what it brings: a door's sender signs the body.
@@ -108,7 +98,7 @@ priv fn bound_caller(claims: std.json.DocNode, b: temper_sqldb.Binding) -> Calle
         // A kind counts for an agent only, and only if the tenant's binding knows it.
         agent_kind: if agent.is_some() { text_claim(claims, "agent_kind")?.filter { k => b.agent_kinds.contains(k) } } else { .None },
         agent,
-        known_as: .Some(person_hash(b.issuer, subject)),
+        known_as: .Some(temper_sqldb.person_hash(b.issuer, subject)),
         issuer: .Some(b.issuer.clone()),
         only_roles: said.only_roles.clone(),
         person: .Some(subject),

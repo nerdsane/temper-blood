@@ -135,6 +135,7 @@ priv fn collect_follows(follows: Vec<temper_ir.FollowOn>, mut out: Vec<str>) {
             .SendToApp { target_record, move_name, paths, .. } => out.push(follow_with_paths("message", move_name, .Some(target_record.clone()), paths)),
             .CallOutside { destination, paths, .. } => out.push(follow_with_paths("outside_call", destination, .None, paths)),
             .RunModule { mod_name, paths, .. } => out.push(follow_with_paths("module", mod_name, .None, paths)),
+            .ChangeGrant { take, what, paths, .. } => out.push(follow_with_paths(if take { "take_grant" } else { "give_grant" }, "${what.kind()}:${what.value()}", .None, paths)),
             .If { then_f, else_f, .. } => {
                 collect_follows(then_f, mut out)
                 collect_follows(else_f, mut out)

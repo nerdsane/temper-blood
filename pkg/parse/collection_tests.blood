@@ -150,10 +150,10 @@ test "a collection written wrong is refused where it is wrong" {
 
 // ---- Types
 
-/// `DESK` reads, and could never open a ticket: it takes `acting_for(c)` for a user all over.
+/// `DESK` compares `acting_for(c)` with a user. A field that wants a user gets one from it.
 test "the desk's one mistake is reported in each place that makes it" {
     let issues = check_types(parsed(DESK))
-    std.test.assert_eq("issues", issues.len(), 6)
+    std.test.assert_eq("issues", issues.len(), 3)
     for i in issues { assert i.message.contains("a move can use `caller_user(c)`") }
 }
 
@@ -217,7 +217,7 @@ test "values of two types are neither compared nor put side by side" {
 
 test "a user and maybe a user are told apart, with the way out in the message" {
     let hint = ". `acting_for(c)` is `None` for a timer or another automaton: a move can use `caller_user(c)`, and `Some(user)` compares with `acting_for(c)` anywhere"
-    assert_update_issue("owner", "acting_for(c)", "the field `owner` should be User, and is `acting_for(c)` (Option[User])$hint")
+    assert update_text("owner", "acting_for(c)") == "caller_user"
     assert_update_issue("keeper", "caller_user(c)", "the field `keeper` should be Option[User], and is `caller_user(c)` (User)$hint")
     assert_guard_issue("t.owner == acting_for(c)", "`==` compares values of different types: the field `owner` (User) and `acting_for(c)` (Option[User])$hint")
     for good in ["t.owner == caller_user(c)", "Some(t.owner) == acting_for(c)", "t.keeper == acting_for(c)"] { assert guard_text(good) != "" }

@@ -28,6 +28,12 @@ priv fn lower_app(file: File, version: u64) -> temper_ir.AppIr fails { ParseErro
         app.records.push(record)
         extras.push(extra)
     }
+    for r in app.records {
+        if r.parent() is .Some(parent) && app.find_record(parent).is_none() {
+            let pos = if module_of(file, r.module_name) is .Some(m) { m.pos } else { module.pos }
+            fail wrong(pos, "`${r.name}` is `ChildOf(\"$parent\")`, and the automaton has no record `$parent`")
+        }
+    }
     for id in listed(file, module, "limits")? { lower_limit(file, mut app, id)? }
     app.doors = lower_doors(file, module, app)?
     // Every expression is read against the automaton as declared, and goes into a pool of its own until

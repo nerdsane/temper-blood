@@ -57,6 +57,11 @@ priv fn check_move(app: temper_ir.AppIr, rec: temper_ir.RecordIr, m: temper_ir.M
     let place = "`${m.name}`"
     if m.next_status is .Some(id) { known.expect(.One(.TStatus), id, place, "the status it leaves", mut issues) }
     known.assign(rec.fields, m.updates, place, "the field ", "", mut issues)
+    for w in m.children {
+        if w.cond is .Some(cond) { known.expect(.One(.TBool), cond, place, "the condition of an `if`", mut issues) }
+        known.expect(.One(.TId(w.record.clone())), w.key, place, "the id of the ${w.record} it writes", mut issues)
+        known.expect(ty_of(w.row_ty), w.row, place, "the ${w.record} it writes", mut issues)
+    }
     check_follow(app, rec, mut known, m.follow, place, mut issues)
 }
 
@@ -87,6 +92,10 @@ priv fn check_follow(
                 known.read_all(inputs, place, mut issues)
             },
             .CallOutside { inputs, .. } | .RunModule { inputs, .. } => known.read_all(inputs, place, mut issues),
+            .ChangeGrant { holder, expiry, .. } => {
+                known.expect(.One(.TUser), holder, place, "the holder of a grant", mut issues)
+                known.expect(.Opt(.One(.TTime)), expiry, place, "the expiry of a grant", mut issues)
+            },
             .If { cond, then_f, else_f } => {
                 known.expect(.One(.TBool), cond, place, "the condition of an `if`", mut issues)
                 check_follow(app, rec, mut known, then_f, place, mut issues)
@@ -485,6 +494,15 @@ priv fn node_type(known: Known, node: temper_ir.ExprNode) -> Ty fails { Clash } 
         .AsText(arg) => {
             text_of(known, arg)?
             .One(.TStr)
+        },
+        .ChildRows { record, ty } => {
+            reads(known, [.Moves], "the records under its own")?
+            .Map(.One(.TId(record.clone())), ty_of(ty))
+        },
+        .ChildId { parent, part } => {
+            let _ = known.takes("child_id", .One(.TId("")), parent)?
+            text_of(known, part)?
+            .One(.TId(""))
         },
     }
 }

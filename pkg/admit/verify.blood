@@ -4,7 +4,30 @@ namespace temper_admit
 /// move, since no later move can come before that. `owed` is what its moves have set off, in a walk of
 /// real runs.
 @derive(Eq, Hash)
-priv struct State { priv row: Option<temper_ir.Row>, priv now_ms: i64, priv owed: Vec<str> = [] }
+priv struct State { priv row: Option<temper_ir.Row>, priv now_ms: i64, priv owed: Vec<str> = [], priv children: Vec<Child> = [] }
+
+/// A record that is kept under the one that is walked.
+@derive(Eq, Hash)
+priv struct Child { priv record: str, priv id: str, priv row: temper_ir.Row }
+
+/// The state a move is made from, with the tables of the children that the move reads.
+@derive(Copy)
+priv struct Before { priv state: view State, priv tables: view Vec<temper_step.ChildTable> }
+
+/// The table of each child type that `mv` reads.
+priv fn tables_of(app: temper_ir.AppIr, mv: temper_ir.MoveIr, old: State) -> Vec<temper_step.ChildTable> {
+    let tables: Vec<temper_step.ChildTable> = []
+    for name in mv.child_reads {
+        let .Some(child) = app.find_record(name) else { continue }
+        let rows = [(c.id.clone(), c.row.clone()) for c in old.children if c.record == name]
+        tables.push(temper_step.ChildTable.of(child, rows))
+    }
+    tables
+}
+
+/// What a walk saw of the records of the type `record` that its moves write under theirs: the states they were left
+/// in, how often one that was there was changed, and whether there is more to see. Their own walk goes on from there.
+priv struct Kept { priv record: str, priv states: Set<State>, priv changes: u64 = 0, priv partly: bool = false }
 
 /// The move a state was first reached by, as places in the list of nodes and the move's plan. An
 /// `input_at` past the plan's own inputs is one of the walk's.
@@ -40,6 +63,8 @@ priv struct Walk {
     priv from_a_row: u64,
     priv cost: Cost,
     priv full: bool,
+    /// What it saw of each type of child.
+    priv kept: Vec<Kept>,
 }
 
 /// How many of its plan's changes a move with more mixes than can be tried gets for one record and one
@@ -56,16 +81,19 @@ priv fn prove_record(
     app: temper_ir.AppIr,
     rec: temper_ir.RecordIr,
     config: AdmitConfig,
+    mut kept: Vec<Kept>,
     mut advisories: Vec<str>,
-) -> RecordProof fails { AdmitError } { walk_record(app, rec, config, .None, mut advisories, mut [])? }
+) -> RecordProof fails { AdmitError } { walk_record(app, rec, config, .None, mut kept, mut advisories, mut [])? }
 
 /// `prove_record`, or with `real` the same over only the runs where something set off every move. What
-/// they send goes into `sent`.
+/// they send goes into `sent`. A record that is kept under another starts from the states that `kept` has of it, and
+/// what this walk sees of those kept under `rec` goes there.
 priv fn walk_record(
     app: temper_ir.AppIr, rec: temper_ir.RecordIr, config: AdmitConfig, real: Option<Real>,
-    mut advisories: Vec<str>, mut sent: Vec<Sent>,
+    mut kept: Vec<Kept>, mut advisories: Vec<str>, mut sent: Vec<Sent>,
 ) -> RecordProof fails { AdmitError } {
     let plans = plan_moves(app, rec, real)
+    let given = if kept.find_index({ k => k.record == rec.name }) is .Some(at) { kept[at].clone() } else { new_kept(rec.name) }
     let w = Walk {
         nodes: [Node { state: State { row: .None, now_ms: 0 }, arrival: .None, depth: 0, done: false, fresh: true }],
         seen: Set.new<State>(),
@@ -80,6 +108,14 @@ priv fn walk_record(
         from_a_row: 0,
         cost: Cost {},
         full: false,
+        kept: [new_kept(c.name) for c in app.records if c.parent() is .Some(parent) && parent == rec.name],
+    }
+    for state in given.states.items_view() {
+        let .Some(row) = state.row else { continue }
+        w.reached.insert(row.status.clone(), 0)
+        w.seen.insert(state.clone())
+        let fresh = holds_anew(mut w, row)
+        w.nodes.push(Node { state: state.clone(), arrival: .None, depth: 0, done: false, fresh })
     }
     let out_of_tries = false
     let next: u64 = 0
@@ -93,7 +129,14 @@ priv fn walk_record(
     }
     let deep = w.nodes.any { n => !n.done && n.depth >= config.max_depth }
     let sampled = [rec.moves[m].name.clone() for m in 0..plans.len() if plans[m].sampled]
-    let exhaustive = !w.seen.is_empty() && real.is_none() && !w.full && !deep && !out_of_tries && sampled.is_empty()
+    // What a child does by itself between two moves is not walked with the moves that read it.
+    let apart = app.records.any { c => c.parent() is .Some(parent) && parent == rec.name && !c.moves.is_empty() }
+    let exhaustive = !w.seen.is_empty() && real.is_none() && !w.full && !deep && !out_of_tries && sampled.is_empty() && !given.partly && !apart
+    for its in w.kept {
+        kept.retain { k => k.record != its.record }
+        kept.push(Kept { partly: !exhaustive, ..its.clone() })
+    }
+    let from_a_row = w.from_a_row + given.changes
     let proof = RecordProof {
         record_name: rec.name.clone(),
         states_explored: w.seen.len(),
@@ -110,8 +153,8 @@ priv fn walk_record(
                 kind: r.kind,
                 sentence: r.sentence.clone(),
                 checked_states: if r.kind is .Invariant { w.seen.len() } else { 0 },
-                checked_transitions: if r.kind is .StepRule { w.from_a_row } else { 0 },
-                exhaustive: exhaustive && (r.kind is .Invariant || w.from_a_row > 0),
+                checked_transitions: if r.kind is .StepRule { from_a_row } else { 0 },
+                exhaustive: exhaustive && (r.kind is .Invariant || from_a_row > 0),
             }
             for r in rules_of(app, rec)
         ],
@@ -184,6 +227,8 @@ priv fn expand(
         let mv = rec.moves[m]
         if !starts_from(mv.from, old.row) { continue }
         let plan = plans[m]
+        let tables = tables_of(app, mv, old)
+        let from = Before { state: old, tables }
         for c in 0..plan.callers.len() {
             let .Some(ctx) = caller_at(plan, c, old.now_ms) else { continue }
             let arrival = Arrival { from: at, move_at: m, caller_at: c, input_at: 0 }
@@ -191,31 +236,31 @@ priv fn expand(
                 let .Some(known) = real else { continue }
                 if !(ctx.cause is .ByMessage) { continue }
                 for given in known.messages.get_cloned("${rec.name}.${mv.name}") ?? [] {
-                    make(app, rec, plans, config, old, Arrival { input_at: plan.inputs.len(), ..arrival }, ctx, given, real, mut w, mut sent)?
+                    make(app, rec, plans, config, from, Arrival { input_at: plan.inputs.len(), ..arrival }, ctx, given, real, mut w, mut sent)?
                 }
                 continue
             }
             // Where the plan holds every mix there is, or its first one goes through, its own are tried.
-            let open = !plan.sampled || fails_at(app, plan, old.row, ctx, plan.inputs[0], mut w.cost).is_none()
+            let open = !plan.sampled || fails_at(app, plan, from, ctx, plan.inputs[0], mut w.cost).is_none()
             if open {
                 for i in 0..plan.inputs.len() {
-                    make(app, rec, plans, config, old, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], real, mut w, mut sent)?
+                    make(app, rec, plans, config, from, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], real, mut w, mut sent)?
                 }
             }
             if !plan.sampled { continue }
             let of = w.seed_turns[m]
             w.seed_turns[m] += 1
             let seed = seed_of(plan, w.seeds[m], of)
-            let .Some(base) = mended(app, rec, mv, plan, old.row, ctx, seed, .None, mut w.cost) else { continue }
+            let .Some(base) = mended(app, rec, mv, plan, from, ctx, seed, .None, mut w.cost) else { continue }
             let past = plan.inputs.len()
-            if !open { make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, base, real, mut w, mut sent)? }
+            if !open { make(app, rec, plans, config, from, Arrival { input_at: past, ..arrival }, ctx, base, real, mut w, mut sent)? }
             for _ in 0..std.num.min(CHANGES_PER_TURN, plan.changes.len()) {
                 let (i, v) = plan.changes[w.turns[m] % plan.changes.len()]
                 w.turns[m] += 1
                 let input = base.clone()
                 input[i].value = plan.domains[i][v].clone()
-                let .Some(whole) = mended(app, rec, mv, plan, old.row, ctx, input, .Some(i), mut w.cost) else { continue }
-                make(app, rec, plans, config, old, Arrival { input_at: past, ..arrival }, ctx, whole, real, mut w, mut sent)?
+                let .Some(whole) = mended(app, rec, mv, plan, from, ctx, input, .Some(i), mut w.cost) else { continue }
+                make(app, rec, plans, config, from, Arrival { input_at: past, ..arrival }, ctx, whole, real, mut w, mut sent)?
             }
         }
     }
@@ -227,29 +272,32 @@ priv fn seed_of(plan: MovePlan, seeds: Vec<Seed>, turn: u64) -> Vec<temper_ir.Fi
     if seeds.is_empty() { plan.inputs[0].clone() } else { seeds[turn % seeds.len()].input.clone() }
 }
 
-/// Makes one move from `old`, and keeps the state it leads to if it is new.
+/// Makes one move from `from`, and keeps the state it leads to if it is new.
 priv fn make(
-    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, old: State,
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, from: Before,
     move arrival: Arrival, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, real: Option<Real>, mut w: Walk, mut sent: Vec<Sent>,
 ) fails { AdmitError } {
     let mv = rec.moves[arrival.move_at]
+    let old = from.state
     w.cost.tries += 1
-    let done = match move temper_step.step_move_counted(app, rec.name, old.row, mv.name, input, ctx, mut w.cost.steps) {
+    let done = match move temper_step.step_move_counted(app, rec.name, old.row, mv.name, input, ctx, mut w.cost.steps, from.tables) {
         .Ok(done) => done,
         .Err(why) => {
             if is_refusal(why) { return }
             fail eval_error(rec.name, mv.name, std.text.show(why))
         },
     }
+    // A record that is there can't be made, and one that isn't can't be changed.
+    for c in done.children { if c.makes == old.children.any({ was => was.record == c.record && was.id == c.id }) { return } }
     let owed: Vec<str> = if real.is_some() { owed_after(old.owed, done) } else { [] }
     if real.is_some() { add_sent(app, done, mut sent) }
-    let next = done.next_row
+    let temper_step.StepOutcome { next_row: next, children: changes, .. } = move done
     w.transitions += 1
     w.made[arrival.move_at] = true
     if plans[arrival.move_at].sampled && !w.seeds[arrival.move_at].any({ s => s.status == next.status }) {
         w.seeds[arrival.move_at].push(Seed { status: next.status.clone(), input: input.clone() })
     }
-    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms, owed }
+    let state = State { row: .Some(next.clone()), now_ms: ctx.now_ms, owed, children: children_after(old.children, changes) }
     let is_new = !w.seen.contains(state)
     // An opening move of a record that isn't there goes from the one its type starts from.
     let before: Option<temper_ir.Row> = if old.row.is_none() && mv.from.has_row() { rec.initial_row.clone() } else { old.row.clone() }
@@ -259,6 +307,7 @@ priv fn make(
         let broken = temper_step.check_step_rules_counted(app, rec.name, old_row, next, ctx, mut w.cost.steps)
         fail_if_broken(broken, rec, plans, w, last)?
     }
+    keep_children(app, rec, plans, config, from.state.children, changes, ctx, real.is_some(), last, mut w)?
     if !is_new { return }
     let broken = temper_step.check_invariants_counted(app, rec.name, next, mut w.cost.steps)
     fail_if_broken(broken, rec, plans, w, last)?
@@ -274,6 +323,41 @@ priv fn make(
     w.nodes.push(Node { state, arrival: .Some(arrival), depth, done: false, fresh })
 }
 
+/// The records under the one that moved, as `changes` leave them, in one order however they came to be.
+priv fn children_after(before: Vec<Child>, changes: Vec<temper_step.ChildChange>) -> Vec<Child> {
+    if changes.is_empty() { return before.clone() }
+    let all = [c.clone() for c in before if !changes.any({ n => n.record == c.record && n.id == c.id })]
+    for n in changes { all.push(Child { record: n.record.clone(), id: n.id.clone(), row: n.row.clone() }) }
+    all.sort_by { a, b => if a.record == b.record { a.id.cmp(b.id) } else { a.record.cmp(b.record) } }
+    all
+}
+
+priv fn new_kept(record: str) -> Kept { Kept { record: record.clone(), states: Set.new<State>() } }
+
+/// Checks the rules of each record that a move of its parent wrote, and keeps the state it was left in.
+priv fn keep_children(
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, before: Vec<Child>,
+    changes: Vec<temper_step.ChildChange>, ctx: temper_ir.Ctx, real: bool, last: Last, mut w: Walk,
+) fails { AdmitError } {
+    for n in changes {
+        let .Some(child) = app.find_record(n.record) else { continue }
+        let .Some(its) = w.kept.find_index({ k => k.record == n.record }) else { continue }
+        if before.find_index({ c => c.record == n.record && c.id == n.id }) is .Some(at) {
+            let own = temper_ir.Ctx { own_id: n.id.clone(), ..ctx.clone() }
+            w.kept[its].changes += 1
+            let broken = temper_step.check_step_rules_counted(app, n.record, before[at].row, n.row, own, mut w.cost.steps)
+            fail_if_broken(broken, rec, plans, w, last)?
+        }
+        let owed: Vec<str> = if real { ["timer/${t.fires}" for t in child.status_timers if t.while_in == n.row.status] } else { [] }
+        let state = State { row: .Some(n.row.clone()), now_ms: ctx.now_ms, owed }
+        if w.kept[its].states.contains(state) { continue }
+        let broken = temper_step.check_invariants_counted(app, n.record, n.row, mut w.cost.steps)
+        fail_if_broken(broken, rec, plans, w, last)?
+        if w.kept[its].states.len() >= config.max_states_per_record { w.full = true; continue }
+        w.kept[its].states.insert(state)
+    }
+}
+
 priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> bool {
     match row { .Some(r) => from.statuses().contains(r.status), .None => from.starts() }
 }
@@ -284,7 +368,7 @@ priv fn starts_from(from: temper_ir.MoveFrom, row: Option<temper_ir.Row>) -> boo
 /// when no message came, or for something that isn't there.
 priv fn is_refusal(why: temper_step.StepRefusal) -> bool {
     match why {
-        .GuardFailed { .. } | .WrongPlace { .. } | .Eval(.IntOverflow) => true,
+        .GuardFailed { .. } | .WrongPlace { .. } | .ChildExists { .. } | .NoSuchChild { .. } | .NotItsChild { .. } | .Eval(.IntOverflow) => true,
         .Eval(e) => e.is_refusal(),
         _ => false,
     }

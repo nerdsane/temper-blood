@@ -378,7 +378,8 @@ pub fn Stores.granted(mut s: Stores, a: temper_admit.AdmittedApp, caller: Caller
     for other in caller.also { out.also.push(s.granted(a, other, now_ms)?) }
     let .Some(subject) = caller.person else { return out }
     let issuer: str = caller.issuer ?? ""
-    let held = match s.turn(a)? { .Some(i) => s.files[i].store.holding(subject, issuer, now_ms.to_i64())?, .None => s.lines[0].holding(subject, issuer, now_ms.to_i64())? }
+    let user = caller.known_as ?? subject
+    let held = match s.turn(a)? { .Some(i) => s.files[i].store.holding(subject, issuer, user, now_ms.to_i64())?, .None => s.lines[0].holding(subject, issuer, user, now_ms.to_i64())? }
     for role in held.roles { if !out.roles.contains(role) { out.roles.push(role.clone()) } }
     for group in held.groups { if !out.groups.contains(group) { out.groups.push(group.clone()) } }
     out

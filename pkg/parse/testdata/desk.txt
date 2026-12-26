@@ -9,7 +9,7 @@ record Ticket in ticket_record: phase of [Open, Waiting, Closed]
     require (is_person Or is_agent): Someone opens it.
     status = (if IsSome(i.note) Open else Waiting)
     was = (if IsSome(i.note) Open else Open)
-    owner = (if IsSome(i.note) acting_for else acting_for)
+    owner = (if IsSome(i.note) caller_user else caller_user)
     due = (if IsSome(i.note) MakeSome(now) else Value.VNone)
     wait = (if IsSome(i.note) 9000 else 0)
     tries = (if IsSome(i.note) 0 else 0)
@@ -17,7 +17,7 @@ record Ticket in ticket_record: phase of [Open, Waiting, Closed]
     claim = (if IsSome(i.note) i.claim else i.claim)
     any_id = (if IsSome(i.note) own_id else own_id)
     note = (if IsSome(i.note) i.note else MakeSome('none'))
-    then [intent nudge(by: acting_for); arm later 86400000(by: acting_for, why: MakeSome('late')); send Ticket i.parent close() -/-/-/-; send Ticket own_id keep() close/-/-/keep; send Ticket i.other close() -/keep/-/-; send checker.Claim i.claim check(job: own_id) close/-/-/keep; run score(tries: 1) close/-/-/keep]
+    then [intent nudge(by: caller_user); arm later 86400000(by: caller_user, why: MakeSome('late')); send Ticket i.parent close() -/-/-/-; send Ticket own_id keep() close/-/-/keep; send Ticket i.other close() -/keep/-/-; send checker.Claim i.claim check(job: own_id) close/-/-/keep; run score(tries: 1) close/-/-/keep]
   move nudge from [Open, Waiting] (by TUser, why TOpt { 0: TStr })
     require (cause is ByTimer Or cause is ByIntent): It nudges itself.
     require ((t.owner Eq acting_for) And (t.<status> Eq Open)): It is mine.
@@ -42,10 +42,10 @@ door KeyDoor { name: api_key }
 door RouteDoor { name: answers, path: /answers, middleware: check, keys: [api_key], target_record: Ticket, target_move: nudge, params: [], event_id: None, moves: [] }
 roles [owner], groups [staff], agent kinds [judge, clerk]
 import ImportDecl { alias: checker, app: verifier, moves: [ImportedMove { record: Claim, move_name: check }] }
-module ModuleDecl { name: score, source_hash: aa11, form: Pure }
-module ModuleDecl { name: sweep, source_hash: bb22, form: Calling { 0: [api] } }
-module ModuleDecl { name: sign, source_hash: cc33, form: Signing }
-module ModuleDecl { name: check, source_hash: dd44, form: Verifying }
+module ModuleDecl { name: score, source_hash: aa11, form: Pure, input_ty: Some { value: TRecord { 0: [FieldDecl { name: tries, ty: TInt }] } }, answer_ty: Some { value: TRecord { 0: [FieldDecl { name: ok, ty: TBool }] } } }
+module ModuleDecl { name: sweep, source_hash: bb22, form: Calling { 0: [api] }, input_ty: None, answer_ty: None }
+module ModuleDecl { name: sign, source_hash: cc33, form: Signing, input_ty: None, answer_ty: None }
+module ModuleDecl { name: check, source_hash: dd44, form: Verifying, input_ty: None, answer_ty: None }
 Permit InGroup { 0: staff } MovesOf { record: Ticket, moves: [open] } Always
 Permit CallerPerson MovesOf { record: Ticket, moves: [close] } WhenHolds { 0: is_mine }
 Permit CallerAgentOfKind { 0: judge } ReadsOf { record: Ticket, all_fields: false, fields: [phase, tries] } Always

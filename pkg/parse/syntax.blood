@@ -407,7 +407,7 @@ priv fn parse_infix(mut p: Parser, lowest: u64) -> NodeId fails { ParseError } {
     left
 }
 
-/// One operand, with any `-` before it and `.field` or `.name(..)` after it.
+/// One operand, with any `-` before it and `.field`, `.name(..)` or `[index]` after it.
 priv fn parse_operand(mut p: Parser) -> NodeId fails { ParseError } {
     let pos = peek(p).pos
     p.depth += 1
@@ -418,7 +418,16 @@ priv fn parse_operand(mut p: Parser) -> NodeId fails { ParseError } {
     } else {
         parse_primary(mut p)?
     }
-    while take(mut p, ".") {
+    loop {
+        // A `[` on a line of its own begins a list, not an index.
+        if says(peek(p), "[") && peek(p).pos.line == p.tokens[p.at - 1].pos.line {
+            p.at += 1
+            let index = parse_expr(mut p)?
+            expect(mut p, "]")?
+            node = add(mut p, pos, .Call { name: "[]", args: [node, index] })?
+            continue
+        }
+        if !take(mut p, ".") { break }
         let name = expect_word(mut p, "a field's name")?
         // `x.f(y)` is Quint for `f(x, y)`.
         node = if take(mut p, "(") {

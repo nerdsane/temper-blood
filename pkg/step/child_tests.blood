@@ -1,0 +1,93 @@
+/// Moves that read and write the records kept under their own, and moves that change grants.
+namespace temper_step
+
+/// `Room` keeps each `Note` under it. `say` makes the one named by its input, `edit` changes it, and `count` leaves how
+/// many there are.
+priv fn rooms() -> temper_ir.AppIr {
+    let app = temper_ir.AppIr.new("rooms", "", 1)
+    let p = temper_ir.ExprPool.new()
+    let own = p.push(.CtxOwnId)
+    let key = input_field(mut p, "key")
+    let id = p.push(.ChildId { parent: own, part: key })
+    let status: temper_ir.FieldType = .TSum { name: "Status", cases: [temper_ir.SumCase { tag: "Written", payload: .None }] }
+    let written = p.push(.MakeSum { ty: status.clone(), tag: "Written", payload: .None })
+    let one = lit_int(mut p, 1)
+    let fresh = p.push(.MakeRecord([assign("phase", written), assign("edits", one)]))
+    let ty: temper_ir.FieldType = .TRecord([field("phase", status), field("edits", .TInt)])
+    let rows = p.push(.ChildRows { record: "Note", ty: ty.clone() })
+    let found = p.push(.MapGet { map: rows, key: id })
+    let note = p.push(.Unwrap(found))
+    let edits = p.push(.RecordField { val: note, field: "edits" })
+    let more = p.push(.RecordWith { base: note, parts: [assign("edits", binary_of(mut p, .Add, edits, one))] })
+
+    let say = plain_move("say", .Statuses(["Open"]), .None)
+    say.inputs = [field("key", .TStr)]
+    say.children = [temper_ir.ChildWrite { record: "Note", makes: true, key: id, row: fresh, row_ty: ty.clone(), cond: .None }]
+    let edit = plain_move("edit", .Statuses(["Open"]), .None)
+    edit.inputs = [field("key", .TStr)]
+    edit.child_reads = ["Note"]
+    edit.children = [temper_ir.ChildWrite { record: "Note", makes: false, key: id, row: more, row_ty: ty.clone(), cond: .None }]
+    let twice = plain_move("twice", .Statuses(["Open"]), .None)
+    twice.inputs = [field("key", .TStr)]
+    twice.children = [say.children[0].clone(), say.children[0].clone()]
+    let give = plain_move("give", .Statuses(["Open"]), .None)
+    give.inputs = [field("who", .TUser), field("until", .TOpt(.TTime))]
+    give.follow = [.ChangeGrant { take: false, holder: input_field(mut p, "who"), what: .GrantRole("reader"), expiry: input_field(mut p, "until"), paths: temper_ir.EffectPaths.none() }]
+
+    let room = plain_record("Room", ["Open"], [])
+    room.moves = [say, edit, twice, give]
+    let child = plain_record("Note", ["Written"], [field("edits", .TInt)])
+    child.marks = [.ChildOf("Room")]
+    child.status_timers = [temper_ir.StatusTimer { name: "fades", while_in: "Written", after_ms: 5, fires: "fade" }]
+    app.records = [room, child]
+    app.exprs = move p
+    app
+}
+
+priv fn note(edits: i64) -> temper_ir.Row {
+    let r = temper_ir.Row.new("Written")
+    r.set("edits", .VInt(edits))
+    r
+}
+
+priv fn keyed(key: str) -> Vec<temper_ir.FieldVal> { [given("key", .VStr(key.clone()))] }
+
+test "a move makes and changes records under its own" {
+    let app = rooms()
+    let open: Option<temper_ir.Row> = .Some(temper_ir.Row.new("Open"))
+    let .Ok(said) = step_move(app, "Room", open, "say", keyed("n-1"), by_request()) else { assert false; return }
+    assert said.children == [ChildChange { record: "Note", id: "r1.n-1", row: note(1), makes: true }]
+
+    let tables: Vec<ChildTable> = [ChildTable.of(app.records[1], [("r1.n-1", note(1))])]
+    let .Ok(edited) = step_move(app, "Room", open, "edit", keyed("n-1"), by_request(), tables) else { assert false; return }
+    assert edited.children == [ChildChange { record: "Note", id: "r1.n-1", row: note(2), makes: false }]
+    assert step_move(app, "Room", open, "edit", keyed("n-2"), by_request(), tables) == .Err(.Eval(.NoValue))
+    assert step_move(app, "Room", open, "twice", keyed("n-1"), by_request()) == .Err(.ChildExists { record: "Note", id: "r1.n-1" })
+}
+
+test "a record's name under another one is not empty and has no dot" {
+    let app = rooms()
+    let open: Option<temper_ir.Row> = .Some(temper_ir.Row.new("Open"))
+    for bad in ["", "a.b", "."] { assert step_move(app, "Room", open, "say", keyed(bad), by_request()) == .Err(.Eval(.BadChildName(bad.clone()))) }
+    assert is_child_id("r1", "r1.n-1") && is_child_id("r1.n-1", "r1.n-1.x")
+    for other in ["r1", "r1.", "r1.n.x", "r11.n", "r2.n"] { assert !is_child_id("r1", other) }
+}
+
+test "a grant that a move gives is worked out from its input" {
+    let app = rooms()
+    let open: Option<temper_ir.Row> = .Some(temper_ir.Row.new("Open"))
+    for (until, expiry_ms) in [(temper_ir.Value.VNone, Option<i64>.None), (temper_ir.Value.VSome(.VTime(9)), Option<i64>.Some(9))] {
+        let .Ok(made) = step_move(app, "Room", open, "give", [given("who", .VUser("ada")), given("until", until.clone())], by_request()) else { assert false; return }
+        assert made.follow == [.ChangeGrant { take: false, holder: "ada", what: .GrantRole("reader"), expiry_ms, paths: temper_ir.EffectPaths.none() }]
+    }
+}
+
+test "a record under another one arms and cancels the timers of its status" {
+    let child = rooms().records[1].clone()
+    let (armed, dropped) = status_timers(child, .None, "Written")
+    assert armed.len() == 1 && dropped.is_empty()
+    let (again, kept) = status_timers(child, .Some("Written"), "Written")
+    assert again.is_empty() && kept.is_empty()
+    let (gone, cancelled) = status_timers(child, .Some("Written"), "Struck")
+    assert gone.is_empty() && cancelled == ["fades"]
+}

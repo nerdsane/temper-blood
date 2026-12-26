@@ -1,0 +1,41 @@
+/// Records kept under another one, as admission walks them.
+namespace temper_admit
+
+priv fn club() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("pkg/parse/testdata/club.qnt")? }
+
+/// The guard that keeps a note from being edited too often.
+priv const EDITS: str = "    require(v.note_record_rows.get(child_id(v.id, i.key)).edits < 2, \"A note is edited twice at most.\"),\n"
+
+test "a walk makes the records under its own, finds them by name and holds them to their rules" {
+    provide { std.sys.Host } {
+        let .Some(a) = admitted(club()?) else { return }
+        let names = [p.record_name.clone() for p in a.proofs]
+        // A record is walked from what the one it is kept under leaves of it.
+        assert names.contains("Room") && names[names.len() - 1] == "Note"
+        for p in a.proofs {
+            assert !p.unreached()
+            if p.record_name == "Room" { assert p.reachable_moves == ["start", "say", "edit", "shut"] && !p.exhaustive }
+            if p.record_name == "Member" { assert p.reachable_moves == ["join", "leave", "tell"] && p.exhaustive }
+            if p.record_name == "Note" {
+                assert p.reachable_statuses == ["Written", "Struck"]
+                assert p.rules[0].checked_states == p.states_explored
+                // Its room and its own timers go on beside each other, so what was seen is not all there is.
+                assert !p.exhaustive
+            }
+        }
+    }
+}
+
+test "a move that breaks a rule of a record under its own is found, with the way there" {
+    provide { std.sys.Host } {
+        let refused = admit_quint(changed(club()?, EDITS, ""), 1, AdmitConfig.default())
+        let .Err(.RuleViolated(found)) = refused else { std.test.fail_msg("`few_edits` was not found broken"); return }
+        assert found.rule_name == "few_edits" && found.record_name == "Room"
+        assert [s.move_name.clone() for s in found.trace] == ["start", "say", "edit", "edit", "edit"]
+        assert found.trace[2].inputs[0].value == .VStr("n-1")
+
+        let first = admit_quint(changed(club()?, "by: i.by, text: i.words[0], edits: 0", "by: i.by, text: i.words[0], edits: 3"), 1, AdmitConfig.default())
+        let .Err(.RuleViolated(soon)) = first else { std.test.fail_msg("`few_edits` was not found broken by a new note"); return }
+        assert [s.move_name.clone() for s in soon.trace] == ["start", "say"]
+    }
+}

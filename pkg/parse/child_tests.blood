@@ -1,0 +1,95 @@
+/// Records kept under another one, grants that moves change, and what a module takes and answers.
+namespace temper_parse
+
+priv fn club() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("pkg/parse/testdata/club.qnt")? }
+
+priv fn club_move(app: temper_ir.AppIr, record: str, name: str) -> temper_ir.MoveIr needs { std.test.Asserts } {
+    for r in app.records { for m in r.moves { if r.name == record && m.name == name { return m.clone() } } }
+    std.test.fail_msg("no $record.$name")
+    app.records[0].moves[0].clone()
+}
+
+test "a move on a view reads and writes the records under its own" {
+    provide { std.sys.Host } {
+        let app = parsed(club()?)
+        assert check_types(app) == []
+        let .Some(note) = app.find_record("Note") else { std.test.fail_msg("no Note"); return }
+        assert note.parent() == Option.Some("Room")
+
+        let say = club_move(app, "Room", "say")
+        assert say.children.len() == 1 && say.children[0].record == "Note" && say.children[0].makes
+        assert say.child_reads == []
+        assert bare(expr_text(app, say.children[0].key)) == "child_id(own_id, format('n-{}', text((t.notes Add 1))))"
+        assert say.updates.any({ u => u.field == "last" })
+
+        let edit = club_move(app, "Room", "edit")
+        assert edit.children.len() == 1 && !edit.children[0].makes
+        assert edit.child_reads == ["Note"]
+        assert expr_text(app, edit.children[0].key) == "child_id(own_id, i.key)"
+
+        let shut = club_move(app, "Room", "shut")
+        assert shut.children.is_empty() && shut.child_reads == []
+    }
+}
+
+test "`xs[i]` reads as `nth(xs, i)`, and a `[` on a new line begins a list" {
+    for (field, expr, want) in [
+        ("title", "i.names[0]", "nth(i.names, 0)"),
+        ("title", "t.names[i.n + 1]", "nth(t.names, (i.n Add 1))"),
+        ("nums", "t.nums.append(t.nums[t.nums.length() - 1])", "append(t.nums, nth(t.nums, (len(t.nums) Sub 1)))"),
+    ] { std.test.assert_eq(expr, update_text(field, expr), want) }
+    assert update_text("title", "i.names[0]") == update_text("title", "nth(i.names, 0)")
+    assert guard_text("t.tags.contains(t.names[0])") == "(nth(t.names, 0) in t.tags)"
+    assert_refused(SHELF, UPDATE, "title: i.names[0 }", "}, follow: [] }\n  val steady", "expected `]`")
+    assert issues_with(UPDATE, "count: i.names[0] }").len() == 1
+}
+
+test "a grant that a move changes keeps its holder, its end and what follows" {
+    provide { std.sys.Host } {
+        let app = parsed(club()?)
+        let join = club_move(app, "Member", "join")
+        let .ChangeGrant { take, holder, what, expiry, paths } = join.follow[0] else { std.test.fail_msg("no grant"); return }
+        assert !take && what == .GrantRole("reader") && what.kind() == "role" && what.value() == "reader"
+        assert expr_text(app, holder) == "i.user" && expr_text(app, expiry) == "i.until"
+        assert paths.applied == ["tell"] && paths.failed == []
+        let leave = club_move(app, "Member", "leave")
+        let .ChangeGrant { take: takes, holder: from, .. } = leave.follow[0] else { std.test.fail_msg("no grant"); return }
+        assert takes && expr_text(app, from) == "t.user"
+
+        let give = "GiveGrant({ holder: i.user, what: GrantRole(\"reader\"), scope: None, expiry: i.until, budget: None, paths: told })"
+        for (other, at, message) in [
+            (give.replace("\"reader\"", "\"writer\""), "\"writer\"", "`roles` doesn't list `writer`"),
+            (give.replace("scope: None", "scope: Some(1)"), "Some(1)", "`scope` isn't supported"),
+            (give.replace("budget: None", "budget: Some(5)"), "Some(5)", "`budget` isn't supported"),
+            (give.replace("GrantRole(\"reader\")", "GrantAll"), "GrantAll", "a grant is `GrantRole(..)`"),
+        ] { assert_refused(club()?, give, other, at, message) }
+        let issues = check_types(parsed(club()?.replace("holder: i.user", "holder: as_text(1)")))
+        assert issues.len() == 1
+        assert issues[0].message.contains("the holder of a grant should be User")
+    }
+}
+
+priv fn field(name: str, ty: temper_ir.FieldType) -> temper_ir.FieldDecl { temper_ir.FieldDecl { name: name.clone(), ty: ty.clone() } }
+
+test "a module's input and answer are written out in full" {
+    provide { std.sys.Host } {
+        let app = parsed(club()?)
+        let line = temper_ir.FieldType.TRecord([field("by", .TStr), field("words", .TList(.TStr))])
+        assert app.modules[0].source_hash == "@count_words.rs"
+        assert parsed(club()?.replace("count_words.rs", "count_words.blood")).modules[0].source_hash == "@count_words.blood"
+        assert app.modules[0].input_ty == .Some(.TRecord([field("lines", .TList(line)), field("room", .TId("Room"))]))
+        assert app.modules[0].answer_ty == .Some(.TRecord([field("words", .TInt)]))
+        assert app.modules[1].input_ty == app.modules[0].answer_ty
+        assert app.modules[2].input_ty.is_none() && app.modules[2].answer_ty.is_none()
+        assert_refused(club()?, "input: \"CountIn\"", "input: \"CountsIn\"", "\"CountsIn\"", "unknown type `CountsIn`")
+    }
+}
+
+test "a record under another one is refused where it can't be kept" {
+    provide { std.sys.Host } {
+        let source = club()?
+        assert_refused(source, "ChildOf(\"Room\")", "ChildOf(\"Hall\")", "note_record {", "no record `Hall`")
+        assert_refused(source, "ChildOf(\"Room\")]", "ChildOf(\"Room\"), ChildOf(\"Member\")]", "ChildOf(\"Member\")", "is kept under one record type already")
+        assert_refused(source, "status: note_record::Written, by: i.by, text: i.words[0], edits: 0,", "status: note_record::Written, by: i.by, text: i.words[0],", "{\n        status: note_record::Written", "this leaves out `edits`")
+    }
+}

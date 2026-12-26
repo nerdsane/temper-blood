@@ -29,29 +29,36 @@ priv fn lower_imports(file: File, module: Module) -> Vec<temper_ir.ImportDecl> f
     imports
 }
 
-/// `input` and `answer` name types of this module, which have no place in the IR: they describe
-/// what the module's source declares, and `source_hash` stands for that.
+/// `input` and `answer` name the types of this module that a run is given and answers with. A module that
+/// says neither, or `""`, has no contract here.
 priv fn lower_modules(file: File, module: Module) -> Vec<temper_ir.ModuleDecl> fails { ParseError } {
     let modules: Vec<temper_ir.ModuleDecl> = []
     let taken: Vec<str> = []
     for id in listed(file, module, "modules")? {
         let entries = settings(file, id, "a module", ["name", "source_hash", "form", "input", "answer", "constraints"])?
         unset(file, entries, "constraints")?
-        for key in ["input", "answer"] {
-            let .Some(type_node) = setting(entries, key) else { continue }
-            let name = text_at(file, type_node)?
-            let declared = decl_of(module, name) is .Some(d) && d.kind is .Type
-            if !name.is_empty() && !declared { fail wrong(pos_of(file, type_node), "unknown type `$name`") }
-        }
         let name = text_at(file, need(file, id, entries, "name")?)?
         claim(mut taken, name, pos_of(file, id), "module")?
         modules.push(temper_ir.ModuleDecl {
             name,
             source_hash: text_at(file, need(file, id, entries, "source_hash")?)?,
             form: module_form(file, need(file, id, entries, "form")?)?,
+            input_ty: contract_type(file, module, setting(entries, "input"))?,
+            answer_ty: contract_type(file, module, setting(entries, "answer"))?,
         })
     }
     modules
+}
+
+/// The type of `module` named by the text at `named`, with every name in it written out.
+priv fn contract_type(file: File, module: Module, named: Option<NodeId>) -> Option<temper_ir.FieldType> fails { ParseError } {
+    let .Some(id) = named else { return .None }
+    let name = text_at(file, id)?
+    if name.is_empty() { return .None }
+    if decl_of(module, name) is .Some(d) && d.kind is .Type && home_of(file, module.name) is .Some(home) {
+        return .Some(field_type(file, home, "", d.body)?)
+    }
+    fail wrong(pos_of(file, id), "unknown type `$name`")
 }
 
 priv fn module_form(file: File, id: NodeId) -> temper_ir.ModuleForm fails { ParseError } {

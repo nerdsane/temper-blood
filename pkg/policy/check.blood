@@ -306,6 +306,7 @@ priv fn check_follow(
                 }
                 check_paths(mut out, r, paths, user)
             },
+            .ChangeGrant { paths, .. } => check_paths(mut out, r, paths, user),
             .If { then_f, else_f, .. } => {
                 check_follow(mut out, app, r, then_f, user)
                 check_follow(mut out, app, r, else_f, user)

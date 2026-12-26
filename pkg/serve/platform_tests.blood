@@ -131,7 +131,7 @@ priv fn tenants_hold(mut a: Engine, mut b: Engine, source: str) -> str needs { O
     let memo = "POST /apps/$app/tdata/Memo('m')/App.keep"
     let _ = ask_run(mut a, 200, "", memo, with_key(ada, "m"), "{\"text\":\"x\"}")
     let read = ask_run(mut b, 200, "", "GET /apps/$app/tdata/Memo('m')", ada)
-    assert has(read.body, ["\"position\":0,", "\"first_event_via\":\"request\"", "\"first_event_by\":\"${person_hash("https://$ours.example", "ada")}\""])
+    assert has(read.body, ["\"position\":0,", "\"first_event_via\":\"request\"", "\"first_event_by\":\"${temper_sqldb.person_hash("https://$ours.example", "ada")}\""])
     let _ = ask_run(mut b, 403, "names_another_tenant", "GET /apps/$app/tdata/Memo('m')", tenants_word(theirs, "ada"))
     let _ = ask_run(mut b, 403, "names_another_tenant", "POST /api/authorize", tenants_word(theirs, "ada"), "{\"app\":\"$app\",\"moves\":[]}")
     let _ = ask_run(mut b, 404, "", "GET /tenants/$them/apps/$app/tdata/Memo('m')", ada)
@@ -141,8 +141,8 @@ priv fn tenants_hold(mut a: Engine, mut b: Engine, source: str) -> str needs { O
     let _ = ask_run(mut b, 200, "", "GET /apps/$app/tdata/Memo('m')", tenants_word("one$run", "ada"))
     let _ = ask_run(mut b, 403, "bound_to_another_app", "GET /apps/$other/tdata/Memo('m')", tenants_word("one$run", "ada"))
     // The same name from two issuers is two people.
-    assert member(ask_run(mut a, 200, "", "POST /api/authorize", ada, "{\"app\":\"$app\",\"moves\":[]}").body, "caller") == person_hash("https://$ours.example", "ada")
-    assert member(ask_run(mut a, 200, "", "POST /api/authorize", tenants_word("one$run", "ada"), "{\"app\":\"$app\",\"moves\":[]}").body, "caller") == person_hash("https://one$run.example", "ada")
+    assert member(ask_run(mut a, 200, "", "POST /api/authorize", ada, "{\"app\":\"$app\",\"moves\":[]}").body, "caller") == temper_sqldb.person_hash("https://$ours.example", "ada")
+    assert member(ask_run(mut a, 200, "", "POST /api/authorize", tenants_word("one$run", "ada"), "{\"app\":\"$app\",\"moves\":[]}").body, "caller") == temper_sqldb.person_hash("https://one$run.example", "ada")
 
     // ---- It is stopped, served again, and gone.
     let _ = ask_run(mut a, 403, "not_allowed", "POST /tenants/$us/apps/$app/hold", ada, "{}")

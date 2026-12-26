@@ -215,10 +215,10 @@ pub fn PgAppStore.judge(mut s: PgAppStore, trials: Vec<Trial>, ctx: temper_ir.Ct
     server_run<Vec<Judged>>(mut s.conn, BEGIN_READING, { mut c => try run_trials<StoreError>(here, trials, ctx, { q => ask_server(mut c, q)? }) })?
 }
 
-/// What this subject of this issuer holds by its grants at `now_ms`.
-pub fn PgAppStore.holding(mut s: PgAppStore, subject: str, issuer: str, now_ms: i64) -> Holding needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+/// What this subject of this issuer, whom the automaton knows as `user`, holds by its grants at `now_ms`.
+pub fn PgAppStore.holding(mut s: PgAppStore, subject: str, issuer: str, user: str, now_ms: i64) -> Holding needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let here = Here { app: s.app, bundle: s.bundle, dialect: .Postgres }
-    holding_of(s.app, ask_server(mut s.conn, here.held_by(subject, issuer, now_ms))?)?
+    holding_of(s.app, ask_server(mut s.conn, here.held_by(subject, issuer, user, now_ms))?)?
 }
 
 /// The grants that count now, if `ctx` may see them.

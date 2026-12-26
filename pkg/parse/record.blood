@@ -239,16 +239,23 @@ priv fn move_part(module: Module, name: str, pos: Pos) -> view Decl from { modul
     fail wrong(pos, "this move needs `pure def $name`")
 }
 
-/// The input's type in `(i: In, c: Ctx)` for a first move, or `(t: Row, i: In, c: Ctx)`.
+/// The input's type in `(i: In, c: Ctx)` for a first move, or `(t: Row, i: In, c: Ctx)`. A move that reads or
+/// writes the records under its own takes `(v: View, i: In, c: Ctx)`.
 priv fn input_type(file: File, part: Decl, first: bool) -> NodeId fails { ParseError } {
     let params = params_of(part)
     let at: u64 = if first { 0 } else { 1 }
-    let fits = params.len() == at + 2 && is_name(file, params[at + 1].ty, "Ctx") && (first || is_name(file, params[0].ty, "Row"))
+    let fits = params.len() == at + 2 && is_name(file, params[at + 1].ty, "Ctx") && (first || is_name(file, params[0].ty, "Row") || takes_view(file, part))
     if !fits {
         let wants = if first { "(i: .., c: Ctx), as a first move does" } else { "(t: Row, i: .., c: Ctx)" }
         fail wrong(part.pos, "`${part.name}` takes $wants")
     }
     params[at].ty
+}
+
+/// Whether a move's `part` takes its record with those kept under it.
+priv fn takes_view(file: File, part: Decl) -> bool {
+    let params = params_of(part)
+    !params.is_empty() && is_name(file, params[0].ty, "View")
 }
 
 priv fn params_of(d: Decl) -> Vec<Param> {
@@ -355,6 +362,13 @@ priv fn lower_mark(file: File, record: temper_ir.RecordIr, id: NodeId) -> temper
     let mark = built_at(file, id, "a mark, as `Indexed(\"title\")`")?
     if mark.name == "Indexed" { return .Indexed(field_at(file, record, mark.arg)?) }
     if mark.name == "ServerDerived" { return .ServerDerived(file_field_at(file, record, mark.arg)?) }
+    if mark.name == "ChildOf" {
+        if record.parent().is_some() { fail wrong(pos_of(file, id), "`${record.name}` is kept under one record type already") }
+        for m in record.moves {
+            if m.from.starts() { fail wrong(pos_of(file, id), "a move of the record that it is kept under makes a `${record.name}`, so its own move `${m.name}` can't") }
+        }
+        return .ChildOf(text_at(file, mark.arg)?)
+    }
     if mark.name == "KeyStoredBytes" {
         let entries = settings(file, mark.arg, "`KeyStoredBytes`", ["move", "key"])?
         let move_name = move_at(file, record, need(file, mark.arg, entries, "move")?)?

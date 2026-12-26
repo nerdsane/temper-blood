@@ -52,7 +52,8 @@ priv fn grant_in(body: Vec<u8>, caller: Caller, of_tenant: bool) -> Result<tempe
         let .Some(said) = member.value.as_str() else { return .Err(bad) }
         if said.len() > ID_MAX || std.bytes.of_str(said).contains(0) { return .Err(bad) }
         if name == "subject" { subject = said; continue }
-        if name == "issuer" { if of_tenant { return .Err(bad) }; issuer = said; continue }
+        // Everyone may mean a user of the automaton, as its own moves do.
+        if name == "issuer" { if of_tenant && said != temper_sqldb.AS_USER { return .Err(bad) }; issuer = said; continue }
         let of = temper_sqldb.GrantKind.of(name)
         if of.is_none() || kind.is_some() { return .Err(bad) }
         kind = of

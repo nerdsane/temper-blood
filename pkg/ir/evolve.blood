@@ -141,6 +141,9 @@ priv fn node_digest(n: ExprNode, exprs: Vec<str>) -> str {
         .Once { expr, .. } => return exprs[expr.index()].clone(),
         .Format { template, .. } => { put_str(mut c, "format"); put_str(mut c, template); put_operands(mut c, n, exprs) },
         .AsText(_) => { put_str(mut c, "as_text"); put_operands(mut c, n, exprs) },
+        // What one of them is is said where the record type is declared.
+        .ChildRows { record, .. } => { put_str(mut c, "child_rows"); put_str(mut c, record) },
+        .ChildId { .. } => { put_str(mut c, "child_id"); put_operands(mut c, n, exprs) },
     }
     finish(c)
 }
@@ -308,6 +311,19 @@ priv fn move_digest(m: MoveIr, exprs: Vec<str>) -> str {
     put_assigns(mut c, m.updates, exprs)
     put_follow(mut c, m.follow, exprs)
     if m.wire_name is .Some(name) { put_str(mut c, name) }
+    // A move that writes no children has the digest it had before any could.
+    if !m.children.is_empty() { put_str(mut c, "children"); put_list(mut c, [child_digest(w, exprs) for w in m.children]) }
+    finish(c)
+}
+
+priv fn child_digest(w: ChildWrite, exprs: Vec<str>) -> str {
+    let c = canon("child")
+    put_str(mut c, w.record)
+    put_bool(mut c, w.makes)
+    put_expr(mut c, w.key, exprs)
+    put_expr(mut c, w.row, exprs)
+    put_bool(mut c, w.cond.is_some())
+    if w.cond is .Some(cond) { put_expr(mut c, cond, exprs) }
     finish(c)
 }
 
@@ -371,6 +387,14 @@ priv fn follow_digest(f: FollowOn, exprs: Vec<str>) -> str {
             put_assigns(mut c, inputs, exprs)
             put_paths(mut c, paths)
         },
+        .ChangeGrant { take, holder, what, expiry, paths } => {
+            put_str(mut c, if take { "take_grant" } else { "give_grant" })
+            put_expr(mut c, holder, exprs)
+            put_str(mut c, what.kind())
+            put_str(mut c, what.value())
+            put_expr(mut c, expiry, exprs)
+            put_paths(mut c, paths)
+        },
         .If { cond, then_f, else_f } => {
             put_str(mut c, "if")
             put_expr(mut c, cond, exprs)
@@ -408,6 +432,7 @@ priv fn mark_digest(m: MarkIr) -> str {
         .ServerDerived(field) => { put_str(mut c, "server_derived"); put_str(mut c, field) },
         .KeyStoredBytes { move_name, key } => { put_str(mut c, "key_stored"); put_str(mut c, move_name); put_str(mut c, key) },
         .FileLimit { field, bytes } => { put_str(mut c, "file_limit"); put_str(mut c, field); put_str(mut c, "$bytes") },
+        .ChildOf(parent) => { put_str(mut c, "child_of"); put_str(mut c, parent) },
     }
     finish(c)
 }

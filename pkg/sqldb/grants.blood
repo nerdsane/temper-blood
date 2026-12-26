@@ -73,15 +73,23 @@ priv fn Writer.still_good(mut w: Writer, now_ms: i64) {
     w.push(")")
 }
 
-/// The grants that count for this caller now.
-fn Here.held_by(here: Here, subject: str, issuer: str, now_ms: i64) -> SqlQuery {
+/// The issuer of a grant that a move gives. A move knows a person as the automaton's user, whoever says who they are.
+pub const AS_USER: str = "app:user"
+
+/// The grants that count now for the caller whom `issuer` calls `subject` and the automaton knows as `user`.
+fn Here.held_by(here: Here, subject: str, issuer: str, user: str, now_ms: i64) -> SqlQuery {
     let w = here.grants_from()
     w.still_good(now_ms)
-    w.push(" AND \"subject\" = ")
-    w.bind(.Text(subject.clone()))
-    w.push(" AND \"issuer\" = ")
-    w.bind(.Text(issuer.clone()))
-    w.push(" ORDER BY \"id\" ASC")
+    w.push(" AND (")
+    // No issuer can say of anyone that they are a user.
+    let named: Vec<(str, str)> = if issuer == AS_USER { [(user.clone(), AS_USER)] } else { [(subject.clone(), issuer.clone()), (user.clone(), AS_USER)] }
+    for i in 0..named.len() {
+        w.push("${if i == 0 { "" } else { " OR " }}\"subject\" = ")
+        w.bind(.Text(named[i].0.clone()))
+        w.push(" AND \"issuer\" = ")
+        w.bind(.Text(named[i].1.clone()))
+    }
+    w.push(") ORDER BY \"id\" ASC")
     w.done()
 }
 
@@ -115,6 +123,11 @@ priv fn run_grants<E>(here: Here, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec
 /// Give a grant, or with `take` take it back. One that is there already gets the end that is asked for.
 priv fn run_grant<E>(here: Here, a: GrantAsk, take: bool, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> GrantDone fails { StoreError, E } {
     run_allowed<E>(here, [if take { .AppTakeGrant } else { .AppGiveGrant }], ctx, { q => ask(q)? })?
+    write_grant<E>(here, a, take, ctx, { q => ask(q)? })?
+}
+
+/// `run_grant` for whoever was let.
+priv fn write_grant<E>(here: Here, a: GrantAsk, take: bool, ctx: temper_ir.Ctx, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> GrantDone fails { StoreError, E } {
     let id = grant_id(a)
     let find = here.grants_from()
     find.still_good(ctx.now_ms)
@@ -142,4 +155,65 @@ priv fn run_grant<E>(here: Here, a: GrantAsk, take: bool, ctx: temper_ir.Ctx, as
     for (name, value) in [("subject", a.subject.clone()), ("issuer", a.issuer.clone()), ("kind", a.kind.word()), ("value", a.value.clone())] { next.set(name, .VStr(value.clone())) }
     if a.expiry_ms is .Some(at) && !take { next.set("expiry", .VTime(at)) }
     .At { position: log_change<E>(here, if take { "take_grant" } else { "give_grant" }, next, ctx, { q => ask(q)? })? }
+}
+
+// ---- Grants that moves change
+
+/// Who a person is on every automaton: SHA-256 of who says so and of what they call them.
+pub fn person_hash(issuer: str, subject: str) -> str {
+    let all = std.bytes.Bytes.new()
+    for part in [issuer.clone(), subject.clone()] {
+        all.push_u64_be(part.len())
+        all.push_str(part)
+    }
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+
+/// Whether one of these effects may give a grant or take one back.
+priv fn changes_grants(follow: Vec<temper_ir.FollowOn>) -> bool {
+    follow.any({ f => match f {
+        .ChangeGrant { .. } => true,
+        .If { then_f, else_f, .. } => changes_grants(then_f) || changes_grants(else_f),
+        _ => false,
+    } })
+}
+
+/// What came of a grant that a move changes. One that is held already, or not held, is as it should be.
+priv enum GrantCame { Done, Failed(str), Refused(str) }
+
+/// Give a grant to a user of the automaton, or with `take` take back all that give them the same. As with a move that
+/// the automaton makes by itself, either the caller or the automaton has to be let.
+priv fn change_grant<E>(here: Here, live: Vec<temper_ir.PolicyStmt>, a: GrantAsk, take: bool, ctx: temper_ir.Ctx, mut in_turn: bool, ask: |SqlQuery| -> Vec<Vec<SqlParam>> from {} fails E) -> GrantCame fails { StoreError, E } {
+    if here.dialect is .Postgres && !in_turn { let _ = ask(here.turn())? }
+    in_turn = true
+    let change: temper_ir.AppChangeKind = if take { .AppTakeGrant } else { .AppGiveGrant }
+    let (app, rules) = asked_about(here.app, live, change)
+    let decided: Option<temper_policy.Decision> = .None
+    for each in [ctx.clone(), app_ctx(here.app, ctx.now_ms, ctx.cause, ctx.own_id)] {
+        let past = look_back<E>(here, temper_policy.change_needs(app, rules, change, each), mut in_turn, { q => ask(q)? })?
+        let one = temper_policy.decide_app_change_with_history(app, rules, change, each, past)
+        decided = .Some(if decided is .Some(before) { before.or(one) } else { one })
+    }
+    if decided is .Some(.Deny { reason }) { return .Refused(reason) }
+    if !take {
+        return match write_grant<E>(here, a, false, ctx, { q => ask(q)? })? {
+            .At { .. } | .HeldAlready | .NotHeld => .Done,
+            .NotDeclared => .Failed("there is no such one"),
+            .OverAlready => .Failed("the grant would end before it begins"),
+        }
+    }
+    let find = here.grants_from()
+    find.still_good(ctx.now_ms)
+    find.push(" AND \"kind\" = ")
+    find.bind(.Text(a.kind.word()))
+    find.push(" AND \"value\" = ")
+    find.bind(.Text(a.value.clone()))
+    find.push(" ORDER BY \"id\" ASC")
+    for c in ask(find.done())? {
+        let held = read_grant(c)?.ask
+        // The same person may hold it by what their token calls them.
+        if held.subject != a.subject && person_hash(held.issuer, held.subject) != a.subject { continue }
+        let _ = write_grant<E>(here, held, true, ctx, { q => ask(q)? })?
+    }
+    .Done
 }

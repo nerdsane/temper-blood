@@ -3,9 +3,10 @@ namespace temper_parse
 // What a name means where it is read. A definition is put in place of each call to it, so the IR
 // holds no calls: a parameter stands for the argument, and a `val` for its expression.
 
-/// What a move's own parameter, or a rule's, stands for.
+/// What a move's own parameter, or a rule's, stands for. A `View` is a move's record, as `v.self`, with its id and
+/// the records kept under it.
 @derive(Copy, Eq)
-priv enum Role { Row, Input, Ctx, Old, New }
+priv enum Role { Row, Input, Ctx, Old, New, View }
 
 /// What a reader makes of an expression that two dialects read in two ways. `get` and `head` give
 /// an option to a reader that wants one, and the value itself to any other. `acting_for(c)` gives
@@ -236,10 +237,13 @@ priv fn put_in_place(site: Site, mut b: Build, f: Found, args: Vec<NodeId>, pos:
 
 /// What the node at `id` stands for, if it comes to one of the parameters of a move or a rule.
 priv fn role_at(site: Site, mut b: Build, id: NodeId) -> Option<Role> fails { ParseError } {
-    if !(shape(site.file, id) is .Name(_)) { return .None }
+    if !(shape(site.file, id) is .Name(_) | .Dot { .. }) { return .None }
     let at = resolve(site, mut b, id)?
     if shape(site.file, at.node) is .Name(name) && seen(b, at.place, name) is .Some(i) {
         if b.scopes[i].means is .Role(role) { return .Some(role) }
+    }
+    if shape(site.file, at.node) is .Dot { of, field } && field == "self" && role_at(seeing(site, at.place), mut b, of)? is .Some(.View) {
+        return .Some(.Row)
     }
     .None
 }

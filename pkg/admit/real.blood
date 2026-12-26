@@ -27,7 +27,7 @@ priv struct Sent { priv to: str, priv record: str, priv inputs: Vec<temper_ir.Fi
 /// Looks for a real run that breaks a rule of the records in `broken`, and gives their proofs over the
 /// real runs if there is none.
 priv fn prove_by_real_runs(
-    app: temper_ir.AppIr, broken: Vec<Counterexample>, config: AdmitConfig, mut advisories: Vec<str>,
+    app: temper_ir.AppIr, broken: Vec<Counterexample>, config: AdmitConfig, mut kept: Vec<Kept>, mut advisories: Vec<str>,
 ) -> Vec<RecordProof> fails { AdmitError } {
     let known = Real {
         messages: Map.new(),
@@ -46,7 +46,7 @@ priv fn prove_by_real_runs(
         for name in again {
             let .Some(rec) = app.find_record(name) else { continue }
             let its: Vec<str> = []
-            proofs.insert(name.clone(), walk_record(app, rec, config, real, mut its, mut sent)?)
+            proofs.insert(name.clone(), walk_record(app, rec, config, real, mut kept, mut its, mut sent)?)
             notes.insert(name.clone(), its)
         }
         again = []
@@ -132,7 +132,7 @@ priv fn owed_after(owed: Vec<str>, done: temper_step.StepOutcome) -> Vec<str> {
             .Intent { move_name, .. } => add_owed(mut all, "intent/$move_name"),
             .ArmTimer { fires, .. } => add_owed(mut all, "timer/$fires"),
             .CancelTimer { .. } => {},
-            .SendToRecord { paths, .. } | .SendToApp { paths, .. } | .CallOutside { paths, .. } | .RunModule { paths, .. } => {
+            .SendToRecord { paths, .. } | .SendToApp { paths, .. } | .CallOutside { paths, .. } | .RunModule { paths, .. } | .ChangeGrant { paths, .. } => {
                 for names in [paths.applied.clone(), paths.failed.clone(), paths.unknown.clone(), paths.refused.clone()] {
                     for name in names { add_owed(mut all, "answer/$name") }
                 }

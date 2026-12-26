@@ -447,7 +447,7 @@ test "what a module can't declare is refused, never dropped" {
     assert_refused(LAMP, "every(lamp_record_rows, l =>", "leads_to(lamp_record_rows, l =>", "leads_to", "a rule here claims")
     assert_refused(LAMP, "every(lamp_record_rows, l =>", "every_step(lamp_record_rows, l =>", "l => l.level", "holds 2 of the record's rows, not 1")
     assert_refused(LAMP, "pure def set_guard", "pure def set_check", "\"set\", from", "this move needs `pure def set_guard`")
-    assert_refused(LAMP, "set_guard(t: Row, i: SetIn", "set_guard(v: View, i: SetIn", "set_guard(v", "`set_guard` takes (t: Row, i: .., c: Ctx)")
+    assert_refused(LAMP, "set_guard(t: Row, i: SetIn", "set_guard(v: Views, i: SetIn", "set_guard(v", "`set_guard` takes (t: Row, i: .., c: Ctx)")
     assert_refused(LAMP, "set_guard(t: Row, i: SetIn", "set_guard(t: Row, i: NoInput", "SetIn, c: Ctx): Move", "`set_guard` takes `NoInput`, and so must `set_apply`")
 }
 
@@ -457,7 +457,7 @@ test "a guard, an apply and a message that aren't written out are refused" {
     assert_refused(LAMP, "{ phase: Off, level: 0 }", "{ level: 0 }", "{ level: 0 }, follow", "this leaves out `phase`")
     assert_refused(LAMP, "{ phase: Off, level: 0 }", "{ ...i, phase: Off }", "i, phase", "only this move's own record can be copied")
     assert_refused(LAMP, "request: { level: i.level }", "request: AskSet({ level: i.level })", "AskSet", "a request is written as a record")
-    assert_refused(LAMP, "ArmTimer({ timer: \"dim\", input: DoSet({ level: 0 }) })", "GiveGrant({ holder: 1 })", "GiveGrant", "the follow-on `GiveGrant` isn't supported")
+    assert_refused(LAMP, "ArmTimer({ timer: \"dim\", input: DoSet({ level: 0 }) })", "HoldBudget({ holder: 1 })", "HoldBudget", "the follow-on `HoldBudget` isn't supported")
     assert_refused(LAMP, "ArmTimer({ timer: \"dim\", input: DoSet({ level: 0 }) })",
         "SendToRecord({ to: i.level, msg: DoMake(Nothing), paths: no_paths })", "i.level, msg", "say whose id this is")
     assert_refused(DESK, "to: i.other, record: \"Ticket\"", "to: i.claim, record: \"Ticket\"", "i.claim, record: \"Ticket\"", "an id of `Claim`, not of `Ticket`")

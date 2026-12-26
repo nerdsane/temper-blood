@@ -20,6 +20,20 @@ pub fn EffectPaths.none() -> EffectPaths {
 @derive(Eq, Hash, Show)
 pub struct FieldAssign { pub field: str, pub expr: ExprId }
 
+/// What a grant gives its holder.
+@derive(Eq, Hash, Show)
+pub enum Grantable { GrantRole(str), GrantGroup(str), GrantClass(str), GrantOwnership, GrantApprover }
+
+/// The word a grant of this kind is kept under.
+pub fn Grantable.kind(g: Grantable) -> str {
+    match g { .GrantRole(_) => "role", .GrantGroup(_) => "group", .GrantClass(_) => "class", .GrantOwnership => "ownership", .GrantApprover => "approver" }
+}
+
+/// Which role, group or class it is. The other two have one each.
+pub fn Grantable.value(g: Grantable) -> str {
+    match g { .GrantRole(name) | .GrantGroup(name) | .GrantClass(name) => name.clone(), .GrantOwnership => "owner", .GrantApprover => "true" }
+}
+
 /// `inputs` is what the move, the destination or the module is given.
 @derive(Show)
 pub enum FollowOn {
@@ -50,6 +64,8 @@ pub enum FollowOn {
     CallOutside { destination: str, inputs: Vec<FieldAssign>, paths: EffectPaths },
     /// `mod_name` names one of the automaton's `modules`.
     RunModule { mod_name: str, inputs: Vec<FieldAssign>, paths: EffectPaths },
+    /// Gives the user `holder` what is granted, or with `take` takes it back. `expiry` is an option of the time it ends.
+    ChangeGrant { take: bool, holder: ExprId, what: Grantable, expiry: ExprId, paths: EffectPaths },
     /// The follow-ons of one side, picked by `cond` on the record before the move.
     If { cond: ExprId, then_f: Vec<FollowOn>, else_f: Vec<FollowOn> },
 }
@@ -88,6 +104,19 @@ pub fn MoveFrom.statuses(f: MoveFrom) -> Vec<str> {
 @derive(Show)
 pub struct GuardCheck { pub expr: ExprId, pub message: str }
 
+/// A record of the type `record` that a move writes under its own, where `cond` holds or there is none. With
+/// `makes` there may be none with the id `key` yet, and without there has to be one. `row` is the whole record as
+/// a value of `row_ty`, with its status as a case of its status type.
+@derive(Show)
+pub struct ChildWrite {
+    pub record: str,
+    pub makes: bool,
+    pub key: ExprId,
+    pub row: ExprId,
+    pub row_ty: FieldType,
+    pub cond: Option<ExprId>,
+}
+
 /// `next_status` is an expression, so a move can pick its status; `.None` keeps the one it has.
 /// Guards are checked in order. Every update reads the record before the move.
 @derive(Show)
@@ -101,6 +130,10 @@ pub struct MoveIr {
     pub follow: Vec<FollowOn>,
     /// What callers outside the automaton may also call the move, if that isn't its name.
     pub wire_name: Option<str> = .None,
+    /// The records it writes under its own, in order.
+    pub children: Vec<ChildWrite> = [],
+    /// The record types whose records under its own it reads, whether or not it writes them.
+    pub child_reads: Vec<str> = [],
 }
 
 /// What callers outside the automaton call the move.
@@ -135,6 +168,8 @@ pub enum MarkIr {
     KeyStoredBytes { move_name: str, key: str },
     /// The most bytes a file in `field` may have.
     FileLimit { field: str, bytes: i64 },
+    /// Each record of this type is kept under one record of the type named here, whose moves alone write it.
+    ChildOf(str),
 }
 
 /// A timer a move arms by name with `ArmTimer`.
@@ -222,6 +257,12 @@ pub fn RecordIr.file_limit(r: RecordIr) -> Option<i64> {
     let least: Option<i64> = .None
     for m in r.marks { if m is .FileLimit { bytes, .. } && (least is .None || least is .Some(so_far) && bytes < so_far) { least = .Some(bytes) } }
     least
+}
+
+/// The record type that records of this type are kept under, if there is one.
+pub fn RecordIr.parent(r: RecordIr) -> Option<str> {
+    for m in r.marks { if m is .ChildOf(parent) { return .Some(parent.clone()) } }
+    .None
 }
 
 pub fn RecordIr.find_predicate(r: RecordIr, name: str) -> Option<view PredicateIr> {

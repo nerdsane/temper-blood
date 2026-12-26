@@ -167,10 +167,37 @@ priv fn field_node(site: Site, b: Build, role: Role, field: str, pos: Pos) -> te
             "own_id" => .CtxOwnId,
             _ => fail wrong(pos, "the context has no field `$field` here"),
         },
+        .View => {
+            if field == "id" { return .CtxOwnId }
+            if field == "self" { fail wrong(pos, "the record can't stand alone: read one of its fields") }
+            let child = child_named(site, field, pos)?
+            .ChildRows { record: child.name.clone(), ty: child_type(site.file, child)? }
+        },
         .Row => if field == site.record.status_field { .RowStatus } else { .RowField(row_field(site, field, pos)?) },
         .Old => if field == site.record.status_field { .OldStatus } else { .OldField(row_field(site, field, pos)?) },
         .New => if field == site.record.status_field { .NewStatus } else { .NewField(row_field(site, field, pos)?) },
     }
+}
+
+/// The record type whose records a view of this record has as `rows`: `turn_rows` is of the module `turn`.
+priv fn child_named(site: Site, rows: str, pos: Pos) -> view temper_ir.RecordIr from { site } fails { ParseError } {
+    let records = site.app.records.view_of()
+    let at = records.find_index({ r => rows == rows_name(r) && r.parent() is .Some(parent) && parent == site.record.name })
+    let .Some(i) = at else { fail wrong(pos, "a view of `${site.record.name}` has no field `$rows`") }
+    records[i]
+}
+
+/// What a view of the record that `child` is kept under calls the records of that type.
+priv fn rows_name(child: temper_ir.RecordIr) -> str { "${child.module_name}_rows" }
+
+/// What one of `child`'s records is to the record it is kept under: its fields, and its status as a case of the
+/// status type. Another record's status has no place among the statuses of the record that is read.
+priv fn child_type(file: File, child: temper_ir.RecordIr) -> temper_ir.FieldType fails { ParseError } {
+    let fields = child.fields.clone()
+    if home_of(file, child.module_name) is .Some(home) && setting(row_type(file, file.modules[home])?, child.status_field) is .Some(status) {
+        fields.push(temper_ir.FieldDecl { name: child.status_field.clone(), ty: field_type(file, home, "", status)? })
+    }
+    .TRecord(fields)
 }
 
 priv fn row_field(site: Site, field: str, pos: Pos) -> str fails { ParseError } {
@@ -285,6 +312,12 @@ priv fn lower_call(
         let arg = lower_expr(wanting(site, want), mut b, args[0])?
         return b.pool.push(.Unary { op, arg })
     }
+    if name == "child_id" {
+        if args.len() != 2 { fail wrong(pos, "`child_id` takes the id of a record and the name of one kept under it") }
+        let parent = lower_expr(plain, mut b, args[0])?
+        let part = lower_expr(plain, mut b, args[1])?
+        return b.pool.push(.ChildId { parent, part })
+    }
     if name == "or_else" {
         if args.len() != 2 { fail wrong(pos, "`or_else` takes an option and what stands in for `None`") }
         let opt = lower_expr(wanting(site, .Option), mut b, args[0])?
@@ -363,7 +396,7 @@ priv fn collection_takes(name: str) -> Option<(u64, str)> {
         "keys" => .Some((1, "a map")),
         "append" => .Some((2, "a list and an item")),
         "concat" => .Some((2, "two lists")),
-        "nth" => .Some((2, "a list and a place in it")),
+        "nth" | "[]" => .Some((2, "a list and a place in it")),
         "contains" => .Some((2, "a list, a set or a map, and an item or a key")),
         "in" => .Some((2, "an item and a set or a list")),
         "union" | "exclude" | "intersect" | "subseteq" => .Some((2, "two sets")),
@@ -429,7 +462,7 @@ priv fn lower_collection(
         "keys" => b.pool.push(.MapKeys(a[0])),
         "append" => b.pool.push(.ListAppend { list: a[0], item: a[1] }),
         "concat" => b.pool.push(.ListConcat { left: a[0], right: a[1] }),
-        "nth" => b.pool.push(.ListAt { list: a[0], index: a[1] }),
+        "nth" | "[]" => b.pool.push(.ListAt { list: a[0], index: a[1] }),
         "contains" | "has" => b.pool.push(.CollContains { coll: a[0], item: a[1] }),
         "in" => b.pool.push(.CollContains { coll: a[1], item: a[0] }),
         "union" => b.pool.push(.SetUnion { left: a[0], right: a[1] }),
@@ -465,6 +498,12 @@ priv fn type_of_field(site: Site, b: Build, e: temper_ir.ExprId) -> Option<tempe
             .None
         },
         .CtxOwnId => .Some(.TId(site.record.name.clone())),
+        .ChildRows { record, ty } => .Some(.TMap(.TId(record.clone()), ty.clone())),
+        .MapGet { map, .. } => {
+            let .TMap(_, held) = type_of_field(site, b, map)? else { return .None }
+            .Some(.TOpt(held))
+        },
+        .RecordWith { base, .. } => type_of_field(site, b, base),
         .Unary { op: .MakeSome, arg } => .Some(.TOpt(type_of_field(site, b, arg)?)),
         .Unwrap(opt) => if type_of_field(site, b, opt)? is .TOpt(held) { .Some(held) } else { .None },
         .OrElse { fallback, .. } => type_of_field(site, b, fallback),

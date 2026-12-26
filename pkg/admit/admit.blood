@@ -153,18 +153,42 @@ priv fn check_still(app: temper_ir.AppIr) fails { AdmitError } {
     if !mistyped.is_empty() { fail .TypeErrors(mistyped) }
 }
 
+/// The records of `app`, each after the one that it is kept under. Those that go round in a circle come last.
+priv fn parents_first(app: temper_ir.AppIr) -> Vec<temper_ir.RecordIr> {
+    let out: Vec<temper_ir.RecordIr> = []
+    loop {
+        let known = out.len()
+        for r in app.records {
+            if out.any({ o => o.name == r.name }) { continue }
+            if r.parent() is .Some(parent) && !out.any({ o => o.name == parent }) { continue }
+            out.push(r.clone())
+        }
+        if out.len() == known { break }
+    }
+    for r in app.records { if !out.any({ o => o.name == r.name }) { out.push(r.clone()) } }
+    out
+}
+
 priv fn admit(app: temper_ir.AppIr, config: AdmitConfig) -> AdmittedApp fails { AdmitError } {
     check_still(app)?
     let proofs: Vec<RecordProof> = []
     let advisories: Vec<str> = []
     let broken: Vec<Counterexample> = []
-    for rec in app.records {
-        match move (try prove_record(app, rec, config, mut advisories)) {
+    let kept: Vec<Kept> = []
+    // A record that is kept under one with a broken rule waits for the real runs of that one.
+    let waiting: Vec<str> = []
+    for rec in parents_first(app) {
+        if rec.parent() is .Some(parent) && (waiting.contains(parent) || broken.any({ c => c.record_name == parent })) {
+            waiting.push(rec.name.clone())
+            continue
+        }
+        match move (try prove_record(app, rec, config, mut kept, mut advisories)) {
             .Ok(proof) => proofs.push(proof),
             .Err(e) => if e is .RuleViolated(found) { broken.push(found.clone()) } else { fail e.clone() },
         }
     }
-    if !broken.is_empty() { for p in prove_by_real_runs(app, broken, config, mut advisories)? { proofs.push(p.clone()) } }
+    if !broken.is_empty() { for p in prove_by_real_runs(app, broken, config, mut kept, mut advisories)? { proofs.push(p.clone()) } }
+    for name in waiting { if app.find_record(name) is .Some(rec) { proofs.push(prove_record(app, rec, config, mut kept, mut advisories)?) } }
     AdmittedApp {
         app: app.clone(),
         bundle_hash: temper_ir.bundle_hash(app),

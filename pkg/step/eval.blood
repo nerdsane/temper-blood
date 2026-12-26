@@ -22,11 +22,38 @@ pub enum EvalError {
     /// Something was read that isn't there: what `None` holds, a key a map hasn't got, a place past
     /// a list's end, or what a case of a sum carries when the value is of another.
     NoValue,
+    /// `child_id` was asked for with a name that is empty or has a `.`, which stands between a record's id and
+    /// the name of one kept under it.
+    BadChildName(str),
     /// The expression goes on past `MAX_WORK`.
     TooMuchWork,
     /// A predicate or a rule was asked for on a record type the automaton doesn't have.
     UnknownRecord(str),
     UnknownPredicate(str),
+}
+
+/// The records of one type that are kept under the record a move is on, as they were before it.
+@derive(Eq, Hash, Show)
+pub struct ChildTable { pub record: str, priv rows: temper_ir.Value }
+
+/// The table of `rows`, each with its id, of the record type `child`.
+pub fn ChildTable.of(child: temper_ir.RecordIr, rows: [(str, temper_ir.Row)]) -> ChildTable {
+    ChildTable { record: child.name.clone(), rows: temper_ir.Value.map([(.VId(r.0.clone()), as_value(child, r.1)) for r in rows]) }
+}
+
+/// A child's record as the moves of its parent see it, with its status as a case of its status type.
+priv fn as_value(child: temper_ir.RecordIr, row: temper_ir.Row) -> temper_ir.Value {
+    let fields = [f.clone() for f in row.fields_view()]
+    fields.push(temper_ir.FieldVal { name: child.status_field.clone(), value: .VSum { tag: row.status.clone(), payload: .None } })
+    temper_ir.Value.record(fields)
+}
+
+/// The id of the record that is kept under `parent` by the name `part`.
+pub fn child_id(parent: str, part: str) -> str { "$parent.$part" }
+
+/// Whether `id` is of a record that is kept under `parent`, and not under one that is kept under it.
+pub fn is_child_id(parent: str, id: str) -> bool {
+    id.len() > parent.len() + 1 && id.starts_with("$parent.") && !id[parent.len() + 1..].contains(".")
 }
 
 /// What an expression may read. It borrows all of it, so an env costs nothing to make. A guard has
@@ -37,6 +64,8 @@ pub struct EvalEnv {
     pub new_row: Option<view temper_ir.Row> = .None,
     pub inputs: [temper_ir.FieldVal],
     pub ctx: Option<view temper_ir.Ctx> = .None,
+    /// A table for each type of child that a move reads.
+    pub children: Option<view Vec<ChildTable>> = .None,
 }
 
 /// The value of expression `id`. It never traps: what has no value is an `EvalError`.
@@ -65,7 +94,7 @@ pub fn first_failing(pool: temper_ir.ExprPool, conds: [temper_ir.ExprId], env: E
 
 /// Whether this says that the caller or the record isn't as the expression needs, rather than that
 /// the automaton is wrong.
-pub fn EvalError.is_refusal(e: EvalError) -> bool { e is .NoCallerUser | .NoSender | .NoValue }
+pub fn EvalError.is_refusal(e: EvalError) -> bool { e is .NoCallerUser | .NoSender | .NoValue | .BadChildName(_) }
 
 /// What evaluation has worked out so far, for expressions that read the same env.
 priv struct Memo {
@@ -378,6 +407,11 @@ priv fn read(n: temper_ir.ExprNode, env: EvalEnv) -> temper_ir.Value fails { Eva
             .Agent { kind, .. } => .VBool(kind == wanted),
             _ => .VBool(false),
         },
+        .ChildRows { record, .. } => {
+            let .Some(tables) = env.children else { fail .MissingRow }
+            let .Some(at) = tables.find_index({ t => t.record == record }) else { fail .MissingRow }
+            tables[at].rows.clone()
+        },
         // `[]`, `Set()` and `Map()` have no operands either.
         other => collection(other, [])?,
     }
@@ -477,6 +511,12 @@ priv fn collection(n: temper_ir.ExprNode, move parts: Vec<temper_ir.Value>) -> t
             .VStr(text)
         },
         .AsText(_) => .VStr(text_of(parts[0])?),
+        .ChildId { .. } => {
+            let .VId(parent) = parts[0] else { fail mismatch("id", parts[0]) }
+            let part = text_of(parts[1])?
+            if part.is_empty() || part.contains(".") { fail .BadChildName(part) }
+            .VId(child_id(parent, part))
+        },
         _ => fail .BadExprId,
     }
 }

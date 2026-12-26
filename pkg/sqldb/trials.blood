@@ -27,7 +27,7 @@ priv fn run_trials<E>(here: Here, trials: Vec<Trial>, ctx: temper_ir.Ctx, ask: |
                 // It reads one moment of the database, so there is no turn to wait for.
                 let in_turn = true
                 let past = look_back<E>(here, here.move_needs(live, rec, t.move_name, its), mut in_turn, { q => ask(q)? })?
-                if (try make(here.app, live, past, rec, t.id, stored, t.move_name, inputs, its)) is .Err(why) { refused = .Some(why.clone()) }
+                if attempt<E>(here, live, past, rec, t.id, stored, t.move_name, inputs, its, false, { q => ask(q)? })? is .Err(why) { refused = .Some(why.clone()) }
             }
         }
         let allowed = t.inputs.is_some() && refused.is_none()

@@ -26,7 +26,14 @@ pub enum EmittedFollowOn {
     },
     CallOutside { destination: str, inputs: Vec<temper_ir.FieldVal>, paths: temper_ir.EffectPaths },
     RunModule { mod_name: str, inputs: Vec<temper_ir.FieldVal>, paths: temper_ir.EffectPaths },
+    /// Gives the user `holder` what is granted, up to `expiry_ms` if there is an end, or with `take` takes it back.
+    ChangeGrant { take: bool, holder: str, what: temper_ir.Grantable, expiry_ms: Option<i64>, paths: temper_ir.EffectPaths },
 }
+
+/// A record under the one that moves, as the move leaves it. With `makes` there must be none with this id yet, and
+/// without there must be one. The caller, who holds the records, sees to that.
+@derive(Eq, Hash, Show)
+pub struct ChildChange { pub record: str, pub id: str, pub row: temper_ir.Row, pub makes: bool }
 
 /// What a move does. Nothing has happened yet: the caller commits `next_row` and starts the rest.
 @derive(Eq, Hash, Show)
@@ -35,6 +42,8 @@ pub struct StepOutcome {
     pub follow: Vec<EmittedFollowOn>,
     pub arm_status_timers: Vec<temper_ir.StatusTimer>,
     pub cancel_status_timers: Vec<str>,
+    /// Each record that it writes under this one, once.
+    pub children: Vec<ChildChange> = [],
 }
 
 /// Why a move can't be made. The record stays as it is.
@@ -57,6 +66,12 @@ pub enum StepRefusal {
     UnknownField(str),
     /// The move arms a timer the record doesn't declare, so nothing says what it fires.
     UnknownTimer(str),
+    /// The move makes a record under this one with an id that one has already.
+    ChildExists { record: str, id: str },
+    /// The move changes a record under this one that isn't there.
+    NoSuchChild { record: str, id: str },
+    /// The move writes a record that this one doesn't keep.
+    NotItsChild { record: str, id: str },
     Eval(EvalError),
 }
 
@@ -65,7 +80,7 @@ pub enum StepRefusal {
 /// record type's `initial_row`. The same arguments always give the same answer.
 ///
 /// It asks neither the automaton's policy nor its rules: `check_invariants` and `check_step_rules` do
-/// the second.
+/// the second. `children` has a table for each type in the move's `child_reads`.
 pub fn step_move(
     app: temper_ir.AppIr,
     record_name: str,
@@ -73,8 +88,9 @@ pub fn step_move(
     move_name: str,
     inputs: Vec<temper_ir.FieldVal>,
     ctx: temper_ir.Ctx,
+    children: Vec<ChildTable> = [],
 ) -> Result<StepOutcome, StepRefusal> {
-    step_move_counted(app, record_name, current_row, move_name, inputs, ctx, mut 0u64)
+    step_move_counted(app, record_name, current_row, move_name, inputs, ctx, mut 0u64, children)
 }
 
 /// `step_move`, with the steps its expressions took added to `spent`.
@@ -86,9 +102,10 @@ pub fn step_move_counted(
     inputs: Vec<temper_ir.FieldVal>,
     ctx: temper_ir.Ctx,
     mut spent: u64,
+    children: Vec<ChildTable> = [],
 ) -> Result<StepOutcome, StepRefusal> {
     let memo = new_memo()
-    let made = try step(app, record_name, current_row, move_name, inputs, ctx, mut memo)
+    let made = try step(app, record_name, current_row, move_name, inputs, ctx, children, mut memo)
     spent += memo.work
     made
 }
@@ -100,6 +117,7 @@ priv fn step(
     move_name: str,
     inputs: Vec<temper_ir.FieldVal>,
     ctx: temper_ir.Ctx,
+    children: Vec<ChildTable>,
     mut memo: Memo,
 ) -> StepOutcome fails { StepRefusal } {
     let .Some(record) = app.find_record(record_name) else { fail .UnknownRecord("$record_name") }
@@ -112,6 +130,7 @@ priv fn step(
         row: match row { .Some(r) => .Some(r), .None => .None },
         inputs,
         ctx: .Some(ctx),
+        children: .Some(children),
     }
     for i in 0..mv.guards.len() {
         if !holds(app.exprs, mv.guards[i].expr, env, mut memo)? {
@@ -119,19 +138,60 @@ priv fn step(
         }
     }
     let next_row = next_row_of(app.exprs, record, mv, row, env, mut memo)?
+    let written = children_of(app, mv, ctx.own_id, env, mut memo)?
     let follow: Vec<EmittedFollowOn> = []
     emit_all(app.exprs, record, mv.follow, next_row, env, mut memo, mut follow)?
     let old_status: Option<str> = match current_row { .Some(r) => .Some(r.status.clone()), .None => .None }
-    let moved = old_status != Option.Some(next_row.status.clone())
-    let arm_status_timers: Vec<temper_ir.StatusTimer> = []
-    let cancel_status_timers: Vec<str> = []
-    if moved {
-        for t in record.status_timers {
-            if t.while_in == next_row.status { arm_status_timers.push(t.clone()) }
-            if old_status == Option.Some(t.while_in.clone()) { cancel_status_timers.push(t.name.clone()) }
+    let (arm_status_timers, cancel_status_timers) = status_timers(record, old_status, next_row.status)
+    StepOutcome { next_row, follow, arm_status_timers, cancel_status_timers, children: written }
+}
+
+/// The status timers that a record's way from the status `from`, or from nothing, to `to` arms, and the names of
+/// those it cancels.
+pub fn status_timers(record: temper_ir.RecordIr, from: Option<str>, to: str) -> (Vec<temper_ir.StatusTimer>, Vec<str>) {
+    if from is .Some(was) && was == to { return ([], []) }
+    let armed = [t.clone() for t in record.status_timers if t.while_in == to]
+    (armed, [t.name.clone() for t in record.status_timers if from is .Some(was) && was == t.while_in])
+}
+
+/// The records that the move writes under the record `own_id`. Each is worked out from what was there before the
+/// move, and one that is written twice is as the last write leaves it.
+priv fn children_of(
+    app: temper_ir.AppIr, mv: temper_ir.MoveIr, own_id: str, env: EvalEnv, mut memo: Memo,
+) -> Vec<ChildChange> fails { StepRefusal } {
+    let written: Vec<ChildChange> = []
+    for w in mv.children {
+        if w.cond is .Some(cond) && !holds(app.exprs, cond, env, mut memo)? { continue }
+        let .Some(child) = app.find_record(w.record) else { fail .UnknownRecord(w.record.clone()) }
+        let id = id_of(app.exprs, w.key, env, mut memo)?
+        if !is_child_id(own_id, id) { fail .NotItsChild { record: w.record.clone(), id } }
+        let row = child_row(child, value_of(app.exprs, w.row, env, mut memo)?)?
+        match written.find_index({ c => c.record == w.record && c.id == id }) {
+            .None => written.push(ChildChange { record: w.record.clone(), id, row, makes: w.makes }),
+            .Some(_) if w.makes => fail .ChildExists { record: w.record.clone(), id },
+            .Some(at) => { written[at].row = row },
         }
     }
-    StepOutcome { next_row, follow, arm_status_timers, cancel_status_timers }
+    written
+}
+
+/// The record that `v`, a child as its parent's moves see it, stands for.
+priv fn child_row(child: temper_ir.RecordIr, v: temper_ir.Value) -> temper_ir.Row fails { StepRefusal } {
+    let .VRecord(fields) = v else { fail .Eval(mismatch("a record", v)) }
+    let row = temper_ir.Row.new("")
+    for f in fields {
+        if f.name == child.status_field {
+            let .VSum { tag, .. } = f.value else { fail .Eval(mismatch("a status", f.value)) }
+            row.status = tag.clone()
+            continue
+        }
+        let .Some(declared) = child.find_field(f.name) else { fail .UnknownField(f.name.clone()) }
+        if !f.value.fits(declared.ty) { fail .BadRowFieldType { field: f.name.clone(), expected: declared.ty.clone() } }
+        row.set(f.name, f.value.clone())
+    }
+    if !child.statuses.contains(row.status) { fail .InvalidNextStatus(row.status.clone()) }
+    for f in child.fields { if row.get(f.name).is_none() { fail .IncompleteRow(f.name.clone()) } }
+    row
 }
 
 priv fn check_place(from: temper_ir.MoveFrom, current_row: Option<temper_ir.Row>) -> () fails { StepRefusal } {
@@ -236,6 +296,18 @@ priv fn emit_all(
                 inputs: assigned(pool, inputs, env, mut memo)?,
                 paths: paths.clone(),
             }),
+            .ChangeGrant { take, holder, what, expiry, paths } => {
+                let user = match value_of(pool, holder, env, mut memo)? {
+                    .VUser(user) => user.clone(),
+                    other => fail .Eval(mismatch("user", other)),
+                }
+                let expiry_ms: Option<i64> = match value_of(pool, expiry, env, mut memo)? {
+                    .VNone => .None,
+                    .VSome(.VTime(at)) => .Some(at),
+                    other => fail .Eval(mismatch("an option of a time", other)),
+                }
+                out.push(.ChangeGrant { take, holder: user, what: what.clone(), expiry_ms, paths: paths.clone() })
+            },
             .If { cond, then_f, else_f } => if holds(pool, cond, env, mut memo)? {
                 emit_all(pool, record, then_f, after, env, mut memo, mut out)?
             } else {
