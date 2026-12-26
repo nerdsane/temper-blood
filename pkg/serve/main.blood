@@ -4,10 +4,12 @@ namespace temper_serve
 priv const HELP: str = """
 temper-blood: runs automatons written in Blood or Quint
 
-  temper-blood admit [--smt] <automaton.blood | automaton.qnt>
+  temper-blood admit [--smt [--keep-proofs <new dir>]] <automaton.blood | automaton.qnt>
       Check an automaton. Prints its policy and what was proved of it, or the run that breaks a rule.
-      --smt also has cvc5 or z3, whichever is first on the PATH, look for any value at all that breaks
-      a rule. A module whose source_hash is "@<name>.blood" is read from that file beside the automaton.
+      --smt also has the cvc5 on the PATH look for any value at all that breaks a rule. It has to prove that
+      there is none, and the carcara on the PATH checks that proof. One that it rejects makes this fail, and
+      a rule without a checked proof isn't proved. Without a cvc5 a z3 is asked, which can only break rules.
+      --keep-proofs leaves the questions, the proofs and their digests in a new directory. A module whose source_hash is "@<name>.blood" is read from that file beside the automaton.
 
   temper-blood serve --node <name> --port <port>
                      (--postgres-url <url> | --sql-dir <dir> | --data <dir>)
@@ -37,8 +39,9 @@ temper-blood: runs automatons written in Blood or Quint
       --blood-bin (or BLOOD_BIN) names the blood command, which builds modules that come as Blood source
       into --wasm-dir. It needs a clang and a wasm-ld that know wasm32: BLOOD_CC and BLOOD_WASM_LD name them.
 
-      --smt-on-admit has cvc5 or z3 look at each automaton and each new version before it is deployed. One
-      whose rules any values at all can break is refused, with those values.
+      --smt-on-admit has cvc5 look at each automaton and each new version before it is deployed, and carcara
+      check its proofs. Both have to be on the PATH. One whose rules any values at all can break is refused,
+      with those values, and so is one with a proof that carcara rejects.
 
       --vault-file (or TEMPER_VAULT_FILE) names a file of KEY=VALUE lines that only its owner can read.
       A --vault-key is used in place of the file's key of that name.
@@ -192,8 +195,8 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Check the automaton in one file, and say what was proved or what is wrong. With `smt` a solver has its say too,
-/// and one that finds a broken rule, or can't be asked, makes this fail.
-priv fn admit(path: str, smt: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// and one that finds a broken rule, proves one wrongly or can't be asked makes this fail. `keep` is where its proofs go.
+priv fn admit(path: str, smt: bool, keep: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let source = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return complain("cannot read $path as text") }
     let modules = modules_beside(path, source)
     let start = std.sys.Clock.now()
@@ -202,7 +205,7 @@ priv fn admit(path: str, smt: bool) -> u8 needs { std.sys.Clock, std.sys.Env, st
     match admitted {
         .Ok(a) => {
             std.sys.Stdio.write_out("${temper_admit.format_admit_sheet(a)}\nadmitted in $took ms\n") ?? ()
-            if smt { prove(a.app) } else { 0 }
+            if smt { prove(a.app, keep) } else { 0 }
         },
         .Err(e) => {
             std.sys.Stdio.write_out("NOT ADMITTED: ${admit_error_text(e)}\nrefused in $took ms\n") ?? ()
@@ -228,18 +231,19 @@ priv fn modules_beside(path: str, source: str) -> Vec<temper_admit.ModuleSource>
 }
 
 /// Print what a solver proves of an automaton that is admitted.
-priv fn prove(app: temper_ir.AppIr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(solver) = find_solver() else { return complain("--smt needs cvc5 or z3 on the PATH") }
-    let proofs = match move temper_admit.verify_smt(app, solver) { .Ok(all) => all, .Err(e) => return complain("$solver could not be asked: $e") }
+priv fn prove(app: temper_ir.AppIr, keep: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let .Some(solver) = find_program(["cvc5", "z3"]) else { return complain("--smt needs cvc5 or z3 on the PATH") }
+    let prover = temper_admit.Prover { solver, checker: find_program(["carcara"]), scratch: std.sys.temp_dir(), keep: keep.clone() }
+    let proofs = match move temper_admit.verify_smt(app, prover) { .Ok(all) => all, .Err(e) => return complain("${prover.solver} could not be asked: $e") }
     std.sys.Stdio.write_out("\n${temper_admit.format_smt_section(proofs)}") ?? ()
-    let broken = proofs.any { p => p.rules.any { r => r.verdict is .Counterexample { .. } } }
+    let broken = proofs.any { p => p.rules.any { r => r.verdict.refuses() } }
     if broken { 1 } else { 0 }
 }
 
-/// The first `cvc5` on the PATH, or else the first `z3`.
-priv fn find_solver() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+/// The first of `names` that is on the PATH.
+priv fn find_program(names: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let dirs = (std.sys.Env.var_non_empty("PATH") ?? "").split(":")
-    for name in ["cvc5", "z3"] {
+    for name in names {
         for dir in dirs { if !dir.is_empty() && (std.sys.Fs.exists("$dir/$name") ?? false) { return .Some("$dir/$name") } }
     }
     .None
@@ -302,14 +306,18 @@ priv fn serve(move s: Serve) -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio, s
     if gate.issuer.is_some() && gate.jwt_secret.is_none() && gate.es256_key.is_none() { return complain("--jwt-issuer does nothing without TEMPER_JWT_SECRET or TEMPER_JWT_ES256_PUBLIC_KEY") }
     if gate.audience.is_some() && gate.jwt_secret.is_none() && gate.es256_key.is_none() { return complain("TEMPER_JWT_AUDIENCE does nothing without TEMPER_JWT_SECRET or TEMPER_JWT_ES256_PUBLIC_KEY") }
     let backend = open_backend(s) catch { BadArgs { why } => return complain(why) }
-    let solver: Option<str> = if s.smt_on_admit { find_solver() } else { .None }
-    // Going on without one would deploy what nobody has proved.
-    if s.smt_on_admit && solver.is_none() { return complain("--smt-on-admit needs cvc5 or z3 on the PATH") }
+    let prover: Option<temper_admit.Prover> = .None
+    if s.smt_on_admit {
+        // Going on without both would deploy what nobody has proved.
+        let .Some(solver) = find_program(["cvc5"]) else { return complain("--smt-on-admit needs cvc5 on the PATH") }
+        let .Some(checker) = find_program(["carcara"]) else { return complain("--smt-on-admit needs carcara on the PATH, to check the proofs of $solver") }
+        prover = .Some(temper_admit.Prover { solver, checker: .Some(checker), scratch: std.sys.temp_dir() })
+    }
     let compiler = s.compiler()
     let Serve { node, bind, port, edges, wasm_dir, .. } = move s
     edges.wasm_dir = wasm_dir
     edges.compiler = compiler
-    edges.solver = solver
+    edges.prover = prover
     for (key, secret) in from_file { if edges.vault.get_view(key).is_none() { edges.vault.insert(key.clone(), secret.clone()) } }
     let place = backend.place()
     let peers = backend.peers()
@@ -348,9 +356,23 @@ pub fn main() -> u8 needs { Abroad, std.sys.Env, std.sys.Stdio } {
     if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
     match args[0] {
         "admit" => {
-            let files = [a.clone() for a in args.slice(1, args.len()) if a != "--smt"]
-            if files.len() != 1 || files[0].starts_with("--") { return complain("admit takes one file, and may take --smt") }
-            admit(files[0], args.contains("--smt"))
+            let files: Vec<str> = []
+            let smt = false
+            let keep: Option<str> = .None
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--smt" {
+                    smt = true
+                } else if args[i] == "--keep-proofs" && i + 1 < args.len() {
+                    i += 1
+                    keep = .Some(args[i].clone())
+                } else {
+                    files.push(args[i].clone())
+                }
+                i += 1
+            }
+            if files.len() != 1 || files[0].starts_with("--") || (keep.is_some() && !smt) { return complain("admit takes one file, and may take --smt, and with it --keep-proofs <new dir>") }
+            admit(files[0], smt, keep)
         },
         "serve" => {
             let s = read_flags(args.slice(1, args.len())) catch { BadArgs { why } => return complain(why) }

@@ -103,7 +103,7 @@ test "an automaton shows the last page its owner put there" {
 
 test "a node that proves first refuses a rule that any values at all break" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let solver = find_solver() ?? "no solver on the PATH"
+        let prover = temper_admit.Prover { solver: find_program(["cvc5"]) ?? "no solver on the PATH", checker: find_program(["carcara"]), scratch: std.sys.temp_dir() }
         let dir = std.r#test.TempDir.with_prefix("temper-smt")?
         defer std.r#test.TempDir.close(move dir)?
         let good = fixture("shows")?
@@ -116,12 +116,12 @@ test "a node that proves first refuses a rule that any values at all break" {
             Line { text: sent("POST /apps/shows/evolve", OWNER, std.json.encode(EvolveBody { base_version: 1, source: bad.clone() })) }
             Line { text: sent("GET /status", OWNER, "") }
         ]
-        let heard = converse(dir.join("proves")?, Edges { solver: .Some(solver), ..Edges.none() }, temper_modules.RunnerConfig.Disabled, lines)?
+        let heard = converse(dir.join("proves")?, Edges { prover: .Some(prover), ..Edges.none() }, temper_modules.RunnerConfig.Disabled, lines)?
         for refused in [heard[0].clone(), heard[3].clone()] {
             assert has(refused, ["HTTP/1.1 422 ", "\"code\":\"SmtCounterexample\"", "\"smt_counterexample\":{\"record\":\"Show\",\"move\":\"sell\",\"rule\":\"never_oversold\"", "input.seats = 1234567"])
         }
         assert has(heard[1], ["HTTP/1.1 404 "])
-        assert has(heard[2], ["HTTP/1.1 200 ", "\"version\":1", "\"unbounded\":[{\"record\":\"Show\",\"rule\":\"never_oversold\",\"proved\":true"])
+        assert has(heard[2], ["HTTP/1.1 200 ", "\"version\":1", "\"unbounded\":[{\"record\":\"Show\",\"rule\":\"never_oversold\",\"proved\":true", "\"certificate\":{\"sha256\":\"", "\"checker\":\"carcara "])
         assert has(heard[4], ["\"name\":\"shows\",\"version\":1"])
 
         // A node that asks no solver takes the same automaton, and says nothing of any value at all.
@@ -129,7 +129,7 @@ test "a node that proves first refuses a rule that any values at all break" {
         assert has(trusting[0], ["HTTP/1.1 200 ", "\"unbounded\":[]"])
 
         // Without an answer from the solver nothing is deployed.
-        let lost = converse(dir.join("lost")?, Edges { solver: .Some("/nowhere/z3"), ..Edges.none() }, temper_modules.RunnerConfig.Disabled, [Line { text: sent("POST /apps", OWNER, good) }, Line { text: sent("GET /apps/shows/sheet", OWNER, "") }])?
+        let lost = converse(dir.join("lost")?, Edges { prover: .Some(temper_admit.Prover { solver: "/nowhere/z3" }), ..Edges.none() }, temper_modules.RunnerConfig.Disabled, [Line { text: sent("POST /apps", OWNER, good) }, Line { text: sent("GET /apps/shows/sheet", OWNER, "") }])?
         assert has(lost[0], ["HTTP/1.1 503 ", "could not be asked"]) && has(lost[1], ["HTTP/1.1 404 "])
     }
 }

@@ -20,7 +20,11 @@ priv struct Deployed {
 }
 
 @derive(std.Json)
-priv struct ShownVerdict { record: str, rule: str, proved: bool, said: str }
+priv struct ShownVerdict { record: str, rule: str, proved: bool, said: str, certificate: Option<ShownCertificate> }
+
+/// Who checked the solver's proof, and the digest that `Certificate` tells of.
+@derive(std.Json)
+priv struct ShownCertificate { sha256: str, checker: str, check_ms: u64 }
 
 @derive(std.Json)
 priv struct ShownProof {
@@ -75,11 +79,13 @@ priv fn deployed(a: temper_admit.AdmittedApp, admit_ms: f64, smt: Vec<temper_adm
     for p in smt {
         for r in p.rules {
             let said: str = match r.verdict {
-                .ProvedUnbounded { solver, obligations_proved, elapsed_ms } => "$solver proved it on $obligations_proved moves in $elapsed_ms ms",
+                .ProvedUnbounded { solver, obligations_proved, elapsed_ms, .. } => "$solver proved it on $obligations_proved moves in $elapsed_ms ms",
                 .Counterexample { model, .. } => model.clone(),
                 .Unknown { reason } => reason.clone(),
+                .Rejected { move_name, checker, detail } => "$checker rejected the proof about $move_name: $detail",
             }
-            unbounded.push(ShownVerdict { record: p.record_name.clone(), rule: r.name.clone(), proved: r.verdict is .ProvedUnbounded { .. }, said })
+            let certificate: Option<ShownCertificate> = if r.verdict is .ProvedUnbounded { certificate: c, .. } { .Some(ShownCertificate { sha256: c.sha256.clone(), checker: c.checker.clone(), check_ms: c.check_ms }) } else { .None }
+            unbounded.push(ShownVerdict { record: p.record_name.clone(), rule: r.name.clone(), proved: certificate.is_some(), said, certificate })
         }
     }
     let proofs = [ShownProof {
@@ -177,10 +183,19 @@ priv fn not_built(why: str) -> Answer {
     Answer { status: 422, body: std.json.encode(NotAdmitted { code: "Modules", error: why.lines()[0].clone(), issues: [Issue { code: "Module", message: why.clone() }] }) }
 }
 
-/// The first rule that some values break, as a solver found them, with the answer that says so.
+/// The first rule that some values break, as a solver found them, with the answer that says so. A proof that was
+/// rejected comes before those, since nothing that the solver says counts then.
 fn first_break(proofs: Vec<temper_admit.SmtRecordProof>) -> Option<Answer> {
     let issues: Vec<Issue> = []
     let first: Option<ShownCase> = .None
+    for p in proofs {
+        for r in p.rules {
+            if r.verdict is .Rejected { move_name, checker, detail } {
+                let error = "$checker rejected the proof that `$move_name` of ${p.record_name} keeps the rule ${r.name}: $detail"
+                return .Some(Answer { status: 422, body: std.json.encode(NotAdmitted { code: "SmtProofRejected", error, issues: [Issue { code: "SmtProofRejected", message: error.clone() }] }) })
+            }
+        }
+    }
     for p in proofs {
         for r in p.rules {
             let .Counterexample { record_name, move_name, rule_name, sentence, model } = r.verdict else { continue }
@@ -311,7 +326,7 @@ priv fn Engine.deploy_now(mut e: Engine, c: Candidate) -> Answer needs { Outside
     let admitted = c.admitted
     let name = admitted.app.name
     // Nothing gets by a node that asks for proofs without one.
-    if e.edges.solver.is_some() && c.proofs.is_none() { return Answer.retry("no solver has looked at $name yet") }
+    if e.edges.prover.is_some() && c.proofs.is_none() { return Answer.retry("no solver has looked at $name yet") }
     let proofs = c.proofs ?? []
     if first_break(proofs) is .Some(refused) { return refused }
     if c.was is .Some(was) {

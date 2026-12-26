@@ -694,7 +694,7 @@ priv fn Server.start_on(mut s: Server, i: u64, call: Call, keep_alive: bool, unt
 priv fn Server.have_judged(mut s: Server, i: u64, move proposal: Proposal, keep_alive: bool) needs { Outside } {
     s.last_id += 1
     s.conns[i].waiting = .Some(.Deploy { id: s.last_id, until_ms: elapsed_ms() + temper_modules.BUILD_MS + ANSWER_MS, keep_alive })
-    s.backlog.add(.Judge { id: s.last_id, proposal, solver: s.engine.solver() }, temper_modules.BUILD_MS)
+    s.backlog.add(.Judge { id: s.last_id, proposal, prover: s.engine.prover() }, temper_modules.BUILD_MS)
 }
 
 /// Retire an automaton, drop the work it asked for, and hang up on its watchers.

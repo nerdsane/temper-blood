@@ -28,8 +28,12 @@ blood build pkg/serve --release -o /tmp/temper-blood
 /tmp/temper-blood admit fixtures/watchloop.qnt
 /tmp/temper-blood admit fixtures/order.blood
 
-# The same, and then ask cvc5 or z3 to prove each rule for every value, not only the sampled ones
+# The same, and then have cvc5 prove each rule for every value, not only the sampled ones, and Carcara check the proofs
 /tmp/temper-blood admit --smt fixtures/watchloop.qnt
+
+# Work the certificates out again, and then have the solver lie in each way there is. And have Lean prove the rewrites
+node scripts/verify_proof_certificates.mjs /tmp/temper-blood
+node scripts/prove_rules.mjs
 
 # Run watchloop.qnt on two nodes, kill -9 one, trip the breaker, evolve it to version 2
 bash scripts/demo_watchloop.sh /tmp/temper-blood
@@ -51,9 +55,22 @@ curl -H 'X-Caller-Person: ada' http://127.0.0.1:18001/automatons/watchloop/Probe
 
 Start a second node with another `--node` and `--port`, and the same database, doors and keys. Either one answers any request.
 
-`admit --smt` uses the first `cvc5` on the `PATH`, or else the first `z3`. It exits 1 if the solver finds values that break a rule, and 2 if there is no solver. A rule the solver can't decide is printed as not proved and is no failure.
+`admit --smt` uses the first `cvc5` and the first `carcara` on the `PATH`. It exits 1 if the solver finds values that break a rule or if Carcara rejects a proof, and 2 if there is no solver. A rule the solver can't decide is printed as not proved and is no failure.
 
-With `--smt-on-admit` a node asks that solver about each automaton and each new version before it deploys it. The answer says in `unbounded` what was proved of each rule. One that some values break is a 422 with the code `SmtCounterexample` and those values, and it is not deployed. If there is no solver it is a 503. The solver may take any message at any time with any values, also ones that nothing in the automaton sends, so it refuses more than the walk does.
+A solver's `unsat` is not believed. cvc5 has to write its proof down in the [Alethe](https://verit.gitlabpages.uliege.be/alethe/specification.pdf) format, and [Carcara](https://github.com/ufmg-smite/carcara), which shares no code with it, checks each step against the question that was asked. Only its `valid` makes a rule proved. The sheet then names the checker, its time and the SHA-256 of the certificate:
+
+```
+Unbounded SMT Proved for all values on 9 moves by cvc5 in 101 ms: within_budget. Spent budget never drops below zero or exceeds the hard ceiling.
+  Checked by carcara 1.2.0 in 68 ms, certificate sha256 2d8e459effa09cdaf15f85b57209ce5774861c185a3034c52152e58feb8e0d67
+```
+
+`--keep-proofs <new dir>` leaves what that is the digest of: for each rule a `SHA256SUMS` over its questions (`.smt2`), their proofs (`.alethe`) and the rewrites (`rules.eo`). Anybody can check them without this program: `carcara check --rare-file rules.eo <move>.alethe <move>.smt2`.
+
+What is left to trust is Carcara, the translation of the automaton into questions (`pkg/admit/smt_encode.blood`), and that asking about each move is enough. Carcara takes the 74 rewrites of `pkg/admit/proof_rules.blood` for true, so `scripts/prove_rules.mjs` has Lean 4 prove them. A proof with a step that Carcara can't check (it says `holey`), or with another rewrite, proves nothing: the rule is printed as not proved. So is every rule without a `carcara`, and with a `z3` in place of `cvc5`, which gives no proof in that format and only finds what breaks a rule.
+
+It was made with cvc5 1.5.0 (`cvc5-macOS-arm64-static.zip` of its releases) and Carcara 1.2.0 (`cargo install --git https://github.com/ufmg-smite/carcara --tag carcara-1.2.0 carcara`).
+
+With `--smt-on-admit` a node asks that solver about each automaton and each new version before it deploys it. The answer says in `unbounded` what was proved of each rule. One that some values break is a 422 with the code `SmtCounterexample` and those values, and it is not deployed. So is one with a proof that Carcara rejects, with the code `SmtProofRejected`. A rule that is proved has a `certificate` there. A node doesn't start with it unless `cvc5` and `carcara` are on the `PATH`, and if they can't be run later on it is a 503. The solver may take any message at any time with any values, also ones that nothing in the automaton sends, so it refuses more than the walk does.
 
 ### Where records are kept
 
@@ -309,6 +326,7 @@ On an Apple laptop, 25 December 2026, release build. These are single runs, not 
 | The whole demo | 31 s |
 | A hook checked by a WebAssembly module | 33 ms with a runner that stays up, 84 ms with a process for each run |
 | Admission of `counter.blood` and of `order.blood` | 0.2 ms and 1.9 ms |
+| `admit --smt` of `watchloop.qnt`, 3 rules on 9 moves each, median of 15 | 447 ms with proofs that are checked, 92 ms when `unsat` was believed |
 | Admission of an automaton of 18 record types and 4,019 lines | 8.0 to 8.7 s. Bounded for the larger records |
 | Deploying an automaton with one small Blood module | 0.5 to 1.1 s, nearly all of it the compiler. Other requests took 3 to 30 ms meanwhile |
 | The same automaton's first answer from another node, which reads what was proved | A node with it and two more starts in 0.15 to 0.22 s. With nothing written down that takes 8.3 to 8.7 s |
@@ -351,6 +369,7 @@ The disk sets the pace of a move. A real flush of this drive takes about 4 ms, a
 - Proofs cover the sampled callers, times and inputs. A rule that still breaks at run time refuses the move.
 - The event hash covers the move, statuses, cause and time. It does not cover the caller or the row, so a change to those alone is not found.
 - The SMT proof is made by `admit --smt`, and by a node with `--smt-on-admit`. The node answers other requests while the solver works. The solver is not told of lists, sets or maps. It answers `Unknown` for a rule that reads one, and for a rule that needs a guard on one. It still proves the rules on numbers and times of the same record.
+- Carcara can't check what cvc5 1.5.0 says of some things, and a rule that needs them is not proved: that a text's length is never below zero, the order of texts, `%`, and a division by a field or an input. A node gives a certificate's digest and keeps no proofs.
 - Numbers are tried as the automaton's conditions name them and next to them, and texts as long as they ask, up to 4,096 characters. A guard that works out a number first, as in `cents / 100 >= 5`, may let none of them through.
 - The walk tries small collections as inputs: none, one item and two. A record type with many inputs or states is walked in part, and the sheet then says `Bounded`: its rules held on what was reached, which is no proof for the rest.
 - A door may be called more than once for one effect, with the same `Idempotency-Key` each time if it `honours_keys`. A door with `at_most_once` is not called again: the outcome is unknown.

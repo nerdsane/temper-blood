@@ -24,8 +24,8 @@ pub enum Job {
     /// Check a request that the connection waiting on `id` has brought.
     Verify { id: u64, check: Check },
     Tell { telling: Telling },
-    /// Judge what the connection waiting on `id` would deploy, with the solver at `solver` if there is one.
-    Judge { id: u64, proposal: Proposal, solver: Option<str> },
+    /// Judge what the connection waiting on `id` would deploy, with `prover` if there is one.
+    Judge { id: u64, proposal: Proposal, prover: Option<temper_admit.Prover> },
 }
 
 /// A job, and when its time is up by the clock that only goes forward.
@@ -87,7 +87,7 @@ priv fn carry_out(runner: temper_modules.RunnerConfig, order: Order) -> Finished
             }
             .Verified { id, check: check.clone(), verdict }
         },
-        .Judge { id, proposal, solver } => .Judged { id, judged: judge(runner, proposal, solver) },
+        .Judge { id, proposal, prover } => .Judged { id, judged: judge(runner, proposal, prover) },
         .Tell { telling } => .Told { telling: telling.clone(), why: tell_address(telling, left_ms(order.until_ms)) },
     }
 }
@@ -102,13 +102,13 @@ priv fn built(runner: temper_modules.RunnerConfig, decl: temper_ir.ModuleDecl) -
 
 /// Admit what is proposed, have a solver look at it if one is to be asked, and build the modules that came with it.
 /// What is cheaper to do in vain comes first.
-priv fn judge(runner: temper_modules.RunnerConfig, proposal: Proposal, solver: Option<str>) -> Result<Candidate, Answer> needs { Abroad } {
+priv fn judge(runner: temper_modules.RunnerConfig, proposal: Proposal, prover: Option<temper_admit.Prover>) -> Result<Candidate, Answer> needs { Abroad } {
     let candidate = match move proposal.judge() { .Ok(c) => c, .Err(answer) => return .Err(answer) }
-    if solver is .Some(name) {
-        match move temper_admit.verify_smt(candidate.admitted.app, name) {
+    if prover is .Some(by) {
+        match move temper_admit.verify_smt(candidate.admitted.app, by) {
             .Ok(all) => { candidate.proofs = .Some(all) },
             // Nobody knows then.
-            .Err(why) => return .Err(Answer.retry("$name could not be asked: $why")),
+            .Err(why) => return .Err(Answer.retry("${by.solver} could not be asked: $why")),
         }
         if first_break(candidate.proofs ?? []) is .Some(refused) { return .Err(refused) }
     }
