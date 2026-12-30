@@ -1,0 +1,270 @@
+/// External configuration and local vault loading for `harness`.
+/// Zero endpoints, tokens, or provider credentials are ever hardcoded in source.
+namespace harness
+
+@derive(Eq, Show)
+pub struct ConfigError { pub why: str }
+
+/// Custom HTTP webhook tool declared in config for the generic adapter.
+/// Supports optional static headers and `Idempotency-Key` forwarding on writes.
+/// Intentionally omits `Show` because `headers` may carry credentials.
+@derive(Eq)
+pub struct CustomTool {
+    pub name: str = "",
+    pub tier: str = "read",
+    pub method: str = "POST",
+    pub url: str = "",
+    pub description: str = "",
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Allowlisted local command tool declared in config (never invoked through a shell).
+/// Read-tier command tools can also back `cmd` watch selectors (`selector_kind: "cmd"`).
+@derive(Eq, Show)
+pub struct CommandTool {
+    pub name: str = "",
+    pub tier: str = "read",
+    pub program: str = "",
+    pub args: Vec<str> = [],
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 60_000,
+    pub allow_extra_args: bool = false,
+    pub env_keys: Vec<str> = [],
+    pub description: str = "",
+}
+
+/// Optional read-only HTTP SQL telemetry endpoint (e.g. ClickHouse / OTel SQL).
+/// Intentionally omits `Show` because it holds a bearer token.
+@derive(Eq)
+pub struct SqlTelemetryConfig {
+    pub url: str = "",
+    pub database: str = "default",
+    pub user: str = "",
+    pub token: str = "",
+    pub token_env: str = "HARNESS_SQL_TOKEN",
+    pub auth_header: str = "Authorization",
+    pub auth_prefix: str = "Bearer ",
+}
+
+/// Top-level harness configuration loaded from JSON + optional local vault file + environment.
+/// Intentionally omits `Show` because it holds plaintext API keys and tokens.
+@derive(Eq)
+pub struct HarnessConfig {
+    pub temper_url: str = "http://127.0.0.1:18090",
+    pub temper_app: str = "agent_harness",
+    pub temper_token: str = "",
+    pub temper_token_env: str = "TEMPER_AUTH_TOKEN",
+    pub automaton_path: str = "fixtures/agent_harness.blood",
+    pub llm_url: str = "http://127.0.0.1:18092/v1/chat/completions",
+    pub llm_model: str = "gpt-4o-mini",
+    pub llm_api_key: str = "",
+    pub llm_api_key_env: str = "HARNESS_LLM_API_KEY",
+    pub llm_auth_header: str = "Authorization",
+    pub llm_auth_prefix: str = "Bearer ",
+    pub vlm_url: str = "",
+    pub vlm_model: str = "",
+    pub vlm_api_key: str = "",
+    pub vlm_api_key_env: str = "HARNESS_VLM_API_KEY",
+    pub vlm_auth_header: str = "",
+    pub vlm_auth_prefix: str = "",
+    pub visual_roots: Vec<str> = [],
+    pub allowed_http_hosts: Vec<str> = [],
+    pub vault_file: str = "",
+    pub poll_interval_ms: u64 = 5_000,
+    pub max_steps_per_event: u64 = 4,
+    pub compaction_threshold: i64 = 6,
+    pub agent_id: str = "harness-core",
+    pub telemetry: SqlTelemetryConfig = SqlTelemetryConfig {},
+    pub custom_tools: Vec<CustomTool> = [],
+    pub command_tools: Vec<CommandTool> = [],
+}
+
+/// Parse a `KEY=VALUE` vault file (ignores blank lines and `#` comments).
+pub fn parse_vault_lines(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = line.find("=") catch { std.NotFound => continue }
+        let key = line[0..eq].trim().clone()
+        let val = line[eq + 1..line.len()].trim().clone()
+        if !key.is_empty() {
+            out.insert(move key, move val)
+        }
+    }
+    out
+}
+
+/// Resolve a secret from: explicit config value -> vault file -> environment variable.
+priv fn resolve_secret(explicit: str, env_name: str, vault: Map<str, str>) -> str needs { std.sys.Env } {
+    if !explicit.trim().is_empty() { return explicit.trim().clone() }
+    if !env_name.trim().is_empty() {
+        if vault.lookup(env_name) is .Some(v) && !v.trim().is_empty() { return v.trim().clone() }
+        if std.sys.Env.var(env_name) is .Some(v) && !v.trim().is_empty() { return v.trim().clone() }
+    }
+    ""
+}
+
+/// Parse a `HarnessConfig` JSON string (pure function, easy to unit test).
+pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
+    let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => fail ConfigError { why: "config file is not valid JSON" } }
+    let root = doc.root()
+    if !root.is_object() { fail ConfigError { why: "config root must be a JSON object" } }
+
+    let cfg = HarnessConfig {
+        temper_url: trim_trailing_slash(text_or(root, "temper_url", "http://127.0.0.1:18090")),
+        temper_app: text_or(root, "temper_app", "agent_harness"),
+        temper_token: text_or(root, "temper_token", ""),
+        temper_token_env: text_or(root, "temper_token_env", "TEMPER_AUTH_TOKEN"),
+        automaton_path: text_or(root, "automaton_path", "fixtures/agent_harness.blood"),
+        llm_url: text_or(root, "llm_url", "http://127.0.0.1:18092/v1/chat/completions"),
+        llm_model: text_or(root, "llm_model", "gpt-4o-mini"),
+        llm_api_key: text_or(root, "llm_api_key", ""),
+        llm_api_key_env: text_or(root, "llm_api_key_env", "HARNESS_LLM_API_KEY"),
+        llm_auth_header: text_or(root, "llm_auth_header", "Authorization"),
+        llm_auth_prefix: text_or(root, "llm_auth_prefix", "Bearer "),
+        vlm_url: text_or(root, "vlm_url", ""),
+        vlm_model: text_or(root, "vlm_model", ""),
+        vlm_api_key: text_or(root, "vlm_api_key", ""),
+        vlm_api_key_env: text_or(root, "vlm_api_key_env", "HARNESS_VLM_API_KEY"),
+        vlm_auth_header: text_or(root, "vlm_auth_header", ""),
+        vlm_auth_prefix: text_or(root, "vlm_auth_prefix", ""),
+        vault_file: text_or(root, "vault_file", ""),
+        poll_interval_ms: u64_or(root, "poll_interval_ms", 5_000),
+        max_steps_per_event: u64_or(root, "max_steps_per_event", 4),
+        compaction_threshold: i64_or(root, "compaction_threshold", 6),
+        agent_id: text_or(root, "agent_id", "harness-core"),
+    }
+
+    if root.get("telemetry") is .Some(tn) && tn.is_object() {
+        cfg.telemetry = SqlTelemetryConfig {
+            url: trim_trailing_slash(text_or(tn, "sql_url", "")),
+            database: text_or(tn, "sql_database", "default"),
+            user: text_or(tn, "sql_user", ""),
+            token: text_or(tn, "sql_token", ""),
+            token_env: text_or(tn, "sql_token_env", "HARNESS_SQL_TOKEN"),
+            auth_header: text_or(tn, "sql_auth_header", "Authorization"),
+            auth_prefix: text_or(tn, "sql_auth_prefix", "Bearer "),
+        }
+    }
+
+    if root.get("custom_tools") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if !item.is_object() { continue }
+            let name = text_or(item, "name", "")
+            let url = text_or(item, "url", "")
+            if !name.is_empty() && !url.is_empty() {
+                let hdrs: Vec<(str, str)> = []
+                if item.get("headers") is .Some(hn) && hn.is_object() {
+                    let hit = hn.fields()
+                    while hit.next(hn) is .Some(f) {
+                        if f.value.as_str() is .Some(v) {
+                            hdrs.push((f.key_str(), v))
+                        }
+                    }
+                }
+                cfg.custom_tools.push(CustomTool {
+                    name,
+                    tier: ascii_lower(text_or(item, "tier", "read")),
+                    method: ascii_upper(text_or(item, "method", "POST")),
+                    url,
+                    description: text_or(item, "description", ""),
+                    headers: hdrs,
+                })
+            }
+        }
+    }
+
+    if root.get("command_tools") is .Some(carr) && carr.is_array() {
+        let cit = carr.elems()
+        while cit.next(carr) is .Some(item) {
+            if !item.is_object() { continue }
+            let name = text_or(item, "name", "")
+            let program = text_or(item, "program", "")
+            if !name.is_empty() && !program.is_empty() {
+                let cargs: Vec<str> = []
+                if item.get("args") is .Some(an) && an.is_array() {
+                    let ait = an.elems()
+                    while ait.next(an) is .Some(av) {
+                        if av.as_str() is .Some(s) { cargs.push(s) }
+                    }
+                }
+                let env_keys: Vec<str> = []
+                if item.get("env_keys") is .Some(en) && en.is_array() {
+                    let eit = en.elems()
+                    while eit.next(en) is .Some(ev) {
+                        if ev.as_str() is .Some(s) {
+                            let k = s.trim()
+                            if !k.is_empty() { env_keys.push(k.clone()) }
+                        }
+                    }
+                }
+                let tmo = u64_or(item, "timeout_ms", 60_000)
+                let clamped_tmo = if tmo < 1_000 { 1_000 } else if tmo > 600_000 { 600_000 } else { tmo }
+                cfg.command_tools.push(CommandTool {
+                    name,
+                    tier: ascii_lower(text_or(item, "tier", "read")),
+                    program,
+                    args: cargs,
+                    cwd: text_or(item, "cwd", ""),
+                    timeout_ms: clamped_tmo,
+                    allow_extra_args: bool_or(item, "allow_extra_args", false),
+                    env_keys,
+                    description: text_or(item, "description", ""),
+                })
+            }
+        }
+    }
+
+    if root.get("visual_roots") is .Some(varr) && varr.is_array() {
+        let vit = varr.elems()
+        while vit.next(varr) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let norm = trim_trailing_slash(s)
+                if !norm.is_empty() { cfg.visual_roots.push(norm) }
+            }
+        }
+    }
+
+    if root.get("allowed_http_hosts") is .Some(harr) && harr.is_array() {
+        let hit = harr.elems()
+        while hit.next(harr) is .Some(hv) {
+            if hv.as_str() is .Some(s) {
+                let norm = ascii_lower(s.trim())
+                if !norm.is_empty() { cfg.allowed_http_hosts.push(norm) }
+            }
+        }
+    }
+
+    if cfg.poll_interval_ms < 100 { cfg.poll_interval_ms = 100 }
+    if cfg.max_steps_per_event < 1 { cfg.max_steps_per_event = 1 }
+    if cfg.compaction_threshold < 2 { cfg.compaction_threshold = 2 }
+    cfg
+}
+
+/// Load configuration from disk, hydrating secrets from `vault_file` and environment variables.
+pub fn load_config(path: str) -> HarnessConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { why: "cannot read config file $path" },
+        std.Malformed { .. } => fail ConfigError { why: "config file $path is not valid UTF-8" },
+    }
+    let cfg = parse_config_json(raw)?
+
+    let vault: Map<str, str> = if !cfg.vault_file.trim().is_empty() {
+        let vtxt = std.sys.Fs.read_text(cfg.vault_file) catch {
+            std.sys.IoError { .. } => fail ConfigError { why: "cannot read vault_file ${cfg.vault_file}" },
+            std.Malformed { .. } => fail ConfigError { why: "vault_file ${cfg.vault_file} is not valid UTF-8" },
+        }
+        parse_vault_lines(vtxt)
+    } else {
+        Map.new()
+    }
+
+    cfg.temper_token = resolve_secret(cfg.temper_token, cfg.temper_token_env, vault)
+    cfg.llm_api_key = resolve_secret(cfg.llm_api_key, cfg.llm_api_key_env, vault)
+    cfg.vlm_api_key = resolve_secret(cfg.vlm_api_key, cfg.vlm_api_key_env, vault)
+    if cfg.vlm_api_key.is_empty() { cfg.vlm_api_key = cfg.llm_api_key.clone() }
+    cfg.telemetry.token = resolve_secret(cfg.telemetry.token, cfg.telemetry.token_env, vault)
+    cfg
+}

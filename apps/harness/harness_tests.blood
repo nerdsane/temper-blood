@@ -1,0 +1,482 @@
+/// Unit tests for `harness`: secret redaction, SQL safety, config/vault loading,
+/// LLM response parsing, and fail-closed governance tiers.
+namespace harness
+
+test "scan_and_redact scrubs URI credentials and flags secret" {
+    let raw = "conn=postgres://admin:SuperSecretPass99@db-primary.internal:5432/shop"
+    let r = scan_and_redact(raw)
+    assert(r.has_secret)
+    assert(r.rule == "uri_credentials")
+    assert(!r.clean_text.contains("SuperSecretPass99"))
+    assert(r.clean_text.contains("postgres://admin:[REDACTED]@db-primary.internal:5432/shop"))
+}
+
+test "scan_and_redact scrubs JSON credential fields including compound names" {
+    let raw = r#"{"service":"checkout","db_password":"s3cr3t-pw-42","client_password":"cli-pw-1","admin_secret":"adm-pw-2","token_budget":"50000"}"#
+    let r = scan_and_redact(raw)
+    assert(r.has_secret)
+    assert(!r.clean_text.contains("s3cr3t-pw-42"))
+    assert(!r.clean_text.contains("cli-pw-1"))
+    assert(!r.clean_text.contains("adm-pw-2"))
+    assert(r.clean_text.contains("\"[REDACTED]\""))
+    assert(r.clean_text.contains("\"token_budget\":\"50000\""))
+}
+
+test "scan_and_redact scrubs bearer and API key tokens" {
+    let raw = "Authorization: Bearer tok_live_1234567890abcdef and key sk-proj-abcdefghijklmnop"
+    let r = scan_and_redact(raw)
+    assert(r.has_secret)
+    assert(!r.clean_text.contains("tok_live_1234567890abcdef"))
+    assert(!r.clean_text.contains("sk-proj-abcdefghijklmnop"))
+}
+
+test "scan_and_redact leaves clean operational summaries untouched" {
+    let raw = "Scaled checkout-api from 2 to 4 replicas after p95 latency peaked at 940ms"
+    let r = scan_and_redact(raw)
+    assert(!r.has_secret)
+    assert(r.clean_text == raw)
+}
+
+test "scan_and_redact blocks quoted kv secrets, multi-at URIs, escaped JSON, and lowercase bearer" {
+    let q = scan_and_redact("password=\"SuperSecret123\" api_key='abc_xyz_99'")
+    assert(q.has_secret)
+    assert(!q.clean_text.contains("SuperSecret123"))
+    assert(!q.clean_text.contains("abc_xyz_99"))
+
+    let uri = scan_and_redact("postgres://admin:foo@bar@db.local:5432/app")
+    assert(uri.has_secret)
+    assert(!uri.clean_text.contains("foo"))
+    assert(!uri.clean_text.contains("bar"))
+    assert(uri.clean_text.contains("postgres://admin:[REDACTED]@db.local:5432/app"))
+
+    let esc = scan_and_redact(r#"{"Body":"{\"db_password\":\"nested-secret-42\"}"}"#)
+    assert(esc.has_secret)
+    assert(!esc.clean_text.contains("nested-secret-42"))
+
+    let low_b = scan_and_redact("authorization: bearer lower_case_tok_123456789")
+    assert(low_b.has_secret)
+    assert(!low_b.clean_text.contains("lower_case_tok_123456789"))
+}
+
+test "is_readonly_sql accepts SELECT and WITH and rejects DDL/DML/stacked SQL" {
+    assert(is_readonly_sql("SELECT count() FROM otel_logs"))
+    assert(is_readonly_sql("  -- comment\nWITH x AS (SELECT 1) SELECT * FROM x;"))
+    assert(!is_readonly_sql("DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("DELETE FROM otel_logs WHERE 1=1"))
+    assert(!is_readonly_sql("SELECT 1; DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("INSERT INTO t VALUES (1)"))
+}
+
+test "is_readonly_sql blocks nested comments, backtick quote bypass, OUTFILE, FORMAT, SETTINGS, and SSRF table functions" {
+    assert(!is_readonly_sql("/* /* */ SELECT 1 */ DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("SELECT `a'b` FROM otel_logs; DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("SELECT * FROM otel_logs INTO OUTFILE '/tmp/pwn'"))
+    assert(!is_readonly_sql("SELECT * FROM otel_logs FORMAT TabSeparated"))
+    assert(!is_readonly_sql("SELECT * FROM otel_logs SETTINGS max_threads=1"))
+    assert(!is_readonly_sql("SELECT * FROM url('http://169.254.169.254/latest/meta-data/')"))
+    assert(!is_readonly_sql("SELECT * FROM file('/etc/passwd')"))
+    assert(!is_readonly_sql("SELECT * FROM s3('https://bucket/key')"))
+    assert(is_readonly_sql("SELECT count() FROM otel_logs WHERE Body = 'heartbeat';"))
+}
+
+test "resolve_tool_tier enforces read/safe/destructive and fails closed on unknown tools" {
+    let cfg = HarnessConfig {
+        telemetry: SqlTelemetryConfig { url: "http://127.0.0.1:8123" },
+        custom_tools: [
+            CustomTool { name: "inspect_service", tier: "read", method: "GET", url: "http://127.0.0.1:9000/inspect" },
+            CustomTool { name: "scale_service", tier: "safe", method: "POST", url: "http://127.0.0.1:9000/scale" },
+            CustomTool { name: "rollback_release", tier: "destructive", method: "POST", url: "http://127.0.0.1:9000/rollback" },
+        ],
+    }
+    assert(resolve_tool_tier(cfg, "generic", "http_get") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "sql_query") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "inspect_service") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "scale_service") == "Safe")
+    assert(resolve_tool_tier(cfg, "generic", "rollback_release") == "Destructive")
+    assert(resolve_tool_tier(cfg, "generic", "unknown_cmd") == "Destructive")
+}
+
+test "parse_config_json parses telemetry, custom tools, and custom headers cleanly" {
+    let raw = """
+    {
+      "temper_url": "http://127.0.0.1:18090/",
+      "llm_url": "http://127.0.0.1:18092/v1/chat/completions",
+      "llm_model": "test-model",
+      "compaction_threshold": 4,
+      "telemetry": {
+        "sql_url": "http://127.0.0.1:18123/",
+        "sql_database": "metrics"
+      },
+      "custom_tools": [
+        {
+          "name": "scale_service",
+          "tier": "safe",
+          "method": "POST",
+          "url": "http://127.0.0.1:9999/scale",
+          "headers": {"X-Caller-Role": "admin"}
+        }
+      ]
+    }
+    """
+    let cfg = parse_config_json(raw) catch { _ => { assert(false); return } }
+    assert(cfg.temper_url == "http://127.0.0.1:18090")
+    assert(cfg.telemetry.url == "http://127.0.0.1:18123")
+    assert(cfg.telemetry.database == "metrics")
+    assert(cfg.compaction_threshold == 4)
+    assert(cfg.custom_tools.len() == 1)
+    assert(cfg.custom_tools[0].headers.len() == 1)
+    assert(resolve_tool_tier(cfg, "generic", "scale_service") == "Safe")
+}
+
+test "parse_vault_lines parses KEY=VALUE and skips comments" {
+    let txt = "# local secrets\nHARNESS_LLM_API_KEY = test-key-123\n\nHARNESS_SQL_TOKEN=sql-tok\n"
+    let m = parse_vault_lines(txt)
+    assert((m.lookup("HARNESS_LLM_API_KEY") ?? "") == "test-key-123")
+    assert((m.lookup("HARNESS_SQL_TOKEN") ?? "") == "sql-tok")
+}
+
+test "parse_llm_response extracts fenced JSON tool calls and token usage" {
+    let resp = r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"action\":\"call_tool\",\"tool_name\":\"scale_service\",\"args\":{\"service\":\"checkout\",\"replicas\":4}}\n```"}}],"usage":{"prompt_tokens":120,"completion_tokens":35,"total_tokens":155}}"#
+    let d = parse_llm_response(resp)
+    assert(d.ok)
+    assert(d.action == "call_tool")
+    assert(d.tool_name == "scale_service")
+    assert(d.args_json.contains("\"replicas\":4"))
+    assert(d.tokens_used == 155)
+}
+
+test "parse_llm_response fails closed on malformed or non-object LLM output" {
+    let bad = r#"{"choices":[{"message":{"role":"assistant","content":"not json at all {broken"}}],"usage":{"total_tokens":10}}"#
+    assert(!parse_llm_response(bad).ok)
+    let arr = r#"{"choices":[{"message":{"role":"assistant","content":"[1,2,3]"}}],"usage":{"total_tokens":10}}"#
+    assert(!parse_llm_response(arr).ok)
+}
+
+test "is_safe_generic_url blocks cloud metadata SSRF and non-HTTP schemes" {
+    assert(is_safe_generic_url("https://status.example.com/health"))
+    assert(!is_safe_generic_url("http://169.254.169.254/latest/meta-data/"))
+    assert(!is_safe_generic_url("file:///etc/passwd"))
+}
+
+test "command_tools parsing, fail-closed extra_args, and tier resolution work cleanly" {
+    let raw = """
+    {
+      "temper_url": "http://127.0.0.1:18090",
+      "command_tools": [
+        {
+          "name": "run_tests",
+          "tier": "read",
+          "program": "/bin/echo",
+          "args": ["ok"],
+          "cwd": "/tmp",
+          "timeout_ms": 5000,
+          "description": "Run local test suite"
+        },
+        {
+          "name": "publish_release",
+          "tier": "destructive",
+          "program": "/bin/echo",
+          "args": ["publish"],
+          "allow_extra_args": true
+        }
+      ]
+    }
+    """
+    let cfg = parse_config_json(raw) catch { _ => { assert(false); return } }
+    assert(cfg.command_tools.len() == 2)
+    assert(resolve_tool_tier(cfg, "generic", "run_tests") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "publish_release") == "Destructive")
+
+    let .Some(rt) = find_command_tool(cfg, "run_tests") else { assert(false); return }
+    assert(resolve_command_args(rt, "{}").is_ok())
+    assert(resolve_command_args(rt, "{\"extra_args\":[\"--bad\"]}").is_err())
+
+    let .Some(pr) = find_command_tool(cfg, "publish_release") else { assert(false); return }
+    let ok_args = resolve_command_args(pr, "{\"extra_args\":[\"--tag\",\"v1\"]}")
+    assert(ok_args.is_ok())
+    let av = ok_args.ok() ?? []
+    assert(av.len() == 3 && av[1] == "--tag" && av[2] == "v1")
+}
+
+test "cmd_evaluate_selector runs allowlisted read commands and refuses non-read commands" {
+    provide { std.sys.Host } {
+        let cfg = HarnessConfig {
+            command_tools: [
+                CommandTool { name: "pass_chk", tier: "read", program: "/usr/bin/true", args: [] },
+                CommandTool { name: "fail_chk", tier: "read", program: "/usr/bin/false", args: [] },
+                CommandTool { name: "mut_cmd", tier: "safe", program: "/usr/bin/true", args: [] },
+            ],
+        }
+        let r_fail = cmd_evaluate_selector(cfg.clone(), "fail_chk", "")
+        assert(r_fail.ok && r_fail.matched && !r_fail.retire_until)
+
+        let r_pass = cmd_evaluate_selector(cfg.clone(), "{\"command\":\"pass_chk\",\"fire_on\":\"zero\"}", "")
+        assert(r_pass.ok && r_pass.matched && r_pass.retire_until)
+
+        let r_refused = cmd_evaluate_selector(cfg, "mut_cmd", "")
+        assert(!r_refused.ok && r_refused.error.contains("non-read"))
+    }
+}
+
+test "scan_and_redact handles multi-byte UTF-8 text and URLs without boundary traps" {
+    let utf8_clean = "Dimensions 12 × 34 m · ✔ ok · https://example.org/item/123 · ℹ count 42"
+    let r1 = scan_and_redact(utf8_clean)
+    assert(!r1.has_secret)
+    assert(r1.clean_text == utf8_clean)
+
+    let utf8_secret = "Note · {\"client_password\":\"s3cr3t×val\"} · postgres://u:p@ss@host/db"
+    let r2 = scan_and_redact(utf8_secret)
+    assert(r2.has_secret)
+    assert(!r2.clean_text.contains("s3cr3t×val"))
+    assert(!r2.clean_text.contains("p@ss"))
+    assert(r2.clean_text.contains("Note ·"))
+}
+
+test "visual_roots path sandboxing fails closed on empty roots, traversal, and prefix confusion" {
+    assert(!is_allowed_visual_path([], "/tmp/vis/shot.png"))
+    assert(!is_allowed_visual_path(["/tmp/vis"], "/tmp/vis/../etc/passwd"))
+    assert(!is_allowed_visual_path(["/tmp/vis"], "/tmp/vis2/shot.png"))
+    assert(!is_allowed_visual_path(["/tmp/vis"], ""))
+    assert(is_allowed_visual_path(["/tmp/vis/"], "/tmp/vis/shot.png"))
+    assert(is_allowed_visual_path(["/tmp/vis"], "/tmp/vis/sub/shot.png"))
+
+    assert(image_mime_for_path("/tmp/vis/a.PNG") == .Some("image/png"))
+    assert(image_mime_for_path("/tmp/vis/a.jpeg") == .Some("image/jpeg"))
+    assert(image_mime_for_path("/tmp/vis/a.webp") == .Some("image/webp"))
+    assert(image_mime_for_path("/tmp/vis/.env").is_none())
+    assert(image_mime_for_path("/tmp/vis/secret.txt").is_none())
+}
+
+test "visual_fingerprint is deterministic and sensitive to bytes and labels" {
+    let f1 = visual_fingerprint([("a.png", std.bytes.of_str("PNG1"))])
+    let f2 = visual_fingerprint([("a.png", std.bytes.of_str("PNG1"))])
+    let f3 = visual_fingerprint([("a.png", std.bytes.of_str("PNG2"))])
+    let f4 = visual_fingerprint([("b.png", std.bytes.of_str("PNG1"))])
+    assert(f1.len() == 64)
+    assert(f1 == f2)
+    assert(f1 != f3)
+    assert(f1 != f4)
+}
+
+test "parse_visual_verdict parses fenced JSON and fails closed on defects or missing passed" {
+    let ok_resp = r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"passed\":true,\"summary\":\"Sharp contrast and clean drawer layout\",\"blocking_defects\":[]}\n```"}}],"usage":{"total_tokens":320}}"#
+    let v_ok = parse_visual_verdict(ok_resp)
+    assert(v_ok.ok && v_ok.passed && v_ok.blocking_defects.is_empty() && v_ok.tokens_used == 320)
+
+    // Contradictory passed=true with non-empty blocking_defects MUST fail closed!
+    let contra = r#"{"choices":[{"message":{"role":"assistant","content":"{\"passed\":true,\"summary\":\"mostly fine\",\"blocking_defects\":[\"header overlaps nav on 390px\"]}"}}]}"#
+    let v_bad = parse_visual_verdict(contra)
+    assert(v_bad.ok && !v_bad.passed && v_bad.blocking_defects.len() == 1)
+
+    let missing = r#"{"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"no verdict field\"}"}}]}"#
+    assert(!parse_visual_verdict(missing).ok)
+}
+
+test "parse_config_json parses vlm_url, vlm_model, and visual_roots" {
+    let raw = """
+    {
+      "temper_url": "http://127.0.0.1:18090",
+      "vlm_url": "http://127.0.0.1:18099/v1/chat/completions",
+      "vlm_model": "vision-oracle-v1",
+      "visual_roots": ["/tmp/renders/", "/var/tmp/ui-shots"]
+    }
+    """
+    let cfg = parse_config_json(raw) catch { _ => { assert(false); return } }
+    assert(cfg.vlm_url == "http://127.0.0.1:18099/v1/chat/completions")
+    assert(cfg.vlm_model == "vision-oracle-v1")
+    assert(cfg.visual_roots.len() == 2)
+    assert(cfg.visual_roots[0] == "/tmp/renders")
+}
+
+test "visual_evaluate_selector refuses empty visual_roots and non-read capture commands" {
+    provide { std.sys.Host } {
+        let empty_cfg = HarnessConfig {}
+        let r1 = visual_evaluate_selector(empty_cfg, r#"{"mode":"vlm","image_paths":["/tmp/a.png"]}"#, "")
+        assert(!r1.ok && r1.error.contains("visual_roots"))
+
+        let mut_cfg = HarnessConfig {
+            visual_roots: ["/tmp"],
+            command_tools: [
+                CommandTool { name: "mut_capture", tier: "safe", program: "/usr/bin/true", args: [] },
+            ],
+        }
+        let r2 = visual_evaluate_selector(mut_cfg, r#"{"mode":"vlm","command":"mut_capture","image_paths":["/tmp/a.png"]}"#, "")
+        assert(!r2.ok && r2.error.contains("non-read"))
+    }
+}
+
+test "parse_llm_response and parse_visual_verdict extract OpenAI and Anthropic prompt cache tokens" {
+    let openai_resp = r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"done\",\"verdict\":\"resolved\",\"summary\":\"ok\"}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":760}}}"#
+    let d1 = parse_llm_response(openai_resp)
+    assert(d1.ok && d1.tokens_used == 1050 && d1.cache_read_tokens == 760 && d1.cache_write_tokens == 0)
+
+    let anth_resp = r#"{"choices":[{"message":{"role":"assistant","content":"{\"passed\":true,\"summary\":\"clean\",\"blocking_defects\":[]}"}}],"usage":{"input_tokens":800,"output_tokens":40,"cache_read_input_tokens":600,"cache_creation_input_tokens":120}}"#
+    let v1 = parse_visual_verdict(anth_resp)
+    // Anthropic input_tokens excludes cached read/write tokens: 800 + 600 + 120 + 40 = 1560.
+    assert(v1.ok && v1.passed && v1.tokens_used == 1560 && v1.cache_read_tokens == 600 && v1.cache_write_tokens == 120)
+}
+
+test "visual before/after diffing isolates subdirs, multi-verdict stems, and persists history" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/temper-harness-vis-diff-test-${std.sys.Clock.now()}"
+        assert((try std.sys.Fs.make_dir_all(dir)).is_ok())
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let vp = "$dir/verdict.json"
+        let img1 = std.bytes.of_str("PNG-VIEW-1-V1")
+        let img2 = std.bytes.of_str("PNG-VIEW-2-V1")
+        let v1_json = r#"{"ok":false,"passed":false,"fingerprint":"fp1","summary":"clipped header","blocking_defects":["header overlaps nav"]}"#
+        assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$v1_json\n"))).is_ok())
+
+        let roots: Vec<str> = [dir.clone()]
+        // Same basename `hero.png` in two distinct subdirs must NOT collide in `.visual_prev_verdict/`!
+        let v1_imgs: Vec<(str, str, str, Vec<u8>)> = [
+            ("hero.png", "$dir/desktop/hero.png", "image/png", std.slice.to_vec(img1.view_of())),
+            ("hero.png", "$dir/mobile/hero.png", "image/png", std.slice.to_vec(img2.view_of())),
+        ]
+        persist_visual_history_and_prev(roots, vp, v1_json, v1_imgs)
+
+        // Modify desktop/hero.png while leaving mobile/hero.png byte-identical.
+        let img1_v2 = std.bytes.of_str("PNG-VIEW-1-V2-FIXED")
+        let v2_imgs: Vec<(str, str, str, Vec<u8>)> = [
+            ("hero.png", "$dir/desktop/hero.png", "image/png", std.slice.to_vec(img1_v2.view_of())),
+            ("hero.png", "$dir/mobile/hero.png", "image/png", std.slice.to_vec(img2.view_of())),
+        ]
+        let diff = build_visual_diff_context(roots, vp, v2_imgs)
+        assert(diff.has_prev && !diff.prev_passed)
+        assert(diff.prev_defects.len() == 1 && diff.prev_defects[0] == "header overlaps nav")
+        assert(diff.changed_views.len() == 1 && diff.changed_views[0] == "hero.png")
+        assert(diff.unchanged_views.len() == 1 && diff.unchanged_views[0] == "hero.png")
+        assert(diff.prev_images.len() == 1 && diff.prev_images[0].label == "hero.png")
+
+        let hist_raw = (try std.sys.Fs.read_text("$dir/verdict.history.jsonl")).ok() ?? ""
+        assert(hist_raw.contains("clipped header"))
+    }
+}
+
+test "adversarial SQL guard blocks quoted table functions, tagged dollar quotes, and ClickHouse IO functions" {
+    assert(!is_readonly_sql("SELECT * FROM `url`('http://169.254.169.254/latest/meta-data/')"))
+    assert(!is_readonly_sql("SELECT * FROM \"file\"('/etc/passwd')"))
+    assert(!is_readonly_sql("SELECT * FROM gcs('https://storage.googleapis.com/b/k')"))
+    assert(!is_readonly_sql("SELECT * FROM sftp('host', 'user', 'pass', '/etc/passwd')"))
+    assert(!is_readonly_sql("SELECT * FROM sqlite('/tmp/db.sqlite', 'users')"))
+    assert(!is_readonly_sql(r#"SELECT $tag$ok$tag$; DROP TABLE otel_logs"#))
+    assert(is_readonly_sql(r#"SELECT $tag$hello;world$tag$ AS note FROM otel_logs"#))
+}
+
+test "adversarial SSRF guard blocks decimal, hex, octal, IPv6-mapped, IMDS, and private IPs" {
+    assert(is_safe_generic_url("https://api.example.com/status"))
+    assert(!is_safe_generic_url("http://2852039166/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://0xa9fea9fe/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://0251.0376.0251.0376/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://169.254.170.2/v2/credentials"))
+    assert(!is_safe_generic_url("http://100.100.100.200/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://[::ffff:a9fe:a9fe]/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://[fd00:ec2::254]/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://127.0.0.1:8080/admin"))
+    assert(!is_safe_generic_url("http://127.1/admin"))
+    assert(!is_safe_generic_url("http://[::1]:8080/admin"))
+    assert(!is_safe_generic_url("http://10.0.0.1/internal"))
+    assert(!is_safe_generic_url("http://192.168.1.1/router"))
+    assert(!is_safe_generic_url("http://localhost:8080/health"))
+    assert(!is_safe_generic_url("http://user:pass@example.com/"))
+    // Operator URL check still blocks IMDS/link-local while allowing local operator bridges.
+    assert(is_safe_operator_url("http://127.0.0.1:8123/"))
+    assert(!is_safe_operator_url("http://0xa9fea9fe/latest/meta-data/"))
+    assert(!is_safe_operator_url("http://[fd00:ec2::254]/latest/meta-data/"))
+}
+
+test "adversarial redaction catches compound env vars, headers, JWTs, and ignores query emails" {
+    let env_leak = scan_and_redact("HARNESS_LLM_API_KEY=super_live_key_99 TEMPER_AUTH_TOKEN=tok_abc_123456 AWS_SECRET_ACCESS_KEY=aws_sec_999 X-API-Key: hdr_key_777 token_budget=50000")
+    assert(env_leak.has_secret)
+    assert(!env_leak.clean_text.contains("super_live_key_99"))
+    assert(!env_leak.clean_text.contains("tok_abc_123456"))
+    assert(!env_leak.clean_text.contains("aws_sec_999"))
+    assert(!env_leak.clean_text.contains("hdr_key_777"))
+    assert(env_leak.clean_text.contains("token_budget=50000"))
+
+    let jwt = scan_and_redact("tok=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+    assert(jwt.has_secret)
+    assert(!jwt.clean_text.contains("eyJhbGci"))
+
+    // Query parameter containing `@` after a port `:` must NOT false-positive as URI credentials!
+    let clean_url = scan_and_redact("https://example.com:8443/users?email=alice@example.com")
+    assert(!clean_url.has_secret)
+    assert(clean_url.clean_text == "https://example.com:8443/users?email=alice@example.com")
+}
+
+test "visual verdict mode rejects contradictory ok=true/passed=false and stale image hash override" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/temper-harness-verdict-adv-${std.sys.Clock.now()}"
+        assert((try std.sys.Fs.make_dir_all(dir)).is_ok())
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let art = "$dir/app.html"
+        let img = "$dir/hero.png"
+        let vp = "$dir/verdict.json"
+        let art_bytes = std.bytes.of_str("<html>v1</html>")
+        let img_bytes = std.bytes.of_str("PNG-NEW-BROKEN")
+        assert((try std.sys.Fs.write_atomic(art, art_bytes.view_of())).is_ok())
+        assert((try std.sys.Fs.write_atomic(img, img_bytes.view_of())).is_ok())
+        let art_sha = std.enc.hex_str(std.crypto.sha256(art_bytes.view_of()))
+
+        // 1. Stale fingerprint + matching artifact_sha MUST fail when image_paths is non-empty!
+        let stale_v = json_object([
+            ("ok", "true"),
+            ("passed", "true"),
+            ("fingerprint", quoted("0000000000000000000000000000000000000000000000000000000000000000")),
+            ("sha256", quoted(art_sha)),
+            ("summary", quoted("old pass")),
+        ])
+        assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$stale_v\n"))).is_ok())
+        let cfg = HarnessConfig { visual_roots: [dir.clone()] }
+        let spec = json_object([
+            ("title", quoted("Adv verdict")),
+            ("mode", quoted("verdict")),
+            ("fire_on", quoted("pass")),
+            ("artifact_path", quoted(art)),
+            ("image_paths", json_array([quoted(img)])),
+            ("verdict_path", quoted(vp)),
+        ])
+        let r1 = visual_evaluate_selector(cfg.clone(), spec, "")
+        assert(r1.ok && !r1.matched)
+
+        // 2. Contradictory ok=true with passed=false MUST fail even with exact matching bundle fingerprint!
+        let real_img = (try std.sys.Fs.resolve(img)).ok() ?? img.clone()
+        let bundle_sha = visual_fingerprint([
+            ("artifact:app.html", std.slice.to_vec(art_bytes.view_of())),
+            ("img:$real_img", std.slice.to_vec(img_bytes.view_of())),
+        ])
+        let contra_v = json_object([
+            ("ok", "true"),
+            ("passed", "false"),
+            ("fingerprint", quoted(bundle_sha)),
+            ("summary", quoted("contradictory verdict")),
+        ])
+        assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$contra_v\n"))).is_ok())
+        let r2 = visual_evaluate_selector(cfg, spec, "")
+        assert(r2.ok && !r2.matched)
+    }
+}
+
+test "build_filtered_child_env excludes parent secret env vars unless explicitly allowlisted" {
+    provide { std.sys.Host } {
+        let env_list = build_filtered_child_env([])
+        for entry in env_list {
+            assert(!entry.starts_with("HARNESS_LLM_API_KEY="))
+            assert(!entry.starts_with("HARNESS_VLM_API_KEY="))
+            assert(!entry.starts_with("HARNESS_SQL_TOKEN="))
+            assert(!entry.starts_with("TEMPER_AUTH_TOKEN="))
+        }
+    }
+}
+
+test "parse_llm_response supports array content parts and preserves cache tokens on parse error" {
+    let arr_resp = r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"{\"action\":\"done\",\"verdict\":\"resolved\",\"summary\":\"array ok\"}"}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":60}}}"#
+    let d1 = parse_llm_response(arr_resp)
+    assert(d1.ok && d1.action == "done" && d1.summary == "array ok" && d1.cache_read_tokens == 60)
+
+    let bad_resp = r#"{"choices":[{"message":{"role":"assistant","content":"not-json"}}],"usage":{"input_tokens":50,"output_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":5}}"#
+    let d2 = parse_llm_response(bad_resp)
+    assert(!d2.ok && d2.tokens_used == 95 && d2.cache_read_tokens == 30 && d2.cache_write_tokens == 5)
+}

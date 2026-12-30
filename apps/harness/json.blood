@@ -1,0 +1,121 @@
+/// JSON encoding/decoding helpers and string utilities for `harness`.
+namespace harness
+
+/// Build a JSON object from pre-encoded `(key, raw_json_value)` pairs.
+pub fn json_object(members: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..members.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, members[i].0)
+        out.push_str(":")
+        out.push_str(members[i].1)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+/// Build a JSON array from pre-encoded JSON strings.
+pub fn json_array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// JSON-quote a string.
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Read a string field from a JSON object node.
+pub fn text_in(n: std.json.DocNode, name: str) -> Option<str> { n.get(name)?.as_str() }
+
+/// Read a string field with an empty-string default.
+pub fn text_or(n: std.json.DocNode, name: str, fallback: str) -> str { text_in(n, name) ?? fallback }
+
+/// Read an i64 field with a default.
+pub fn i64_or(n: std.json.DocNode, name: str, fallback: i64) -> i64 {
+    if n.get(name) is .Some(v) { v.as_i64() ?? fallback } else { fallback }
+}
+
+/// Read a u64 field with a default.
+pub fn u64_or(n: std.json.DocNode, name: str, fallback: u64) -> u64 {
+    if n.get(name) is .Some(v) { v.as_u64() ?? fallback } else { fallback }
+}
+
+/// Read a bool field with a default.
+pub fn bool_or(n: std.json.DocNode, name: str, fallback: bool) -> bool {
+    if n.get(name) is .Some(v) { v.as_bool() ?? fallback } else { fallback }
+}
+
+/// ASCII lowercase helper.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// ASCII uppercase helper.
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Trim trailing slashes from a base URL.
+pub fn trim_trailing_slash(s: str) -> str {
+    let cur = s.trim().clone()
+    while cur.len() > 1 && cur.ends_with("/") {
+        cur = cur[0..cur.len() - 1].clone()
+    }
+    cur
+}
+
+/// Safe UTF-8 truncation with suffix.
+pub fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    "${s[0..cut]}..."
+}
+
+/// Percent-encode a URL path segment or query component.
+pub fn url_encode(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Single-quote a SQL string literal safely (escapes `'` and `\`).
+pub fn sql_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("''")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}

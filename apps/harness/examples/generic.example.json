@@ -1,0 +1,49 @@
+{
+  "temper_url": "http://127.0.0.1:18090",
+  "temper_app": "agent_harness",
+  "temper_token_env": "TEMPER_AUTH_TOKEN",
+  "automaton_path": "fixtures/agent_harness.blood",
+  "llm_url": "http://127.0.0.1:18092/v1/chat/completions",
+  "llm_model": "gpt-4o-mini",
+  "llm_api_key_env": "HARNESS_LLM_API_KEY",
+  "llm_auth_header": "Authorization",
+  "llm_auth_prefix": "Bearer ",
+  "vlm_url": "",
+  "vlm_model": "",
+  "vlm_api_key_env": "HARNESS_VLM_API_KEY",
+  "visual_roots": [],
+  "allowed_http_hosts": ["127.0.0.1"],
+  "vault_file": "",
+  "poll_interval_ms": 5000,
+  "max_steps_per_event": 4,
+  "compaction_threshold": 6,
+  "agent_id": "service-agent",
+  "telemetry": {
+    "sql_url": "http://127.0.0.1:18123",
+    "sql_database": "default",
+    "sql_token_env": "HARNESS_SQL_TOKEN"
+  },
+  "custom_tools": [
+    {
+      "name": "inspect_service",
+      "tier": "read",
+      "method": "GET",
+      "url": "http://127.0.0.1:18099/service/inspect",
+      "description": "Inspect service topology and current health (responses are secret-scrubbed)"
+    },
+    {
+      "name": "scale_service",
+      "tier": "safe",
+      "method": "POST",
+      "url": "http://127.0.0.1:18099/service/scale",
+      "description": "Scale worker replicas (safe, rate-capped): {\"replicas\": 4}"
+    },
+    {
+      "name": "rollback_release",
+      "tier": "destructive",
+      "method": "POST",
+      "url": "http://127.0.0.1:18099/service/rollback",
+      "description": "Roll back production release (DESTRUCTIVE — requires human approval): {\"release\": \"prev\"}"
+    }
+  ]
+}

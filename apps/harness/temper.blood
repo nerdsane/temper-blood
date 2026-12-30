@@ -1,0 +1,236 @@
+/// Typed HTTP client for `temper-blood`.
+namespace harness
+
+pub bundle NetReach = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+
+priv const TEMPER_TIMEOUT_MS: u64 = 30_000
+priv const MAX_BODY_BYTES: u64 = 8_388_608
+
+/// Caller identity sent via `X-Caller-*` headers (and optional Bearer token).
+@derive(Eq, Show)
+pub struct Caller {
+    pub person: str = "",
+    pub role: str = "",
+    pub agent: str = "",
+    pub agent_kind: str = "",
+}
+
+pub fn owner_caller() -> Caller { Caller { person: "owner", role: "owner" } }
+pub fn person_caller(person: str) -> Caller {
+    let p = if person.trim().is_empty() { "operator" } else { person.trim().clone() }
+    Caller { person: p, role: "operator" }
+}
+pub fn watcher_caller(agent_id: str) -> Caller {
+    Caller { person: "system", role: "operator", agent: "$agent_id-watcher", agent_kind: "watcher" }
+}
+pub fn reasoner_caller(agent_id: str) -> Caller {
+    Caller { person: "system", role: "operator", agent: "$agent_id-reasoner", agent_kind: "reasoner" }
+}
+
+/// Structured outcome of a `temper-blood` HTTP call.
+@derive(Eq, Show)
+pub struct TemperReply {
+    pub ok: bool = false,
+    pub status_code: u64 = 0,
+    pub body: str = "",
+    pub error_code: str = "",
+    pub why: str = "",
+}
+
+/// Intentionally omits `Show` because `bearer_token` holds a credential.
+@derive(Eq)
+pub struct TemperClient {
+    pub base_url: str,
+    pub app: str,
+    pub bearer_token: str = "",
+}
+
+pub fn TemperClient.from_config(cfg: HarnessConfig) -> TemperClient {
+    TemperClient {
+        base_url: trim_trailing_slash(cfg.temper_url),
+        app: cfg.temper_app.clone(),
+        bearer_token: cfg.temper_token.clone(),
+    }
+}
+
+priv fn build_headers(client: TemperClient, caller: Caller, has_body: bool) -> Vec<temper_remote.Header> {
+    let hdrs: Vec<temper_remote.Header> = [temper_remote.Header { name: "Accept", value: "application/json" }]
+    if has_body {
+        hdrs.push(temper_remote.Header { name: "Content-Type", value: "application/json" })
+    }
+    if !client.bearer_token.trim().is_empty() {
+        hdrs.push(temper_remote.Header { name: "Authorization", value: "Bearer ${client.bearer_token.trim()}" })
+    }
+    if !caller.person.is_empty() { hdrs.push(temper_remote.Header { name: "X-Caller-Person", value: caller.person.clone() }) }
+    if !caller.role.is_empty() { hdrs.push(temper_remote.Header { name: "X-Caller-Role", value: caller.role.clone() }) }
+    if !caller.agent.is_empty() { hdrs.push(temper_remote.Header { name: "X-Caller-Agent", value: caller.agent.clone() }) }
+    if !caller.agent_kind.is_empty() { hdrs.push(temper_remote.Header { name: "X-Caller-Agent-Kind", value: caller.agent_kind.clone() }) }
+    hdrs
+}
+
+/// Parse a `temper-blood` HTTP response into a structured `TemperReply`.
+pub fn parse_temper_reply(status_code: u64, body: str) -> TemperReply {
+    let ok_http = status_code >= 200 && status_code < 300
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return TemperReply {
+        ok: ok_http,
+        status_code,
+        body: body.clone(),
+        error_code: if ok_http { "" } else { "HTTP_$status_code" },
+        why: if ok_http { "" } else { truncate_text(scan_and_redact(body.trim()).clean_text, 240) },
+    } }
+    let root = doc.root()
+    let ok_flag = if root.get("ok").is_some() { bool_or(root, "ok", ok_http) } else { ok_http }
+    let error_code = text_or(root, "code", "")
+    let why = text_in(root, "why") ?? text_in(root, "reason") ?? text_in(root, "error") ?? ""
+    TemperReply {
+        ok: ok_http && ok_flag,
+        status_code,
+        body: body.clone(),
+        error_code,
+        why,
+    }
+}
+
+priv fn exec_request(
+    client: TemperClient,
+    method: str,
+    path: str,
+    body: str,
+    caller: Caller,
+) -> TemperReply needs { NetReach } {
+    let has_body = method == "POST" || method == "PUT"
+    let headers = build_headers(client, caller, has_body)
+    let ans = temper_remote.send_http(temper_remote.HttpRequest {
+        method: method.clone(),
+        url: "${client.base_url}$path",
+        headers,
+        body: std.bytes.of_str(body),
+        timeout_ms: TEMPER_TIMEOUT_MS,
+        max_response_bytes: MAX_BODY_BYTES,
+    }) catch { e => return TemperReply {
+        ok: false,
+        status_code: 0,
+        error_code: "TransportError",
+        why: "$e",
+    } }
+    let text = std.Vec.to_str(ans.body) catch { std.Malformed { .. } => return TemperReply {
+        ok: false,
+        status_code: ans.status,
+        error_code: "MalformedResponse",
+        why: "temper response body is not valid UTF-8",
+    } }
+    parse_temper_reply(ans.status, text)
+}
+
+/// Check `GET /health`.
+pub fn TemperClient.health(c: TemperClient) -> TemperReply needs { NetReach } {
+    exec_request(c, "GET", "/health", "", Caller {})
+}
+
+/// Deploy an automaton source via `POST /automatons`.
+pub fn TemperClient.deploy(c: TemperClient, source: str) -> TemperReply needs { NetReach } {
+    let payload = json_object([("source", quoted(source))])
+    exec_request(c, "POST", "/automatons", payload, owner_caller())
+}
+
+/// Invoke a move `POST /automatons/<app>/<record>/<id>/<move_name>`.
+pub fn TemperClient.move_record(
+    c: TemperClient,
+    record: str,
+    id: str,
+    move_name: str,
+    inputs_json: str,
+    caller: Caller,
+) -> TemperReply needs { NetReach } {
+    let path = "/automatons/${url_encode(c.app)}/${url_encode(record)}/${url_encode(id)}/${url_encode(move_name)}"
+    let body = if inputs_json.trim().is_empty() { "{}" } else { inputs_json.clone() }
+    exec_request(c, "POST", path, body, caller)
+}
+
+/// Fetch a single record via `GET /automatons/<app>/<record>/<id>`.
+pub fn TemperClient.get_record(
+    c: TemperClient,
+    record: str,
+    id: str,
+    caller: Caller,
+) -> TemperReply needs { NetReach } {
+    let path = "/automatons/${url_encode(c.app)}/${url_encode(record)}/${url_encode(id)}"
+    exec_request(c, "GET", path, "", caller)
+}
+
+/// List one page of records via `GET /automatons/<app>/tdata/<record>?$top=200` (with optional filter/cursor).
+pub fn TemperClient.list_records_page(
+    c: TemperClient,
+    record: str,
+    filter: str,
+    cursor_query: str,
+    caller: Caller,
+) -> TemperReply needs { NetReach } {
+    let base = "/automatons/${url_encode(c.app)}/tdata/${url_encode(record)}"
+    let path = if !cursor_query.is_empty() {
+        let q = if cursor_query.starts_with("?") { cursor_query.clone() } else { "?$$skiptoken=${url_encode(cursor_query)}" }
+        if !filter.is_empty() { "$base$q&$$top=200&$$filter=${url_encode(filter)}" } else { "$base$q&$$top=200" }
+    } else if !filter.is_empty() {
+        "$base?$$top=200&$$filter=${url_encode(filter)}"
+    } else {
+        "$base?$$top=200"
+    }
+    exec_request(c, "GET", path, "", caller)
+}
+
+/// List records (first page) via `GET /automatons/<app>/tdata/<record>?$top=200`.
+pub fn TemperClient.list_records(
+    c: TemperClient,
+    record: str,
+    caller: Caller,
+) -> TemperReply needs { NetReach } {
+    c.list_records_page(record, "", "", caller)
+}
+
+/// Fetch all pages of a record type (optionally filtered by `$filter`), following `next` cursors.
+/// Returns `.Ok(rows)` or `.Err(why)` if any page fails so callers never act on silently truncated state.
+pub fn TemperClient.list_all_row_jsons_checked(
+    c: TemperClient,
+    record: str,
+    filter: str,
+    caller: Caller,
+) -> Result<Vec<str>, str> needs { NetReach } {
+    let all: Vec<str> = []
+    let cursor = ""
+    let page: u64 = 0
+    while page < 50 {
+        page += 1
+        let rep = c.list_records_page(record, filter, cursor, caller)
+        if !rep.ok {
+            return .Err("list $record page $page failed (HTTP ${rep.status_code}): ${rep.why}")
+        }
+        let doc = std.json.Doc.parse(rep.body) catch {
+            std.json.Bad { .. } => return .Err("list $record page $page returned invalid JSON"),
+        }
+        let root = doc.root()
+        let rows_opt = if root.get("rows") is .Some(r) { Option.Some(r) } else { root.get("value") }
+        if rows_opt is .Some(rows) && rows.is_array() {
+            let it = rows.elems()
+            while it.next(rows) is .Some(item) {
+                all.push(item.encode())
+            }
+        }
+        let next = text_or(root, "next", "")
+        if next.is_empty() || next == cursor { break }
+        cursor = next
+    }
+    .Ok(all)
+}
+
+/// Convenience wrapper returning rows or empty on error.
+pub fn TemperClient.list_all_row_jsons(
+    c: TemperClient,
+    record: str,
+    filter: str,
+    caller: Caller,
+) -> Vec<str> needs { NetReach } {
+    match c.list_all_row_jsons_checked(record, filter, caller) {
+        .Ok(rows) => rows,
+        .Err(_) => [],
+    }
+}

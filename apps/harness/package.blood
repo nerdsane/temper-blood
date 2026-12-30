@@ -1,0 +1,11 @@
+/// `harness`: Standalone governed persistent agent & watch harness in front of any `temper-blood` node.
+/// Uses `temper_remote` for HTTP/TLS and keeps domain integrations cleanly isolated behind pluggable adapters.
+Package {
+    name: "harness"
+    src: "."
+    entry: "harness.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "temper_remote", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

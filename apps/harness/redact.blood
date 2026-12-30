@@ -1,0 +1,462 @@
+/// Deterministic S0 secret scanner and scrubber.
+///
+/// Runs before any tool output (success or error) is handed to an LLM or any record field
+/// is persisted to Temper. Any plaintext credential detected here routes `MemoryEntry` writes
+/// to `quarantine_secret` instead of `write_clean`, enforcing the automaton's S0 secret invariant.
+namespace harness
+
+@derive(Eq, Show)
+pub struct RedactionReport {
+    pub clean_text: str,
+    pub has_secret: bool,
+    pub rule: str,
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+        || b == '+'
+        || b == '='
+        || b == ':'
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Redact `scheme://user:password@host` credentials inside URIs.
+/// Scans to the LAST `@` in the authority segment so passwords containing `@` are fully redacted.
+priv fn scrub_uri_passwords(input: str) -> (str, bool) {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let found = false
+    let i: u64 = 0
+    let n = input.len()
+    while i < n {
+        if i + 3 <= n && input.byte(i) == ':' && input.byte(i + 1) == '/' && input.byte(i + 2) == '/' {
+            out.push_str("://")
+            i += 3
+            let j = i
+            let colon_pos: Option<u64> = .None
+            let at_pos: Option<u64> = .None
+            while j < n {
+                let b = input.byte(j)
+                if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == '"' || b == '\'' || b == '/' || b == '?' || b == '#' {
+                    break
+                }
+                if b == ':' && colon_pos.is_none() { colon_pos = .Some(j) }
+                if b == '@' { at_pos = .Some(j) }
+                j += 1
+            }
+            if colon_pos is .Some(cp) && at_pos is .Some(ap) && ap > cp + 1 {
+                let pass_val = input[cp + 1..ap]
+                if pass_val != "[REDACTED]" {
+                    found = true
+                    out.push_str(input[i..cp + 1])
+                    out.push_str("[REDACTED]@")
+                    i = ap + 1
+                    continue
+                }
+            }
+        } else {
+            out.push_byte(input.byte(i))
+            i += 1
+        }
+    }
+    (out.to_str() ?? input.clone(), found)
+}
+
+/// Normalize a key name by lowercasing and mapping `-` to `_`.
+priv fn normalize_secret_key(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else if b == '-' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ascii_lower(raw)
+}
+
+/// Returns true if a lowercase JSON/KV key name represents a secret or credential field.
+/// Matches prefixed/compound names (e.g. `client_password`, `HARNESS_LLM_API_KEY`,
+/// `X-API-Key`, `session_token`) without false-positives on counters like `token_budget`.
+priv fn is_secret_field_name(key_raw: str) -> bool {
+    let key_lower = normalize_secret_key(key_raw)
+    if key_lower.contains("password")
+        || key_lower.contains("passwd")
+        || key_lower.contains("secret")
+        || key_lower.contains("private_key")
+        || key_lower.contains("api_key")
+        || key_lower.contains("apikey")
+        || key_lower.contains("credential")
+        || key_lower.contains("connection_string")
+        || key_lower.contains("database_url")
+    {
+        return true
+    }
+    key_lower == "authorization"
+        || key_lower == "dsn"
+        || key_lower.ends_with("_dsn")
+        || key_lower == "token"
+        || key_lower.ends_with("_token")
+}
+
+/// Redact any JSON string field whose key satisfies `is_secret_field_name`,
+/// handling both regular `"key": "val"` and escaped `\"key\":\"val\"` JSON forms.
+priv fn scrub_json_secret_fields(input: str) -> (str, bool, str) {
+    let cur = input.clone()
+    let found = false
+    let matched_rule = ""
+    let quote_forms: Vec<(str, str)> = [("\"", "\""), ("\\\"", "\\\"")]
+    for (qopen, qclose) in quote_forms {
+        let qlen = qopen.len()
+        let out = std.bytes.Bytes.with_capacity(cur.len())
+        let pos: u64 = 0
+        let n = cur.len()
+        let changed = false
+        while pos < n {
+            let hit = cur.find_from(qopen, pos) catch { std.NotFound => {
+                out.push_str(cur[pos..n])
+                break
+            } }
+            // Avoid matching the `"` inside `\"` when scanning regular unescaped quotes.
+            if qlen == 1 && hit > 0 && cur.byte(hit - 1) == '\\' {
+                out.push_str(cur[pos..hit + 1])
+                pos = hit + 1
+                continue
+            }
+            let key_start = hit + qlen
+            let key_end = key_start
+            let key_closed = false
+            while key_end < n && key_end - key_start <= 64 {
+                if qlen == 1 {
+                    if cur.byte(key_end) == '\\' { break }
+                    if cur.byte(key_end) == '"' { key_closed = true; break }
+                } else {
+                    if key_end + 2 <= n && cur.byte(key_end) == '\\' && cur.byte(key_end + 1) == '"' { key_closed = true; break }
+                }
+                let kb = cur.byte(key_end)
+                if kb == '\n' || kb == '\r' || kb == '{' || kb == '}' || kb == ',' { break }
+                key_end += 1
+            }
+            if !key_closed {
+                out.push_str(cur[pos..hit + qlen])
+                pos = hit + qlen
+                continue
+            }
+            let key_lower = ascii_lower(cur[key_start..key_end].clone())
+            let after_key = key_end + qlen
+            if !is_secret_field_name(key_lower) {
+                out.push_str(cur[pos..after_key])
+                pos = after_key
+                continue
+            }
+            let j = after_key
+            while j < n && is_ws(cur.byte(j)) { j += 1 }
+            if j >= n || cur.byte(j) != ':' {
+                out.push_str(cur[pos..after_key])
+                pos = after_key
+                continue
+            }
+            j += 1
+            while j < n && is_ws(cur.byte(j)) { j += 1 }
+            let open_matches = if qlen == 1 {
+                j < n && cur.byte(j) == '"'
+            } else {
+                j + 2 <= n && cur.byte(j) == '\\' && cur.byte(j + 1) == '"'
+            }
+            if !open_matches {
+                out.push_str(cur[pos..j])
+                pos = j
+                continue
+            }
+            let k = j + qlen
+            let val_closed = false
+            while k < n {
+                if qlen == 1 {
+                    if cur.byte(k) == '\\' && k + 1 < n && cur.byte(k + 1) < 128 { k += 2; continue }
+                    if cur.byte(k) == '"' { val_closed = true; break }
+                } else {
+                    if k + 2 <= n && cur.byte(k) == '\\' && cur.byte(k + 1) == '"' { val_closed = true; break }
+                }
+                k += 1
+            }
+            if val_closed {
+                let val = cur[j + qlen..k]
+                if !val.is_empty() && val != "[REDACTED]" && val != "redacted" {
+                    out.push_str(cur[pos..j])
+                    out.push_str("$qopen[REDACTED]$qclose")
+                    changed = true
+                    found = true
+                    if matched_rule.is_empty() { matched_rule = "json_field:$key_lower" }
+                    pos = k + qlen
+                    continue
+                }
+            }
+            out.push_str(cur[pos..j])
+            pos = j
+        }
+        if changed { cur = out.to_str() ?? cur }
+    }
+    (cur, found, matched_rule)
+}
+
+priv fn is_kv_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// Redact `key=value`, `key="value"`, `key='value'`, `key = value`, and `key: value` secret pairs,
+/// including compound/prefixed env vars and HTTP headers (`HARNESS_LLM_API_KEY=...`, `X-API-Key: ...`).
+priv fn scrub_kv_secrets(input: str) -> (str, bool, str) {
+    let cur = input.clone()
+    let n = cur.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    let found = false
+    let matched_rule = ""
+
+    while pos < n {
+        // Skip until next potential key start character (must not follow quote or key byte).
+        let b = cur.byte(pos)
+        let prev_ok = pos == 0 || (!is_kv_key_byte(cur.byte(pos - 1)) && cur.byte(pos - 1) != '"')
+        if !prev_ok || !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            out.push_byte(b)
+            pos += 1
+            continue
+        }
+        let key_start = pos
+        let key_end = pos
+        while key_end < n && key_end - key_start <= 64 && is_kv_key_byte(cur.byte(key_end)) {
+            key_end += 1
+        }
+        let key_norm = normalize_secret_key(cur[key_start..key_end].clone())
+        if !is_secret_field_name(key_norm) {
+            out.push_str(cur[key_start..key_end])
+            pos = key_end
+            continue
+        }
+        let j = key_end
+        while j < n && (cur.byte(j) == ' ' || cur.byte(j) == '\t') { j += 1 }
+        if j >= n || (cur.byte(j) != '=' && cur.byte(j) != ':') {
+            out.push_str(cur[key_start..key_end])
+            pos = key_end
+            continue
+        }
+        // Skip scheme separators like `token://`.
+        if cur.byte(j) == ':' && j + 2 < n && cur.byte(j + 1) == '/' && cur.byte(j + 2) == '/' {
+            out.push_str(cur[key_start..j + 3])
+            pos = j + 3
+            continue
+        }
+        let sep_end = j + 1
+        while sep_end < n && (cur.byte(sep_end) == ' ' || cur.byte(sep_end) == '\t') { sep_end += 1 }
+        out.push_str(cur[key_start..sep_end])
+
+        if sep_end < n && (cur.byte(sep_end) == '"' || cur.byte(sep_end) == '\'') {
+            let q = cur.byte(sep_end)
+            let k = sep_end + 1
+            while k < n {
+                if cur.byte(k) == '\\' && k + 1 < n && cur.byte(k + 1) < 128 { k += 2; continue }
+                if cur.byte(k) == q { break }
+                k += 1
+            }
+            if k < n && cur.byte(k) == q {
+                let val = cur[sep_end + 1..k]
+                if !val.is_empty() && val != "[REDACTED]" {
+                    out.push_byte(q)
+                    out.push_str("[REDACTED]")
+                    out.push_byte(q)
+                    found = true
+                    if matched_rule.is_empty() { matched_rule = "kv_secret:$key_norm" }
+                } else {
+                    out.push_str(cur[sep_end..k + 1])
+                }
+                pos = k + 1
+                continue
+            }
+        }
+
+        let k = sep_end
+        while k < n {
+            let vb = cur.byte(k)
+            if vb == ' ' || vb == '\n' || vb == '\r' || vb == '\t' || vb == '&' || vb == ';' || vb == ',' || vb == '"' || vb == '\'' || vb == '}' || vb == ')' {
+                break
+            }
+            k += 1
+        }
+        let val = cur[sep_end..k]
+        let val_lower = ascii_lower(val.clone())
+        if (val_lower == "bearer" || val_lower == "basic") && k < n && (cur.byte(k) == ' ' || cur.byte(k) == '\t') {
+            let ws_end = k
+            while ws_end < n && (cur.byte(ws_end) == ' ' || cur.byte(ws_end) == '\t') { ws_end += 1 }
+            let tok_end = ws_end
+            while tok_end < n {
+                let vb = cur.byte(tok_end)
+                if vb == ' ' || vb == '\n' || vb == '\r' || vb == '\t' || vb == '&' || vb == ';' || vb == ',' || vb == '"' || vb == '\'' || vb == '}' || vb == ')' {
+                    break
+                }
+                tok_end += 1
+            }
+            let tok = cur[ws_end..tok_end]
+            out.push_str(cur[sep_end..ws_end])
+            if !tok.is_empty() && tok != "[REDACTED]" {
+                out.push_str("[REDACTED]")
+                found = true
+                if matched_rule.is_empty() { matched_rule = "kv_secret:$key_norm" }
+            } else {
+                out.push_str(tok)
+            }
+            pos = tok_end
+            continue
+        }
+        if !val.is_empty() && val != "[REDACTED]" && val != "null" && val != "none" && val != "false" && val != "true" {
+            out.push_str("[REDACTED]")
+            found = true
+            if matched_rule.is_empty() { matched_rule = "kv_secret:$key_norm" }
+        } else {
+            out.push_str(val)
+        }
+        pos = k
+    }
+    (if found { out.to_str() ?? cur } else { cur }, found, matched_rule)
+}
+
+/// Redact auth header tokens (`Bearer `, `Basic ` case-insensitively) and well-known key prefixes.
+priv fn scrub_token_prefixes(input: str) -> (str, bool, str) {
+    let cur = input.clone()
+    let found = false
+    let matched_rule = ""
+
+    // Case-insensitive auth schemes.
+    let schemes: Vec<(str, str, str)> = [
+        ("bearer ", "Bearer [REDACTED]", "bearer_token"),
+        ("basic ", "Basic [REDACTED]", "basic_auth"),
+    ]
+    for (needle, repl, rule_name) in schemes {
+        let lower = ascii_lower(cur)
+        let out = std.bytes.Bytes.with_capacity(cur.len())
+        let pos: u64 = 0
+        let changed = false
+        while pos < cur.len() {
+            let hit = lower.find_from(needle, pos) catch { std.NotFound => {
+                out.push_str(cur[pos..cur.len()])
+                break
+            } }
+            let start_val = hit + needle.len()
+            let end_val = start_val
+            while end_val < cur.len() && is_token_byte(cur.byte(end_val)) { end_val += 1 }
+            let val = cur[start_val..end_val]
+            if end_val - start_val >= 8 && val != "[REDACTED]" {
+                out.push_str(cur[pos..hit])
+                out.push_str(repl)
+                changed = true
+                found = true
+                if matched_rule.is_empty() { matched_rule = rule_name.clone() }
+                pos = end_val
+            } else {
+                out.push_str(cur[pos..start_val])
+                pos = start_val
+            }
+        }
+        if changed { cur = out.to_str() ?? cur }
+    }
+
+    // Case-sensitive provider key prefixes.
+    let rules: Vec<(str, str, u64)> = [
+        ("sk-", "api_key_sk", 12),
+        ("sk_", "api_key_sk", 12),
+        ("ghp_", "github_pat", 12),
+        ("gho_", "github_pat", 12),
+        ("ghs_", "github_pat", 12),
+        ("github_pat_", "github_pat", 12),
+        ("glpat-", "gitlab_pat", 12),
+        ("hf_", "huggingface_token", 16),
+        ("npm_", "npm_token", 16),
+        ("AIza", "google_api_key", 20),
+        ("xoxb-", "slack_token", 12),
+        ("xoxp-", "slack_token", 12),
+        ("xapp-", "slack_token", 12),
+        ("AKIA", "aws_access_key", 16),
+        ("ASIA", "aws_access_key", 16),
+        ("eyJ", "jwt_token", 20),
+    ]
+    for (prefix, rule_name, min_len) in rules {
+        let out = std.bytes.Bytes.with_capacity(cur.len())
+        let pos: u64 = 0
+        let changed = false
+        while pos < cur.len() {
+            let hit = cur.find_from(prefix, pos) catch { std.NotFound => {
+                out.push_str(cur[pos..cur.len()])
+                break
+            } }
+            let start_val = hit + prefix.len()
+            let end_val = start_val
+            while end_val < cur.len() && is_token_byte(cur.byte(end_val)) { end_val += 1 }
+            let val = cur[start_val..end_val]
+            let extra_ok = if rule_name == "jwt_token" { val.contains(".") } else { true }
+            if extra_ok && end_val - start_val >= min_len && val != "[REDACTED]" {
+                out.push_str(cur[pos..hit])
+                out.push_str("[REDACTED]")
+                changed = true
+                found = true
+                if matched_rule.is_empty() { matched_rule = rule_name.clone() }
+                pos = end_val
+            } else {
+                out.push_str(cur[pos..start_val])
+                pos = start_val
+            }
+        }
+        if changed { cur = out.to_str() ?? cur }
+    }
+    (cur, found, matched_rule)
+}
+
+/// Scan `text` for plaintext credentials and return a deterministic `RedactionReport`.
+pub fn scan_and_redact(text: str) -> RedactionReport {
+    let cur = text.clone()
+    let has_secret = false
+    let rule = ""
+
+    if cur.contains("-----BEGIN ") && cur.contains("PRIVATE KEY-----") {
+        return RedactionReport { clean_text: "[REDACTED_PRIVATE_KEY]", has_secret: true, rule: "pem_private_key" }
+    }
+
+    let (after_uri, uri_hit) = scrub_uri_passwords(cur)
+    cur = after_uri
+    if uri_hit {
+        has_secret = true
+        if rule.is_empty() { rule = "uri_credentials" }
+    }
+
+    let (after_json, json_hit, json_rule) = scrub_json_secret_fields(cur)
+    cur = after_json
+    if json_hit {
+        has_secret = true
+        if rule.is_empty() { rule = json_rule }
+    }
+
+    let (after_tok, tok_hit, tok_rule) = scrub_token_prefixes(cur)
+    cur = after_tok
+    if tok_hit {
+        has_secret = true
+        if rule.is_empty() { rule = tok_rule }
+    }
+
+    let (after_kv, kv_hit, kv_rule) = scrub_kv_secrets(cur)
+    cur = after_kv
+    if kv_hit {
+        has_secret = true
+        if rule.is_empty() { rule = kv_rule }
+    }
+
+    RedactionReport { clean_text: cur, has_secret, rule }
+}

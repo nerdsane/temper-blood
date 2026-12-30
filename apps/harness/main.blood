@@ -1,0 +1,217 @@
+/// `temper-blood-harness`: standalone governed persistent agent & watch harness CLI.
+namespace harness
+
+priv const HELP: str = """
+temper-blood-harness: standalone governed persistent agent & watch harness
+
+  temper-blood-harness deploy --config <file> [--automaton <path>]
+      Deploy the governed agent_harness automaton to temper-blood.
+
+  temper-blood-harness goal start --config <file> --id <id> --title <title>
+      [--adapter generic] [--scope <target>] [--max-turns N] [--token-budget N] [--max-watches N]
+      Start a persistent root GoalLoop.
+
+  temper-blood-harness watch add --config <file> --goal <goal_id> --id <watch_id>
+      --title <title> --kind <http|sql|cmd|visual> --spec <spec>
+      [--lifecycle Forever|Until|ForDuration|Once] [--interval N] [--max-firings N]
+      Attach a permanent or ephemeral watch ("whisker") to a GoalLoop.
+
+  temper-blood-harness tick --config <file>
+      Execute one deterministic outloop cycle (poll watches -> resume approvals -> investigate -> compact).
+
+  temper-blood-harness run --config <file> [--ticks N]
+      Run the persistent outloop continuously (or for N ticks).
+
+  temper-blood-harness approve --config <file> --action <id> --person <name> [--note <text>]
+  temper-blood-harness reject  --config <file> --action <id> --person <name> [--reason <text>]
+      Approve or reject a destructive ToolAction as a human person caller.
+
+  temper-blood-harness status --config <file>
+      Print goals, watches, pending approvals, memory entries, and security alerts as JSON.
+"""
+
+priv fn flag_val(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return .Some(args[i + 1].clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn flag_i64(args: Vec<str>, name: str, fallback: i64) -> i64 {
+    if flag_val(args, name) is .Some(v) {
+        (try std.num.parse_i64(v)).ok() ?? fallback
+    } else {
+        fallback
+    }
+}
+
+priv fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("harness: $msg")
+    2
+}
+
+priv fn load_cfg_from_args(args: Vec<str>) -> Result<HarnessConfig, str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = flag_val(args, "--config") else { return .Err("missing required --config <file>") }
+    let cfg = load_config(path) catch { ConfigError { why } => return .Err(why) }
+    .Ok(cfg)
+}
+
+priv fn cmd_deploy(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let path = flag_val(args, "--automaton") ?? cfg.automaton_path.clone()
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return fail_msg("cannot read automaton file $path"),
+        std.Malformed { .. } => return fail_msg("automaton file $path is not valid UTF-8"),
+    }
+    let tc = TemperClient.from_config(cfg)
+    let rep = tc.deploy(source)
+    if !rep.ok { return fail_msg("deploy failed (HTTP ${rep.status_code}): ${rep.why}") }
+    std.sys.Stdio.write_out("${rep.body}\n") ?? ()
+    0
+}
+
+priv fn cmd_goal_start(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let .Some(id) = flag_val(args, "--id") else { return fail_msg("goal start requires --id") }
+    let .Some(title) = flag_val(args, "--title") else { return fail_msg("goal start requires --title") }
+    let adapter = flag_val(args, "--adapter") ?? "generic"
+    let scope = flag_val(args, "--scope") ?? ""
+    let max_turns = flag_i64(args, "--max-turns", 200)
+    let token_budget = flag_i64(args, "--token-budget", 500_000)
+    let max_watches = flag_i64(args, "--max-watches", 16)
+    let body = json_object([
+        ("title", quoted(title)),
+        ("adapter", quoted(adapter)),
+        ("target_scope", quoted(scope)),
+        ("max_turns", "$max_turns"),
+        ("token_budget", "$token_budget"),
+        ("max_watches", "$max_watches"),
+    ])
+    let tc = TemperClient.from_config(cfg)
+    let rep = tc.move_record("GoalLoop", id, "create", body, owner_caller())
+    if !rep.ok { return fail_msg("goal start refused: ${rep.why}") }
+    std.sys.Stdio.write_out("${rep.body}\n") ?? ()
+    0
+}
+
+priv fn cmd_watch_add(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let .Some(goal_id) = flag_val(args, "--goal") else { return fail_msg("watch add requires --goal") }
+    let .Some(id) = flag_val(args, "--id") else { return fail_msg("watch add requires --id") }
+    let .Some(title) = flag_val(args, "--title") else { return fail_msg("watch add requires --title") }
+    let .Some(kind) = flag_val(args, "--kind") else { return fail_msg("watch add requires --kind") }
+    let .Some(spec) = flag_val(args, "--spec") else { return fail_msg("watch add requires --spec") }
+    let lifecycle = normalize_lifecycle(flag_val(args, "--lifecycle") ?? "Forever")
+    let interval = flag_i64(args, "--interval", 15)
+    let max_firings = flag_i64(args, "--max-firings", 100)
+    let body = json_object([
+        ("goal", quoted(goal_id)),
+        ("title", quoted(title)),
+        ("selector_kind", quoted(kind)),
+        ("selector_spec", quoted(spec)),
+        ("lifecycle", quoted(lifecycle)),
+        ("interval_secs", "$interval"),
+        ("max_firings", "$max_firings"),
+    ])
+    let tc = TemperClient.from_config(cfg)
+    let rep = tc.move_record("Watch", id, "create", body, owner_caller())
+    if !rep.ok { return fail_msg("watch add refused: ${rep.why}") }
+    std.sys.Stdio.write_out("${rep.body}\n") ?? ()
+    0
+}
+
+priv fn cmd_tick(args: Vec<str>) -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let stats = run_tick(cfg)
+    let out = json_object([
+        ("watches_polled", "${stats.watches_polled}"),
+        ("events_emitted", "${stats.events_emitted}"),
+        ("events_handled", "${stats.events_handled}"),
+        ("actions_executed", "${stats.actions_executed}"),
+        ("approvals_requested", "${stats.approvals_requested}"),
+        ("secrets_quarantined", "${stats.secrets_quarantined}"),
+        ("compactions_run", "${stats.compactions_run}"),
+    ])
+    std.sys.Stdio.write_out("$out\n") ?? ()
+    0
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let max_ticks = flag_i64(args, "--ticks", 0)
+    let last_polled_ms: Map<str, i64> = Map.new()
+    let n: i64 = 0
+    while max_ticks <= 0 || n < max_ticks {
+        n += 1
+        let stats = run_tick_with_schedule(cfg, mut last_polled_ms, true)
+        std.sys.Stdio.eprintln("harness: tick $n polled=${stats.watches_polled} emitted=${stats.events_emitted} handled=${stats.events_handled} actions=${stats.actions_executed} approvals=${stats.approvals_requested} secrets=${stats.secrets_quarantined} compactions=${stats.compactions_run}")
+        if max_ticks > 0 && n >= max_ticks { break }
+        std.sys.Clock.sleep(std.time.millis(cfg.poll_interval_ms.to_i64()))
+    }
+    0
+}
+
+priv fn cmd_approve_or_reject(args: Vec<str>, approve: bool) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let .Some(action_id) = flag_val(args, "--action") else { return fail_msg("requires --action <id>") }
+    let person = flag_val(args, "--person") ?? "operator"
+    let tc = TemperClient.from_config(cfg)
+    let (move_name, body) = if approve {
+        let note = flag_val(args, "--note") ?? "approved by $person"
+        ("approve", json_object([("note", quoted(note))]))
+    } else {
+        let reason = flag_val(args, "--reason") ?? "rejected by $person"
+        ("reject", json_object([("reason", quoted(reason))]))
+    }
+    let rep = tc.move_record("ToolAction", action_id, move_name, body, person_caller(person))
+    if !rep.ok { return fail_msg("$move_name refused: ${rep.why}") }
+    std.sys.Stdio.write_out("${rep.body}\n") ?? ()
+    0
+}
+
+priv fn safe_reply_json(r: TemperReply) -> str {
+    if !r.ok { return json_object([("error", quoted(r.why))]) }
+    if (try std.json.Doc.parse(r.body)).is_ok() { r.body } else { json_object([("error", quoted("non-JSON reply"))]) }
+}
+
+priv fn cmd_status(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
+    let tc = TemperClient.from_config(cfg)
+    let caller = owner_caller()
+    let goals = tc.list_records("GoalLoop", caller)
+    let watches = tc.list_records("Watch", caller)
+    let events = tc.list_records("WatchEvent", caller)
+    let actions = tc.list_records("ToolAction", caller)
+    let memory = tc.list_records("MemoryEntry", caller)
+    let out = json_object([
+        ("goals", safe_reply_json(goals)),
+        ("watches", safe_reply_json(watches)),
+        ("events", safe_reply_json(events)),
+        ("actions", safe_reply_json(actions)),
+        ("memory", safe_reply_json(memory)),
+    ])
+    std.sys.Stdio.write_out("$out\n") ?? ()
+    0
+}
+
+pub fn main() -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
+    match args[0] {
+        "deploy" => cmd_deploy(args.slice(1, args.len())),
+        "goal" if args.len() >= 2 && args[1] == "start" => cmd_goal_start(args.slice(2, args.len())),
+        "watch" if args.len() >= 2 && args[1] == "add" => cmd_watch_add(args.slice(2, args.len())),
+        "tick" => cmd_tick(args.slice(1, args.len())),
+        "run" => cmd_run(args.slice(1, args.len())),
+        "approve" => cmd_approve_or_reject(args.slice(1, args.len()), true),
+        "reject" => cmd_approve_or_reject(args.slice(1, args.len()), false),
+        "status" => cmd_status(args.slice(1, args.len())),
+        "--help" | "-h" | "help" => {
+            std.sys.Stdio.write_out("$HELP\n") ?? ()
+            0
+        },
+        _ => fail_msg("unknown command '${args[0]}'. Try --help"),
+    }
+}

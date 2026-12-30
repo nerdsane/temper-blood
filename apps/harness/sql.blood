@@ -1,0 +1,366 @@
+/// Hardened read-only ClickHouse / HTTP SQL telemetry selector and query tool.
+///
+/// Optional built-in capability for the generic harness: any domain that stores telemetry
+/// in a ClickHouse-compatible HTTP SQL endpoint can attach read-only `sql` watches and
+/// expose `sql_query` without writing custom Blood code.
+namespace harness
+
+priv const SQL_TIMEOUT_MS: u64 = 30_000
+priv const SQL_MAX_BYTES: u64 = 4_194_304
+
+priv fn is_sql_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Extract SQL code tokens (including backtick/double-quoted identifiers) outside single-quoted
+/// literals, `$tag$...$tag$` dollar-quoted strings, `#`, `--`, and nested `/* ... */` comments,
+/// while detecting stacked statements (`;` followed by any token) and unclosed delimiters.
+priv fn scan_sql_code(sql: str) -> (Vec<str>, bool, bool) {
+    let tokens: Vec<str> = []
+    let stacked = false
+    let n = sql.len()
+    let i: u64 = 0
+    let block_depth: u64 = 0
+    let in_line = false
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let ident_buf = std.bytes.Bytes.new()
+    let dollar_tag = ""
+    let saw_semicolon = false
+
+    while i < n {
+        let b = sql.byte(i)
+        if in_line {
+            if b == '\n' { in_line = false }
+            i += 1
+            continue
+        }
+        if block_depth > 0 {
+            if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+                block_depth += 1
+                i += 2
+            } else if b == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+                block_depth -= 1
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_sq {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == '\'' {
+                if i + 1 < n && sql.byte(i + 1) == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if b == '\\' && i + 1 < n {
+                ident_buf.push_byte(sql.byte(i + 1))
+                i += 2
+                continue
+            }
+            if b == '"' {
+                if i + 1 < n && sql.byte(i + 1) == '"' {
+                    ident_buf.push_byte('"')
+                    i += 2
+                    continue
+                }
+                in_dq = false
+                let id_txt = ident_buf.to_str() ?? ""
+                if !id_txt.is_empty() { tokens.push(ascii_upper(id_txt)) }
+                ident_buf = std.bytes.Bytes.new()
+            } else {
+                ident_buf.push_byte(b)
+            }
+            i += 1
+            continue
+        }
+        if in_bt {
+            if b == '\\' && i + 1 < n {
+                ident_buf.push_byte(sql.byte(i + 1))
+                i += 2
+                continue
+            }
+            if b == '`' {
+                if i + 1 < n && sql.byte(i + 1) == '`' {
+                    ident_buf.push_byte('`')
+                    i += 2
+                    continue
+                }
+                in_bt = false
+                let id_txt = ident_buf.to_str() ?? ""
+                if !id_txt.is_empty() { tokens.push(ascii_upper(id_txt)) }
+                ident_buf = std.bytes.Bytes.new()
+            } else {
+                ident_buf.push_byte(b)
+            }
+            i += 1
+            continue
+        }
+        if !dollar_tag.is_empty() {
+            let tlen = dollar_tag.len()
+            if b == '$' && i + tlen <= n && sql[i..i + tlen] == dollar_tag {
+                dollar_tag = ""
+                i += tlen
+            } else {
+                i += 1
+            }
+            continue
+        }
+
+        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' { in_line = true; i += 2; continue }
+        if b == '#' { in_line = true; i += 1; continue }
+        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' { block_depth = 1; i += 2; continue }
+        if b == '\'' {
+            if saw_semicolon { stacked = true }
+            in_sq = true
+            i += 1
+            continue
+        }
+        if b == '"' {
+            if saw_semicolon { stacked = true }
+            in_dq = true
+            ident_buf = std.bytes.Bytes.new()
+            i += 1
+            continue
+        }
+        if b == '`' {
+            if saw_semicolon { stacked = true }
+            in_bt = true
+            ident_buf = std.bytes.Bytes.new()
+            i += 1
+            continue
+        }
+        if b == '$' {
+            let k = i + 1
+            while k < n && is_sql_ident_byte(sql.byte(k)) { k += 1 }
+            if k < n && sql.byte(k) == '$' {
+                if saw_semicolon { stacked = true }
+                dollar_tag = sql[i..k + 1].clone()
+                i = k + 1
+                continue
+            }
+        }
+
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+        if b == ';' {
+            saw_semicolon = true
+            i += 1
+            continue
+        }
+
+        if saw_semicolon { stacked = true }
+
+        if is_sql_ident_byte(b) {
+            let start = i
+            while i < n && is_sql_ident_byte(sql.byte(i)) { i += 1 }
+            tokens.push(ascii_upper(sql[start..i].clone()))
+        } else {
+            if b < 128 {
+                tokens.push(sql[i..i + 1].clone())
+            }
+            i += 1
+        }
+    }
+
+    let unclosed = block_depth > 0 || in_sq || in_dq || in_bt || !dollar_tag.is_empty()
+    (tokens, stacked, unclosed)
+}
+
+priv fn strip_trailing_semicolons(sql: str) -> str {
+    let s = sql.trim().clone()
+    while s.ends_with(";") {
+        s = s[0..s.len() - 1].trim().clone()
+    }
+    s
+}
+
+/// Returns true iff `sql` is a single safe read-only SQL query with no stacked statements,
+/// no `INTO OUTFILE` / `FORMAT` / `SETTINGS` overrides, and no SSRF/file table functions.
+pub fn is_readonly_sql(sql: str) -> bool {
+    let (tokens, stacked, unclosed) = scan_sql_code(sql)
+    if stacked || unclosed || tokens.is_empty() { return false }
+
+    let first = tokens[0]
+    let ok_lead = first == "SELECT"
+        || first == "WITH"
+        || first == "SHOW"
+        || first == "DESCRIBE"
+        || first == "DESC"
+        || first == "EXPLAIN"
+    if !ok_lead { return false }
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok == "OUTFILE" || tok == "FORMAT" || tok == "SETTINGS" { return false }
+        if tok == "INTO" && i + 1 < tokens.len() && tokens[i + 1] == "OUTFILE" { return false }
+        if i + 1 < tokens.len() && tokens[i + 1] == "(" {
+            if tok is "URL" | "URLCLUSTER" | "FILE" | "FILECLUSTER" | "S3" | "S3CLUSTER"
+                | "GCS" | "AZUREBLOBSTORAGE" | "AZUREBLOBSTORAGECLUSTER"
+                | "SFTP" | "SFTPCLUSTER" | "HDFS" | "HDFSCLUSTER"
+                | "REMOTE" | "REMOTESECURE" | "CLUSTER" | "CLUSTERALLREPLICAS"
+                | "POSTGRESQL" | "MYSQL" | "MONGODB" | "REDIS" | "SQLITE" | "ELASTICSEARCH"
+                | "BIGQUERY" | "MSSQL" | "ORACLE" | "ARROWFLIGHT"
+                | "ICEBERG" | "ICEBERGCLUSTER" | "DELTALAKE" | "DELTALAKECLUSTER" | "HUDI" | "HUDICLUSTER"
+                | "PROMETHEUSQUERY" | "PROMETHEUSQUERYRANGE"
+                | "JDBC" | "ODBC" | "EXECUTABLE" | "EXECUTABLEPOOL" | "INPUT" | "VALUES"
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Escape a string for safe substitution inside a single-quoted SQL literal.
+priv fn sql_escape_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("''")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0 {
+            continue
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Replace `{{cursor}}` placeholders with a single-quote-escaped cursor string.
+priv fn apply_sql_cursor(sql: str, cursor: str) -> str {
+    if !sql.contains("{{cursor}}") { return sql.clone() }
+    let esc = sql_escape_literal(cursor)
+    let out = std.bytes.Bytes.with_capacity(sql.len() + esc.len())
+    let pos: u64 = 0
+    while pos < sql.len() {
+        let hit = sql.find_from("{{cursor}}", pos) catch { std.NotFound => {
+            out.push_str(sql[pos..sql.len()])
+            break
+        } }
+        out.push_str(sql[pos..hit])
+        out.push_str(esc)
+        pos = hit + 10
+    }
+    out.to_str() ?? sql.clone()
+}
+
+/// Execute a validated read-only SQL query against a ClickHouse-compatible HTTP endpoint.
+pub fn sql_telemetry_query(tcfg: SqlTelemetryConfig, sql: str) -> Result<Vec<str>, str> needs { NetReach } {
+    if tcfg.url.trim().is_empty() {
+        return .Err("telemetry.sql_url is not configured")
+    }
+    if !is_safe_operator_url(tcfg.url) {
+        return .Err("telemetry.sql_url must be a safe http(s) URL")
+    }
+    if !is_readonly_sql(sql) {
+        return .Err("rejected unsafe, non-read-only, or stacked SQL query")
+    }
+    let clean_sql = strip_trailing_semicolons(sql)
+    let db = if tcfg.database.trim().is_empty() { "default" } else { tcfg.database.trim().clone() }
+    let headers: Vec<temper_remote.Header> = [
+        temper_remote.Header { name: "Content-Type", value: "text/plain; charset=utf-8" },
+        temper_remote.Header { name: "X-ClickHouse-Format", value: "JSONEachRow" },
+        temper_remote.Header { name: "X-ClickHouse-Database", value: db.clone() },
+    ]
+    if !tcfg.user.trim().is_empty() {
+        headers.push(temper_remote.Header { name: "X-ClickHouse-User", value: tcfg.user.trim().clone() })
+    }
+    if !tcfg.token.trim().is_empty() {
+        let hdr_name = if tcfg.auth_header.trim().is_empty() { "Authorization" } else { tcfg.auth_header.trim().clone() }
+        headers.push(temper_remote.Header { name: hdr_name, value: "${tcfg.auth_prefix}${tcfg.token.trim()}" })
+    }
+    let base = trim_trailing_slash(tcfg.url)
+    let sep = if base.contains("?") { "&" } else if base.ends_with("/") { "?" } else { "/?" }
+    let query_url = "$base${sep}database=${url_encode(db)}&readonly=1&default_format=JSONEachRow"
+    let resp = temper_remote.send_http(temper_remote.HttpRequest {
+        method: "POST",
+        url: query_url,
+        headers,
+        body: std.bytes.of_str(clean_sql),
+        timeout_ms: SQL_TIMEOUT_MS,
+        max_response_bytes: SQL_MAX_BYTES,
+    }) catch { e => return .Err("sql telemetry transport error: $e") }
+    let text = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return .Err("sql telemetry returned non-UTF-8 body") }
+    if resp.status < 200 || resp.status >= 300 {
+        let scrubbed = scan_and_redact(text.trim()).clean_text
+        return .Err("sql telemetry HTTP ${resp.status}: ${truncate_text(scrubbed, 200)}")
+    }
+    let rows: Vec<str> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if !line.is_empty() && line.starts_with("{") {
+            rows.push(line.clone())
+        }
+    }
+    .Ok(rows)
+}
+
+/// Evaluate a read-only SQL watch selector (`selector_kind: "sql"`).
+/// Accepts either a raw SQL query string or JSON `{"sql": "SELECT ...", "retire_on_match": true}`.
+/// Supports `{{cursor}}` substitution and deduplicates identical row-sets/timestamps against `last_cursor`.
+pub fn sql_evaluate_selector(
+    tcfg: SqlTelemetryConfig,
+    selector_spec: str,
+    last_cursor: str,
+) -> SelectorOutcome needs { NetReach } {
+    let spec = selector_spec.trim().clone()
+    let sql = spec.clone()
+    let retire_on_match = false
+    if spec.starts_with("{") {
+        let doc = std.json.Doc.parse(spec) catch { std.json.Bad { .. } => return SelectorOutcome { ok: false, error: "invalid JSON in sql selector_spec" } }
+        let root = doc.root()
+        sql = text_or(root, "sql", "")
+        retire_on_match = bool_or(root, "retire_on_match", false)
+    }
+    if sql.trim().is_empty() {
+        return SelectorOutcome { ok: false, error: "sql selector requires a non-empty SELECT or WITH query" }
+    }
+    let rendered_sql = apply_sql_cursor(sql, last_cursor)
+    let rows = match sql_telemetry_query(tcfg, rendered_sql) {
+        .Ok(r) => r,
+        .Err(err) => return SelectorOutcome { ok: false, error: err },
+    }
+    if rows.is_empty() {
+        return SelectorOutcome { ok: true, matched: false, match_count: 0, cursor: last_cursor.clone(), summary: "" }
+    }
+    let max_ts = ""
+    let digest_buf = std.bytes.Bytes.new()
+    for r in rows {
+        digest_buf.push_str(r)
+        digest_buf.push_str("\n")
+        if (try std.json.Doc.parse(r)) is .Ok(doc) {
+            let ts = text_or(doc.root(), "Timestamp", "")
+            if !ts.is_empty() && (max_ts.is_empty() || ts > max_ts) {
+                max_ts = ts
+            }
+        }
+    }
+    let next_cursor = if !max_ts.is_empty() {
+        max_ts
+    } else {
+        std.enc.hex_str(std.crypto.sha256(digest_buf.view_of()))
+    }
+    if !last_cursor.is_empty() && next_cursor == last_cursor {
+        return SelectorOutcome { ok: true, matched: false, match_count: 0, cursor: next_cursor, summary: "" }
+    }
+    let first_clean = scan_and_redact(rows[0]).clean_text
+    SelectorOutcome {
+        ok: true,
+        matched: true,
+        match_count: rows.len().to_i64(),
+        cursor: next_cursor,
+        summary: truncate_text("rows=${rows.len()} sample=$first_clean", 500),
+        retire_until: retire_on_match,
+    }
+}

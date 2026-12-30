@@ -1,0 +1,170 @@
+/// Pure-Blood allowlisted local command runner for `cmd` watch selectors and `command_tools`.
+///
+/// Security properties:
+/// - Never invokes a shell (`sh -c`); spawns exact allowlisted `(program, argv)` via `std.sys.Process`.
+/// - Watch selectors (`selector_kind: "cmd"`) are restricted strictly to `tier == "read"` commands.
+/// - Extra runtime arguments (`args.extra_args`) are refused unless `allow_extra_args: true`.
+/// - All captured stdout/stderr passes through deterministic S0 secret scrubbing before leaving the runner.
+namespace harness
+
+priv const MAX_CMD_OUT_BYTES: u64 = 2000
+
+/// Look up a configured `CommandTool` by name.
+pub fn find_command_tool(cfg: HarnessConfig, name: str) -> Option<CommandTool> {
+    for ct in cfg.command_tools {
+        if ct.name == name { return .Some(ct.clone()) }
+    }
+    .None
+}
+
+/// Build the argv vector for `ct`, optionally appending caller-supplied `extra_args` only if opted in.
+pub fn resolve_command_args(ct: CommandTool, args_json: str) -> Result<Vec<str>, str> {
+    let argv: Vec<str> = []
+    for a in ct.args { argv.push(a.clone()) }
+    let trimmed = args_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return .Ok(argv) }
+    let doc = std.json.Doc.parse(trimmed) catch { std.json.Bad { .. } => return .Err("command tool args must be a JSON object") }
+    let root = doc.root()
+    if !root.is_object() { return .Err("command tool args must be a JSON object") }
+    if root.get("extra_args") is .Some(ea) {
+        if !ct.allow_extra_args {
+            return .Err("command tool '${ct.name}' does not permit extra_args")
+        }
+        if !ea.is_array() { return .Err("extra_args must be an array of strings") }
+        let it = ea.elems()
+        while it.next(ea) is .Some(v) {
+            let .Some(s) = v.as_str() else { return .Err("extra_args elements must be strings") }
+            argv.push(s)
+        }
+    }
+    .Ok(argv)
+}
+
+/// Build a minimal, secret-free child environment from safe baseline keys + explicit `extra_keys`.
+/// Prevents parent credentials (`HARNESS_LLM_API_KEY`, `HARNESS_VLM_API_KEY`, `HARNESS_SQL_TOKEN`,
+/// `TEMPER_AUTH_TOKEN`, cloud secrets) from leaking into spawned subprocesses.
+pub fn build_filtered_child_env(extra_keys: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let allow: Vec<str> = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "CHROME_BIN"]
+    for k in extra_keys {
+        let kt = k.trim()
+        if !kt.is_empty() { allow.push(kt.clone()) }
+    }
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for k in allow {
+        if seen.lookup(k).is_some() { continue }
+        seen.insert(k.clone(), true)
+        if std.sys.Env.var(k) is .Some(v) {
+            out.push("$k=$v")
+        }
+    }
+    out
+}
+
+/// Execute an allowlisted local `CommandTool` directly via `std.sys.Process` (no shell).
+pub fn run_command_tool(ct: CommandTool, args_json: str) -> ToolOutcome needs { std.sys.Process, std.sys.Env } {
+    let argv = match resolve_command_args(ct, args_json) {
+        .Ok(v) => v,
+        .Err(e) => return ToolOutcome { ok: false, exec_failed: true, error: e },
+    }
+    let quiet = std.sys.ignore_sigpipe_scoped() catch {
+        std.os.Errno { code } => return ToolOutcome { ok: false, exec_failed: true, error: "sigpipe guard error $code" },
+    }
+    defer std.sys.SigpipeGuard.restore(move quiet)
+
+    let clamped_ms = if ct.timeout_ms > 600_000 { 600_000 } else { ct.timeout_ms }
+    let timeout_ns: u64 = clamped_ms * 1_000_000
+    let child_env = build_filtered_child_env(ct.env_keys)
+    let child = std.sys.spawn_stdin(std.sys.Command {
+        program: ct.program.clone(),
+        args: argv,
+        cwd: ct.cwd.clone(),
+        env: .Some(child_env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns,
+    }) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "command '${ct.name}' timed out after ${clamped_ms}ms" },
+        std.sys.IoError { path, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "failed to spawn '${ct.name}' ($path)" },
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "command '${ct.name}' timed out after ${clamped_ms}ms" },
+        std.sys.IoError { path, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "command '${ct.name}' I/O error ($path)" },
+    }
+
+    let combined = if out.stderr.trim().is_empty() {
+        out.stdout.trim().clone()
+    } else if out.stdout.trim().is_empty() {
+        out.stderr.trim().clone()
+    } else {
+        "${out.stdout.trim()}\n--- stderr ---\n${out.stderr.trim()}"
+    }
+    // Redact BEFORE truncating so secrets are never sliced across a truncation boundary.
+    let rep = scan_and_redact(combined)
+    let capped = truncate_text(rep.clean_text, MAX_CMD_OUT_BYTES)
+
+    match out.status {
+        .Code { code: 0 } => ToolOutcome { ok: true, output: capped, redacted: rep.has_secret, secret_rule: rep.rule },
+        .Code { code } => ToolOutcome { ok: false, output: capped, redacted: rep.has_secret, secret_rule: rep.rule, error: "command '${ct.name}' exited with code $code" },
+        .Signal { number } => ToolOutcome { ok: false, output: capped, redacted: rep.has_secret, secret_rule: rep.rule, error: "command '${ct.name}' killed by signal $number" },
+        .Unknown => ToolOutcome { ok: false, output: capped, redacted: rep.has_secret, secret_rule: rep.rule, error: "command '${ct.name}' terminated with unknown status" },
+    }
+}
+
+/// Evaluate a read-only local command watch selector (`selector_kind: "cmd"`).
+///
+/// `selector_spec` can be a bare command tool name (fires on non-zero exit code) or JSON:
+///   `{"command": "run_check", "fire_on": "nonzero" | "zero", "retire_on_match": true}`
+pub fn cmd_evaluate_selector(
+    cfg: HarnessConfig,
+    selector_spec: str,
+    last_cursor: str,
+) -> SelectorOutcome needs { std.sys.Process, std.sys.Env } {
+    let spec = selector_spec.trim().clone()
+    let cmd_name = spec.clone()
+    let fire_on = "nonzero"
+    let retire_set = false
+    let retire_on_match = false
+    if spec.starts_with("{") {
+        let doc = std.json.Doc.parse(spec) catch { std.json.Bad { .. } => return SelectorOutcome { ok: false, error: "invalid JSON in cmd selector_spec" } }
+        let root = doc.root()
+        cmd_name = text_or(root, "command", "")
+        fire_on = ascii_lower(text_or(root, "fire_on", "nonzero"))
+        if root.get("retire_on_match").is_some() {
+            retire_set = true
+            retire_on_match = bool_or(root, "retire_on_match", false)
+        }
+    }
+    if cmd_name.trim().is_empty() {
+        return SelectorOutcome { ok: false, error: "cmd selector requires a command name" }
+    }
+    if fire_on != "nonzero" && fire_on != "zero" {
+        return SelectorOutcome { ok: false, error: "cmd selector fire_on must be 'nonzero' or 'zero', got '$fire_on'" }
+    }
+    let .Some(ct) = find_command_tool(cfg, cmd_name) else {
+        return SelectorOutcome { ok: false, error: "cmd selector references unknown command_tool '$cmd_name'" }
+    }
+    // Fail closed: watches may ONLY run read-tier commands, never safe/destructive mutations.
+    if ascii_lower(ct.tier) != "read" {
+        return SelectorOutcome { ok: false, error: "cmd selector refuses non-read command_tool '$cmd_name' (tier=${ct.tier})" }
+    }
+
+    let res = run_command_tool(ct, "{}")
+    let clean_out = scan_and_redact(res.output).clean_text
+    let clean_err = scan_and_redact(res.error).clean_text
+    if res.exec_failed {
+        return SelectorOutcome { ok: false, error: clean_err }
+    }
+    let matched = if fire_on == "zero" { res.ok } else { !res.ok }
+    let retire_until = if retire_set { retire_on_match } else { fire_on == "zero" }
+    let detail = if !clean_out.is_empty() { clean_out } else { clean_err }
+    let summary = truncate_text("cmd=$cmd_name ok=${res.ok} $detail", 500)
+    SelectorOutcome {
+        ok: true,
+        matched,
+        match_count: if matched { 1 } else { 0 },
+        cursor: last_cursor.clone(),
+        summary: if matched { summary } else { "" },
+        retire_until,
+    }
+}

@@ -1,0 +1,793 @@
+/// Persistent root GoalLoop orchestration engine.
+///
+/// Each `run_tick(cfg)` performs four deterministic, governed phases against `temper-blood`:
+///   1. Poll active `Watch` records (via paginated queries) through the goal's pluggable adapter ->
+///      emit `WatchEvent`s and auto-retire `Once` / satisfied `Until` watches.
+///   2. Resume any `ToolAction` in `Approved` status (human-approved destructive actions) for active goals.
+///   3. Process `Pending` `WatchEvent`s by waking the parent `GoalLoop` into `Investigating`,
+///      running bounded S2 reasoning turns (dynamic child watches, governed read/safe/destructive
+///      tools, and secret-checked memory writes).
+///   4. Compact active `MemoryEntry` rows once a goal crosses `compaction_threshold`.
+namespace harness
+
+@derive(Copy, Eq, Show)
+pub struct TickStats {
+    pub watches_polled: u64 = 0,
+    pub events_emitted: u64 = 0,
+    pub events_handled: u64 = 0,
+    pub actions_executed: u64 = 0,
+    pub approvals_requested: u64 = 0,
+    pub secrets_quarantined: u64 = 0,
+    pub compactions_run: u64 = 0,
+}
+
+priv const MAX_SPEC_JSON_BYTES: u64 = 2048
+priv const MAX_ARGS_JSON_BYTES: u64 = 2048
+
+@derive(Eq, Show)
+priv struct GoalRow {
+    priv id: str,
+    priv status: str,
+    priv title: str,
+    priv adapter: str,
+    priv target_scope: str,
+    priv tokens_used: i64,
+    priv token_budget: i64,
+    priv active_watches: i64,
+    priv memory_entries: i64,
+    priv compaction_gen: i64,
+    priv security_alerts: i64,
+}
+
+@derive(Eq, Show)
+priv struct WatchRow {
+    priv id: str,
+    priv status: str,
+    priv goal: str,
+    priv title: str,
+    priv adapter: str,
+    priv selector_kind: str,
+    priv selector_spec: str,
+    priv lifecycle: str,
+    priv interval_secs: i64,
+    priv last_cursor: str,
+}
+
+@derive(Eq, Show)
+priv struct EventRow {
+    priv id: str,
+    priv status: str,
+    priv goal: str,
+    priv watch: str,
+    priv severity: str,
+    priv payload_summary: str,
+}
+
+@derive(Eq, Show)
+priv struct MemoryRow {
+    priv id: str,
+    priv status: str,
+    priv goal: str,
+    priv kind: str,
+    priv content: str,
+}
+
+@derive(Eq, Show)
+priv struct ActionRow {
+    priv id: str,
+    priv status: str,
+    priv goal: str,
+    priv adapter: str,
+    priv tool_name: str,
+    priv args_json: str,
+    priv tier: str,
+}
+
+priv fn make_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let ns = std.sys.Clock.now()
+    let raw: Vec<u8> = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => [0, 0, 0, 0] }
+    let rnd: u64 = if raw.len() >= 4 {
+        raw[0].to_u64() * 16777216 + raw[1].to_u64() * 65536 + raw[2].to_u64() * 256 + raw[3].to_u64()
+    } else {
+        0
+    }
+    "${prefix}-${ns}-${rnd % 100_000}"
+}
+
+priv fn fetch_goals(tc: TemperClient, caller: Caller) -> Map<str, GoalRow> needs { NetReach, std.sys.Stdio } {
+    let out: Map<str, GoalRow> = Map.new()
+    let rows = match tc.list_all_row_jsons_checked("GoalLoop", "", caller) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("harness: $e")
+            return out
+        },
+    }
+    for row_json in rows {
+        let doc = std.json.Doc.parse(row_json) catch { std.json.Bad { .. } => continue }
+        let item = doc.root()
+        let id = text_or(item, "id", "")
+        let .Some(f) = item.get("fields") else { continue }
+        if id.is_empty() { continue }
+        out.insert(id.clone(), GoalRow {
+            id,
+            status: text_or(f, "status", ""),
+            title: text_or(f, "title", ""),
+            adapter: text_or(f, "adapter", "generic"),
+            target_scope: text_or(f, "target_scope", ""),
+            tokens_used: i64_or(f, "tokens_used", 0),
+            token_budget: i64_or(f, "token_budget", 0),
+            active_watches: i64_or(f, "active_watches", 0),
+            memory_entries: i64_or(f, "memory_entries", 0),
+            compaction_gen: i64_or(f, "compaction_gen", 0),
+            security_alerts: i64_or(f, "security_alerts", 0),
+        })
+    }
+    out
+}
+
+priv fn fetch_watches(tc: TemperClient, caller: Caller) -> Vec<WatchRow> needs { NetReach, std.sys.Stdio } {
+    let out: Vec<WatchRow> = []
+    let rows = match tc.list_all_row_jsons_checked("Watch", "status eq 'Active' or status eq 'Evaluating'", caller) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("harness: $e")
+            return out
+        },
+    }
+    for row_json in rows {
+        let doc = std.json.Doc.parse(row_json) catch { std.json.Bad { .. } => continue }
+        let item = doc.root()
+        let id = text_or(item, "id", "")
+        let .Some(f) = item.get("fields") else { continue }
+        if id.is_empty() { continue }
+        out.push(WatchRow {
+            id,
+            status: text_or(f, "status", ""),
+            goal: text_or(f, "goal", ""),
+            title: text_or(f, "title", ""),
+            adapter: text_or(f, "adapter", "generic"),
+            selector_kind: text_or(f, "selector_kind", ""),
+            selector_spec: text_or(f, "selector_spec", ""),
+            lifecycle: text_or(f, "lifecycle", "Forever"),
+            interval_secs: i64_or(f, "interval_secs", 15),
+            last_cursor: text_or(f, "last_cursor", ""),
+        })
+    }
+    out
+}
+
+priv fn fetch_pending_events(tc: TemperClient, caller: Caller) -> Vec<EventRow> needs { NetReach, std.sys.Stdio } {
+    let out: Vec<EventRow> = []
+    let rows = match tc.list_all_row_jsons_checked("WatchEvent", "status eq 'Pending'", caller) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("harness: $e")
+            return out
+        },
+    }
+    for row_json in rows {
+        let doc = std.json.Doc.parse(row_json) catch { std.json.Bad { .. } => continue }
+        let item = doc.root()
+        let id = text_or(item, "id", "")
+        let .Some(f) = item.get("fields") else { continue }
+        if id.is_empty() { continue }
+        out.push(EventRow {
+            id,
+            status: text_or(f, "status", ""),
+            goal: text_or(f, "goal", ""),
+            watch: text_or(f, "watch", ""),
+            severity: text_or(f, "severity", "info"),
+            payload_summary: text_or(f, "payload_summary", ""),
+        })
+    }
+    out
+}
+
+priv fn fetch_active_memories(tc: TemperClient, caller: Caller) -> Vec<MemoryRow> needs { NetReach, std.sys.Stdio } {
+    let out: Vec<MemoryRow> = []
+    let rows = match tc.list_all_row_jsons_checked("MemoryEntry", "status eq 'Active'", caller) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("harness: $e")
+            return out
+        },
+    }
+    for row_json in rows {
+        let doc = std.json.Doc.parse(row_json) catch { std.json.Bad { .. } => continue }
+        let item = doc.root()
+        let id = text_or(item, "id", "")
+        let .Some(f) = item.get("fields") else { continue }
+        if id.is_empty() { continue }
+        out.push(MemoryRow {
+            id,
+            status: text_or(f, "status", ""),
+            goal: text_or(f, "goal", ""),
+            kind: text_or(f, "kind", "finding"),
+            content: text_or(f, "content", ""),
+        })
+    }
+    out
+}
+
+priv fn fetch_approved_actions(tc: TemperClient, caller: Caller) -> Vec<ActionRow> needs { NetReach, std.sys.Stdio } {
+    let out: Vec<ActionRow> = []
+    let rows = match tc.list_all_row_jsons_checked("ToolAction", "status eq 'Approved'", caller) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("harness: $e")
+            return out
+        },
+    }
+    for row_json in rows {
+        let doc = std.json.Doc.parse(row_json) catch { std.json.Bad { .. } => continue }
+        let item = doc.root()
+        let id = text_or(item, "id", "")
+        let .Some(f) = item.get("fields") else { continue }
+        if id.is_empty() { continue }
+        out.push(ActionRow {
+            id,
+            status: text_or(f, "status", ""),
+            goal: text_or(f, "goal", ""),
+            adapter: text_or(f, "adapter", "generic"),
+            tool_name: text_or(f, "tool_name", ""),
+            args_json: text_or(f, "args_json", "{}"),
+            tier: text_or(f, "tier", "Destructive"),
+        })
+    }
+    out
+}
+
+/// Phase 0: Recover any GoalLoop stranded in `Investigating` or `Compacting` after a prior crash/timeout.
+priv fn recover_stranded_goals(
+    cfg: HarnessConfig,
+    tc: TemperClient,
+    goals: Map<str, GoalRow>,
+) needs { NetReach, std.sys.Stdio } {
+    let reasoner = reasoner_caller(cfg.agent_id)
+    for gid in goals.keys_view() {
+        let .Some(g) = goals.lookup(gid) else { continue }
+        if g.status == "Investigating" {
+            let body = json_object([("reason", quoted("Recovered from stranded Investigating state"))])
+            let rep = tc.move_record("GoalLoop", g.id, "abort_investigation", body, reasoner)
+            if rep.ok {
+                std.sys.Stdio.eprintln("harness: recovered stranded Investigating goal ${g.id}")
+            }
+        } else if g.status == "Compacting" {
+            let body = json_object([("reason", quoted("Recovered from stranded Compacting state"))])
+            let rep = tc.move_record("GoalLoop", g.id, "abort_compaction", body, reasoner)
+            if rep.ok {
+                std.sys.Stdio.eprintln("harness: recovered stranded Compacting goal ${g.id}")
+            }
+        }
+    }
+}
+
+/// Quarantine a detected secret rule on `goal_id` directly (records exact rule name + increments `security_alerts`).
+priv fn record_secret_quarantine(
+    tc: TemperClient,
+    caller: Caller,
+    goal_id: str,
+    rule_name: str,
+    safe_summary: str,
+    mut stats: TickStats,
+) needs { NetReach, std.sys.Random } {
+    let q_body = json_object([
+        ("goal", quoted(goal_id)),
+        ("rule_name", quoted(if rule_name.is_empty() { "secret_detected" } else { rule_name })),
+        ("safe_summary", quoted(truncate_text(safe_summary, 300))),
+    ])
+    let rep = tc.move_record("MemoryEntry", make_id("sec"), "quarantine_secret", q_body, caller)
+    if rep.ok { stats.secrets_quarantined += 1 }
+}
+
+/// Write a memory entry through the S0 secret guard: clean text -> `write_clean`,
+/// secret-bearing text -> `quarantine_secret` (refuses plaintext persistence & increments security_alerts).
+priv fn write_governed_memory(
+    tc: TemperClient,
+    caller: Caller,
+    goal_id: str,
+    kind: str,
+    raw_content: str,
+    mut stats: TickStats,
+) -> str needs { NetReach, std.sys.Random } {
+    let content_rep = scan_and_redact(raw_content)
+    let kind_rep = scan_and_redact(kind)
+    if content_rep.has_secret || kind_rep.has_secret {
+        let rule = if !content_rep.rule.is_empty() { content_rep.rule } else { kind_rep.rule }
+        record_secret_quarantine(tc, caller, goal_id, rule, "Blocked plaintext secret ($rule) from entering shared memory", mut stats)
+        return "SECURITY_ALERT: secret blocked and quarantined ($rule)"
+    }
+    let clean = truncate_text(content_rep.clean_text.trim(), 1000)
+    if clean.is_empty() { return "skipped empty memory entry" }
+    let clean_kind = truncate_text(if kind_rep.clean_text.trim().is_empty() { "finding" } else { kind_rep.clean_text.trim() }, 64)
+    let body = json_object([
+        ("goal", quoted(goal_id)),
+        ("kind", quoted(clean_kind)),
+        ("content", quoted(clean)),
+        ("redaction_checked", "true"),
+        ("contains_secret", "false"),
+    ])
+    let mid = make_id("mem")
+    let rep = tc.move_record("MemoryEntry", mid, "write_clean", body, caller)
+    if rep.ok { "memory written ($mid)" } else { "memory write refused: ${rep.why}" }
+}
+
+/// Phase 1: Poll all Active watches belonging to non-paused/non-completed goals, and recover stuck Evaluating watches.
+priv fn poll_watches(
+    cfg: HarnessConfig,
+    tc: TemperClient,
+    goals: Map<str, GoalRow>,
+    mut last_polled_ms: Map<str, i64>,
+    respect_interval: bool,
+    mut stats: TickStats,
+) needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
+    let watcher = watcher_caller(cfg.agent_id)
+    let watches = fetch_watches(tc, watcher)
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000
+    let goal_tokens: Map<str, i64> = Map.new()
+    for gid in goals.keys_view() {
+        if goals.lookup(gid) is .Some(g) {
+            goal_tokens.insert(gid.clone(), g.tokens_used)
+        }
+    }
+
+    for w in watches {
+        let .Some(g) = goals.lookup(w.goal) else { continue }
+        if g.status == "Paused" || g.status == "Completed" { continue }
+
+        // Recover any watch stranded in Evaluating after an earlier transport error.
+        if w.status == "Evaluating" {
+            let rec_body = json_object([("err_msg", quoted("recovered from incomplete firing"))])
+            let _ = tc.move_record("Watch", w.id, "record_error", rec_body, watcher)
+            continue
+        }
+        if w.status != "Active" { continue }
+
+        // Respect Watch.interval_secs in daemon mode (`run`), while allowing explicit one-shot `tick` to run immediately.
+        if respect_interval && w.interval_secs > 0 {
+            if last_polled_ms.lookup(w.id) is .Some(prev_ms) {
+                let min_gap = w.interval_secs * 1000
+                if now_ms >= prev_ms && (now_ms - prev_ms) < min_gap {
+                    continue
+                }
+            }
+        }
+
+        // Enforce GoalLoop.token_budget on visual VLM watches before invoking external VLM calls.
+        let kind_low = ascii_lower(w.selector_kind.trim())
+        if kind_low == "visual" || kind_low == "visual_oracle" {
+            let cur_tok = goal_tokens.lookup(g.id) ?? g.tokens_used
+            if g.token_budget > 0 && cur_tok >= g.token_budget {
+                let err_body = json_object([("err_msg", quoted("skipped visual watch: GoalLoop token_budget exhausted"))])
+                let _ = tc.move_record("Watch", w.id, "record_error", err_body, watcher)
+                continue
+            }
+        }
+
+        last_polled_ms.insert(w.id.clone(), now_ms)
+        stats.watches_polled += 1
+        let outcome = evaluate_selector(cfg, w.adapter, w.selector_kind, w.selector_spec, g.target_scope, w.last_cursor)
+
+        // Charge any VLM/watch token usage directly against the parent GoalLoop budget.
+        if outcome.tokens_used > 0 || outcome.cache_read_tokens > 0 || outcome.cache_write_tokens > 0 {
+            let tok_body = json_object([
+                ("tokens_delta", "${if outcome.tokens_used > 0 { outcome.tokens_used } else { 0 }}"),
+                ("cache_read_delta", "${if outcome.cache_read_tokens > 0 { outcome.cache_read_tokens } else { 0 }}"),
+                ("cache_write_delta", "${if outcome.cache_write_tokens > 0 { outcome.cache_write_tokens } else { 0 }}"),
+            ])
+            let _ = tc.move_record("GoalLoop", w.goal, "record_watch_tokens", tok_body, watcher)
+            let prev_tok = goal_tokens.lookup(g.id) ?? g.tokens_used
+            goal_tokens.insert(g.id.clone(), prev_tok + (if outcome.tokens_used > 0 { outcome.tokens_used } else { 0 }))
+        }
+
+        if !outcome.ok {
+            let clean_err = scan_and_redact(outcome.error).clean_text
+            let err_body = json_object([("err_msg", quoted(truncate_text(clean_err, 300)))])
+            let _ = tc.move_record("Watch", w.id, "record_error", err_body, watcher)
+            std.sys.Stdio.eprintln("harness: watch ${w.id} error: $clean_err")
+            continue
+        }
+        if !outcome.matched {
+            let poll_body = json_object([("cursor", quoted(scan_and_redact(outcome.cursor).clean_text))])
+            let _ = tc.move_record("Watch", w.id, "record_poll", poll_body, watcher)
+            continue
+        }
+
+        let clean_summary = scan_and_redact(outcome.summary).clean_text
+        let clean_cursor = scan_and_redact(outcome.cursor).clean_text
+        let fire_body = json_object([
+            ("cursor", quoted(clean_cursor)),
+            ("match_summary", quoted(truncate_text(clean_summary, 400))),
+            ("matches", "${if outcome.match_count > 0 { outcome.match_count } else { 1 }}"),
+        ])
+        let fired = tc.move_record("Watch", w.id, "fire_match", fire_body, watcher)
+        if !fired.ok { continue }
+
+        let eid = make_id("evt")
+        let ev_body = json_object([
+            ("goal", quoted(w.goal)),
+            ("watch", quoted(w.id)),
+            ("severity", quoted(if outcome.retire_until { "info" } else { "warning" })),
+            ("payload_summary", quoted(truncate_text("[${w.title}] $clean_summary", 500))),
+        ])
+        let emitted = tc.move_record("WatchEvent", eid, "emit", ev_body, watcher)
+        if !emitted.ok {
+            // Roll back firing so last_cursor and firings are restored and the event is retried on next tick.
+            let rb_body = json_object([
+                ("prev_cursor", quoted(w.last_cursor)),
+                ("err_msg", quoted(truncate_text("WatchEvent emit failed: ${emitted.why}", 300))),
+            ])
+            let _ = tc.move_record("Watch", w.id, "rollback_firing", rb_body, watcher)
+            continue
+        }
+        stats.events_emitted += 1
+
+        let retire_now = w.lifecycle == "Once" || (w.lifecycle == "Until" && outcome.retire_until)
+        let done_body = json_object([
+            ("goal", quoted(w.goal)),
+            ("retire_now", if retire_now { "true" } else { "false" }),
+        ])
+        let done_rep = tc.move_record("Watch", w.id, "complete_firing", done_body, watcher)
+        if !done_rep.ok {
+            std.sys.Stdio.eprintln("harness: watch ${w.id} complete_firing failed: ${done_rep.why}")
+        }
+    }
+}
+
+/// Phase 2: Execute any destructive `ToolAction` that a human `person` has approved (on Active goals only).
+priv fn resume_approved_actions(
+    cfg: HarnessConfig,
+    tc: TemperClient,
+    goals: Map<str, GoalRow>,
+    mut stats: TickStats,
+) needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
+    let reasoner = reasoner_caller(cfg.agent_id)
+    let actions = fetch_approved_actions(tc, reasoner)
+    for a in actions {
+        let .Some(g) = goals.lookup(a.goal) else { continue }
+        if g.status == "Paused" || g.status == "Completed" { continue }
+
+        let started = tc.move_record("ToolAction", a.id, "execute_approved", "{}", reasoner)
+        if !started.ok {
+            std.sys.Stdio.eprintln("harness: could not start approved action ${a.id}: ${started.why}")
+            continue
+        }
+        let out = execute_adapter_tool(cfg, a.adapter, a.tool_name, a.args_json, g.target_scope, a.id)
+        stats.actions_executed += 1
+        if out.redacted {
+            record_secret_quarantine(
+                tc,
+                reasoner,
+                a.goal,
+                out.secret_rule,
+                "Scrubbed credential (${out.secret_rule}) from approved ${a.tool_name} response",
+                mut stats,
+            )
+        }
+        if out.ok {
+            let cbody = json_object([
+                ("output_summary", quoted(truncate_text(out.output, 600))),
+                ("redacted", if out.redacted { "true" } else { "false" }),
+            ])
+            let _ = tc.move_record("ToolAction", a.id, "complete", cbody, reasoner)
+            let _ = write_governed_memory(tc, reasoner, a.goal, "action", "Executed approved ${a.tool_name}: ${truncate_text(out.output, 300)}", mut stats)
+        } else {
+            let fbody = json_object([("error_summary", quoted(truncate_text(out.error, 400)))])
+            let _ = tc.move_record("ToolAction", a.id, "fail_action", fbody, reasoner)
+        }
+    }
+}
+
+/// Normalize a lifecycle string into a valid `WatchLifecycle` enum variant name.
+pub fn normalize_lifecycle(raw: str) -> str {
+    match ascii_lower(raw.trim()) {
+        "forever" => "Forever",
+        "until" => "Until",
+        "for_duration" | "forduration" => "ForDuration",
+        "once" => "Once",
+        _ => "Until",
+    }
+}
+
+/// Phase 3: Dispatch Pending WatchEvents into their root GoalLoop and run bounded S2 reasoning.
+priv fn process_events(
+    cfg: HarnessConfig,
+    tc: TemperClient,
+    goals: Map<str, GoalRow>,
+    mut stats: TickStats,
+) needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
+    let reasoner = reasoner_caller(cfg.agent_id)
+    let events = fetch_pending_events(tc, reasoner)
+
+    for ev in events {
+        let .Some(g) = goals.lookup(ev.goal) else { continue }
+        if g.status != "Active" { continue }
+
+        let began = tc.move_record("GoalLoop", g.id, "begin_investigation", "{}", reasoner)
+        if !began.ok { continue }
+        let disp = tc.move_record("WatchEvent", ev.id, "dispatch", "{}", reasoner)
+        if !disp.ok {
+            let ab_body = json_object([("reason", quoted("WatchEvent ${ev.id} already claimed or failed dispatch"))])
+            let _ = tc.move_record("GoalLoop", g.id, "abort_investigation", ab_body, reasoner)
+            continue
+        }
+
+        // Refresh active shared memory per event so later events in the same tick see newly written findings.
+        let memories = fetch_active_memories(tc, reasoner)
+        let mem_buf = std.bytes.Bytes.new()
+        for m in memories {
+            if m.goal == g.id {
+                mem_buf.push_str("- [${m.kind}] ${m.content}\n")
+            }
+        }
+        let mem_raw = mem_buf.to_str() ?? ""
+        let memory_summary = if mem_raw.is_empty() { "(none)" } else { mem_raw }
+        let enriched = enrich_context(cfg, g.adapter, g.target_scope, ev.payload_summary)
+        let tools = list_adapter_tools(cfg, g.adapter)
+
+        let history_buf = std.bytes.Bytes.new()
+        let total_tokens: i64 = 0
+        let total_cache_read: i64 = 0
+        let total_cache_write: i64 = 0
+        let final_verdict = "handled"
+        let final_summary = "Processed event ${ev.id}"
+
+        let step: u64 = 0
+        while step < cfg.max_steps_per_event {
+            step += 1
+            let step_history = history_buf.to_str() ?? ""
+            let dec = ask_reasoner(cfg, g.title, g.adapter, tools, memory_summary, enriched, step_history)
+            if dec.tokens_used > 0 { total_tokens += dec.tokens_used }
+            if dec.cache_read_tokens > 0 { total_cache_read += dec.cache_read_tokens }
+            if dec.cache_write_tokens > 0 { total_cache_write += dec.cache_write_tokens }
+            if !dec.ok && dec.retryable {
+                // Retry once ONLY for transient transport/408/429/5xx/parse glitches (never 400/401/403/404).
+                dec = ask_reasoner(cfg, g.title, g.adapter, tools, memory_summary, enriched, step_history)
+                if dec.tokens_used > 0 { total_tokens += dec.tokens_used }
+                if dec.cache_read_tokens > 0 { total_cache_read += dec.cache_read_tokens }
+                if dec.cache_write_tokens > 0 { total_cache_write += dec.cache_write_tokens }
+            }
+            if !dec.ok {
+                final_verdict = "error"
+                final_summary = "LLM step failed: ${scan_and_redact(dec.error).clean_text}"
+                break
+            }
+
+            if dec.action == "done" {
+                final_verdict = if dec.verdict.is_empty() { "handled" } else { scan_and_redact(dec.verdict).clean_text }
+                final_summary = if dec.summary.is_empty() { "Completed investigation" } else { dec.summary.clone() }
+                break
+            }
+
+            if dec.action == "spawn_watch" {
+                let wid = if !dec.watch_id.trim().is_empty() { dec.watch_id.trim().clone() } else { make_id("watch") }
+                let wtitle_raw = if !dec.watch_title.trim().is_empty() { dec.watch_title.trim().clone() } else { "Verification watch" }
+                let wtitle = scan_and_redact(wtitle_raw).clean_text
+                let wspec = scan_and_redact(dec.selector_spec).clean_text
+                if wspec.len() > MAX_SPEC_JSON_BYTES {
+                    history_buf.push_str("step $step: spawn_watch refused: selector_spec exceeds ${MAX_SPEC_JSON_BYTES} bytes\n")
+                    continue
+                }
+                let wbody = json_object([
+                    ("goal", quoted(g.id)),
+                    ("title", quoted(truncate_text(wtitle, 120))),
+                    ("selector_kind", quoted(dec.selector_kind)),
+                    ("selector_spec", quoted(wspec)),
+                    ("lifecycle", quoted(normalize_lifecycle(dec.lifecycle))),
+                    ("interval_secs", "10"),
+                    ("max_firings", "20"),
+                ])
+                let wrep = tc.move_record("Watch", wid, "create", wbody, reasoner)
+                let note = if wrep.ok { "spawned watch $wid (${dec.lifecycle})" } else { "spawn_watch refused: ${wrep.why}" }
+                history_buf.push_str("step $step: $note\n")
+                continue
+            }
+
+            if dec.action == "retire_watch" {
+                let wid = dec.watch_id.trim().clone()
+                let reason = scan_and_redact(if dec.summary.is_empty() { "retired by agent" } else { dec.summary }).clean_text
+                let rbody = json_object([
+                    ("goal", quoted(g.id)),
+                    ("reason", quoted(truncate_text(reason, 200))),
+                ])
+                let rrep = tc.move_record("Watch", wid, "retire", rbody, reasoner)
+                let note = if rrep.ok { "retired watch $wid" } else { "retire_watch refused: ${rrep.why}" }
+                history_buf.push_str("step $step: $note\n")
+                continue
+            }
+
+            if dec.action == "write_memory" {
+                let note = write_governed_memory(tc, reasoner, g.id, dec.memory_kind, dec.memory_content, mut stats)
+                history_buf.push_str("step $step: $note\n")
+                continue
+            }
+
+            if dec.action == "call_tool" {
+                let tier = resolve_tool_tier(cfg, g.adapter, dec.tool_name)
+                let aid = make_id("act")
+                let clean_args = scan_and_redact(dec.args_json).clean_text
+                if clean_args.len() > MAX_ARGS_JSON_BYTES {
+                    history_buf.push_str("step $step: call_tool ${dec.tool_name} refused: args_json exceeds ${MAX_ARGS_JSON_BYTES} bytes\n")
+                    continue
+                }
+                let pbody = json_object([
+                    ("goal", quoted(g.id)),
+                    ("tool_name", quoted(dec.tool_name)),
+                    ("args_json", quoted(clean_args)),
+                    ("tier", quoted(tier)),
+                ])
+                let prep = tc.move_record("ToolAction", aid, "propose", pbody, reasoner)
+                if !prep.ok {
+                    history_buf.push_str("step $step: propose ${dec.tool_name} refused: ${prep.why}\n")
+                    continue
+                }
+
+                if tier == "Destructive" {
+                    let arep = tc.move_record("ToolAction", aid, "request_approval", "{}", reasoner)
+                    if arep.ok {
+                        stats.approvals_requested += 1
+                        history_buf.push_str("step $step: ${dec.tool_name} is destructive -> AwaitingApproval ($aid)\n")
+                        final_verdict = "awaiting_approval"
+                        final_summary = "Destructive tool ${dec.tool_name} parked for human approval as $aid"
+                    } else {
+                        history_buf.push_str("step $step: request_approval refused: ${arep.why}\n")
+                    }
+                    continue
+                }
+
+                let move_name = if tier == "Read" { "execute_read" } else { "execute_safe" }
+                let erep = tc.move_record("ToolAction", aid, move_name, "{}", reasoner)
+                if !erep.ok {
+                    history_buf.push_str("step $step: $move_name for ${dec.tool_name} refused by policy: ${erep.why}\n")
+                    continue
+                }
+
+                // Execute with the exact redacted `clean_args` that were persisted to the S0 audit log.
+                let out = execute_adapter_tool(cfg, g.adapter, dec.tool_name, clean_args, g.target_scope, aid)
+                stats.actions_executed += 1
+                if out.redacted {
+                    record_secret_quarantine(
+                        tc,
+                        reasoner,
+                        g.id,
+                        out.secret_rule,
+                        "Scrubbed credential (${out.secret_rule}) from ${dec.tool_name} response",
+                        mut stats,
+                    )
+                }
+                if out.ok {
+                    let cbody = json_object([
+                        ("output_summary", quoted(truncate_text(out.output, 600))),
+                        ("redacted", if out.redacted { "true" } else { "false" }),
+                    ])
+                    let _ = tc.move_record("ToolAction", aid, "complete", cbody, reasoner)
+                    history_buf.push_str("step $step: ${dec.tool_name} succeeded (redacted=${out.redacted}): ${truncate_text(out.output, 350)}\n")
+                } else {
+                    let fbody = json_object([("error_summary", quoted(truncate_text(out.error, 400)))])
+                    let _ = tc.move_record("ToolAction", aid, "fail_action", fbody, reasoner)
+                    history_buf.push_str("step $step: ${dec.tool_name} failed: ${out.error}\n")
+                }
+                continue
+            }
+
+            break
+        }
+
+        let clean_verdict = truncate_text(scan_and_redact(final_verdict).clean_text, 64)
+        let clean_summary = truncate_text(scan_and_redact(final_summary).clean_text, 400)
+        let hbody = json_object([
+            ("verdict", quoted(clean_verdict)),
+            ("resolution_note", quoted(clean_summary)),
+        ])
+        let _ = tc.move_record("WatchEvent", ev.id, "mark_handled", hbody, reasoner)
+
+        let fin_body = json_object([
+            ("summary", quoted(clean_summary)),
+            ("tokens_delta", "$total_tokens"),
+            ("cache_read_delta", "$total_cache_read"),
+            ("cache_write_delta", "$total_cache_write"),
+        ])
+        let fin_rep = tc.move_record("GoalLoop", g.id, "finish_investigation", fin_body, reasoner)
+        if !fin_rep.ok {
+            std.sys.Stdio.eprintln("harness: finish_investigation failed for ${g.id}: ${fin_rep.why}")
+        } else {
+            stats.events_handled += 1
+        }
+    }
+}
+
+/// Phase 4: Compact active memory entries when a goal exceeds `cfg.compaction_threshold`.
+priv fn maybe_compact_memory(
+    cfg: HarnessConfig,
+    tc: TemperClient,
+    goals: Map<str, GoalRow>,
+    mut stats: TickStats,
+) needs { NetReach, std.sys.Random, std.sys.Stdio } {
+    let reasoner = reasoner_caller(cfg.agent_id)
+    let memories = fetch_active_memories(tc, reasoner)
+
+    for goal_id in goals.keys_view() {
+        let .Some(g) = goals.lookup(goal_id) else { continue }
+        if g.status != "Active" { continue }
+
+        let active: Vec<MemoryRow> = []
+        for m in memories {
+            if m.goal == g.id { active.push(m.clone()) }
+        }
+        if active.len().to_i64() < cfg.compaction_threshold { continue }
+
+        let digest = std.bytes.Bytes.new()
+        digest.push_str("Compacted ${active.len()} entries (gen ${g.compaction_gen + 1}): ")
+        for i in 0..active.len() {
+            if i > 0 { digest.push_str(" | ") }
+            // Redact BEFORE truncating so secrets cannot be sliced across a truncation boundary.
+            let clean_item = scan_and_redact(active[i].content).clean_text
+            digest.push_str(truncate_text(clean_item, 90))
+        }
+        let summary_text = truncate_text(scan_and_redact(digest.to_str() ?? "Compacted memory").clean_text, 600)
+
+        // Crash-safe compaction order:
+        // 1. Persist the new compaction summary FIRST while Active so old entries are NEVER lost on error.
+        let mbody = json_object([
+            ("goal", quoted(g.id)),
+            ("kind", quoted("compaction_summary")),
+            ("content", quoted(summary_text)),
+            ("redaction_checked", "true"),
+            ("contains_secret", "false"),
+        ])
+        let wrep = tc.move_record("MemoryEntry", make_id("cmp"), "write_clean", mbody, reasoner)
+        if !wrep.ok {
+            std.sys.Stdio.eprintln("harness: compaction summary write_clean failed for ${g.id}: ${wrep.why}")
+            continue
+        }
+
+        // 2. Lock goal into Compacting (forbids concurrent writes), mark ONLY the old active rows Compacted.
+        let began = tc.move_record("GoalLoop", g.id, "begin_compaction", "{}", reasoner)
+        if !began.ok { continue }
+
+        let failed_marks: i64 = 0
+        for m in active {
+            let mrep = tc.move_record("MemoryEntry", m.id, "mark_compacted", "{}", reasoner)
+            if !mrep.ok { failed_marks += 1 }
+        }
+        let fbody = json_object([
+            ("retained_entries", "${1 + failed_marks}"),
+            ("summary", quoted(summary_text)),
+        ])
+        let fin_rep = tc.move_record("GoalLoop", g.id, "finish_compaction", fbody, reasoner)
+        if !fin_rep.ok {
+            std.sys.Stdio.eprintln("harness: finish_compaction failed for ${g.id}: ${fin_rep.why}")
+            let ab_body = json_object([("reason", quoted("Recovered after finish_compaction error"))])
+            let _ = tc.move_record("GoalLoop", g.id, "abort_compaction", ab_body, reasoner)
+        } else {
+            stats.compactions_run += 1
+        }
+    }
+}
+
+/// Run one deterministic outloop cycle with optional per-watch `interval_secs` pacing.
+pub fn run_tick_with_schedule(
+    cfg: HarnessConfig,
+    mut last_polled_ms: Map<str, i64>,
+    respect_interval: bool,
+) -> TickStats needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
+    let tc = TemperClient.from_config(cfg)
+    let stats = TickStats {}
+    let initial_goals = fetch_goals(tc, reasoner_caller(cfg.agent_id))
+    recover_stranded_goals(cfg, tc, initial_goals)
+    let goals = fetch_goals(tc, reasoner_caller(cfg.agent_id))
+    poll_watches(cfg, tc, goals, mut last_polled_ms, respect_interval, mut stats)
+    resume_approved_actions(cfg, tc, goals, mut stats)
+    let fresh_goals = fetch_goals(tc, reasoner_caller(cfg.agent_id))
+    process_events(cfg, tc, fresh_goals, mut stats)
+    let after_goals = fetch_goals(tc, reasoner_caller(cfg.agent_id))
+    maybe_compact_memory(cfg, tc, after_goals, mut stats)
+    stats
+}
+
+/// Run one immediate deterministic outloop cycle across all goals, watches, approvals, events, and memory.
+pub fn run_tick(cfg: HarnessConfig) -> TickStats needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
+    let sched: Map<str, i64> = Map.new()
+    run_tick_with_schedule(cfg, mut sched, false)
+}

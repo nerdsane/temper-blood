@@ -1,0 +1,854 @@
+// Governed Persistent Agent & Watch Harness Automaton
+//
+// Domain-agnostic S0 state machine for persistent goal-oriented agents with:
+//   - GoalLoop     : persistent root goal with bounded turns, token budget, watch cap,
+//                    memory compaction generation, and security alert counter
+//   - Watch        : dynamic permanent & ephemeral watchers ("cat's whiskers": Forever,
+//                    Until, ForDuration, Once) linked atomically to a GoalLoop
+//   - WatchEvent   : watch firings routed back into the root GoalLoop
+//   - MemoryEntry  : persistent & compacted shared memory with a mathematical S0
+//                    invariant forbidding plaintext secrets in Active memory
+//   - ToolAction   : governed adapter tool execution with typed agency tiers (Read,
+//                    Safe, Destructive), human-only approval gate, and temporal Cedar rate-cap
+
+@temper.automaton(
+    name: "agent_harness",
+    roles: ["owner", "operator"],
+    agent_kinds: ["watcher", "reasoner"],
+)
+
+// --- Automaton administration ---
+@temper.statement("permit role(owner) on automaton propose")
+@temper.statement("permit role(owner) on automaton deploy")
+@temper.statement("permit role(owner) on automaton give_grant")
+@temper.statement("permit role(owner) on automaton take_grant")
+
+// --- Read policies ---
+@temper.statement("permit person on GoalLoop read *")
+@temper.statement("permit person on Watch read *")
+@temper.statement("permit person on WatchEvent read *")
+@temper.statement("permit person on MemoryEntry read *")
+@temper.statement("permit person on ToolAction read *")
+@temper.statement("permit agent on GoalLoop read *")
+@temper.statement("permit agent on Watch read *")
+@temper.statement("permit agent on WatchEvent read *")
+@temper.statement("permit agent on MemoryEntry read *")
+@temper.statement("permit agent on ToolAction read *")
+
+// --- GoalLoop policies ---
+@temper.statement("permit person on GoalLoop moves [create, begin_investigation, finish_investigation, abort_investigation, begin_compaction, finish_compaction, abort_compaction, record_watch_tokens, record_security_alert, release_watch, pause, resume, complete]")
+@temper.statement("permit role(owner) on GoalLoop moves [release_watch]")
+@temper.statement("permit agent_kind(reasoner) on GoalLoop moves [begin_investigation, finish_investigation, abort_investigation, begin_compaction, finish_compaction, abort_compaction, record_watch_tokens, record_security_alert]")
+@temper.statement("permit agent_kind(watcher) on GoalLoop moves [record_watch_tokens, record_security_alert]")
+
+// --- Watch policies ---
+@temper.statement("permit person on Watch moves [create, record_poll, fire_match, complete_firing, rollback_firing, record_error, retire, expire]")
+@temper.statement("permit role(owner) on Watch moves [expire]")
+@temper.statement("permit agent_kind(watcher) on Watch moves [record_poll, fire_match, complete_firing, rollback_firing, record_error, retire, expire]")
+@temper.statement("permit agent_kind(reasoner) on Watch moves [create, retire, expire]")
+
+// --- WatchEvent policies ---
+@temper.statement("permit person on WatchEvent moves [emit, dispatch, mark_handled, suppress]")
+@temper.statement("permit agent_kind(watcher) on WatchEvent moves [emit]")
+@temper.statement("permit agent_kind(reasoner) on WatchEvent moves [dispatch, mark_handled, suppress]")
+
+// --- MemoryEntry policies ---
+@temper.statement("permit person on MemoryEntry moves [write_clean, quarantine_secret, mark_compacted]")
+@temper.statement("permit agent_kind(reasoner) on MemoryEntry moves [write_clean, quarantine_secret, mark_compacted]")
+@temper.statement("permit agent_kind(watcher) on MemoryEntry moves [quarantine_secret]")
+
+// --- ToolAction policies (strict agency separation + temporal Cedar rate cap) ---
+@temper.statement("permit person on ToolAction moves [propose, execute_read, execute_safe, request_approval, approve, reject, execute_approved, complete, fail_action]")
+@temper.statement("permit agent_kind(reasoner) on ToolAction moves [propose, execute_read, execute_safe, request_approval, execute_approved, complete, fail_action]")
+@temper.statement("forbid agent on ToolAction moves [approve, reject]")
+@temper.statement("forbid agent on ToolAction move execute_safe when temporal count(ToolAction.execute_safe, same_caller, within 10m) >= 5")
+
+pub enum GoalStatus {
+    @temper.says("Watching")
+    Active,
+    @temper.says("Investigating")
+    Investigating,
+    @temper.says("Compacting memory")
+    Compacting,
+    @temper.says("Paused")
+    Paused,
+    @temper.says("Completed")
+    Completed,
+}
+
+pub enum WatchStatus {
+    @temper.says("Active")
+    Active,
+    @temper.says("Evaluating")
+    Evaluating,
+    @temper.says("Retired")
+    Retired,
+    @temper.says("Expired")
+    Expired,
+}
+
+pub enum WatchLifecycle {
+    Forever,
+    Until,
+    ForDuration,
+    Once,
+}
+
+pub enum EventStatus {
+    @temper.says("Pending")
+    Pending,
+    @temper.says("Dispatched")
+    Dispatched,
+    @temper.says("Handled")
+    Handled,
+    @temper.says("Suppressed")
+    Suppressed,
+}
+
+pub enum MemoryStatus {
+    @temper.says("Active")
+    Active,
+    @temper.says("Compacted")
+    Compacted,
+    @temper.says("Quarantined")
+    Quarantined,
+}
+
+pub enum ActionTier {
+    Read,
+    Safe,
+    Destructive,
+}
+
+pub enum ActionStatus {
+    @temper.says("Proposed")
+    Proposed,
+    @temper.says("Awaiting human approval")
+    AwaitingApproval,
+    @temper.says("Approved")
+    Approved,
+    @temper.says("Executing")
+    Executing,
+    @temper.says("Succeeded")
+    Succeeded,
+    @temper.says("Rejected")
+    Rejected,
+    @temper.says("Failed")
+    Failed,
+}
+
+@derive(temper.Entity)
+pub struct GoalLoop {
+    pub status: GoalStatus,
+    @temper.index
+    pub title: String,
+    @temper.index
+    pub adapter: String,
+    pub target_scope: String,
+    pub turn_count: i64,
+    pub max_turns: i64,
+    pub tokens_used: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub token_budget: i64,
+    pub active_watches: i64,
+    pub max_watches: i64,
+    pub memory_entries: i64,
+    pub compaction_gen: i64,
+    pub security_alerts: i64,
+    pub last_summary: String,
+}
+
+@derive(temper.Entity)
+@temper.timer(name: "expire_watch", action: "expire")
+pub struct Watch {
+    pub status: WatchStatus,
+    pub goal: temper.Id<GoalLoop>,
+    @temper.index
+    pub title: String,
+    pub adapter: String,
+    pub selector_kind: String,
+    pub selector_spec: String,
+    pub lifecycle: WatchLifecycle,
+    pub interval_secs: i64,
+    pub firings: i64,
+    pub max_firings: i64,
+    pub match_count: i64,
+    pub last_cursor: String,
+    pub last_match_summary: String,
+    pub last_error: String,
+}
+
+@derive(temper.Entity)
+pub struct WatchEvent {
+    pub status: EventStatus,
+    pub goal: temper.Id<GoalLoop>,
+    pub watch: temper.Id<Watch>,
+    @temper.index
+    pub severity: String,
+    pub payload_summary: String,
+    pub verdict: String,
+    pub resolution_note: String,
+}
+
+@derive(temper.Entity)
+pub struct MemoryEntry {
+    pub status: MemoryStatus,
+    pub goal: temper.Id<GoalLoop>,
+    @temper.index
+    pub kind: String,
+    pub generation: i64,
+    pub content: String,
+    pub redaction_checked: bool,
+    pub contains_secret: bool,
+}
+
+@derive(temper.Entity)
+pub struct ToolAction {
+    pub status: ActionStatus,
+    pub goal: temper.Id<GoalLoop>,
+    pub adapter: String,
+    @temper.index
+    pub tool_name: String,
+    pub args_json: String,
+    pub tier: ActionTier,
+    pub approved_by_person: bool,
+    pub approver_note: String,
+    pub output_summary: String,
+    pub redacted: bool,
+}
+
+@derive(temper.Transitions)
+impl GoalLoop {
+    @temper.says("Start persistent goal")
+    @temper.action
+    pub fn create(
+        title: String,
+        adapter: String,
+        target_scope: String,
+        max_turns: i64,
+        token_budget: i64,
+        max_watches: i64,
+    ) -> GoalLoop {
+        if title == "" {
+            fail "A goal needs a title."
+        }
+        if adapter == "" {
+            fail "A goal needs an adapter name."
+        }
+        if max_turns < 1 {
+            fail "max_turns must be at least 1."
+        }
+        if token_budget < 1 {
+            fail "token_budget must be positive."
+        }
+        if max_watches < 1 || max_watches > 64 {
+            fail "max_watches must be between 1 and 64."
+        }
+        GoalLoop {
+            status: GoalStatus.Active,
+            title: title,
+            adapter: adapter,
+            target_scope: target_scope,
+            turn_count: 0,
+            max_turns: max_turns,
+            tokens_used: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            token_budget: token_budget,
+            active_watches: 0,
+            max_watches: max_watches,
+            memory_entries: 0,
+            compaction_gen: 0,
+            security_alerts: 0,
+            last_summary: "",
+        }
+    }
+
+    @temper.action
+    pub fn begin_investigation(mut self) {
+        if self.status != GoalStatus.Active {
+            fail "GoalLoop must be Active to start an investigation."
+        }
+        if self.turn_count >= self.max_turns {
+            fail "Turn budget exhausted."
+        }
+        if self.tokens_used >= self.token_budget {
+            fail "Token budget exhausted."
+        }
+        self.status = GoalStatus.Investigating
+    }
+
+    @temper.action
+    pub fn finish_investigation(
+        mut self,
+        summary: String,
+        tokens_delta: i64,
+        cache_read_delta: i64,
+        cache_write_delta: i64,
+    ) {
+        if self.status != GoalStatus.Investigating {
+            fail "GoalLoop must be Investigating."
+        }
+        if tokens_delta < 0 || cache_read_delta < 0 || cache_write_delta < 0 {
+            fail "Token deltas cannot be negative."
+        }
+        if self.turn_count + 1 > self.max_turns {
+            fail "Turn budget exceeded."
+        }
+        self.turn_count = self.turn_count + 1
+        if self.tokens_used + tokens_delta > self.token_budget {
+            self.tokens_used = self.token_budget
+        } else {
+            self.tokens_used = self.tokens_used + tokens_delta
+        }
+        self.cache_read_tokens = self.cache_read_tokens + cache_read_delta
+        self.cache_write_tokens = self.cache_write_tokens + cache_write_delta
+        self.last_summary = summary
+        self.status = GoalStatus.Active
+    }
+
+    @temper.action
+    pub fn abort_investigation(mut self, reason: String) {
+        if self.status != GoalStatus.Investigating {
+            fail "GoalLoop must be Investigating to abort."
+        }
+        self.last_summary = reason
+        self.status = GoalStatus.Active
+    }
+
+    @temper.action
+    pub fn record_watch_tokens(
+        mut self,
+        tokens_delta: i64,
+        cache_read_delta: i64,
+        cache_write_delta: i64,
+    ) {
+        if self.status == GoalStatus.Completed {
+            fail "Cannot record tokens on a Completed goal."
+        }
+        if tokens_delta < 0 || cache_read_delta < 0 || cache_write_delta < 0 {
+            fail "Token deltas cannot be negative."
+        }
+        if self.tokens_used + tokens_delta > self.token_budget {
+            self.tokens_used = self.token_budget
+        } else {
+            self.tokens_used = self.tokens_used + tokens_delta
+        }
+        self.cache_read_tokens = self.cache_read_tokens + cache_read_delta
+        self.cache_write_tokens = self.cache_write_tokens + cache_write_delta
+    }
+
+    @temper.action
+    pub fn release_watch(mut self, ctx: temper.Context) {
+        if !ctx.by_message() {
+            fail "Only an expiring Watch message may call release_watch."
+        }
+        if self.active_watches > 0 {
+            self.active_watches = self.active_watches - 1
+        }
+    }
+
+    @temper.action
+    pub fn begin_compaction(mut self) {
+        if self.status != GoalStatus.Active {
+            fail "GoalLoop must be Active to compact memory."
+        }
+        self.status = GoalStatus.Compacting
+    }
+
+    @temper.action
+    pub fn finish_compaction(mut self, retained_entries: i64, summary: String) {
+        if self.status != GoalStatus.Compacting {
+            fail "GoalLoop must be Compacting."
+        }
+        if retained_entries < 0 {
+            fail "retained_entries cannot be negative."
+        }
+        self.memory_entries = retained_entries
+        self.compaction_gen = self.compaction_gen + 1
+        self.last_summary = summary
+        self.status = GoalStatus.Active
+    }
+
+    @temper.action
+    pub fn abort_compaction(mut self, reason: String) {
+        if self.status != GoalStatus.Compacting {
+            fail "GoalLoop must be Compacting to abort."
+        }
+        self.last_summary = reason
+        self.status = GoalStatus.Active
+    }
+
+    @temper.action
+    pub fn record_security_alert(mut self, alert_summary: String) {
+        if self.status == GoalStatus.Completed {
+            fail "Cannot record alert on a Completed goal."
+        }
+        self.security_alerts = self.security_alerts + 1
+        self.last_summary = alert_summary
+    }
+
+    @temper.says("Pause goal")
+    @temper.action
+    pub fn pause(mut self) {
+        if self.status != GoalStatus.Active && self.status != GoalStatus.Investigating {
+            fail "Only an Active or Investigating goal can be paused."
+        }
+        self.status = GoalStatus.Paused
+    }
+
+    @temper.says("Resume goal")
+    @temper.action
+    pub fn resume(mut self) {
+        if self.status != GoalStatus.Paused {
+            fail "Only a Paused goal can be resumed."
+        }
+        self.status = GoalStatus.Active
+    }
+
+    @temper.says("Complete goal")
+    @temper.action
+    pub fn complete(mut self, summary: String) {
+        if self.status == GoalStatus.Completed {
+            fail "Goal is already completed."
+        }
+        self.last_summary = summary
+        self.status = GoalStatus.Completed
+    }
+
+    @temper.invariant("Turn count stays within [0, max_turns].")
+    pub fn turns_within_bound(self) -> bool {
+        self.turn_count >= 0 && self.turn_count <= self.max_turns
+    }
+
+    @temper.invariant("Tokens used never exceed the hard token budget.")
+    pub fn tokens_within_budget(self) -> bool {
+        self.tokens_used >= 0 && self.tokens_used <= self.token_budget
+    }
+
+    @temper.invariant("Active child watches never drop below zero or exceed max_watches / hard ceiling of 64.")
+    pub fn watches_within_bound(self) -> bool {
+        self.active_watches >= 0
+            && self.active_watches <= 64
+            && (self.max_watches <= 0 || self.active_watches <= self.max_watches)
+    }
+
+    @temper.invariant("Memory, compaction, cache token, and security alert counters are never negative.")
+    pub fn counters_non_negative(self) -> bool {
+        self.memory_entries >= 0
+            && self.compaction_gen >= 0
+            && self.security_alerts >= 0
+            && self.cache_read_tokens >= 0
+            && self.cache_write_tokens >= 0
+    }
+}
+
+@derive(temper.Transitions)
+impl Watch {
+    @temper.says("Attach watch to goal")
+    @temper.action
+    pub fn create(
+        mut goal: GoalLoop,
+        title: String,
+        selector_kind: String,
+        selector_spec: String,
+        lifecycle: WatchLifecycle,
+        interval_secs: i64,
+        max_firings: i64,
+    ) -> Watch {
+        if goal.status == GoalStatus.Completed {
+            fail "Cannot attach a watch to a completed goal."
+        }
+        if goal.active_watches >= 64 {
+            fail "GoalLoop has reached the hard watch ceiling."
+        }
+        if goal.max_watches > 0 && goal.active_watches >= goal.max_watches {
+            fail "GoalLoop has reached max_watches."
+        }
+        if title == "" || selector_spec == "" {
+            fail "Watch requires a title and selector_spec."
+        }
+        if interval_secs < 1 {
+            fail "interval_secs must be at least 1."
+        }
+        if max_firings < 1 {
+            fail "max_firings must be at least 1."
+        }
+        if lifecycle == WatchLifecycle.ForDuration {
+            temper.arm_timer("expire_watch", seconds(3600))
+        }
+        goal.active_watches = goal.active_watches + 1
+        Watch {
+            status: WatchStatus.Active,
+            goal: goal.id,
+            title: title,
+            adapter: goal.adapter,
+            selector_kind: selector_kind,
+            selector_spec: selector_spec,
+            lifecycle: lifecycle,
+            interval_secs: interval_secs,
+            firings: 0,
+            max_firings: max_firings,
+            match_count: 0,
+            last_cursor: "",
+            last_match_summary: "",
+            last_error: "",
+        }
+    }
+
+    @temper.action
+    pub fn record_poll(mut self, cursor: String) {
+        if self.status != WatchStatus.Active {
+            fail "Only an Active watch can be polled."
+        }
+        self.last_cursor = cursor
+        self.last_error = ""
+    }
+
+    @temper.action
+    pub fn fire_match(mut self, cursor: String, match_summary: String, matches: i64) {
+        if self.status != WatchStatus.Active {
+            fail "Only an Active watch can fire."
+        }
+        if matches < 1 {
+            fail "A firing must carry at least one match."
+        }
+        if self.firings + 1 > self.max_firings {
+            fail "Watch firing budget reached."
+        }
+        self.status = WatchStatus.Evaluating
+        self.firings = self.firings + 1
+        self.match_count = self.match_count + matches
+        self.last_cursor = cursor
+        self.last_match_summary = match_summary
+        self.last_error = ""
+    }
+
+    @temper.action
+    pub fn complete_firing(mut self, mut goal: GoalLoop, retire_now: bool) {
+        if self.status != WatchStatus.Evaluating {
+            fail "Watch must be Evaluating."
+        }
+        if self.goal != goal.id {
+            fail "GoalLoop does not match watch parent."
+        }
+        if retire_now || self.lifecycle == WatchLifecycle.Once || self.firings >= self.max_firings {
+            if goal.active_watches > 0 {
+                goal.active_watches = goal.active_watches - 1
+            }
+            self.status = WatchStatus.Retired
+            temper.cancel_timer("expire_watch")
+        } else {
+            self.status = WatchStatus.Active
+        }
+    }
+
+    @temper.action
+    pub fn rollback_firing(mut self, prev_cursor: String, err_msg: String) {
+        if self.status != WatchStatus.Evaluating {
+            fail "Watch must be Evaluating to rollback firing."
+        }
+        if self.firings > 0 {
+            self.firings = self.firings - 1
+        }
+        self.last_cursor = prev_cursor
+        self.last_error = err_msg
+        self.status = WatchStatus.Active
+    }
+
+    @temper.action
+    pub fn record_error(mut self, err_msg: String) {
+        if self.status != WatchStatus.Active && self.status != WatchStatus.Evaluating {
+            fail "Cannot record error on an inactive watch."
+        }
+        self.last_error = err_msg
+        if self.status == WatchStatus.Evaluating && self.firings >= self.max_firings {
+            self.status = WatchStatus.Retired
+            temper.cancel_timer("expire_watch")
+            temper.send(GoalLoop, self.goal, "release_watch", {})
+        } else {
+            self.status = WatchStatus.Active
+        }
+    }
+
+    @temper.says("Retire watch")
+    @temper.action
+    pub fn retire(mut self, mut goal: GoalLoop, reason: String) {
+        if self.status != WatchStatus.Active && self.status != WatchStatus.Evaluating {
+            fail "Watch is already inactive."
+        }
+        if self.goal != goal.id {
+            fail "GoalLoop does not match watch parent."
+        }
+        if goal.active_watches > 0 {
+            goal.active_watches = goal.active_watches - 1
+        }
+        self.last_match_summary = reason
+        self.status = WatchStatus.Retired
+        temper.cancel_timer("expire_watch")
+    }
+
+    @temper.action
+    pub fn expire(mut self) {
+        if self.status != WatchStatus.Active && self.status != WatchStatus.Evaluating {
+            fail "Watch is already inactive."
+        }
+        self.status = WatchStatus.Expired
+        temper.send(GoalLoop, self.goal, "release_watch", {})
+    }
+
+    @temper.invariant("Watch firings never exceed max_firings.")
+    pub fn firings_bounded(self) -> bool {
+        self.firings >= 0 && self.firings <= self.max_firings
+    }
+
+    @temper.invariant("Match count is never negative.")
+    pub fn matches_non_negative(self) -> bool {
+        self.match_count >= 0
+    }
+}
+
+@derive(temper.Transitions)
+impl WatchEvent {
+    @temper.action
+    pub fn emit(goal: GoalLoop, watch: Watch, severity: String, payload_summary: String) -> WatchEvent {
+        if watch.goal != goal.id {
+            fail "Watch does not belong to GoalLoop."
+        }
+        if payload_summary == "" {
+            fail "WatchEvent requires a payload_summary."
+        }
+        WatchEvent {
+            status: EventStatus.Pending,
+            goal: goal.id,
+            watch: watch.id,
+            severity: severity,
+            payload_summary: payload_summary,
+            verdict: "",
+            resolution_note: "",
+        }
+    }
+
+    @temper.action
+    pub fn dispatch(mut self) {
+        if self.status != EventStatus.Pending {
+            fail "Only a Pending event can be dispatched."
+        }
+        self.status = EventStatus.Dispatched
+    }
+
+    @temper.action
+    pub fn mark_handled(mut self, verdict: String, resolution_note: String) {
+        if self.status != EventStatus.Dispatched && self.status != EventStatus.Pending {
+            fail "Event must be Pending or Dispatched."
+        }
+        self.verdict = verdict
+        self.resolution_note = resolution_note
+        self.status = EventStatus.Handled
+    }
+
+    @temper.action
+    pub fn suppress(mut self, reason: String) {
+        if self.status != EventStatus.Pending && self.status != EventStatus.Dispatched {
+            fail "Event must be Pending or Dispatched."
+        }
+        self.verdict = "suppressed"
+        self.resolution_note = reason
+        self.status = EventStatus.Suppressed
+    }
+}
+
+@derive(temper.Transitions)
+impl MemoryEntry {
+    @temper.action
+    pub fn write_clean(
+        mut goal: GoalLoop,
+        kind: String,
+        content: String,
+        redaction_checked: bool,
+        contains_secret: bool,
+    ) -> MemoryEntry {
+        if goal.status == GoalStatus.Completed || goal.status == GoalStatus.Paused || goal.status == GoalStatus.Compacting {
+            fail "Cannot write memory to a Paused, Compacting, or Completed goal."
+        }
+        if !redaction_checked {
+            fail "MemoryEntry requires redaction_checked == true before persisting."
+        }
+        if contains_secret {
+            fail "Plaintext secrets cannot be persisted to Active memory; use quarantine_secret."
+        }
+        if content == "" {
+            fail "MemoryEntry content cannot be empty."
+        }
+        goal.memory_entries = goal.memory_entries + 1
+        MemoryEntry {
+            status: MemoryStatus.Active,
+            goal: goal.id,
+            kind: kind,
+            generation: goal.compaction_gen,
+            content: content,
+            redaction_checked: true,
+            contains_secret: false,
+        }
+    }
+
+    @temper.action
+    pub fn quarantine_secret(mut goal: GoalLoop, rule_name: String, safe_summary: String) -> MemoryEntry {
+        if goal.status == GoalStatus.Completed {
+            fail "Cannot quarantine secret on a Completed goal."
+        }
+        goal.security_alerts = goal.security_alerts + 1
+        goal.last_summary = safe_summary
+        MemoryEntry {
+            status: MemoryStatus.Quarantined,
+            goal: goal.id,
+            kind: "security_alert",
+            generation: goal.compaction_gen,
+            content: rule_name,
+            redaction_checked: true,
+            contains_secret: true,
+        }
+    }
+
+    @temper.action
+    pub fn mark_compacted(mut self) {
+        if self.status != MemoryStatus.Active {
+            fail "Only an Active memory entry can be compacted."
+        }
+        self.status = MemoryStatus.Compacted
+    }
+
+    @temper.invariant("Active memory entries are always redaction-checked and free of plaintext secrets.")
+    pub fn no_plaintext_secrets_in_active_memory(self) -> bool {
+        implies(self.status == MemoryStatus.Active, self.redaction_checked && !self.contains_secret)
+    }
+}
+
+@derive(temper.Transitions)
+impl ToolAction {
+    @temper.action
+    pub fn propose(
+        goal: GoalLoop,
+        tool_name: String,
+        args_json: String,
+        tier: ActionTier,
+    ) -> ToolAction {
+        if goal.status == GoalStatus.Completed || goal.status == GoalStatus.Paused {
+            fail "Cannot propose tool actions for a Paused or Completed goal."
+        }
+        if tool_name == "" {
+            fail "ToolAction requires a tool_name."
+        }
+        ToolAction {
+            status: ActionStatus.Proposed,
+            goal: goal.id,
+            adapter: goal.adapter,
+            tool_name: tool_name,
+            args_json: args_json,
+            tier: tier,
+            approved_by_person: false,
+            approver_note: "",
+            output_summary: "",
+            redacted: false,
+        }
+    }
+
+    @temper.action
+    pub fn execute_read(mut self) {
+        if self.status != ActionStatus.Proposed {
+            fail "ToolAction must be Proposed."
+        }
+        if self.tier != ActionTier.Read {
+            fail "execute_read is only allowed for Read-tier tools."
+        }
+        self.status = ActionStatus.Executing
+    }
+
+    @temper.action
+    pub fn execute_safe(mut self) {
+        if self.status != ActionStatus.Proposed {
+            fail "ToolAction must be Proposed."
+        }
+        if self.tier != ActionTier.Safe {
+            fail "execute_safe is only allowed for Safe-tier tools."
+        }
+        self.status = ActionStatus.Executing
+    }
+
+    @temper.action
+    pub fn request_approval(mut self) {
+        if self.status != ActionStatus.Proposed {
+            fail "ToolAction must be Proposed."
+        }
+        if self.tier != ActionTier.Destructive {
+            fail "Only Destructive tools require approval."
+        }
+        self.status = ActionStatus.AwaitingApproval
+    }
+
+    @temper.says("Approve destructive tool action")
+    @temper.action
+    pub fn approve(mut self, note: String, ctx: temper.Context) {
+        if self.status != ActionStatus.AwaitingApproval {
+            fail "ToolAction must be AwaitingApproval."
+        }
+        if !ctx.is_person() {
+            fail "Only a human caller can approve a destructive tool action."
+        }
+        self.approved_by_person = true
+        self.approver_note = note
+        self.status = ActionStatus.Approved
+    }
+
+    @temper.says("Reject destructive tool action")
+    @temper.action
+    pub fn reject(mut self, reason: String, ctx: temper.Context) {
+        if self.status != ActionStatus.AwaitingApproval {
+            fail "ToolAction must be AwaitingApproval."
+        }
+        if !ctx.is_person() {
+            fail "Only a human caller can reject a destructive tool action."
+        }
+        self.approver_note = reason
+        self.status = ActionStatus.Rejected
+    }
+
+    @temper.action
+    pub fn execute_approved(mut self) {
+        if self.status != ActionStatus.Approved {
+            fail "ToolAction must be Approved before execution."
+        }
+        if !self.approved_by_person {
+            fail "Destructive execution requires human approval."
+        }
+        self.status = ActionStatus.Executing
+    }
+
+    @temper.action
+    pub fn complete(mut self, output_summary: String, redacted: bool) {
+        if self.status != ActionStatus.Executing {
+            fail "ToolAction must be Executing."
+        }
+        self.output_summary = output_summary
+        self.redacted = redacted
+        self.status = ActionStatus.Succeeded
+    }
+
+    @temper.action
+    pub fn fail_action(mut self, error_summary: String) {
+        if self.status != ActionStatus.Executing {
+            fail "ToolAction must be Executing."
+        }
+        self.output_summary = error_summary
+        self.status = ActionStatus.Failed
+    }
+
+    @temper.invariant("Destructive tools never execute or succeed without explicit human approval.")
+    pub fn destructive_requires_human_approval(self) -> bool {
+        implies(
+            self.tier == ActionTier.Destructive && (self.status == ActionStatus.Executing || self.status == ActionStatus.Succeeded || self.status == ActionStatus.Approved),
+            self.approved_by_person,
+        )
+    }
+}

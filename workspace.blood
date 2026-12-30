@@ -16,5 +16,6 @@ Workspace {
         "pkg/serve"
         "pkg/gateway"
         "apps/unikon-mcp"
+        "apps/harness"
     ]
 }

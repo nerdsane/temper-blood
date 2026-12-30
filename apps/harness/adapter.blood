@@ -1,0 +1,535 @@
+/// Pluggable domain adapter interface and built-in generic HTTP + SQL adapter.
+///
+/// The core persistent outloop never imports domain-specific details directly: it calls
+/// `evaluate_selector`, `enrich_context`, `list_adapter_tools`, `resolve_tool_tier`, and
+/// `execute_adapter_tool`. Any software system (web app, service fleet, build/QA pipeline,
+/// database control plane, or simulation harness) can connect via HTTP/SQL watches and
+/// tiered `custom_tools` webhooks, or by registering a custom compiled adapter here.
+namespace harness
+
+/// Capabilities needed for adapter execution (network + allowlisted local command runner + filtered env + sandboxed FS).
+pub bundle ExecCaps = { NetReach, std.sys.Process, std.sys.Fs, std.sys.Env }
+
+priv const HTTP_TIMEOUT_MS: u64 = 20_000
+priv const MAX_RESP_BYTES: u64 = 4_194_304
+
+/// Outcome of polling a `Watch` selector once.
+@derive(Eq, Show)
+pub struct SelectorOutcome {
+    pub ok: bool = false,
+    pub matched: bool = false,
+    pub match_count: i64 = 0,
+    pub cursor: str = "",
+    pub summary: str = "",
+    pub retire_until: bool = false,
+    pub tokens_used: i64 = 0,
+    pub cache_read_tokens: i64 = 0,
+    pub cache_write_tokens: i64 = 0,
+    pub error: str = "",
+}
+
+/// Metadata advertised to the S2 LLM for an adapter tool.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str,
+    pub tier: str,
+    pub description: str,
+}
+
+/// Outcome of executing an adapter tool (always secret-scanned before returning!).
+@derive(Eq, Show)
+pub struct ToolOutcome {
+    pub ok: bool = false,
+    pub exec_failed: bool = false,
+    pub output: str = "",
+    pub redacted: bool = false,
+    pub secret_rule: str = "",
+    pub error: str = "",
+}
+
+/// List tools exposed by `adapter_name` for prompt generation.
+pub fn list_adapter_tools(cfg: HarnessConfig, _adapter_name: str) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = [
+        ToolSpec {
+            name: "http_get",
+            tier: "read",
+            description: "Fetch JSON/text from an HTTP endpoint: {\"url\": \"http://...\"}",
+        },
+    ]
+    if !cfg.telemetry.url.trim().is_empty() {
+        out.push(ToolSpec {
+            name: "sql_query",
+            tier: "read",
+            description: "Run a read-only SELECT or WITH query against the configured SQL telemetry endpoint: {\"sql\": \"SELECT ...\"}",
+        })
+    }
+    for ct in cfg.custom_tools {
+        out.push(ToolSpec {
+            name: ct.name.clone(),
+            tier: ct.tier.clone(),
+            description: ct.description.clone(),
+        })
+    }
+    for cmd in cfg.command_tools {
+        out.push(ToolSpec {
+            name: cmd.name.clone(),
+            tier: cmd.tier.clone(),
+            description: cmd.description.clone(),
+        })
+    }
+    out
+}
+
+/// Resolve the governance tier (`"Read"`, `"Safe"`, or `"Destructive"`) for `tool_name`.
+/// Unknown tools fail closed as `"Destructive"` so they can never bypass human approval.
+pub fn resolve_tool_tier(cfg: HarnessConfig, adapter_name: str, tool_name: str) -> str {
+    let tools = list_adapter_tools(cfg, adapter_name)
+    for t in tools {
+        if t.name == tool_name {
+            let low = ascii_lower(t.tier)
+            if low == "read" { return "Read" }
+            if low == "safe" { return "Safe" }
+            return "Destructive"
+        }
+    }
+    "Destructive"
+}
+
+/// Evaluate a watch selector (`http`, `http_json`, `sql`, `cmd`, or `visual`).
+pub fn evaluate_selector(
+    cfg: HarnessConfig,
+    _adapter_name: str,
+    selector_kind: str,
+    selector_spec: str,
+    _target_scope: str,
+    last_cursor: str,
+) -> SelectorOutcome needs { ExecCaps } {
+    let kind = ascii_lower(selector_kind.trim())
+    if kind == "sql" || kind == "sql_monitor" {
+        return sql_evaluate_selector(cfg.telemetry, selector_spec, last_cursor)
+    }
+    if kind == "cmd" || kind == "command" {
+        return cmd_evaluate_selector(cfg, selector_spec, last_cursor)
+    }
+    if kind == "visual" || kind == "visual_oracle" {
+        return visual_evaluate_selector(cfg, selector_spec, last_cursor)
+    }
+    generic_evaluate_selector(cfg, selector_kind, selector_spec, last_cursor)
+}
+
+/// Build an optional compact domain context packet for S2 investigations.
+pub fn enrich_context(
+    _cfg: HarnessConfig,
+    _adapter_name: str,
+    target_scope: str,
+    event_summary: str,
+) -> str {
+    if target_scope.trim().is_empty() {
+        event_summary.clone()
+    } else {
+        truncate_text("scope=$target_scope | trigger=$event_summary", 1200)
+    }
+}
+
+/// Extract the lowercased host (without brackets, port, or trailing dot) from an http(s) URL.
+/// Rejects userinfo (`@`), control chars, spaces, and non-http(s) schemes.
+priv fn extract_url_host(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    let low = ascii_lower(trimmed)
+    let after_scheme = if low.starts_with("http://") {
+        trimmed[7..trimmed.len()]
+    } else if low.starts_with("https://") {
+        trimmed[8..trimmed.len()]
+    } else {
+        return .None
+    }
+    let auth_end: u64 = 0
+    while auth_end < after_scheme.len() {
+        let b = after_scheme.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b <= 32 || b == '@' || b == '\\' { return .None }
+        auth_end += 1
+    }
+    let auth = after_scheme[0..auth_end]
+    if auth.is_empty() { return .None }
+    let host = if auth.starts_with("[") {
+        let close = auth.find("]") catch { std.NotFound => return .None }
+        auth[1..close].clone()
+    } else {
+        match (try auth.find(":")) {
+            .Ok(colon) => auth[0..colon].clone(),
+            .Err(_) => auth.clone(),
+        }
+    }
+    let h = ascii_lower(host.trim())
+    while h.ends_with(".") && h.len() > 1 {
+        h = h[0..h.len() - 1].clone()
+    }
+    if h.is_empty() { .None } else { .Some(h) }
+}
+
+priv fn parse_u64_radix(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let radix: u64 = 10
+    let start: u64 = 0
+    if s.starts_with("0x") || s.starts_with("0X") {
+        radix = 16
+        start = 2
+    } else if s.len() > 1 && s.byte(0) == '0' {
+        radix = 8
+        start = 1
+    }
+    if start >= s.len() { return .None }
+    let acc: u64 = 0
+    for i in start..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if radix == 16 && b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if radix == 16 && b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        if d >= radix { return .None }
+        if acc > 0xFFFF_FFFF { return .None }
+        acc = acc * radix + d
+    }
+    if acc > 0xFFFF_FFFF { .None } else { .Some(acc) }
+}
+
+/// Parse standard dotted IPv4 as well as alternate decimal, hex, octal, and shorthand IPv4 notations.
+priv fn parse_any_ipv4(host: str) -> Option<[u8; 4]> {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip4) {
+        return .Some(ip4.octets())
+    }
+    // Split on '.' (1..4 numeric parts using inet_aton rules).
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..host.len() {
+        if host.byte(i) == '.' {
+            parts.push(host[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(host[start..host.len()].clone())
+    if parts.is_empty() || parts.len() > 4 { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        let .Some(v) = parse_u64_radix(p) else { return .None }
+        nums.push(v)
+    }
+    let bits: u64 = if nums.len() == 1 {
+        nums[0]
+    } else if nums.len() == 2 {
+        if nums[0] > 255 || nums[1] > 0xFF_FFFF { return .None }
+        (nums[0] << 24) | nums[1]
+    } else if nums.len() == 3 {
+        if nums[0] > 255 || nums[1] > 255 || nums[2] > 0xFFFF { return .None }
+        (nums[0] << 24) | (nums[1] << 16) | nums[2]
+    } else {
+        if nums[0] > 255 || nums[1] > 255 || nums[2] > 255 || nums[3] > 255 { return .None }
+        (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+    }
+    .Some([
+        ((bits >> 24) & 0xFF).to_u8(),
+        ((bits >> 16) & 0xFF).to_u8(),
+        ((bits >> 8) & 0xFF).to_u8(),
+        (bits & 0xFF).to_u8(),
+    ])
+}
+
+priv fn is_imds_or_link_local_v4(o: [u8; 4]) -> bool {
+    // 169.254.0.0/16 (AWS/GCP/Azure IMDS + ECS 169.254.170.2), 100.100.100.200 (Alibaba IMDS), 0.0.0.0/8
+    (o[0] == 169 && o[1] == 254)
+        || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+        || o[0] == 0
+}
+
+priv fn is_private_or_loopback_v4(o: [u8; 4]) -> bool {
+    o[0] == 127
+        || o[0] == 10
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+        || o[0] >= 224
+}
+
+priv fn is_blocked_v6(ip6: std.sys.Ipv6Addr, allow_private: bool) -> bool {
+    let o = ip6.octets()
+    // Unspecified ::
+    let all_zero = o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+        && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0
+        && o[8] == 0 && o[9] == 0 && o[10] == 0 && o[11] == 0
+        && o[12] == 0 && o[13] == 0 && o[14] == 0 && o[15] == 0
+    if all_zero { return true }
+    // IPv4-mapped ::ffff:a.b.c.d (or IPv4-compatible ::a.b.c.d)
+    let prefix_zero = o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+        && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0
+        && o[8] == 0 && o[9] == 0
+    if prefix_zero && ((o[10] == 0xFF && o[11] == 0xFF) || (o[10] == 0 && o[11] == 0 && (o[12] != 0 || o[13] != 0 || o[14] != 0 || o[15] > 1))) {
+        let v4: [u8; 4] = [o[12], o[13], o[14], o[15]]
+        if is_imds_or_link_local_v4(v4) { return true }
+        if !allow_private && is_private_or_loopback_v4(v4) { return true }
+        return false
+    }
+    // Link-local fe80::/10
+    if o[0] == 0xFE && (o[1] & 0xC0) == 0x80 { return true }
+    // AWS EC2 IPv6 IMDS fd00:ec2::254
+    if o[0] == 0xFD && o[1] == 0x00 && o[2] == 0x0E && o[3] == 0xC2
+        && o[14] == 0x02 && o[15] == 0x54
+    {
+        return true
+    }
+    if !allow_private {
+        // Loopback ::1
+        if prefix_zero && o[10] == 0 && o[11] == 0 && o[12] == 0 && o[13] == 0 && o[14] == 0 && o[15] == 1 {
+            return true
+        }
+        // ULA fc00::/7 and Multicast ff00::/8
+        if (o[0] & 0xFE) == 0xFC || o[0] == 0xFF { return true }
+    }
+    false
+}
+
+priv fn is_blocked_ip_str(addr: str, allow_private: bool) -> bool {
+    let trimmed = addr.trim()
+    // Strip IPv6 zone ID (%eth0) if present.
+    let clean = match (try trimmed.find("%")) {
+        .Ok(p) => trimmed[0..p].clone(),
+        .Err(_) => trimmed.clone(),
+    }
+    if parse_any_ipv4(clean) is .Some(v4) {
+        return is_imds_or_link_local_v4(v4) || (!allow_private && is_private_or_loopback_v4(v4))
+    }
+    if (try std.sys.Ipv6Addr.parse(clean)) is .Ok(v6) {
+        return is_blocked_v6(v6, allow_private)
+    }
+    true
+}
+
+priv fn is_imds_hostname(host: str) -> bool {
+    host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "metadata"
+        || host == "instance-data"
+        || host.ends_with(".metadata.google.internal")
+}
+
+/// Safe URL check for operator-configured endpoints (`custom_tools`, `telemetry.sql_url`).
+/// Always blocks non-http(s) schemes and cloud IMDS / link-local addresses (including alternate IP encodings),
+/// while permitting operator-configured loopback/private endpoints.
+pub fn is_safe_operator_url(url: str) -> bool {
+    let .Some(host) = extract_url_host(url) else { return false }
+    if is_imds_hostname(host) { return false }
+    if parse_any_ipv4(host) is .Some(v4) {
+        return !is_imds_or_link_local_v4(v4)
+    }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) {
+        return !is_blocked_v6(v6, true)
+    }
+    true
+}
+
+/// Reject unsafe URLs for LLM-controlled or watch HTTP requests (blocks non-http(s),
+/// cloud IMDS, link-local, loopback, RFC1918/CGNAT/ULA, and decimal/hex/octal/IPv6 bypasses).
+pub fn is_safe_generic_url(url: str) -> bool {
+    let .Some(host) = extract_url_host(url) else { return false }
+    if is_imds_hostname(host) { return false }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false
+    }
+    if parse_any_ipv4(host) is .Some(v4) {
+        return !is_imds_or_link_local_v4(v4) && !is_private_or_loopback_v4(v4)
+    }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) {
+        return !is_blocked_v6(v6, false)
+    }
+    true
+}
+
+priv fn host_in_allowlist(cfg: HarnessConfig, host: str) -> bool {
+    for h in cfg.allowed_http_hosts {
+        if ascii_lower(h.trim()) == host { return true }
+    }
+    false
+}
+
+/// Runtime SSRF guard with DNS resolution for `http` watches and `http_get`.
+/// Honors explicit `cfg.allowed_http_hosts` for loopback/private dev hosts while STILL blocking IMDS/link-local.
+priv fn is_safe_http_target(cfg: HarnessConfig, url: str) -> bool needs { std.sys.Dns } {
+    let .Some(host) = extract_url_host(url) else { return false }
+    if !is_safe_operator_url(url) { return false }
+    let allow_private = host_in_allowlist(cfg, host)
+    if !allow_private && !is_safe_generic_url(url) { return false }
+    // If host is already an IP literal, we validated it above; otherwise resolve DNS fail-closed.
+    if parse_any_ipv4(host).is_some() || (try std.sys.Ipv6Addr.parse(host)).is_ok() {
+        return true
+    }
+    let addrs = match (try std.sys.Dns.resolve(host)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if addrs.is_empty() { return false }
+    for addr in addrs {
+        if is_blocked_ip_str(addr, allow_private) { return false }
+    }
+    true
+}
+
+/// Execute an adapter tool and ALWAYS scan + scrub both its output AND error text for plaintext secrets.
+pub fn execute_adapter_tool(
+    cfg: HarnessConfig,
+    _adapter_name: str,
+    tool_name: str,
+    args_json: str,
+    _target_scope: str,
+    idempotency_key: str,
+) -> ToolOutcome needs { ExecCaps } {
+    let raw = generic_execute_tool(cfg, tool_name, args_json, idempotency_key)
+    let out_rep = scan_and_redact(raw.output)
+    let err_rep = scan_and_redact(raw.error)
+    let any_secret = raw.redacted || out_rep.has_secret || err_rep.has_secret
+    let rule = if !out_rep.rule.is_empty() {
+        out_rep.rule
+    } else if !err_rep.rule.is_empty() {
+        err_rep.rule
+    } else {
+        raw.secret_rule
+    }
+    ToolOutcome {
+        ok: raw.ok,
+        exec_failed: raw.exec_failed,
+        output: truncate_text(out_rep.clean_text, 2000),
+        redacted: any_secret,
+        secret_rule: rule,
+        error: truncate_text(err_rep.clean_text, 400),
+    }
+}
+
+// ============================================================================
+// Built-in Generic HTTP / JSON / Webhook Adapter
+// ============================================================================
+
+priv fn generic_evaluate_selector(cfg: HarnessConfig, selector_kind: str, selector_spec: str, last_cursor: str) -> SelectorOutcome needs { NetReach } {
+    let kind = ascii_lower(selector_kind.trim())
+    if kind != "http" && kind != "http_json" {
+        return SelectorOutcome { ok: false, error: "generic adapter supports selector_kind 'http', 'http_json', 'sql', 'cmd', or 'visual', got '$selector_kind'" }
+    }
+    let url = selector_spec.trim().clone()
+    let expect_field = "alert"
+    if selector_spec.trim().starts_with("{") {
+        let doc = std.json.Doc.parse(selector_spec) catch { std.json.Bad { .. } => return SelectorOutcome { ok: false, error: "invalid JSON selector_spec" } }
+        let root = doc.root()
+        url = text_or(root, "url", "")
+        expect_field = text_or(root, "field", "alert")
+    }
+    if url.is_empty() || !is_safe_http_target(cfg, url) {
+        return SelectorOutcome { ok: false, error: "http selector requires a safe http(s) url (blocked by SSRF guard; allowlist local hosts via allowed_http_hosts)" }
+    }
+    let resp = temper_remote.send_http(temper_remote.HttpRequest {
+        method: "GET",
+        url,
+        headers: [temper_remote.Header { name: "Accept", value: "application/json" }],
+        body: [],
+        timeout_ms: HTTP_TIMEOUT_MS,
+        max_response_bytes: MAX_RESP_BYTES,
+    }) catch { e => return SelectorOutcome { ok: false, error: "http selector error: $e" } }
+    let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return SelectorOutcome { ok: false, error: "http selector returned non-UTF-8 body" } }
+    if resp.status < 200 || resp.status >= 300 {
+        return SelectorOutcome { ok: false, error: "http selector returned status ${resp.status}" }
+    }
+    let report = scan_and_redact(body)
+    let doc = std.json.Doc.parse(report.clean_text) catch { std.json.Bad { .. } => return SelectorOutcome {
+        ok: true,
+        matched: !report.clean_text.trim().is_empty(),
+        match_count: if report.clean_text.trim().is_empty() { 0 } else { 1 },
+        cursor: last_cursor.clone(),
+        summary: truncate_text(report.clean_text.trim(), 400),
+    } }
+    let root = doc.root()
+    let matched = bool_or(root, expect_field, false) || bool_or(root, "matched", false)
+    let retire_until = bool_or(root, "resolved", false) || bool_or(root, "condition_met", false)
+    let cursor = text_or(root, "cursor", last_cursor)
+    let summary = text_in(root, "summary") ?? truncate_text(report.clean_text.trim(), 400)
+    SelectorOutcome {
+        ok: true,
+        matched,
+        match_count: if matched { 1 } else { 0 },
+        cursor,
+        summary,
+        retire_until,
+    }
+}
+
+priv fn generic_execute_tool(
+    cfg: HarnessConfig,
+    tool_name: str,
+    args_json: str,
+    idempotency_key: str,
+) -> ToolOutcome needs { ExecCaps } {
+    if tool_name == "http_get" {
+        let doc = std.json.Doc.parse(args_json) catch { std.json.Bad { .. } => return ToolOutcome { ok: false, error: "http_get args must be JSON {\"url\":\"...\"}" } }
+        let url = text_or(doc.root(), "url", "")
+        if url.is_empty() || !is_safe_http_target(cfg, url) {
+            return ToolOutcome { ok: false, error: "http_get requires a safe http(s) url (blocked by SSRF guard)" }
+        }
+        let resp = temper_remote.send_http(temper_remote.HttpRequest {
+            method: "GET",
+            url,
+            headers: [temper_remote.Header { name: "Accept", value: "application/json" }],
+            body: [],
+            timeout_ms: HTTP_TIMEOUT_MS,
+            max_response_bytes: MAX_RESP_BYTES,
+        }) catch { e => return ToolOutcome { ok: false, error: "http_get transport: $e" } }
+        let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return ToolOutcome { ok: false, error: "http_get returned non-UTF-8 body" } }
+        return ToolOutcome { ok: resp.status >= 200 && resp.status < 300, output: body, error: if resp.status >= 300 { "HTTP ${resp.status}" } else { "" } }
+    }
+
+    if tool_name == "sql_query" {
+        let doc = std.json.Doc.parse(args_json) catch { std.json.Bad { .. } => return ToolOutcome { ok: false, error: "sql_query args must be JSON {\"sql\":\"SELECT ...\"}" } }
+        let sql = text_or(doc.root(), "sql", "")
+        return match sql_telemetry_query(cfg.telemetry, sql) {
+            .Ok(rows) => ToolOutcome { ok: true, output: json_array(rows) },
+            .Err(e) => ToolOutcome { ok: false, error: e },
+        }
+    }
+
+    for ct in cfg.custom_tools {
+        if ct.name == tool_name {
+            if !is_safe_operator_url(ct.url) {
+                return ToolOutcome { ok: false, error: "custom tool $tool_name url must be a safe http(s) url" }
+            }
+            let headers: Vec<temper_remote.Header> = [
+                temper_remote.Header { name: "Accept", value: "application/json" },
+            ]
+            let is_write = ct.method == "POST" || ct.method == "PUT" || ct.method == "PATCH"
+            if is_write {
+                headers.push(temper_remote.Header { name: "Content-Type", value: "application/json" })
+                let ikey = if !idempotency_key.trim().is_empty() { idempotency_key.trim().clone() } else { "harness-tool-op" }
+                headers.push(temper_remote.Header { name: "Idempotency-Key", value: ikey })
+            }
+            for (hk, hv) in ct.headers {
+                headers.push(temper_remote.Header { name: hk.clone(), value: hv.clone() })
+            }
+            let req_body = if ct.method == "GET" { [] } else { std.bytes.of_str(args_json) }
+            let resp = temper_remote.send_http(temper_remote.HttpRequest {
+                method: ct.method.clone(),
+                url: ct.url.clone(),
+                headers,
+                body: req_body,
+                timeout_ms: HTTP_TIMEOUT_MS,
+                max_response_bytes: MAX_RESP_BYTES,
+            }) catch { e => return ToolOutcome { ok: false, error: "custom tool $tool_name error: $e" } }
+            let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return ToolOutcome { ok: false, error: "custom tool $tool_name returned non-UTF-8 body" } }
+            return ToolOutcome { ok: resp.status >= 200 && resp.status < 300, output: body, error: if resp.status >= 300 { "HTTP ${resp.status}" } else { "" } }
+        }
+    }
+
+    if find_command_tool(cfg, tool_name) is .Some(cmd) {
+        return run_command_tool(cmd, args_json)
+    }
+
+    ToolOutcome { ok: false, error: "unknown tool '$tool_name'" }
+}
